@@ -54,7 +54,7 @@ typedef struct Player {
     float render_arm_yaw, render_arm_pitch, prev_render_arm_yaw, prev_render_arm_pitch;
     float time_in_portal, prev_time_in_portal;
     PortalState portal;             /* dimension.c: the portal this player is standing in, and where it entered */
-    int auto_jump_time, auto_jump_enabled;
+    int auto_jump_time, auto_jump_enabled;   /* EntityPlayerSP.autoJumpTime / autoJumpEnabled (updateAutoJump) */
     int sprint_key_down;
     int prev_jump_input;
     /* EntityPlayerSP.onLivingUpdate reads movementInput's moveForward and sneak (bl4 / bl3) BEFORE calling
@@ -73,7 +73,9 @@ typedef struct Player {
     ItemStack dig_item;             /* PlayerControllerMP.currentItemHittingBlock (a copy) */
     /* interaction */
     int right_click_delay;
-    float equipped_progress, prev_equipped_progress;
+    /* EntityPlayerSP.rowingBoat: set by updateRidden (riding a boat with a movement key held), cleared by
+     * dismountRidingEntity; read through player_is_rowing_boat */
+    int rowing_boat;
     int item_in_use_count;
     /* EntityLivingBase.activeHand + 1 (0: no hand active) and the id / damage of activeItemStack (item_use.c). Per
      * player: the client's own player and every EntityPlayerMP of the server each have their own. */
@@ -117,6 +119,8 @@ void    player_set_game_type(Player *p, int type);
 /* per-tick (20 Hz) update of the local player: input must be filled before calling */
 void    player_tick(Player *p);
 ItemStack *player_held(Player *p);
+int  player_is_rowing_boat(const Player *p);   /* EntityPlayerSP.isRowingBoat */
+void player_update_auto_jump(Player *p, float dx, float dz);   /* EntityPlayerSP.updateAutoJump (after a move) */
 float   player_dig_speed(Player *p, BState s);                  /* EntityPlayer.getDigSpeed */
 int     player_can_harvest(Player *p, BState s);
 float   player_relative_hardness(Player *p, BState s, int x, int y, int z); /* Block.getPlayerRelativeBlockHardness */
@@ -178,5 +182,8 @@ typedef struct ClientHooks {
     void (*change_dimension)(void *ctx, Entity *e, int dimension);
 } ClientHooks;
 extern ClientHooks g_client_hooks;
+
+/* defined in player.c and used elsewhere (they had no prototype) */
+void player_try_pickup(Player *p, Entity *it);
 
 #endif

@@ -1290,8 +1290,8 @@ ItemStack stack_from_nbt(const Nbt *c) {
 
 /* ------------------------------------------------------------------ translation keys */
 const char *item_translation_key(const ItemStack *s) {
-    static char bufs[8][160];
-    static int slot;
+    static __thread char bufs[8][160];   /* per thread: tooltips and the server's messages */
+    static __thread int slot;
     const Item *it = stack_item(s);
     if (!it) return "item.null";
     int d = stack_empty(s) ? 0 : s->damage;
@@ -1765,7 +1765,7 @@ int stack_can_harvest(const ItemStack *s, BState state) {
 }
 
 /* ------------------------------------------------------------------ damage */
-static JRandom g_item_rand;  /* attemptDamageItem's Random when no entity is given */
+static __thread JRandom g_item_rand;  /* attemptDamageItem's Random when no entity is given */
 double java_math_random(void);   /* entity.c: Math.random */
 
 static int enchant_level(const ItemStack *s, int ench_id) {
@@ -1846,9 +1846,10 @@ void stack_hit_entity(ItemStack *s, Entity *attacker) {
 }
 
 /* ------------------------------------------------------------------ use helpers */
-static ItemStack *g_use;  /* EntityPlayer.getHeldItem(hand) for the active use call */
-static Entity *g_user;    /* the player of that call: the sounds below leave them out, as vanilla's do */
-static ItemStack g_empty_stack;
+/* Per thread: the client's use prediction (game.c) and the integrated server (server_play.c) run item uses at once. */
+static __thread ItemStack *g_use;  /* EntityPlayer.getHeldItem(hand) for the active use call */
+static __thread Entity *g_user;    /* the player of that call: the sounds below leave them out, as vanilla's do */
+static __thread ItemStack g_empty_stack;
 
 static ItemStack *held(void) { return g_use ? g_use : &g_empty_stack; }
 static void shrink(ItemStack *s, int n) { if (s != &g_empty_stack) s->count -= n; }
@@ -2314,8 +2315,8 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
 int block_end_portal_try_create(World *w, int x, int y, int z);   /* block_patterns.c: BlockPattern portalShape */
 /* Item.itemRand: the static Random the items share (new Random(), seeded once) - never a World's */
 static JRandom *item_rand(void) {
-    static JRandom r;
-    static int seeded;
+    static __thread JRandom r;   /* one per thread: Java's is safe to share, a JRandom is not */
+    static __thread int seeded;
     if (!seeded) { jr_seed(&r, (int64_t)time(NULL) * 0x5DEECE66DLL + 11); seeded = 1; }
     return &r;
 }
@@ -2678,9 +2679,10 @@ static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
     }
 }
 
-/* player.c calls the class hook directly: bind the acting hand's stack so held() is the real stack */
+/* player.c calls the class hook directly: bind the acting hand's stack so held() is the real stack. A call already
+ * bound for this player (stack_use_right_click) keeps its stack; one bound for someone else is not theirs. */
 static int ic_right_click(const Item *it, World *w, Entity *p, int hand) {
-    if (g_use || !p || !p->player) return ic_right_click_impl(it, w, p, hand);
+    if ((g_use && g_user == p) || !p || !p->player) return ic_right_click_impl(it, w, p, hand);
     ItemStack *prev = g_use;
     Entity *prev_user = g_user;
     g_use = hand ? &p->player->offhand : player_held(p->player);

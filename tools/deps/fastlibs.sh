@@ -16,9 +16,12 @@
 # mimalloc 2.1.7 (tools/deps/src/dl_mimalloc) was measured as the process allocator beside these and did not pay:
 # more memory, no less CPU (docs/manual ch. 16, "Libraries"). It is not built here.
 #
-# The sources are NOT fetched here: they are expected unpacked under tools/deps/src/dl_<name>/ (the user put them
-# there; tools/deps/manifest.txt is where fetch.sh pins what it downloads). Each is configured with its own CMake
-# and built with ninja, static, for the bundled llvm-mingw toolchain - nothing of theirs is run but their build.
+# The sources are NOT fetched here: they are expected unpacked under tools/deps/src/dl_<name>/, which is where
+# "sh tools/deps/fetch.sh fastlibs" downloads, verifies (the SHA-256s pinned in tools/deps/manifest.txt) and
+# unpacks them. Each is configured with its own CMake and built with ninja, static, with the client's compiler -
+# nothing of theirs is run but their build. The compiler is $CC, which "make fastlibs" passes as the Makefile's
+# CC; run by hand it defaults to cc, and where there is no cc (Windows without the bundled toolchain's cc.exe) to
+# clang and then gcc, the same fallback the Makefile's windows target uses.
 # Output goes to build/deps of the tree this is run from, never into tools/deps, so a checkout's libraries are its
 # own: build/deps/build/<name> holds each build tree with its configure.log and build.log.
 #
@@ -45,8 +48,9 @@ if [ "$1" = clean ]; then rm -rf "$OUT"; say "removed build/deps"; exit 0; fi
 # The bundled toolchain first on PATH, as the Makefile's windows target does.
 tc=`cd tools/llvm-mingw-*-ucrt-x86_64/bin 2>/dev/null && pwd -P || :`
 [ -z "$tc" ] || { PATH="$tc:$PATH"; export PATH; }
-CC=${CC:-clang}
-command -v "$CC" >/dev/null 2>&1 || die "no $CC on PATH"
+CC=${CC:-cc}
+command -v "$CC" >/dev/null 2>&1 || { command -v clang >/dev/null 2>&1 && CC=clang; } || \
+	{ command -v gcc >/dev/null 2>&1 && CC=gcc; } || die "no $CC, clang or gcc on PATH"
 for t in cmake ninja; do command -v $t >/dev/null 2>&1 || die "no $t on PATH"; done
 AR=`command -v llvm-ar || command -v ar`
 RANLIB=`command -v llvm-ranlib || command -v ranlib`
@@ -61,7 +65,7 @@ mkdir -p "$INC" "$LIB" "$BLD"
 # cmake_build <name> <source dir> [extra cmake args...]: configure, build and install one library into build/deps
 cmake_build() {
 	n=$1; s=$2; shift 2
-	[ -d "$s" ] || die "$n: no source at $s"
+	[ -d "$s" ] || die "$n: no source at $s - run \"sh tools/deps/fetch.sh fastlibs\" first"
 	b=$BLD/$n
 	rm -rf "$b"; mkdir -p "$b"
 	say "$n: configuring"

@@ -1065,8 +1065,9 @@ void player_attack_entity(Player *p, Entity *target) {
                 int sl = ench_level(held, 22);
                 float ratio = sl > 0 ? 1.0f - 1.0f / (float)(sl + 1) : 0.0f;
                 float f5 = 1.0f + ratio * f;
-                Entity *list[64];
-                int n = world_entities_in_aabb(w, NULL, aabb_grow(target->bb, 1.0, 0.25, 1.0), sweep_filter, NULL, list, 64);
+                Entity *local[64], **list;
+                int n;
+                list = world_entities_in_aabb_alloc(w, NULL, aabb_grow(target->bb, 1.0, 0.25, 1.0), sweep_filter, NULL, local, 64, &n);
                 for (int i = 0; i < n; i++) {
                     Entity *o = list[i];
                     if (o == e || o == target || entity_dist_sq(e, o) >= 9.0) continue;
@@ -1079,6 +1080,7 @@ void player_attack_entity(Player *p, Entity *target) {
                     DamageSource s2 = ds_player(e);
                     entity_attack_from(o, &s2, f5);
                 }
+                if (list != local) free(list);
                 if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.sweep", SC_PLAYERS, 1.0f, 1.0f);
                 /* EntityPlayer.spawnSweepParticles: only a WorldServer's, as one SPacketParticles (count 0, offsets
                  * (d, 0, d2), speed 0 - a still particle); the attacking client's own copy of the swing shows none */
@@ -1258,22 +1260,25 @@ void entity_player_tick_extras(Player *p) {
         } else {
             box = aabb_grow(e->bb, 1.0, 0.5, 1.0);
         }
-        Entity *list[256];
-        int n = world_entities_in_aabb(w, e, box, collide_filter, NULL, list, 256);
+        Entity *local[256], **list;
+        int n;
+        list = world_entities_in_aabb_alloc(w, e, box, collide_filter, NULL, local, 256, &n);
         for (int i = 0; i < n; i++) {
             Entity *o = list[i];
             if (o->isDead || !o->type) continue;
             const EntityVT *vt = entity_vt(o);
             if (vt->collide_with_player) vt->collide_with_player(o, e);
         }
+        if (list != local) free(list);
         /* collideWithNearbyEntities (player side) */
         if (!p->sleeping && !e->noClip) {
-            n = world_entities_in_aabb(w, e, e->bb, push_filter, e, list, 64);
+            list = world_entities_in_aabb_alloc(w, e, e->bb, push_filter, e, local, 256, &n);
             for (int i = 0; i < n; i++) {
                 const EntityVT *vt = entity_vt(list[i]);
                 if (vt->apply_collision) vt->apply_collision(list[i], e);
                 else entity_apply_entity_collision(list[i], e);
             }
+            if (list != local) free(list);
         }
     }
 }

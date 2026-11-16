@@ -90,10 +90,27 @@ static int lv_target(const JVal *v) {   /* LootContext.EntityTarget: nextString,
 
 static int lv_conditions(const JVal *list);
 
+/* [luasys] Forge's LootFunctionManager / LootConditionManager: a mod's own, by name (entity_internal.h) */
+int (*g_loot_mod_function_hook)(const char *name, const JVal *f, ItemStack *st, JRandom *rand, const LootCtx *ctx,
+                                int validate);
+int (*g_loot_mod_condition_hook)(const char *name, const JVal *c, JRandom *rand, const LootCtx *ctx, int validate);
+
+/* a ResourceLocation outside the minecraft namespace, lower-cased ("mymod:fn"), for the mods' own; NULL otherwise */
+static const char *rl_mod_name(const char *s, char *out, size_t n) {
+    const char *c = s ? strchr(s, ':') : NULL;
+    if (!c || c == s || (c - s == 9 && !strncmp(s, "minecraft", 9))) return NULL;
+    size_t k = 0;
+    for (; s[k] && k + 1 < n; k++) out[k] = (char)(s[k] >= 'A' && s[k] <= 'Z' ? s[k] + 32 : s[k]);
+    out[k] = 0;
+    return out;
+}
+
 static int lv_condition(const JVal *c) {
     char b[64], nb[128];
     if (!c || c->type != J_OBJ) return 0;
     const char *name = jv_string(json_get(c, "condition"), b, sizeof b);
+    if (name && g_loot_mod_condition_hook && rl_mod_name(name, nb, sizeof nb))
+        return g_loot_mod_condition_hook(nb, c, NULL, NULL, 1);
     if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return 0;
     if (!strcmp(name, "random_chance")) return jv_number(json_get(c, "chance"));
     if (!strcmp(name, "random_chance_with_looting"))
@@ -134,6 +151,8 @@ static int lv_function(const JVal *f) {
     char b[64], nb[128];
     if (!f || f->type != J_OBJ) return 0;
     const char *name = jv_string(json_get(f, "function"), b, sizeof b);
+    if (name && g_loot_mod_function_hook && rl_mod_name(name, nb, sizeof nb))
+        return lv_conditions(json_get(f, "conditions")) && g_loot_mod_function_hook(nb, f, NULL, NULL, NULL, 1);
     if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return 0;
     if (!lv_conditions(json_get(f, "conditions"))) return 0;
     if (!strcmp(name, "set_count") || !strcmp(name, "looting_enchant"))
@@ -343,7 +362,9 @@ static int killer_looting(const LootCtx *ctx) {
 
 static int test_condition(const JVal *c, JRandom *rand, const LootCtx *ctx) {
     char cb[64], cn[128];
-    const char *cond = rl_minecraft_path(jv_string(json_get(c, "condition"), cb, sizeof cb), cn, sizeof cn);
+    const char *raw = jv_string(json_get(c, "condition"), cb, sizeof cb);
+    if (raw && g_loot_mod_condition_hook && rl_mod_name(raw, cn, sizeof cn)) return g_loot_mod_condition_hook(cn, c, rand, ctx, 0);
+    const char *cond = rl_minecraft_path(raw, cn, sizeof cn);
     if (!cond) return 0;
     if (!strcmp(cond, "killed_by_player")) {
         int inverse = jv_boolean(json_get(c, "inverse"));
@@ -476,8 +497,8 @@ static int equipment_slot_from_string(const char *s) {
  * AttributeName, Slot). A malformed modifier makes vanilla reject the whole table; here the function is skipped. */
 /* JsonUtils.getString of member k (a number's text, "true" / "false"), in one of four rotating buffers */
 static const char *jget_str(const JVal *o, const char *k) {
-    static char bufs[4][48];
-    static int n;
+    static __thread char bufs[4][48];
+    static __thread int n;
     n = (n + 1) & 3;
     return jv_string(json_get(o, k), bufs[n], sizeof bufs[n]);
 }
@@ -527,7 +548,9 @@ static void set_attributes(const JVal *f, ItemStack *st, JRandom *rand) {
 
 static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const LootCtx *ctx) {
     char fb[64], fnb[128];
-    const char *fn = rl_minecraft_path(jv_string(json_get(f, "function"), fb, sizeof fb), fnb, sizeof fnb);
+    const char *raw = jv_string(json_get(f, "function"), fb, sizeof fb);
+    if (raw && g_loot_mod_function_hook && rl_mod_name(raw, fnb, sizeof fnb)) { g_loot_mod_function_hook(fnb, f, st, rand, ctx, 0); return; }
+    const char *fn = rl_minecraft_path(raw, fnb, sizeof fnb);
     if (!fn) return;
     const Item *it = item_by_id(st->id);
     if (!strcmp(fn, "set_count")) {
@@ -622,8 +645,8 @@ static int effective_weight(const JVal *entry, float luck) {
 }
 
 /* LootContext.addLootTable / removeLootTable: a table already being generated in this call chain is skipped */
-static const char *g_active[32];
-static int g_active_n;
+static __thread const char *g_active[32];   /* per thread: a call chain is one thread's */
+static __thread int g_active_n;
 
 static const char *table_key(const char *name) { return !strncmp(name, "minecraft:", 10) ? name + 10 : name; }
 

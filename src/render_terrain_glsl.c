@@ -26,6 +26,7 @@
 #include "render_gl.h"
 #include "platform.h"
 #include "util.h"
+#include "render_shader.h"   /* gl_caps: GLSL 1.20 and the core entry points need OpenGL 2.1 */
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,6 +178,10 @@ int tsh_init(int ultrafps) {
     if (!ultrafps) return 0;
     glx_register("terrainshader", &g_tsh_switch);
     if (!g_tsh_switch) return 0;
+    if (!gl_caps()->glsl120) {   /* the pointers below are no proof on GLX: the version is */
+        log_info("UltraFPS: OpenGL below 2.1, terrain drawn by the fixed-function pipeline");
+        return 0;
+    }
 #define TP(field, type, name) T.field = (type)plat_gl_proc(name)
     TP(create_shader, PFNCreateShader, "glCreateShader");
     TP(shader_source, PFNShaderSource, "glShaderSource");

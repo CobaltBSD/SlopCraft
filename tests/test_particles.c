@@ -5,7 +5,7 @@
  * Build (Git Bash, project root):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_particles.c src/particles.c \
  *     src/world.c src/region.c src/block.c src/mathx.c src/util.c src/compress.c src/zip.c src/png.c src/json.c \
- *     src/nbt.c src/blocks_liquids.c src/ultrafps.c -Itools/deps/include -o build/test_particles.exe \
+ *     src/nbt.c src/blocks_liquids.c src/ultrafps.c src/render_gl.c -Itools/deps/include -o build/test_particles.exe \
  *     -lopengl32 -lgdi32 -luser32 -Ltools/deps/lib -lpng -lz
  *   (not src/datafix.c: datafix_process is stubbed below, and linking both duplicates it)
  */
@@ -27,10 +27,36 @@ static int fails, checks;
 
 /* ======================================================================== stubs */
 struct Chunk;
+/* world.c's generator pool, the generator's world hooks and the tile entities (gen.h, tileentity.h), not linked */
+struct ChunkGenerator;
+void gen_prefetch(struct ChunkGenerator *g, int cx, int cz) { (void)g; (void)cx; (void)cz; }
+void gen_prefetch_read(struct ChunkGenerator *g, const char *region_dir, int cx, int cz) { (void)g; (void)region_dir; (void)cx; (void)cz; }
+void gen_prefetch_round(struct ChunkGenerator *g) { (void)g; }
+Nbt *gen_pool_take_read(struct ChunkGenerator *g, int cx, int cz, int *found) { (void)g; (void)cx; (void)cz; *found = 0; return 0; }
+Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
+void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
+void gen_pool_set_sky(struct ChunkGenerator *g, int has_sky_light) { (void)g; (void)has_sky_light; }
+void (*gw_notify_neighbors_fn)(World *w, int x, int y, int z, int block_id);
+void (*gw_immediate_tick_fn)(World *w, int x, int y, int z, int block_id, JRandom *rand);
+void (*gw_tile_mark_dirty_fn)(World *w, int x, int y, int z);
+/* render_gl.c's extension lookups: no GL context here, so none */
+void *plat_gl_proc(const char *name) { (void)name; return NULL; }
+Nbt *tile_get(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; return 0; }
+void tile_order_chunk_loaded(World *w, struct Chunk *c) { (void)w; (void)c; }
+void tile_spawners_chunk_read(World *w, struct Chunk *c) { (void)w; (void)c; }
+/* ... nor the item registry (item.c): nothing here registers an item, so every lookup misses */
+const Item *item_by_id(int id) { (void)id; return 0; }
+const Item *item_by_name(const char *name) { (void)name; return 0; }
+void item_alias_add(const char *from, const char *to) { (void)from; (void)to; }
 void entities_load_chunk(World *w, struct Chunk *c) { (void)w; (void)c; }
 void entities_save_chunk(World *w, struct Chunk *c) { (void)w; (void)c; }
 void entities_unload_chunk(World *w, struct Chunk *c) { (void)w; (void)c; }
 void dragon_fight_save(World *w) { (void)w; }
+/* entity.c's Math.random (blocks_liquids.c draws from it; entity.c is not linked) */
+double java_math_random(void) { return 0.5; }
+/* render_gl.c's GL lookups: no context here, so no optional entry point */
+#include "../src/render_shader.h"
+const GlCaps *gl_caps(void) { static GlCaps none; return &none; }
 /* world.c: eager tile entities (Chunk.setBlockState) and the random-tick weather pass (WorldServer.updateBlocks) */
 Nbt *tile_get_or_create(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; return 0; }
 void lightning_weather_tick_chunk(World *w, struct Chunk *c, int raining, int thundering) { (void)w; (void)c; (void)raining; (void)thundering; }
@@ -122,6 +148,8 @@ void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s) {}
 /* world.c: save-side dependencies (data fixer, structure data files) */
 #include "../src/datafix.h"
 int datafix_process(DfType type, Nbt *tag) { (void)type; (void)tag; return 1; }
+int datafix_mod_count(void) { return 0; }
+void datafix_write_versions(Nbt *root) { (void)root; }
 void structs_save_data(ChunkGenerator *g, struct World *w) { (void)g; (void)w; }
 void (*structs_file_writer)(const char *path, const struct Nbt *root, int via_tmp);
 
@@ -389,9 +417,11 @@ int main(void) {
     particles_spawn(w, 99, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     CHECK(particles_count() == 0);
 
-    /* particle setting "minimal" drops ordinary particles but not the range-ignoring explosion types */
+    /* particle setting "minimal" drops ordinary particles but not the range-ignoring explosion types
+     * (RenderGlobal.spawnParticle0 only applies the setting with a render view entity: one is placed here) */
     g_options.particles = 2;
     particles_clear();
+    particles_debug_set_view(0.5, 70.0, 0.5);
     particles_spawn(w, PT_FLAME, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     CHECK(particles_count() == 0);
     particles_spawn(w, PT_EXPLOSION_NORMAL, 0.5, 70.0, 0.5, 0, 0, 0, 0);
@@ -399,6 +429,7 @@ int main(void) {
     /* "decreased" keeps roughly two in three */
     g_options.particles = 1;
     particles_clear();
+    particles_debug_set_view(0.5, 70.0, 0.5);
     for (int i = 0; i < 900; i++) particles_spawn(w, PT_FLAME, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     CHECK(particles_count() > 520 && particles_count() < 680);
     g_options.particles = 0;
@@ -406,7 +437,7 @@ int main(void) {
     /* the motion multipliers are the float constants widened to double: ParticleCloud (double)0.96f */
     {
         particles_clear();
-        particles_spawn(w, PT_CLOUD, 0.5, 80.0, 0.5, 0.1, 0.0, 0.0, 0);
+        particles_spawn(w, PT_CLOUD, 0.5, 200.0, 0.5, 0.1, 0.0, 0.0, 0);   /* well clear of the test world's terrain */
         particles_tick(w);
         double mx0, x0;
         particles_debug_motion(0, &mx0, NULL, NULL);
@@ -415,7 +446,11 @@ int main(void) {
         double mx1, x1;
         particles_debug_motion(0, &mx1, NULL, NULL);
         get(0, NULL, &x1, NULL, NULL, NULL, NULL, NULL, NULL);
-        CHECK(mx1 == mx0 * (double)0.96f && x1 == x0 + mx0);
+        /* (the position goes through the bounding box - Particle.move offsets it and resetPositionToBB takes the
+         * middle - so it can differ from x0 + mx0 in the last bit; the multiplier is exact) */
+        /* (whether the second move counts as landing depends on the random vertical motion and this test world's
+         * collision boxes; on the ground ParticleCloud also takes (double)0.7f) */
+        CHECK((mx1 == mx0 * (double)0.96f || mx1 == mx0 * (double)0.96f * (double)0.7f) && fabs(x1 - (x0 + mx0)) < 1e-9);
     }
 
     /* ParticleCloud: a cloud above the feet of a player within 2 blocks moves a fifth of the way down to them */
@@ -435,8 +470,8 @@ int main(void) {
         particles_tick(w);
         get(0, NULL, NULL, &y, NULL, NULL, NULL, NULL, NULL);
         double moved = y0 + my0;                        /* no collision in the air */
-        (void)moved;
-        CHECK(y < y0 - 0.19 && y > 70.0);               /* pulled a fifth of the way to the feet at y 70 */
+        /* ParticleCloud.onUpdate: after the move, posY += (minY - posY) * 0.2 - a fifth of the way to the feet */
+        CHECK(fabs(y - (moved + (70.0 - moved) * 0.2)) < 1e-9 && y > 70.0 && y < y0);
         g_ent_count = 0;
     }
 

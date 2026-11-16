@@ -95,8 +95,30 @@ static uint8_t *inflate_raw_zlib(const uint8_t *src, size_t src_len, size_t expe
  * in 76 of them needs a second pass (at 4 times every chunk needed three, which made the whole slower than
  * zlib-ng's streaming inflate). The buffer is trimmed to the size afterwards. The _ex call reports how much input
  * the stream used, which is what lets trailing bytes through, as zlib's inflate does. */
+/* [simperf] the decompressors are kept for the next call (every chunk read and compressed packet made and freed one):
+ * a few slots any thread takes one from and puts it back in, with atomic swaps; one that finds them all empty makes
+ * a new one, one that finds them all full frees its own. A decompressor holds no state between streams. */
+#define DEFLATE_POOL 8
+static struct libdeflate_decompressor *g_dec_pool[DEFLATE_POOL];
+
+static struct libdeflate_decompressor *dec_take(void) {
+    for (int i = 0; i < DEFLATE_POOL; i++) {
+        struct libdeflate_decompressor *d = __atomic_exchange_n(&g_dec_pool[i], NULL, __ATOMIC_ACQ_REL);
+        if (d) return d;
+    }
+    return libdeflate_alloc_decompressor();
+}
+
+static void dec_give(struct libdeflate_decompressor *d) {
+    for (int i = 0; i < DEFLATE_POOL; i++) {
+        struct libdeflate_decompressor *none = NULL;
+        if (__atomic_compare_exchange_n(&g_dec_pool[i], &none, d, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    }
+    libdeflate_free_decompressor(d);
+}
+
 static uint8_t *inflate_raw_libdeflate(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len) {
-    struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+    struct libdeflate_decompressor *d = dec_take();
     if (!d) return NULL;
     size_t cap = expected ? expected : (src_len < ((size_t)1 << 20) ? src_len * 32 : src_len * 8) + 4096;
     uint8_t *out = NULL;
@@ -115,7 +137,7 @@ static uint8_t *inflate_raw_libdeflate(const uint8_t *src, size_t src_len, size_
         if (r != LIBDEFLATE_INSUFFICIENT_SPACE || cap > ((size_t)-1) / 4) break;
         cap *= 2;
     }
-    libdeflate_free_decompressor(d);
+    dec_give(d);
     return out;
 }
 #endif

@@ -19,11 +19,6 @@ int facing_horizontal_index(Facing f) {
     }
 }
 
-Facing facing_from_name(const char *name) {
-    for (int i = 0; i < 6; i++) if (!strcmp(FACE_NAME[i], name)) return (Facing)i;
-    return (Facing)-1;
-}
-
 Facing facing_rotate_y(Facing f) {
     switch (f) {
     case FACE_NORTH: return FACE_EAST;
@@ -111,6 +106,10 @@ int aabb_intercept(AABB b, Vec3d from, Vec3d to, Vec3d *hit, Facing *face) {
 static float sin_table[65536];
 static int sin_ready;
 
+/* filled before main where the compiler can arrange it, so no thread ever sees the flag before the table */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+#endif
 static void sin_init(void) {
     for (int n = 0; n < 65536; n++) sin_table[n] = (float)sin((double)n * M_PI * 2.0 / 65536.0);
     sin_ready = 1;
@@ -339,8 +338,16 @@ int64_t jr_next_long(JRandom *r) {
 int jr_next_bool(JRandom *r) { return jr_next(r, 1) != 0; }
 float jr_next_float(JRandom *r) { return (float)jr_next(r, 24) / (float)(1 << 24); }
 double jr_next_double(JRandom *r) {
-    return (double)(((int64_t)jr_next(r, 26) << 27) + jr_next(r, 27)) * (1.0 / (double)(1LL << 53));
+    /* Random.nextDouble: ((long)next(26) << 27) + next(27), the 26 bits first (C leaves the operands of + in either
+     * order, Java does not) */
+    int64_t hi = (int64_t)jr_next(r, 26) << 27;
+    return (double)(hi + jr_next(r, 27)) * (1.0 / (double)(1LL << 53));
 }
+
+/* the differences vanilla writes as rand.nextFloat() - rand.nextFloat(), with Java's left operand drawn first */
+float jr_float_diff(JRandom *r) { float a = jr_next_float(r); return a - jr_next_float(r); }
+double jr_double_diff(JRandom *r) { double a = jr_next_double(r); return a - jr_next_double(r); }
+int32_t jr_int_diff(JRandom *r, int32_t bound) { int32_t a = jr_next_int_n(r, bound); return a - jr_next_int_n(r, bound); }
 
 double jr_next_gaussian(JRandom *r) {
     if (r->have_gaussian) { r->have_gaussian = 0; return r->next_gaussian; }
@@ -354,78 +361,4 @@ double jr_next_gaussian(JRandom *r) {
     r->next_gaussian = v2 * mul;
     r->have_gaussian = 1;
     return v1 * mul;
-}
-
-/* ---- matrices ---- */
-Mat4 mat4_identity(void) {
-    Mat4 m;
-    memset(&m, 0, sizeof m);
-    m.m[0] = m.m[5] = m.m[10] = m.m[15] = 1;
-    return m;
-}
-
-Mat4 mat4_mul(Mat4 a, Mat4 b) {
-    Mat4 r;
-    for (int c = 0; c < 4; c++)
-        for (int row = 0; row < 4; row++) {
-            float s = 0;
-            for (int k = 0; k < 4; k++) s += a.m[k * 4 + row] * b.m[c * 4 + k];
-            r.m[c * 4 + row] = s;
-        }
-    return r;
-}
-
-Mat4 mat4_perspective(float fovy, float aspect, float n, float f) {
-    Mat4 m;
-    memset(&m, 0, sizeof m);
-    float t = 1.0f / (float)tan(fovy * M_PI / 360.0);
-    m.m[0] = t / aspect;
-    m.m[5] = t;
-    m.m[10] = (f + n) / (n - f);
-    m.m[11] = -1;
-    m.m[14] = 2 * f * n / (n - f);
-    return m;
-}
-
-Mat4 mat4_ortho(float l, float r, float b, float t, float n, float f) {
-    Mat4 m = mat4_identity();
-    m.m[0] = 2 / (r - l);
-    m.m[5] = 2 / (t - b);
-    m.m[10] = -2 / (f - n);
-    m.m[12] = -(r + l) / (r - l);
-    m.m[13] = -(t + b) / (t - b);
-    m.m[14] = -(f + n) / (f - n);
-    return m;
-}
-
-Mat4 mat4_translate(float x, float y, float z) {
-    Mat4 m = mat4_identity();
-    m.m[12] = x; m.m[13] = y; m.m[14] = z;
-    return m;
-}
-
-Mat4 mat4_rotate(float deg, float x, float y, float z) {
-    float len = (float)sqrt(x * x + y * y + z * z);
-    if (len == 0) return mat4_identity();
-    x /= len; y /= len; z /= len;
-    float a = (float)(deg * M_PI / 180.0), c = (float)cos(a), s = (float)sin(a), t = 1 - c;
-    Mat4 m = mat4_identity();
-    m.m[0] = t * x * x + c;     m.m[4] = t * x * y - s * z; m.m[8] = t * x * z + s * y;
-    m.m[1] = t * x * y + s * z; m.m[5] = t * y * y + c;     m.m[9] = t * y * z - s * x;
-    m.m[2] = t * x * z - s * y; m.m[6] = t * y * z + s * x; m.m[10] = t * z * z + c;
-    return m;
-}
-
-Mat4 mat4_scale(float x, float y, float z) {
-    Mat4 m = mat4_identity();
-    m.m[0] = x; m.m[5] = y; m.m[10] = z;
-    return m;
-}
-
-Vec3f mat4_transform(Mat4 m, Vec3f v) {
-    Vec3f r;
-    r.x = m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z + m.m[12];
-    r.y = m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z + m.m[13];
-    r.z = m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14];
-    return r;
 }

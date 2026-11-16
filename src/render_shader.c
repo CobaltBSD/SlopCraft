@@ -111,10 +111,10 @@ int gl_has_extension(const char *name) {
     return 0;
 }
 
-static void *proc2(const char *a, const char *b) {
-    void *p = plat_gl_proc(a);
-    if (!p && b) p = plat_gl_proc(b);
-    return p;
+void *gl_proc_checked(int has_core, const char *core, int has_ext, const char *ext) {
+    if (has_core) return plat_gl_proc(core);
+    if (has_ext && ext) return plat_gl_proc(ext);
+    return NULL;
 }
 
 const GlCaps *gl_caps(void) {
@@ -129,10 +129,22 @@ const GlCaps *gl_caps(void) {
     int v = g_caps.version;
     g_caps.nv_fog_distance = gl_has_extension("GL_NV_fog_distance");
     g_caps.blend_square = v >= 14 || gl_has_extension("GL_NV_blend_square");
+    g_caps.multitexture = v >= 13 || gl_has_extension("GL_ARB_multitexture");
+    g_caps.multi_draw = v >= 14 || gl_has_extension("GL_EXT_multi_draw_arrays");
+    g_caps.vbo = v >= 15 || gl_has_extension("GL_ARB_vertex_buffer_object");
+    g_caps.vbo_arb = v < 15 && g_caps.vbo;
+    g_caps.copy_buffer = v >= 31 || gl_has_extension("GL_ARB_copy_buffer");
+    g_caps.glsl120 = v >= 21;
+    g_caps.blend_equation = v >= 14 || gl_has_extension("GL_EXT_blend_minmax");
+    g_caps.blend_func_separate = v >= 14 || gl_has_extension("GL_EXT_blend_func_separate");
+    g_caps.blend_color = v >= 14 || gl_has_extension("GL_EXT_blend_color");
+    g_caps.blit_framebuffer = v >= 30 || gl_has_extension("GL_ARB_framebuffer_object") || gl_has_extension("GL_EXT_framebuffer_blit");
+    g_caps.timer_query = v >= 33 || gl_has_extension("GL_ARB_timer_query");
 
-    G.active_texture = (PFNActiveTexture)proc2("glActiveTexture", "glActiveTextureARB");
-    G.blend_equation = (PFNBlendEquation)proc2("glBlendEquation", "glBlendEquationEXT");
-    G.blend_func_separate = (PFNBlendFuncSeparate)proc2("glBlendFuncSeparate", "glBlendFuncSeparateEXT");
+    G.active_texture = (PFNActiveTexture)gl_proc_checked(v >= 13, "glActiveTexture", g_caps.multitexture, "glActiveTextureARB");
+    G.blend_equation = (PFNBlendEquation)gl_proc_checked(v >= 14, "glBlendEquation", g_caps.blend_equation, "glBlendEquationEXT");
+    G.blend_func_separate = (PFNBlendFuncSeparate)gl_proc_checked(v >= 14, "glBlendFuncSeparate", g_caps.blend_func_separate,
+                                                                  "glBlendFuncSeparateEXT");
 
     /* framebufferSupported: OpenGL 1.4 (or EXT_blend_func_separate) and one of the three framebuffer flavours */
     int gl14 = v >= 14 || gl_has_extension("GL_EXT_blend_func_separate");
@@ -194,7 +206,7 @@ const GlCaps *gl_caps(void) {
             G.uniform_matrix[i] = (PFNUniformMatrixfv)plat_gl_proc(n);
             ok = ok && G.uniform_matrix[i];
         }
-        G.vertex_attrib4f = (PFNVertexAttrib4f)proc2(a ? "glVertexAttrib4fARB" : "glVertexAttrib4f", "glVertexAttrib4fARB");
+        G.vertex_attrib4f = (PFNVertexAttrib4f)plat_gl_proc(a ? "glVertexAttrib4fARB" : "glVertexAttrib4f");
         g_caps.shaders = g_caps.framebuffer && ok && G.create_shader && G.shader_source && G.compile_shader &&
                          G.get_shader_iv && G.get_program_iv && G.shader_log && G.program_log && G.create_program &&
                          G.attach && G.link && G.use && G.del_shader && G.del_program && G.uniform_location &&
@@ -214,11 +226,6 @@ void gl_blend_func_separate(int src_rgb, int dst_rgb, int src_a, int dst_a) {
     gl_caps();
     if (G.blend_func_separate) G.blend_func_separate((GLenum)src_rgb, (GLenum)dst_rgb, (GLenum)src_a, (GLenum)dst_a);
     else glBlendFunc((GLenum)src_rgb, (GLenum)dst_rgb);
-}
-
-void gl_active_texture(int unit) {
-    gl_caps();
-    if (G.active_texture) G.active_texture((GLenum)(SC_TEXTURE0 + unit));
 }
 
 /* ------------------------------------------------------------------ the group */

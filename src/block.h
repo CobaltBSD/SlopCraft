@@ -198,7 +198,7 @@ struct Block {
 extern Block *BLOCKS[4096];   /* by id, NULL if unregistered */
 /* The entity whose collision boxes are being gathered (World.getCollisionBoxes(entity, box)), for the one block whose
  * addCollisionBoxToList looks at it (BlockLilyPad ignores boats). Set by world_get_collision_boxes; NULL otherwise. */
-extern Entity *g_block_collision_entity;
+extern __thread Entity *g_block_collision_entity;
 extern int BLOCK_COUNT_MAX;   /* highest registered id + 1 */
 
 void blocks_init(void);                /* registers all vanilla 1.12.2 blocks */
@@ -264,5 +264,10 @@ static inline const Material *blk_material(BState s) { return bs_block(s)->mater
 int blk_is_normal_cube(BState s);
 int blk_causes_suffocation(BState s);
 int blk_is_block_normal_cube(BState s);
+
+/* defined in block.c and used elsewhere (they had no prototype) */
+void block_set_light_level(Block *b, float f);
+void block_set_resistance(Block *b, float r);
+void block_set_hardness(Block *b, float h);
 
 #endif

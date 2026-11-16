@@ -7,7 +7,9 @@
  *                   decoders for "stream": true sounds (music, records) so the game never hitches.
  *   audio thread  - backend output thread calling mix(): resamples (pitch) + pans every channel, decoding
  *                   streams incrementally into per-channel buffers.
- * Everything shared (channels, cache entry state, load queue) is guarded by one mutex. */
+ * Everything shared (channels, cache entry state, load queue) is guarded by one mutex. The audio thread decodes
+ * the streams' next stretch with it released (the decoder state is taken out of the channel meanwhile), so the
+ * game thread's play / update / tick never waits on a Vorbis decode. */
 #include "sound.h"
 #include "audio.h"
 #include "vorbis.h"
@@ -29,7 +31,6 @@
 #define MAX_NORMAL 28
 #define MAX_STREAM 4
 #define MAX_CHANNELS (MAX_NORMAL + MAX_STREAM)
-#define LOAD_QUEUE 512
 #define MIX_CHUNK 1024
 
 #ifndef M_PI
@@ -66,7 +67,7 @@ typedef struct {
 
 enum { PCM_NEW, PCM_QUEUED, PCM_READY, PCM_FAILED };
 
-typedef struct {
+typedef struct Pcm {
     char ns[32];
     char path[160];    /* "sounds/dig/stone1.ogg" */
     int state;
@@ -74,6 +75,7 @@ typedef struct {
     int channels, rate;
     int64_t frames;
     uint64_t last_use;   /* UltraFPS: the play count when it was last started, for the cache cap's eviction */
+    struct Pcm *qnext;   /* the loader's queue (PCM_QUEUED) */
 } Pcm;
 
 /* ---- channels ---- */
@@ -111,6 +113,7 @@ typedef struct {
     int gains_started;
     int paused;        /* SoundManager.pauseAllSounds */
     int loop;          /* repeat with repeatDelay 0: paulscode loops the source */
+    int filling;       /* the audio thread holds vf / sbuf, decoding outside the lock (mix_callback) */
 } Channel;
 
 /* SoundManager.playDelayedSound / delayedSounds: started when the tick counter reaches `due` */
@@ -142,8 +145,7 @@ static struct {
 
     Channel ch[MAX_CHANNELS];
     uint32_t next_id, next_seq;
-    Pcm *queue[LOAD_QUEUE];
-    int q_head, q_tail;
+    Pcm *q_first, *q_last;   /* the sounds waiting for the loader, oldest first (no limit: none is ever dropped) */
 
     float *mixbuf;
 
@@ -538,6 +540,16 @@ static Pcm *pcm_get(const char *ns, const char *path) {
  * With a cap, the least recently started sounds are dropped back to "not loaded" until the decoded total fits; one
  * that a channel is playing, or that the playing-sounds list may restart, is never dropped. A dropped sound is
  * decoded again the next time it is played, as on its first play. */
+/* a sound not decoded yet goes to the end of the loader's queue (lock held) */
+static void pcm_enqueue(Pcm *p) {
+    if (p->state != PCM_NEW) return;
+    p->qnext = NULL;
+    if (S.q_last) S.q_last->qnext = p;
+    else S.q_first = p;
+    S.q_last = p;
+    p->state = PCM_QUEUED;
+}
+
 static void pcm_trim(void) {
     long long cap = ultra_sound_cache_bytes();
     if (cap <= 0) return;
@@ -576,7 +588,12 @@ static void loader_main(void *arg) {
         int did = 0;
         Pcm *p = NULL;
         audio_mutex_lock(S.lock);
-        if (S.q_head != S.q_tail) { p = S.queue[S.q_head]; S.q_head = (S.q_head + 1) % LOAD_QUEUE; }
+        if (S.q_first) {
+            p = S.q_first;
+            S.q_first = p->qnext;
+            if (!S.q_first) S.q_last = NULL;
+            p->qnext = NULL;
+        }
         audio_mutex_unlock(S.lock);
         if (p) {
             size_t len;
@@ -736,12 +753,63 @@ static int mix_channel(Channel *c, float *acc, int frames) {
     return alive;
 }
 
+/* The streams' decoding for the next n frames, done before the mix with the lock released: under the lock each open
+ * stream that will play has its decoder state (vf, sbuf and where it stands) moved into a job and the channel marked
+ * `filling`; the decoding runs on the job; under the lock again the state goes back - unless the game thread
+ * released the channel meanwhile (channel_release found vf and sbuf already gone), in which case it is freed here.
+ * mix_channel's own stream_fill then finds the frames there and decodes nothing, so the samples are the ones a
+ * decode under the lock would give. */
+typedef struct { int idx; uint32_t id; int64_t need_end; Channel c; } StreamJob;
+
+static void prefill_streams(int n) {
+    StreamJob jobs[MAX_STREAM];
+    int nj = 0;
+    audio_mutex_lock(S.lock);
+    for (int i = MAX_NORMAL; i < MAX_CHANNELS && nj < MAX_STREAM; i++) {
+        Channel *c = &S.ch[i];
+        if (!c->active || c->paused || !c->stream || c->stream_state != STREAM_OPEN || c->filling) continue;
+        if (c->src_channels < 1 || c->src_rate < 1 || !c->vf) continue;
+        StreamJob *j = &jobs[nj++];
+        double step = (double)c->src_rate / AUDIO_RATE * c->pitch;
+        j->idx = i;
+        j->id = c->id;
+        j->need_end = (int64_t)(c->pos + step * n) + 2;   /* as mix_channel asks */
+        j->c = *c;
+        c->vf = NULL;
+        c->sbuf = NULL;
+        c->sbuf_cap = 0;
+        c->filling = 1;
+    }
+    audio_mutex_unlock(S.lock);
+    if (!nj) return;
+    for (int k = 0; k < nj; k++) stream_fill(&jobs[k].c, jobs[k].need_end);
+    audio_mutex_lock(S.lock);
+    for (int k = 0; k < nj; k++) {
+        StreamJob *j = &jobs[k];
+        Channel *c = &S.ch[j->idx];
+        if (c->active && c->id == j->id && c->filling) {
+            c->vf = j->c.vf;
+            c->sbuf = j->c.sbuf;
+            c->sbuf_cap = j->c.sbuf_cap;
+            c->sbase = j->c.sbase;
+            c->slen = j->c.slen;
+            c->seof = j->c.seof;
+            c->filling = 0;
+        } else {   /* stopped (or the slot taken over) while it decoded */
+            if (j->c.vf) vorbis_close(j->c.vf);
+            free(j->c.sbuf);
+        }
+    }
+    audio_mutex_unlock(S.lock);
+}
+
 static void mix_callback(void *user, int16_t *out, int frames) {
     (void)user;
     while (frames > 0) {
         int n = frames > MIX_CHUNK ? MIX_CHUNK : frames;
         float *acc = S.mixbuf;
         memset(acc, 0, (size_t)n * 2 * sizeof(float));
+        prefill_streams(n);
         audio_mutex_lock(S.lock);
         for (int i = 0; i < MAX_CHANNELS; i++) {
             Channel *c = &S.ch[i];
@@ -888,7 +956,7 @@ void sound_reload(void) {
     audio_mutex_lock(S.lock);
     stop_all_locked();
     listener_default();   /* SoundManager.reloadSoundSystem: a new SoundSystem */
-    S.q_head = S.q_tail = 0;
+    S.q_first = S.q_last = NULL;
     free_registry();   /* MusicTicker notices on its next update that the current music stopped */
     audio_mutex_unlock(S.lock);
     load_sounds_json();
@@ -933,6 +1001,8 @@ void sound_remove_listener(SoundPlayListener fn, void *ctx) {
  * sound event in *replacement (malloc'd) for a listener's own; NULL without mods */
 int (*g_sound_play_hook)(const char *event, int category, float volume, float pitch, double x, double y, double z,
                          char **replacement);
+/* [luaevents] a sound has started on a channel (mods.h; NULL without mods) */
+void (*g_sound_source_hook)(const char *event, int category, double x, double y, double z, int stream);
 
 static uint32_t play_sound(const char *event, int category, float x, float y, float z, float volume, float pitch, int attenuate, int loop) {
     if (!S.inited || !event) return 0;
@@ -978,11 +1048,8 @@ static uint32_t play_sound(const char *event, int category, float x, float y, fl
     Pcm *pcm = NULL;
     if (!pk.stream) {
         pcm = pcm_get(ns, path);
-        if (pcm->state == PCM_NEW) {
-            int nt = (S.q_tail + 1) % LOAD_QUEUE;
-            if (nt != S.q_head) { S.queue[S.q_tail] = pcm; S.q_tail = nt; pcm->state = PCM_QUEUED; }
-        }
-        if (pcm->state == PCM_FAILED || pcm->state == PCM_NEW) { audio_mutex_unlock(S.lock); return 0; }
+        pcm_enqueue(pcm);   /* paulscode loads it on first play; the channel waits for it, never dropped */
+        if (pcm->state == PCM_FAILED) { audio_mutex_unlock(S.lock); return 0; }
     }
     Channel *c = channel_alloc(pk.stream);
     memset(c, 0, sizeof *c);
@@ -1008,8 +1075,11 @@ static uint32_t play_sound(const char *event, int category, float x, float y, fl
     c->loop = loop;
     compute_gains(c);
     uint32_t id = c->id;
+    int stream = c->stream;
     entry_add(c);
     audio_mutex_unlock(S.lock);
+    /* [luaevents] SoundManager.playSound, after sndSystem.play: PlaySoundSourceEvent / PlayStreamingSourceEvent */
+    if (g_sound_source_hook) g_sound_source_hook(event, category, x, y, z, stream);
     return id;
 }
 
@@ -1053,11 +1123,8 @@ uint32_t sound_play_file(const char *ns, const char *path, int category, float x
     if (category_level(SC_MASTER) <= 0.0f) return 0;
     audio_mutex_lock(S.lock);
     Pcm *pcm = pcm_get(ns, path);
-    if (pcm->state == PCM_NEW) {
-        int nt = (S.q_tail + 1) % LOAD_QUEUE;
-        if (nt != S.q_head) { S.queue[S.q_tail] = pcm; S.q_tail = nt; pcm->state = PCM_QUEUED; }
-    }
-    if (pcm->state == PCM_FAILED || pcm->state == PCM_NEW) { audio_mutex_unlock(S.lock); return 0; }
+    pcm_enqueue(pcm);
+    if (pcm->state == PCM_FAILED) { audio_mutex_unlock(S.lock); return 0; }
     Channel *c = channel_alloc(0);
     memset(c, 0, sizeof *c);
     c->active = 1;
@@ -1393,6 +1460,7 @@ void sound_resume_all(void) {
         c->paused = 0;
         c->pos = 0.0;
         c->gains_started = 0;
+        c->filling = 0;
         c->stream_state = STREAM_NEED_OPEN;
         compute_gains(c);
     }

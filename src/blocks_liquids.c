@@ -22,7 +22,7 @@ enum { ID_BOOKSHELF = 47, ID_COAL_BLOCK = 173, ID_HAY_BLOCK = 170, ID_SPRUCE_STA
        ID_JUNGLE_STAIRS = 136, ID_ACACIA_STAIRS = 163, ID_DARK_OAK_STAIRS = 164 };
 
 static const Facing PLANE[4] = {FACE_NORTH, FACE_EAST, FACE_SOUTH, FACE_WEST}; /* EnumFacing.Plane.HORIZONTAL order */
-static JRandom math_random; /* java.lang.Math.random() */
+double java_math_random(void);   /* entity.c: java.lang.Math.random() */
 
 static const char *const V_BOOL2[] = {"false", "true"};
 static const Property PROP_EYE = {"eye", 2, V_BOOL2};
@@ -179,7 +179,7 @@ static void trigger_mix_effects(World *w, int x, int y, int z) {
     float a = jr_next_float(&w->rand), c = jr_next_float(&w->rand);
     world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, "block.lava.extinguish", CAT_BLOCKS, 0.5f, 2.6f + (a - c) * 0.8f);
     for (int i = 0; i < 8; i++) {
-        double rx = jr_next_double(&math_random), rz = jr_next_double(&math_random);
+        double rx = java_math_random(), rz = java_math_random();
         world_spawn_particle(w, P_SMOKE_LARGE, x + rx, y + 1.2, z + rz, 0, 0, 0, 0);
     }
 }
@@ -1053,7 +1053,6 @@ static Block *reg_liquid(int id, const char *name, const BlockClass *cls, const 
 
 void blocks_register_liquids(void) {
     Block *b;
-    jr_seed(&math_random, 0x2545F4914F6CDD1DLL);
 
     reg_liquid(8, "flowing_water", &DYNAMIC_LIQUID, &MAT_WATER, 1);
     reg_liquid(9, "water", &STATIC_LIQUID, &MAT_WATER, 0);

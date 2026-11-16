@@ -64,4 +64,7 @@ Model *mdl_dragon_new(float delta);
 /* EntityDragon.getMovementOffsets approximation (no ring buffer exposed): extrapolates yaw / posY backwards in time */
 void dragon_movement_offsets(const Entity *e, int n, float partial, double out[3]);
 
+/* defined in model_entity_hostile.c and used elsewhere (they had no prototype) */
+void model_entity_register_hostile(void);
+
 #endif

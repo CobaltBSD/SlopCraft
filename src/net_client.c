@@ -32,6 +32,8 @@ void tutorial_handle_set_slot(const ItemStack *st);         /* tutorial.c */
 ItemStack *inventory_craft_slot(int slot);                  /* gui_inventory.c: the ContainerPlayer's result and 2x2 grid */
 void inventory_craft_reset(void);
 Nbt *tile_get_or_create(World *w, int x, int y, int z);    /* tileentity.c */
+void tile_client_lock(World *w);                          /* tileentity.c: edits of the client world's tile entities */
+void tile_client_unlock(World *w);
 Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 
 #define NET_ENTITIES 1   /* multiplayer entity synchronisation (entity_net.c) */
@@ -574,10 +576,19 @@ static const char *const TILE_UPDATE_IDS[12] = {NULL, "minecraft:mob_spawner", "
     "minecraft:beacon", "minecraft:skull", "minecraft:flower_pot", "minecraft:banner", "minecraft:structure_block",
     "minecraft:end_gateway", "minecraft:sign", "minecraft:shulker_box", "minecraft:bed"};
 
+static void update_tile_entity_locked(World *w, int action, const Nbt *tag, int x, int y, int z);
+
+/* (the compound is edited under tile_client_lock: the chunk mesh threads read flower pots) */
 static void update_tile_entity(World *w, int action, const Nbt *tag, int x, int y, int z) {
-    const char *const *IDS = TILE_UPDATE_IDS;
     if (g_mods_tile_client_hook && g_mods_tile_client_hook(w, x, y, z, action, tag)) return;   /* a mod's tile */
     if (!tag || tag->type != TAG_COMPOUND || action < 1 || action > 11) return;
+    tile_client_lock(w);
+    update_tile_entity_locked(w, action, tag, x, y, z);
+    tile_client_unlock(w);
+}
+
+static void update_tile_entity_locked(World *w, int action, const Nbt *tag, int x, int y, int z) {
+    const char *const *IDS = TILE_UPDATE_IDS;
     Nbt *t = tile_get_or_create(w, x, y, z);
     if (!t || strcmp(nbt_string(t, "id", ""), IDS[action])) return;
     Nbt *keep = nbt_new(TAG_COMPOUND, NULL);
@@ -622,21 +633,26 @@ static void chunk_tile_entity(World *w, const Nbt *tag, int x, int y, int z) {
     const char *id = nbt_string(tag, "id", "");
     for (int a = 1; a <= 11; a++)
         if (!strcmp(id, TILE_UPDATE_IDS[a])) { update_tile_entity(w, a, tag, x, y, z); return; }
+    tile_client_lock(w);
     Nbt *t = tile_get_or_create(w, x, y, z);
-    if (!t) return;
-    for (int i = t->count - 1; i >= 0; i--) {
-        const char *n = t->children[i]->name;
-        if (n && (!strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z"))) continue;
-        nbt_free(t->children[i]);
-        memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1));
-        t->count--;
+    if (t) {
+        for (int i = t->count - 1; i >= 0; i--) {
+            const char *n = t->children[i]->name;
+            if (n && (!strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z"))) continue;
+            nbt_free(t->children[i]);
+            memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1));
+            t->count--;
+        }
+        for (int i = 0; i < tag->count; i++) {
+            const char *n = tag->children[i]->name;
+            if (!n || !strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z")) continue;
+            nbt_add(t, nbt_clone(tag->children[i]));
+        }
     }
-    for (int i = 0; i < tag->count; i++) {
-        const char *n = tag->children[i]->name;
-        if (!n || !strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z")) continue;
-        nbt_add(t, nbt_clone(tag->children[i]));
-    }
+    tile_client_unlock(w);
 }
+
+static void nbt_free_void(void *t) { nbt_free(t); }
 
 static void handle_chunk_data(Game *g, PRead *r) {
     World *w = g->world;
@@ -665,14 +681,16 @@ static void handle_chunk_data(Game *g, PRead *r) {
         c = world_get_chunk(w, cx, cz);   /* no save dir, no generator: an empty chunk */
     } else if (full) {
         if (g_mods_tile_chunk_hook) g_mods_tile_chunk_hook(w, c, 0);   /* the mods' tiles of the old chunk go */
-        nbt_free(c->tile_entities_nbt);
+        /* a mesh build may be reading the old list (a flower pot's tint) or a section: retired, not freed */
+        world_retire(w, c->tile_entities_nbt, nbt_free_void);
         c->tile_entities_nbt = NULL;
+        c->te_gen++;   /* [simperf] tile_list_changed */
     }
     PRead cr;
     pr_init(&cr, data, (size_t)size);
     for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
         if (!(mask & (1 << sy))) {
-            if (full && c->sections[sy]) { free(c->sections[sy]); c->sections[sy] = NULL; }
+            if (full && c->sections[sy]) { world_retire(w, c->sections[sy], free); c->sections[sy] = NULL; }
             continue;
         }
         ChunkSection *s = c->sections[sy];
@@ -2101,7 +2119,7 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
             Entity *collector = world_entity_by_id(w, collector_id);
             if (!collector && g->player) collector = &g->player->e;
             int orb = e->kind == ENT_XP_ORB;
-            float pitch = (jr_next_float(av_randomizer) - jr_next_float(av_randomizer)) * (orb ? 0.35f : 1.4f) + (orb ? 0.9f : 2.0f);
+            float pitch = jr_float_diff(av_randomizer) * (orb ? 0.35f : 1.4f) + (orb ? 0.9f : 2.0f);
             world_play_sound(w, NULL, e->posX, e->posY, e->posZ, orb ? "entity.experience_orb.pickup" : "entity.item.pickup",
                              SC_PLAYERS, orb ? 0.1f : 0.2f, pitch);
             if (e->kind == ENT_ITEM) e->item.count = amount;
@@ -3230,6 +3248,7 @@ static void update_walking_player(Game *g) {
     }
     if (rotated) { g_net.last_yaw = e->rotationYaw; g_net.last_pitch = e->rotationPitch; }
     g_net.prev_on_ground = e->onGround;
+    p->auto_jump_enabled = g_options.auto_jump;   /* autoJumpEnabled = gameSettings.autoJump, for the next move */
 }
 
 /* ================================================================== the decoder's checks (NettyPacketDecoder)

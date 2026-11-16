@@ -1,0 +1,1 @@
+{"pools":[{"name":"a","rolls":1,"entries":[{"type":"item","name":"minecraft:diamond","functions":[{"function":"minecraft:set_count","count":3},{"function":"lsys:double","factor":2}]}]},{"name":"b","rolls":1,"conditions":[{"condition":"lsys:never","really":true}],"entries":[{"type":"item","name":"minecraft:emerald"}]}]}

@@ -538,29 +538,35 @@ static void eula_cb(void *ctx, const char *key, const char *value) {
     *(int *)ctx = !value[i] && !t[i];
 }
 
+/* ServerEula.createEULAFile: Properties.store with vanilla's comment, the date line and eula=false */
+void sv_eula_create(const char *dir) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/eula.txt", dir);
+    static const char text[] =
+        "#By changing the setting below to TRUE you are indicating your agreement to our EULA "
+        "(https://account.mojang.com/documents/minecraft_eula)." PROPS_NL;
+    char buf[sizeof text + 128];
+    char date[96];
+    java_date_string(date, sizeof date);
+    int n = snprintf(buf, sizeof buf, "%s#%s" PROPS_NL "eula=false" PROPS_NL, text, date);
+    if (!file_write(path, (const uint8_t *)buf, (size_t)n)) sv_log_thread("main", "WARN", "Failed to save eula.txt");
+}
+
+/* ServerEula.loadEULAFile: a file that cannot be read logs "Failed to load eula.txt" and is created (eula=false) */
 int sv_eula_check(const char *dir) {
     char path[1200];
     snprintf(path, sizeof path, "%s/eula.txt", dir);
     size_t len = 0;
     uint8_t *raw = file_read(path, &len);
-    if (raw) {
-        int accepted = 0;
-        props_load_text(raw, len, eula_cb, &accepted);
-        free(raw);
-        return accepted;
+    if (!raw) {
+        sv_log_thread("main", "WARN", "Failed to load eula.txt");
+        sv_eula_create(dir);
+        return 0;
     }
-    /* SlopCraft is not Mojang's software, so there is nothing here to agree to: the file is created already
-     * accepted, and says why.  Setting it back to false still stops the server, as the format means. */
-    static const char text[] =
-        "#SlopCraft is an independent reimplementation of Minecraft 1.12.2 and is not Mojang's software," PROPS_NL
-        "#so Mojang's EULA (https://account.mojang.com/documents/minecraft_eula) does not cover it and this" PROPS_NL
-        "#file is created already accepted.  Set eula=false to stop the server from starting." PROPS_NL;
-    char buf[sizeof text + 128];
-    char date[96];
-    java_date_string(date, sizeof date);
-    int n = snprintf(buf, sizeof buf, "%s#%s" PROPS_NL "eula=true" PROPS_NL, text, date);
-    file_write(path, (const uint8_t *)buf, (size_t)n);
-    return 1;
+    int accepted = 0;
+    props_load_text(raw, len, eula_cb, &accepted);
+    free(raw);
+    return accepted;
 }
 
 /* ================================================================== the user lists */

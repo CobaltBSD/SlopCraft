@@ -120,7 +120,7 @@ Multitexture (GL~1.3): \gl{glActiveTexture}, \gl{glClientActiveTexture} & The li
   \texttt{SC\_NO\_MULTIDRAW=1}. \\
 \gl{glCopyBufferSubData} (GL~3.1) & Growing a full region buffer on the GPU. & The region is repacked from the CPU
   copies of its sections instead. \\
-GLSL~1.20 (GL~2.0) with vertex buffers and multitexture & UltraFPS only: the terrain program and its 16-byte vertex
+GLSL~1.20 (GL~2.1) with vertex buffers and multitexture & UltraFPS only: the terrain program and its 16-byte vertex
   (Section~\ref{sec:rend-tsh}). & UltraFPS draws terrain the normal way. \\
 \texttt{ARB\_timer\_query} (GL~3.3): \gl{glQueryCounter} & \texttt{SC\_GPUTIME=1} only: GPU time stamps between
   the stretches of the frame (Section~\ref{sec:rend-fast}). & The variable logs a warning and does nothing. \\
@@ -132,7 +132,8 @@ Framebuffer objects (GL~3.0, \texttt{ARB\_framebuffer\_object} or \texttt{EXT\_f
   spectator's creeper, spider and enderman views and the glowing entity outlines, from vanilla's own JSON and GLSL
   (Section~\ref{sec:rend-post}). Only with the \texttt{fboEnable} option on, as \java{isFramebufferEnabled}.
   \texttt{SC\_NO\_SHADERS=1} forces the fallback. & Vanilla shows neither. Here the spectator views are evaluated on
-  the CPU and the outlines are drawn with the stencil buffer. \\
+  the CPU and the outlines are drawn with the stencil buffer. With framebuffers and GLSL there but the option off,
+  nothing is drawn, as in vanilla. \\
 \texttt{GL\_NV\_fog\_distance} & Radial fog, set by \java{EntityRenderer.\allowbreak{}setupFog} exactly where vanilla sets it
   (Section~\ref{sec:rend-fog}). & Eye-plane fog --- which is also what vanilla has on such a driver. \\
 \texttt{GL\_SRC\_COLOR} as a source factor (GL~1.4 or \texttt{NV\_blend\_square}) & The enchantment glint's
@@ -141,7 +142,10 @@ Framebuffer objects (GL~3.0, \texttt{ARB\_framebuffer\_object} or \texttt{EXT\_f
 \bottomrule
 \end{longtable}
 
-\noindent Which path was taken is logged at start-up: \texttt{chunks: lightmap texture on unit 1} or
+\noindent Every row is decided from the context's version and extension strings (\rid{gl_caps}), and an entry point is
+asked for only where they promise it (\texttt{gl\_proc\_checked}): on GLX, \gl{glXGetProcAddressARB} hands out a
+pointer for any name at all, so a non-NULL pointer proves nothing there. Which path was taken is logged at start-up:
+\texttt{chunks: lightmap texture on unit 1} or
 \texttt{applied on the CPU}, and \texttt{chunks: vertex buffers enabled} or \texttt{unavailable, using client
 arrays}.
 
@@ -318,6 +322,21 @@ in order:
 
 \noindent \texttt{render\_frame} then lays the glowing outlines over the world and runs the view entity's
 \java{ShaderGroup} (\java{EntityRenderer.\allowbreak{}updateCameraAndRender}), and draws the GUI over the frame.
+
+\subsection{3D anaglyph}
+
+With the ``3D Anaglyph'' video option the frame above is drawn twice, as \java{EntityRenderer.\allowbreak{}renderWorld} does
+it: once with only green and blue written (\gl{glColorMask}\texttt{(false, true, true, false)}, the left eye's
+pass~0) and once with only red (pass~1), each pass shifting the projection by $-(2n-1)\cdot0.07$ and the view by
+$(2n-1)\cdot0.1$ along $x$ (\java{setupCameraTransform} and \java{renderHand}); the colour mask is left at
+\texttt{(true, true, true, false)}, and the chunks are updated in the first pass only. Colours turn grey-red / cyan
+with the mix of \java{TextureUtil.\allowbreak{}anaglyphColor}, $r' = (30r + 59g + 11b)/100$, $g' = (30r + 70g)/100$,
+$b' = (30r + 70b)/100$, wherever vanilla applies it: the clear and fog colour, the sky, the sunrise fan and the
+clouds in both passes; every texture as it is uploaded (resource textures, the block atlas and its animation frames,
+the lightmap, a mod's dynamic texture); the block and item tints (grass, leaves, potions, dyed leather). Toggling
+the option reloads the resources (\java{Minecraft.\allowbreak{}refreshResources}), which uploads every texture again and
+rebuilds the terrain. The font's colour codes take the mix only when the option was already on at start-up:
+vanilla's \java{FontRenderer} computes its colour table once, in its constructor.
 
 
 
@@ -1202,6 +1221,16 @@ hand. The transforms are vanilla's: \java{transformSideFirstPerson}, \java{trans
 fallback, so items and the arm show the warm tint of torch light and the blue of moonlight like the blocks around them. Maps are drawn by
 \src{render\_map.c} as \java{renderMapFirstPerson} and \java{renderMapFirstPersonSide} do.
 
+The equip animation is \java{ItemRenderer.\allowbreak{}updateEquippedItem}, run once a tick with the renderer's update
+(\rid{item_renderer_update_equipped}). One state per client, kept across worlds and respawns: each hand's progress
+and the stack it shows, which lags the stack it holds. The main hand moves towards the cube of
+\java{getCooledAttackStrength(1)} --- it dips after every swing and comes back up as the attack recharges --- and the
+off hand towards~1, each by at most 0.4 a tick; when the held stack is no longer the shown one (another hotbar slot,
+or a stack the server replaced, whose identity is new) the target is~0, and once the hand is below 0.1 the new stack
+is shown and rises. A stack changed in place, a block placed or a tool worn, keeps its identity and does not dip;
+using an item or a block that changes the count (or any use in creative) resets the hand to~0
+(\java{resetEquippedProgress}). Rowing a boat lowers both hands, and while rowing the attack and use keys do nothing.
+
 
 
 \subsection{The block-breaking overlay}
@@ -1320,7 +1349,9 @@ entity changes, reloaded by the perspective key in first person and dropped in t
 Settings'' list (\java{SHADERS\_TEXTURES}) has no caller in 1.12.2. The other user is the glowing outline
 (Section~\ref{sec:rend-outline}).
 
-Where the driver has no framebuffers or GLSL, vanilla shows neither effect. The fallback evaluates the three
+With ``Use FBOs'' turned off on a driver that has them, vanilla's groups have no framebuffers to draw through and
+nothing of them is seen; so here. Where the driver has no framebuffers or GLSL, vanilla shows neither effect. The
+fallback evaluates the three
 spectator groups' passes on the CPU: the finished image is read back with \gl{glReadPixels}, every pass is computed per
 pixel with its program's float arithmetic over 8-bit targets sampled nearest and clamped, and the result is drawn back
 with \gl{glDrawPixels}.
@@ -1389,8 +1420,12 @@ back to the source block's light when their own position is dark).
 \subsection{Ordinary textures}
 
 \rid{tex_get} is \java{TextureManager.\allowbreak{}getTexture} with \java{SimpleTexture}: a PNG resource is decoded, uploaded and
-cached by its resource path; a missing file logs a warning and yields the $16\times16$ checkerboard of
-\java{TextureUtil.\allowbreak{}MISSING\_TEXTURE}, magenta in the top-left and bottom-right quarters. The \texttt{texture} section of
+cached by its resource path, which is kept whole whatever its length; a missing file logs a warning and yields the
+$16\times16$ checkerboard of \java{TextureUtil.\allowbreak{}MISSING\_TEXTURE}, magenta in the top-left and bottom-right
+quarters, which is then stored under that path like any texture (\java{TextureManager.\allowbreak{}loadTexture}): later binds
+neither search the resources again nor warn again, and the next resource reload looks for the file once more. With
+``3D Anaglyph'' on, every upload passes through \java{TextureUtil.\allowbreak{}anaglyphColor} first
+(Section~\ref{sec:rend-frame}). The \texttt{texture} section of
 the PNG's \texttt{.mcmeta} is read as \java{SimpleTexture} reads it: \texttt{blur} selects linear filtering (the
 enchantment glint, the pumpkin overlay and the vignette ask for it) and \texttt{clamp} clamped coordinates (the entity
 shadow); everything else is nearest and repeating. \rid{tex_create} and \rid{tex_update} are \java{DynamicTexture}'s

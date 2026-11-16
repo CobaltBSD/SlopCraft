@@ -79,11 +79,25 @@ static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
 static void mutex_free(Mutex *m) { pthread_mutex_destroy(m); }
 static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
 static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
+/* the timed waits run on the monotonic clock where pthreads can be told so (Linux, the BSDs): a wall clock stepped
+ * back would stretch a short wait into hours */
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+#define COND_CLOCK CLOCK_MONOTONIC
+static void cond_init(Cond *c) {
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, COND_CLOCK);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+}
+#else
+#define COND_CLOCK CLOCK_REALTIME
 static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
+#endif
 static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
 static void cond_wait_ms(Cond *c, Mutex *m, int ms) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(COND_CLOCK, &ts);
     ts.tv_nsec += (long)ms * 1000000L;
     ts.tv_sec += ts.tv_nsec / 1000000000L;
     ts.tv_nsec %= 1000000000L;

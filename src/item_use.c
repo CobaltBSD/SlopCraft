@@ -97,7 +97,7 @@ void entity_update_item_use(Entity *e, const ItemStack *st, int particles) {
                                  vy + 0.05, vz, st->id | (meta << 16));
         }
         float vol = 0.5f + 0.5f * (float)jr_next_int_n(&e->rand, 2);
-        use_sound(e, "entity.generic.eat", vol, (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f);
+        use_sound(e, "entity.generic.eat", vol, jr_float_diff(&e->rand) * 0.2f + 1.0f);
     }
 }
 

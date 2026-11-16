@@ -3,7 +3,7 @@
 #
 # zlib, libpng, libogg + libvorbis and LibreSSL's libcrypto are not optional any more: the client is built against
 # them and the in-house DEFLATE, PNG, Vorbis and RSA code is gone. Every Unix ships all four, so there "make deps"
-# is a mistake - install the packages instead (see README.md). Windows ships none of them, which is what this is
+# is a mistake - install the packages instead (see the manual, docs/manual/ch/02-building.tex). Windows ships none of them, which is what this is
 # for. It downloads the tarballs listed in manifest.txt, checks each one against the SHA-256 recorded there
 # (and its GPG signature, when the project publishes one and gpg is installed), and builds them from source with
 # the same compiler the client is built with - the bundled tools/llvm-mingw-*/bin/clang - so the result is a set
@@ -39,6 +39,7 @@
 #	sh tools/deps/fetch.sh zlib libpng		just those two
 #	sh tools/deps/fetch.sh luajit			just the Lua runtime (the one optional dependency)
 #	sh tools/deps/fetch.sh mesa			Mesa for Windows - NOT built here, see below
+#	sh tools/deps/fetch.sh fastlibs			the optional speed libraries' sources, for "make fastlibs"
 #	sh tools/deps/fetch.sh clean			remove everything this built, including the tarballs
 #
 # Re-running is cheap: a library whose .a is already installed at the version in manifest.txt is skipped, so this
@@ -126,7 +127,7 @@ want=$*
 
 need_cc=''
 for name in $want; do
-	case $name in mesa) ;; *) need_cc=1 ;; esac
+	case $name in mesa|fastlibs|libdeflate|zlib-ng|libspng) ;; *) need_cc=1 ;; esac
 done
 
 # --- the toolchain -------------------------------------------------------------------------------------------
@@ -283,6 +284,30 @@ obtain() {   # obtain <name>   -> sets $tarball and $tree, verified and unpacked
 
 	[ -d "$tree" ] || { say "$name: unpacking"; ( cd "$SRC" && tar xzf "$tarball" ); }
 	[ -d "$tree" ] || die "$name: $tarball did not unpack to $tree"
+}
+
+# The optional speed libraries (manifest.txt, "THE OPTIONAL SPEED LIBRARIES"): fetched, verified and unpacked
+# exactly as obtain does, but into tools/deps/src/<directory>/ as tools/deps/fastlibs.sh expects them, and not
+# built here - "make fastlibs" builds them, into build/deps. Nothing to sign, so no check_gpg.
+obtain_fast() {   # obtain_fast <name>
+	version=`field "$1" 2`
+	want=`field "$1" 3`
+	url=`field "$1" 4`
+	ftree=`field "$1" 5`
+	fdir=`field "$1" 6`
+	[ -n "$fdir" ] || die "$1 is not in manifest.txt"
+	mkdir -p "$SRC/$fdir"
+	tarball=$SRC/$fdir/$ftree.tar.gz
+	download "$url" "$tarball"
+	got=`sha256_of "$tarball"`
+	if [ "$got" != "$want" ]; then
+		rm -f "$tarball"
+		die "$1: SHA-256 mismatch - manifest.txt says $want, the download hashed to $got. The file has been
+      deleted. Either the download was tampered with, or manifest.txt is out of date; do not build it either way."
+	fi
+	say "$1 $version: sha256 ok (no upstream signature or checksum list exists; see manifest.txt)"
+	[ -d "$SRC/$fdir/$ftree" ] || { say "$1: unpacking"; ( cd "$SRC/$fdir" && tar xzf "$ftree.tar.gz" ); }
+	[ -d "$SRC/$fdir/$ftree" ] || die "$1: $tarball did not unpack to $SRC/$fdir/$ftree"
 }
 
 # A library is up to date when its .a exists and the stamp beside it names the version in the manifest. The stamp
@@ -556,12 +581,17 @@ for name in $want; do
 	libressl|openssl) build_libressl ;;
 	luajit)    build_luajit ;;
 	mesa)      install_mesa ;;
-	*) die "unknown library \"$name\"; known: zlib libpng libogg libvorbis libressl luajit mesa" ;;
+	fastlibs)  for f in zlib-ng libdeflate libspng; do obtain_fast $f; done ;;
+	libdeflate|zlib-ng|libspng) obtain_fast "$name" ;;
+	*) die "unknown library \"$name\"; known: zlib libpng libogg libvorbis libressl luajit mesa fastlibs" ;;
 	esac
 done
 
 if [ -z "$need_cc" ]; then
-	say "done. Mesa is in tools/deps/mesa; nothing else here was touched."
+	case " $want " in
+	*" mesa "*) say "done. Mesa is in tools/deps/mesa; nothing else here was touched." ;;
+	*) say "done. The sources are in tools/deps/src/dl_*; \"make fastlibs\" builds them into build/deps." ;;
+	esac
 	exit 0
 fi
 

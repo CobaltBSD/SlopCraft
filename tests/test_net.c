@@ -807,6 +807,159 @@ static void test_block_states(void) {
     buf_free(&b);
 }
 
+/* The codec's SIMD paths (net_protocol.c: the 4-bit loops, SSE2 / SSSE3) against BlockStateContainer.write / read
+ * as the general loop does them, written out here as they were before those paths existed. Every CPU level this
+ * machine has (cpu_force_mask), over sections of every palette size with runs and noise, ids up to 0xFFFF, FML's
+ * remap on and off, and short, padded and garbled arrays: the same bytes written and the same blocks (and return
+ * value) read, or it fails. */
+#include "../src/cpu.h"
+#include "../src/item.h"   /* ITEM_ID_LIMIT: FML's remap tables */
+static void ref_write_block_states(Buf *b, const uint16_t blocks[4096]) {
+    int32_t palette[256];
+    int n = 0, overflow = 0, prev = -1;
+    for (int i = 0; i < 4096 && !overflow; i++) {
+        if (blocks[i] == prev) continue;
+        prev = blocks[i];
+        int found = 0;
+        for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { found = 1; break; }
+        if (!found) { if (n == 256) overflow = 1; else palette[n++] = blocks[i]; }
+    }
+    int bits = 4;
+    while (!overflow && (1 << bits) < n) bits++;
+    int global = overflow || bits > 8;
+    if (global) {
+        int maxid = 0;
+        for (int i = 0; i < 4096; i++) if (blocks[i] > maxid) maxid = blocks[i];
+        bits = maxid < 8192 ? 13 : 16;
+    }
+    pw_u8(b, bits);
+    if (!global) { pw_varint(b, n); for (int i = 0; i < n; i++) pw_varint(b, palette[i]); }
+    else pw_varint(b, 0);
+    size_t longs = (size_t)((4096 * bits + 63) / 64);
+    uint64_t *data = calloc(longs, sizeof(uint64_t));
+    for (int i = 0; i < 4096; i++) {
+        uint64_t v = blocks[i];
+        if (!global) for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { v = (uint64_t)k; break; }
+        uint64_t bit = (uint64_t)i * (uint64_t)bits;
+        size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
+        int off = (int)(bit % 64);
+        data[start] |= v << off;
+        if (end != start) data[end] |= v >> (64 - off);
+    }
+    pw_varint(b, (int32_t)longs);
+    for (size_t i = 0; i < longs; i++) pw_i64(b, (int64_t)data[i]);
+    free(data);
+}
+
+static int ref_read_block_states(PRead *r, uint16_t blocks[4096]) {
+    int bits = pr_u8(r);
+    bits = bits <= 4 ? 4 : bits <= 8 ? bits : bits > 13 && bits <= 16 ? bits : 13;
+    int32_t palette[256];
+    int palette_len = 0, global = bits > 8;
+    if (!global) {
+        int32_t n = pr_varint(r);
+        if (n < 0 || n > 256) { r->err = 1; return -1; }
+        for (int i = 0; i < n; i++) palette[i] = pr_varint(r);
+        palette_len = n;
+    } else pr_varint(r);
+    int32_t longs = pr_varint(r);
+    size_t need = (size_t)((4096 * bits + 63) / 64);
+    if (longs < 0 || (size_t)longs * 8 > pr_remaining(r)) { r->err = 1; return -1; }
+    const uint8_t *data = pr_ptr(r, (size_t)longs * 8);
+    if (!data || r->err) return -1;
+    uint64_t mask = (1ull << bits) - 1;
+    size_t nw = (size_t)longs < need ? (size_t)longs : need;
+    for (int i = 0; i < 4096; i++) {
+        uint64_t bit = (uint64_t)i * (uint64_t)bits;
+        size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
+        int off = (int)(bit % 64);
+        uint64_t v = 0;
+        if (start < nw) {
+            uint64_t w = 0;
+            for (int j = 0; j < 8; j++) w = (w << 8) | data[start * 8 + j];
+            v = (w >> off) & mask;
+            if (end != start && end < nw) {
+                uint64_t w2 = 0;
+                for (int j = 0; j < 8; j++) w2 = (w2 << 8) | data[end * 8 + j];
+                v = (v | (w2 << (64 - off))) & mask;
+            }
+        }
+        int32_t id = global ? (int32_t)v : (int64_t)v < palette_len ? palette[v] : 0;
+        if (g_fml_remap) id = fml_block_in(id);
+        blocks[i] = (uint16_t)(id & 0xFFFF);
+    }
+    return 0;
+}
+
+static uint32_t simd_rng = 12345;
+static uint32_t simd_next(void) { simd_rng = simd_rng * 1103515245u + 12345u; return simd_rng >> 8; }
+
+static void test_block_states_simd(void) {
+    static const unsigned levels[] = {0, CPU_SSE2, CPU_SSE2 | CPU_SSSE3 | CPU_SSE41 | CPU_SSE42, ~0u};
+    static uint16_t blocks[4096], a[4096], b2[4096];
+    int cases = 0, bad = 0;
+    for (int t = 0; t < 1500; t++) {
+        /* a palette of 1..300 distinct ids, laid out in runs of random length, some sections noisy */
+        int np = t < 300 ? 1 + t : 1 + (int)(simd_next() % (t & 1 ? 17 : 300));
+        uint16_t pal[300];
+        for (int k = 0; k < np; k++) {
+            int big = simd_next() % 8 == 0;
+            pal[k] = (uint16_t)(big ? simd_next() : (simd_next() % 512) << 4 | (simd_next() & 15));
+        }
+        if (t % 50 == 7) pal[0] = 0xFFFF;   /* the value a -1 sentinel would alias */
+        int maxrun = 1 + (int)(simd_next() % 64);
+        for (int i = 0; i < 4096;) {
+            uint16_t v = pal[simd_next() % (unsigned)np];
+            int run = 1 + (int)(simd_next() % (unsigned)maxrun);
+            while (run-- && i < 4096) blocks[i++] = v;
+        }
+        for (int remap = 0; remap < 2; remap++) {
+            if (remap) {
+                uint16_t *bi = malloc(4096 * sizeof *bi);
+                int32_t *ii = malloc(ITEM_ID_LIMIT * sizeof *ii), *io = malloc(ITEM_ID_LIMIT * sizeof *io);
+                for (int i = 0; i < 4096; i++) bi[i] = (uint16_t)((i * 7 + 3) & 4095);
+                for (int i = 0; i < ITEM_ID_LIMIT; i++) ii[i] = io[i] = i;
+                fml_set_tables(bi, ii, io);
+            }
+            Buf ref = {0};
+            ref_write_block_states(&ref, blocks);
+            /* the stream as written, then cut short, padded, and with a few bytes changed */
+            for (int form = 0; form < 4; form++) {
+                Buf in = {0};
+                buf_push(&in, ref.data, ref.len);
+                if (form == 1) in.len -= 1 + simd_next() % (in.len - 1);
+                if (form == 2) for (int j = 0; j < 64; j++) pw_u8(&in, (int)simd_next());
+                if (form == 3) for (int j = 0; j < 8; j++) in.data[simd_next() % in.len] = (uint8_t)simd_next();
+                PRead r1;
+                pr_init(&r1, in.data, in.len);
+                memset(b2, 0xAB, sizeof b2);
+                int rc1 = ref_read_block_states(&r1, b2);
+                for (size_t l = 0; l < sizeof levels / sizeof levels[0]; l++) {
+                    cpu_force_mask(levels[l]);
+                    if (form == 0) {
+                        Buf w = {0};
+                        net_write_block_states(&w, blocks);
+                        if (w.len != ref.len || memcmp(w.data, ref.data, ref.len)) bad++;
+                        buf_free(&w);
+                    }
+                    PRead r2;
+                    pr_init(&r2, in.data, in.len);
+                    memset(a, 0xAB, sizeof a);
+                    int rc2 = net_read_block_states(&r2, a);
+                    if (rc1 != rc2 || r1.err != r2.err || r1.pos != r2.pos || (rc1 == 0 && memcmp(a, b2, sizeof a))) bad++;
+                    cases++;
+                }
+                buf_free(&in);
+            }
+            buf_free(&ref);
+            if (remap) fml_set_tables(NULL, NULL, NULL);
+        }
+    }
+    cpu_force_mask(~0u);
+    printf("block states, SIMD paths against the general loop: %d cases, %d differ\n", cases, bad);
+    CHECK(bad == 0);
+}
+
 /* ================================================================== text components */
 static const char *fake_translate(const char *key) {
     if (!strcmp(key, "chat.type.text")) return "<%s> %s";
@@ -2915,6 +3068,7 @@ int main(void) {
     test_compression();
     test_crypto();
     test_block_states();
+    test_block_states_simd();
     test_text();
     test_chat_components();
     test_hashmap_tree_order();

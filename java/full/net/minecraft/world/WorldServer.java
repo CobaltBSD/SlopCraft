@@ -124,9 +124,8 @@ public class WorldServer extends World implements net.minecraft.util.IThreadList
         if (sc_templates == null) {
             java.io.File base = slopcraft.forge.Engine.worldDir(0);
             java.io.File dir = new java.io.File(base != null ? base : new java.io.File("."), "structures");
-            net.minecraft.server.MinecraftServer s = getMinecraftServer();
             sc_templates = new slopcraft.forge.SCTemplateManager(dir.toString(),   // r4: the save's registry numbers on disk
-                s != null ? s.getDataFixer() : net.minecraft.util.datafix.DataFixesManager.createFixer());
+                net.minecraftforge.fml.common.FMLCommonHandler.instance().getDataFixer());   // the game's one
         }
         return sc_templates;
     }

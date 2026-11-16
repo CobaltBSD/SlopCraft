@@ -14,12 +14,16 @@
 #include "gen.h"
 #include "blocks_internal.h"
 #include "datafix.h"
+#include "cpu.h"        /* sky_light_map's SSE2 path */
 #include <ctype.h>
 #include <math.h>
 #include <limits.h>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#if SC_X86_SIMD
+#include <immintrin.h>
+#endif
 
 void section_recalc_refs(ChunkSection *s);
 void tile_on_block_changed(World *w, int x, int y, int z, BState old_state, BState new_state);
@@ -224,25 +228,6 @@ const WorldRegidsHooks *g_world_regids_hooks;
 
 void world_regids_player_translate(World *w, Nbt *player, int to_world) {
     if (w && w->reg_ids && g_world_regids_hooks) g_world_regids_hooks->player(w->reg_ids, player, to_world);
-}
-
-/* The blocks a world's saved map names that are not registered now (a mod removed, or one whose registration
- * failed): FML's GameData.injectSnapshot asks before such a world opens ("Forge Mod Loader detected missing registry
- * entries"), since every one of them is air from then on in every chunk that is saved. Their names go into out, one
- * per line, as FML lists them; returns how many there are (0 for a world with no map, or nothing missing). */
-int world_missing_blocks(const char *dir, char *out, size_t n) {
-    WorldMissing m;
-    int missing = 0;
-    size_t at = 0;
-    if (out && n) out[0] = 0;
-    world_missing_read(dir, &m);
-    for (int i = 0; i < m.count; i++) {
-        if (strcmp(m.e[i].registry, "minecraft:blocks")) continue;
-        missing++;
-        if (out && at + strlen(m.e[i].name) + 6 < n) at += (size_t)snprintf(out + at, n - at, "    %s\n", m.e[i].name);
-    }
-    world_missing_free(&m);
-    return missing;
 }
 
 /* [fgmisc] ------------------------------------------------ FML's missing mappings (GameData.injectSnapshot)
@@ -622,8 +607,11 @@ static void write_aliases(Nbt *al, const Nbt *old, const char *registry) {
     }
 }
 
+void (*g_world_fml_write_hook)(Nbt *root);   /* [luaevents] world.h */
+
 static void block_ids_write(World *w, Nbt *root) {
     const BlockIdMap *m = w->block_ids;
+    if (root && g_world_fml_write_hook) g_world_fml_write_hook(root);
     if (!m || !root) return;
     Nbt *fml = nbt_get(root, "FML");
     if (!fml || fml->type != TAG_COMPOUND) { nbt_drop(root, "FML"); fml = nbt_add(root, nbt_new(TAG_COMPOUND, "FML")); }
@@ -827,6 +815,7 @@ static void info_to_nbt(World *w) {
     nbt_set_double(d, TAG_DOUBLE, "BorderWarningTime", (double)wb->warning_time);
     nbt_set_int(d, TAG_INT, "version", 19133);
     nbt_set_int(d, TAG_INT, "DataVersion", 1343);
+    datafix_write_versions(d);   /* Forge's WorldInfo.updateTagCompound: the mods' data versions (datafix.h) */
     nbt_set_int(d, TAG_LONG, "LastPlayed", (int64_t)time(NULL) * 1000);
     Nbt *ver = nbt_new(TAG_COMPOUND, "Version");
     nbt_set_int(ver, TAG_INT, "Id", 1343);
@@ -961,6 +950,7 @@ static int64_t chunk_pos_long(int cx, int cz) { return (int64_t)(((uint64_t)(uin
 
 void world_chunk_view_begin(void *view) { tls_view = view; }
 void world_chunk_view_end(void) { tls_view = NULL; }
+int world_chunk_view_active(void) { return tls_view != NULL; }
 
 static void chunk_insert(World *w, Chunk *c) {
     if ((w->chunk_count + 1) * 2 > w->chunk_hash_cap) {
@@ -1004,18 +994,11 @@ static void chunk_insert(World *w, Chunk *c) {
 
 /* WorldServer.isChunkLoaded: ChunkProviderServer.chunkExists, which leaves unloadQueued alone */
 int world_is_chunk_loaded(World *w, int cx, int cz) { return chunk_find(w, cx, cz) != NULL; }
+Chunk *world_chunk_peek(World *w, int cx, int cz) { return chunk_find(w, cx, cz); }
 
 static void region_dir(World *w, char *out, size_t n) {
     if (w->dimension == 0) snprintf(out, n, "%s/region", w->dir);
     else snprintf(out, n, "%s/DIM%d/region", w->dir, w->dimension);
-}
-
-/* a chunk world_get_chunk would read rather than generate */
-int world_chunk_on_disk(World *w, int cx, int cz) {
-    if (!w->dir[0]) return 0;
-    char rd[1100];
-    region_dir(w, rd, sizeof rd);
-    return region_chunk_exists(rd, cx, cz);
 }
 
 static void pool_sky_light_map(Chunk *c, int has_sky_light);
@@ -1044,6 +1027,7 @@ static void chunk_free(Chunk *c) {
     free(c->light_retry_key);
     nbt_free(c->entities_nbt);
     nbt_free(c->tile_entities_nbt);
+    free(c->te_index);   /* [simperf] tileentity.c's position index of it */
     nbt_free(c->tile_ticks_nbt);
     free(c);
 }
@@ -1062,7 +1046,31 @@ static int g_pending_free_count, g_pending_free_cap;
 
 void world_chunk_render_ref(Chunk *c, int delta) { if (c) c->render_refs += delta; }
 
-int world_pending_free_count(void) { return g_pending_free_count; }
+/* Parts of a live chunk that the game thread replaces while a build may be reading them: a full SPacketChunkData for
+ * a chunk already loaded drops sections and the block entity list (net_client.c). They wait with the unloaded
+ * chunks; a build reads them only while it runs, so the next idle moment frees them all. */
+typedef struct { void *p; void (*free_fn)(void *); } Retired;
+static Retired *g_retired;
+static int g_retired_count, g_retired_cap;
+
+void world_retire(World *w, void *p, void (*free_fn)(void *)) {
+    if (!p) return;
+    if (!w->rendered) { free_fn(p); return; }
+    if (g_retired_count == g_retired_cap) {
+        g_retired_cap = g_retired_cap ? g_retired_cap * 2 : 64;
+        g_retired = xrealloc(g_retired, sizeof *g_retired * (size_t)g_retired_cap);
+    }
+    g_retired[g_retired_count].p = p;
+    g_retired[g_retired_count++].free_fn = free_fn;
+}
+
+static void retired_free_all(void) {
+    for (int i = 0; i < g_retired_count; i++) g_retired[i].free_fn(g_retired[i].p);
+    g_retired_count = 0;
+}
+
+/* a retired section is about a sixteenth of a chunk */
+int world_pending_free_count(void) { return g_pending_free_count + g_retired_count / 16; }
 
 static void chunk_release(World *w, Chunk *c) {
     /* Only the World the chunk batcher is meshing (chunks_init) can have a worker looking at a chunk, and only the
@@ -1089,6 +1097,7 @@ void world_free_unreferenced_chunks(void) {
         else chunk_free(c);
     }
     g_pending_free_count = j;
+    retired_free_all();   /* no build is running, and a queued one reads the chunk's current parts */
 }
 
 static void chunk_generate_height_map(World *w, Chunk *c);
@@ -1524,10 +1533,93 @@ static void notify_light_set(World *w, int x, int y, int z) {
     if (w->on_light_change) w->on_light_change(w->listener_ctx, x, y, z);
 }
 
+#if SC_X86_SIMD
+/* sky_light_map with SSE2, all 256 columns of the chunk a layer at a time instead of one column top to bottom. Each
+ * column's answer is its own and depends only on the layers above it, so walking the layers for all columns at once
+ * gives every column the same heights and the same nibbles as walking it alone; the walk ends when the last column
+ * has found its height and run out of light. A layer's opacities are read once, a run of equal blocks asking
+ * light_opacity once (the changes found eight entries at a time). Used where nothing is told of the nibbles written
+ * (gen_pool.c's workers, the server's worlds: the order of those notifications would differ), and given up for the
+ * per-column loop if any block's opacity is outside 0..255, which only a mod could make it. tests/test_saves.c
+ * compares the two over every chunk of the test worlds. Returns 0 when it gave up. */
+static int layer_opacity(const ChunkSection *s, int y, int air_op, uint8_t op[256]) {
+    if (!s) { memset(op, air_op, 256); return 1; }
+    const uint16_t *v = s->blocks + ((y & 15) << 8);
+    int cur = 0;
+    for (int i = 0; i < 256; i += 8) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(v + i));
+        __m128i prev = i ? _mm_loadu_si128((const __m128i *)(v + i - 1)) : _mm_slli_si128(a, 2);
+        unsigned m = (~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(a, prev)) | (i ? 0u : 1u)) & 0x5555u;
+        _mm_storel_epi64((__m128i *)(op + i), _mm_set1_epi8((char)cur));
+        for (; m; m &= m - 1) {
+            int p = i + (__builtin_ctz(m) >> 1);
+            cur = v[p] ? blk_light_opacity(block_state_from_legacy(v[p] >> 4, v[p] & 15)) : air_op;
+            if (cur < 0 || cur > 255) return 0;
+            if (p <= 256 - 8) _mm_storel_epi64((__m128i *)(op + p), _mm_set1_epi8((char)cur));   /* what follows overwrites */
+            else for (int q = p; q < 256; q++) op[q] = (uint8_t)cur;
+        }
+    }
+    return 1;
+}
+
+static int sky_light_map_sse2(Chunk *c, int has_sky_light) {
+    int air_op = blk_light_opacity(BS_AIR);
+    if (air_op < 0 || air_op > 255) return 0;
+    int top = chunk_top_filled_segment(c);
+    uint8_t op[256] = {0};
+    __m128i light[16], found[16];   /* per z row: the light going down each column, and 0xFF once it has a height */
+    for (int z = 0; z < 16; z++) { light[z] = _mm_set1_epi8(has_sky_light ? 15 : 0); found[z] = _mm_setzero_si128(); }
+    const __m128i zero = _mm_setzero_si128(), ones = _mm_set1_epi8(-1), one = _mm_set1_epi8(1), fifteen = _mm_set1_epi8(15);
+    for (int y = top + 16 - 1; y >= 0; y--) {
+        ChunkSection *s = c->sections[y >> 4];
+        if (!layer_opacity(s, y, air_op, op)) return 0;
+        __m128i live = zero;
+        for (int z = 0; z < 16; z++) {
+            __m128i o = _mm_loadu_si128((const __m128i *)(op + z * 16));
+            /* the height: the first layer from the top (y + 1 in height_map terms) with a nonzero opacity */
+            __m128i opaque = _mm_xor_si128(_mm_cmpeq_epi8(o, zero), ones);
+            unsigned nf = (unsigned)_mm_movemask_epi8(_mm_andnot_si128(found[z], opaque));
+            for (unsigned m = nf; m; m &= m - 1) {
+                int lx = __builtin_ctz(m);
+                c->height_map[(z << 4) | lx] = y + 1;
+                if (y + 1 < c->height_map_min) c->height_map_min = y + 1;
+            }
+            found[z] = _mm_or_si128(found[z], opaque);
+            live = _mm_or_si128(live, _mm_xor_si128(found[z], ones));
+            if (!has_sky_light || y < 1) continue;
+            /* if (op == 0 && light != 15) op = 1; light -= op (to 0 at most: a column stops at 0) */
+            __m128i l = light[z];
+            __m128i bump = _mm_andnot_si128(_mm_cmpeq_epi8(l, fifteen), _mm_and_si128(_mm_cmpeq_epi8(o, zero), one));
+            l = _mm_subs_epu8(l, _mm_or_si128(o, bump));
+            light[z] = l;
+            __m128i lit = _mm_xor_si128(_mm_cmpeq_epi8(l, zero), ones);
+            live = _mm_or_si128(live, lit);
+            if (!s || !_mm_movemask_epi8(lit)) continue;
+            /* the row's sixteen nibbles: the new light where it is above 0, what was there elsewhere */
+            uint8_t *row = s->sky_light + (((y & 15) << 8) | (z << 4)) / 2;
+            __m128i old = _mm_loadl_epi64((const __m128i *)row);
+            old = _mm_unpacklo_epi8(_mm_and_si128(old, fifteen), _mm_and_si128(_mm_srli_epi16(old, 4), fifteen));
+            __m128i nv = _mm_or_si128(_mm_and_si128(lit, l), _mm_andnot_si128(lit, old));
+            nv = _mm_or_si128(_mm_and_si128(nv, _mm_set1_epi16(0x0F)), _mm_and_si128(_mm_srli_epi16(nv, 4), _mm_set1_epi16(0xF0)));
+            _mm_storel_epi64((__m128i *)row, _mm_packus_epi16(nv, zero));
+        }
+        if (!_mm_movemask_epi8(live)) break;
+    }
+    return 1;
+}
+#endif
+
 /* Chunk.generateSkylightMap, which ChunkGenerator*.generateChunk runs last. w may be NULL: then nothing is notified
  * (gen_pool.c runs it on a worker, for a chunk no World holds yet). */
 static void sky_light_map(World *w, Chunk *c, int has_sky_light) {
     c->light_count++;
+#if SC_X86_SIMD
+    if ((!w || !w->on_light_change) && (cpu_features() & CPU_SSE2)) {
+        c->height_map_min = INT_MAX;
+        for (int i = 0; i < 256; i++) c->precipitation_height[i] = -999;
+        if (sky_light_map_sse2(c, has_sky_light)) { c->is_modified = 1; return; }
+    }
+#endif
     int top = chunk_top_filled_segment(c);
     c->height_map_min = INT_MAX;   /* Integer.MAX_VALUE: no column has a block */
     for (int lx = 0; lx < 16; lx++) {
@@ -2213,7 +2305,14 @@ float world_get_sun_brightness(World *w, float partial) {
     return f * 0.8f + 0.2f;
 }
 
-int world_get_moon_phase(World *w) { return (int)((w->info.world_time / 24000LL % 8LL + 8LL) % 8LL); }
+int world_get_moon_phase(World *w) {
+    /* [luaevents] a mod provider's getMoonPhase (a Lua dimension's moon_phase) */
+    if (w->dimension != 0 && w->dimension != -1 && w->dimension != 1 && g_world_mod_dimension_hook) {
+        int m = g_world_mod_dimension_hook(w->dimension, WORLD_DIM_MOON);
+        if (m >= 0) return m & 7;
+    }
+    return (int)((w->info.world_time / 24000LL % 8LL + 8LL) % 8LL);
+}
 
 /* ------------------------------------------------------------------ scheduled ticks (WorldServer) */
 static int tick_cmp(const ScheduledTick *a, const ScheduledTick *b) {
@@ -2242,9 +2341,9 @@ int world_is_update_scheduled(World *w, int x, int y, int z, const Block *b) {
 }
 
 /* [blocks] WorldServer.pendingTickListEntriesThisTick: the entries tickUpdates took this tick and has not run yet */
-static const World *g_run_world;
-static const ScheduledTick *g_run;
-static int g_run_pos, g_run_count;
+static __thread const World *g_run_world;   /* per thread: another thread's tickUpdates is not this one's */
+static __thread const ScheduledTick *g_run;
+static __thread int g_run_pos, g_run_count;
 
 /* WorldServer.isBlockTickPending (BlockRedstoneDiode.updateState, BlockRedstoneComparator.onStateChange): only
  * entries of the batch tickUpdates is running that have not been ticked yet; false outside tickUpdates */
@@ -2496,12 +2595,6 @@ static void chunk_on_tick(World *w, Chunk *c) {
     c->ticked = 1;
     if (c->needs_sky_recheck && w->has_sky_light) chunk_recheck_gaps(w, c, w->is_remote);
     if (!c->light_populated && c->terrain_populated && w->generator) chunk_light_retry(w, c);
-}
-
-void world_player_check_light(World *w, double px, double py, double pz) {
-    /* playerEntities.get(rand.nextInt(size)): one player, but the draw still happens */
-    (void)jr_next_int_n(&w->rand, 1);
-    world_check_light_near(w, px, py, pz);
 }
 
 void world_check_light_near(World *w, double px, double py, double pz) {
@@ -3154,7 +3247,17 @@ int world_write_player_data(World *w, const Nbt *player, const char *uuid) {
      * would hand it the previous session's data - the wrong dimension, the wrong position, the wrong inventory.
      * It is under a kilobyte, gzipped on the caller's thread, which is the server's. */
     size_t len = 0;
-    uint8_t *raw = nbt_serialize(player, &len);
+    uint8_t *raw;
+    if (datafix_mod_count()) {
+        /* Forge's SaveHandler.writePlayerData: the mods' data versions beside DataVersion (datafix.h) */
+        uint8_t *orig = nbt_serialize(player, &len);   /* a copy without item.c's nbt_clone (world_set_host_player) */
+        Nbt *copy = orig ? nbt_parse(orig, len) : NULL;
+        free(orig);
+        if (!copy) return 0;
+        datafix_write_versions(copy);
+        raw = nbt_serialize(copy, &len);
+        nbt_free(copy);
+    } else raw = nbt_serialize(player, &len);
     if (!raw) return 0;
     nbt_file_write(dat, raw, len, 1);         /* <uuid>.dat.tmp, then renamed over <uuid>.dat */
     return 1;
@@ -3164,7 +3267,15 @@ Nbt *world_read_player_data(World *w, const char *uuid) {
     if (!w || !w->dir[0] || !uuid) return NULL;
     char path[1200];
     snprintf(path, sizeof path, "%s/playerdata/%s.dat", w->dir, uuid);
-    return file_exists(path) ? nbt_load_gzip(path) : NULL;
+    Nbt *t = file_exists(path) ? nbt_load_gzip(path) : NULL;
+    /* SaveHandler.readPlayerData: dataFixer.process(FixTypes.PLAYER, ...); an exception out of it is the catch that
+     * logs "Failed to load player data" and reads nothing */
+    if (t && !datafix_process(DF_PLAYER, t)) {
+        log_warn("Failed to load player data for %s", uuid);
+        nbt_free(t);
+        t = NULL;
+    }
+    return t;
 }
 
 /* IntegratedPlayerList.writePlayerData (IntegratedPlayerList.java:23-28) keeps the host's compound as
@@ -3467,6 +3578,7 @@ void world_close(World *w) {
      * chunks whose unload was held over can go too - all of them, since chunks_shutdown dropped every render ref */
     for (int i = 0; i < g_pending_free_count; i++) chunk_free(g_pending_free[i]);
     g_pending_free_count = 0;
+    retired_free_all();
     for (int i = 0; i < w->chunk_hash_cap; i++) {
         Chunk *c = w->chunk_hash[i];
         while (c) { Chunk *n = c->hash_next; chunk_free(c); c = n; }

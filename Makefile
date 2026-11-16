@@ -21,8 +21,8 @@
 #                        -j is POSIX.1-2024, not 2017: a make without it (pdpmake in 2017 mode) builds one job at
 #                        a time, and "make -j1" asks any make for that
 #   make windows         build one front end and skip the detection: WGL + waveOut
-#   make linux           Xlib + GLX + ALSA                         (make freebsd is the same)
-#   make openbsd         Xlib + GLX + sndio                        (make netbsd is the same)
+#   make linux           Xlib + GLX + ALSA                         (make freebsd: the same, from /usr/local)
+#   make openbsd         Xlib + GLX + sndio                        (make netbsd: the same, from /usr/pkg)
 #   make headless        build/slopcraft-headless: no window system and no GL at all (see below)
 #   make server          build/slopcraft-server: the standalone (dedicated) server - no window system, no GL
 #                        and no audio backend at all (see below); make server-check proves it from the imports
@@ -44,19 +44,22 @@
 #   make drm             build/slopcraft-drm: Linux or OpenBSD on a bare console - DRM/KMS mode setting,
 #                        no X server and no terminal; hardware through GBM + EGL when Mesa is installed
 #                        and software through gl_soft.c on DRM dumb buffers when it is not (see below)
-#   make example-mods    copy the example mods into a game directory so the next run loads them: the three Lua
-#                        mods in docs/examples/mods and, when a build with a JDK has produced it, the example
+#   make example-mods    copy the example mods into a game directory so the next run loads them: every Lua
+#                        mod in docs/examples/mods and, when a build with a JDK has produced it, the example
 #                        Forge mod build/testmods/hellomod.jar. GAMEDIR= picks the directory
 #   make install         Unix: $(PREFIX)/bin/slopcraft and $(PREFIX)/share/man/man6/slopcraft.6 (see below)
 #   make uninstall       removes those two files again
+#   make check           the test suites (tests/run.sh) against the objects the last build left; SUITES= picks
+#                        some. Builds nothing of the client: "make" (and "make testworlds" once) first
 #   make clean
 #   make testworlds      build/testgame: the worlds the headless tests open (tests/testworlds.h says what they
 #                        are). Run it once after a fresh checkout and after cleaning build/; not part of all
 #   make docs            the LaTeX manual, docs/manual/manual.pdf (needs latexmk or pdflatex; not part of all)
 #
 # Windows: make itself has to be installed once (GNU make 3.81 or newer, e.g. "winget install ezwinports.make");
-# see README.md. The compiler is not: the recipe puts the bundled tools/llvm-mingw-*/bin on PATH when that
-# directory is present, and falls back to a clang or gcc already on PATH when it is not.
+# see the manual's ch. 2 (docs/manual/ch/02-building.tex). The compiler is not: the recipe puts the bundled
+# tools/llvm-mingw-*/bin on PATH when that directory is present, and falls back to a clang or gcc already on PATH
+# when it is not.
 #
 # The macros. Every one of them can be overridden on the command line and is then passed through to the second
 # make untouched; the ones left at the defaults below are the ones the detection fills in.
@@ -104,7 +107,9 @@
 # The headless tests are not built here; each one carries its own build command in its header comment.
 
 CC = cc
-CFLAGS = -O2 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Isrc
+# -ffp-contract=off: no a*b+c fused into one FMA behind the code's back (RELEASE_CFLAGS below says why), so that
+# these flags with a -march added cannot move worldgen off vanilla's numbers, or a SIMD path off its portable one
+CFLAGS = -O2 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Isrc -ffp-contract=off
 
 # The front end. Empty means "the platform target works it out", so an override is never silently overruled.
 PLATFORM_OBJ =
@@ -240,6 +245,10 @@ OBJS = \
 	src/mod_lua_ent.o \
 	src/mod_lua_mob.o \
 	src/mod_lua_reg.o \
+	src/mod_lua_sys.o \
+	src/mod_lua_fluid.o \
+	src/mod_lua_gui.o \
+	src/mod_lua_struct.o \
 	src/mods.o \
 	src/mods_net.o \
 	src/mods_tiles.o \
@@ -337,6 +346,7 @@ HDRS = \
 	src/block.h \
 	src/blocks_internal.h \
 	src/commands.h \
+	src/cpu.h \
 	src/crafting.h \
 	src/creative_items.inc \
 	src/datafix.h \
@@ -383,6 +393,7 @@ HDRS = \
 	src/render.h \
 	src/render_gl.h \
 	src/render_mobs.h \
+	src/render_shader.h \
 	src/render_tile.h \
 	src/render_world.h \
 	src/sandbox.h \
@@ -390,6 +401,7 @@ HDRS = \
 	src/scoreboard.h \
 	src/server.h \
 	src/server_internal.h \
+	src/skins.h \
 	src/sound.h \
 	src/stats.h \
 	src/textures.h \
@@ -448,7 +460,9 @@ JOBS = jobs=`(nproc || getconf _NPROCESSORS_ONLN || sysctl -n hw.ncpuonline || s
 #
 # FASTLIBS: after the required five, the two optional speed libraries are looked for in build/deps (only there:
 # "make fastlibs" puts them there, built the way their probe expects - libspng against zlib-ng) and each one that
-# compiles and links adds -DSC_HAVE_<NAME> to the flags and its library to the link. Their link flags are also
+# compiles and links adds -DSC_HAVE_<NAME> to the flags and its library to the link. The probe calls a real entry
+# point of each (and SPNG_STATIC, as src/png.c defines it), so that an archive that is there but empty, built for
+# another target or missing its zlib-ng half fails here rather than at the client's link. Their link flags are also
 # written to build/.fastlibs, because a test that links the tree's objects (tests/test_*.c) needs them when the
 # objects were built with them: the tests' build lines add `cat build/.fastlibs`, which is empty when there are none.
 REQUIRE = libflags=''; liblibs=''; missing=''; \
@@ -517,10 +531,14 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	  done; \
 	  liblibs="$$dep_ldflags$$liblibs"; \
 	  fast=''; \
-	  [ ! -d build/deps/lib ] || for f in LIBDEFLATE:libdeflate.h:-ldeflate SPNG:spng.h:-lspng,-lz-ng; do \
-	    l=`echo "$$f" | cut -d: -f3 | tr , ' '`; h=`echo "$$f" | cut -d: -f2`; \
-	    try_lib "$$h" 'return 0;' -Ibuild/deps/include "-Lbuild/deps/lib $$l" && fast="$$fast $$l" && \
-	      libflags="$$libflags -DSC_HAVE_$${f%%:*}"; \
+	  [ ! -d build/deps/lib ] || for f in LIBDEFLATE SPNG; do \
+	    case $$f in \
+	      LIBDEFLATE) h=libdeflate.h; l=-ldeflate; \
+	                  b='libdeflate_free_decompressor(libdeflate_alloc_decompressor()); return 0;' ;; \
+	      SPNG)       h=spng.h; l='-lspng -lz-ng'; b='spng_ctx_free(spng_ctx_new(0)); return 0;' ;; \
+	    esac; \
+	    try_lib "$$h" "$$b" '-Ibuild/deps/include -DSPNG_STATIC' "-Lbuild/deps/lib $$l" && fast="$$fast $$l" && \
+	      libflags="$$libflags -DSC_HAVE_$$f"; \
 	    rm -f build/.probe.c build/.probe build/.probe.exe; \
 	  done; \
 	  [ -z "$$fast" ] || { libflags="$$libflags -Ibuild/deps/include"; fast="-Lbuild/deps/lib$$fast"; }; \
@@ -583,19 +601,29 @@ FORGE_PROBE = forge_obj='$(FORGE_OBJ)'; forge_flags='$(FORGE_FLAGS)'; forge_ld=;
 # build (make CFLAGS='... -fsanitize=address') leaves instrumented objects behind that a plain build would
 # otherwise link as they are, since nothing about them looks out of date.
 #
-# The objects are cleared with two shell globs rather than named one by one, and that is not just brevity. A
+# The objects are cleared with three shell globs rather than named one by one, and that is not just brevity. A
 # recipe is handed to the shell as one string, and the make bundled with the Windows toolchain truncates that
 # string at 8 kB - at which point the shell either reports "unexpected EOF" on a recipe that is perfectly well
 # formed or, worse, runs the part it was given. This macro is expanded inside every front end's recipe alongside
 # $(REQUIRE), and it used to name $(OBJS): once the tree had grown to 150 objects that alone put "make headless"
 # over the limit, cut off the OSFLAGS and EXE of its sub-make, and compiled the client without -Isrc/headless or
-# the library include path ("zlib.h: file not found"). Every object of the tree is src/*.o or src/forge/*.o, so
-# these two globs are all of them, whatever is added later. Unix make has no such limit; keeping this line short
-# is what keeps the Windows build working.
+# the library include path ("zlib.h: file not found"). Every object of the tree is src/*.o, src/forge/*.o or
+# src/tls/*.o - without the third, the TLS client would survive a mode change compiled the other way - so these
+# three globs are all of them, whatever is added later. Unix make has no such limit; keeping this line short is
+# what keeps the Windows build working.
 MODE = mkdir -p build; \
 	mode="$$mode$${forge_flags-$(FORGE_FLAGS)} $(CFLAGS)"; \
-	[ "`cat build/.mode 2>/dev/null`" = "$$mode" ] || rm -f src/*.o src/forge/*.o; \
+	[ "`cat build/.mode 2>/dev/null`" = "$$mode" ] || rm -f src/*.o src/forge/*.o src/tls/*.o; \
 	echo "$$mode" > build/.mode
+
+# Where a BSD keeps what is not in base, for the front ends that do not go through a platform target (headless,
+# server, tty): /usr/local on FreeBSD and OpenBSD, pkgsrc's /usr/pkg on NetBSD - whose run-time linker does not
+# search it, hence the -Wl,-R - and nothing on Linux. Sets loc_cf and loc_lb.
+LOCALDIRS = case `uname -s` in \
+	  FreeBSD|OpenBSD) loc_cf=-I/usr/local/include; loc_lb=-L/usr/local/lib ;; \
+	  NetBSD) loc_cf=-I/usr/pkg/include; loc_lb='-L/usr/pkg/lib -Wl,-R/usr/pkg/lib' ;; \
+	  *) loc_cf=; loc_lb= ;; \
+	esac
 
 # The tail of every Unix target. The target sets audio_obj, audio_lib, os_flags and os_libs before expanding it;
 # AUDIO=alsa or AUDIO=sndio in the environment overrides the audio backend without naming the object file.
@@ -670,10 +698,12 @@ linux:
 	os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE'; os_libs=; \
 	$(UNIX_BUILD)
 
+# FreeBSD: X11 and every package (ALSA's port, libpng, libvorbis, LuaJIT) live under /usr/local, which its run-time
+# linker already searches (ldconfig's hints), so only the compile and link need telling.
 freebsd:
 	@$(JOBS); \
 	audio_obj=src/audio_alsa.o; audio_lib=-lasound; \
-	os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE'; os_libs=; \
+	os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -I/usr/local/include'; os_libs='-L/usr/local/lib'; \
 	$(UNIX_BUILD)
 
 # OpenBSD is the primary Unix target: X11 lives in /usr/X11R6, ports headers in /usr/local, audio goes through
@@ -684,10 +714,13 @@ openbsd:
 	os_flags='-I/usr/X11R6/include -I/usr/local/include'; os_libs='-L/usr/X11R6/lib -L/usr/local/lib'; \
 	$(UNIX_BUILD)
 
+# NetBSD: X11 is in /usr/X11R7 and pkgsrc in /usr/pkg, and neither is on the run-time linker's default path, so
+# each -L comes with the -Wl,-R that records it in the binary (as pkgsrc's own builds do).
 netbsd:
 	@$(JOBS); \
 	audio_obj=src/audio_sndio.o; audio_lib=-lsndio; \
-	os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE'; os_libs=; \
+	os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -I/usr/X11R7/include -I/usr/pkg/include'; \
+	os_libs='-L/usr/X11R7/lib -Wl,-R/usr/X11R7/lib -L/usr/pkg/lib -Wl,-R/usr/pkg/lib'; \
 	$(UNIX_BUILD)
 
 # --- the headless front end -----------------------------------------------------------------------------------
@@ -702,7 +735,7 @@ netbsd:
 # The audio backend is the system's, as it always is, but the headless client never opens the device
 # (sound_init_offline): sounds are still resolved, scheduled and mixed, they just go nowhere.
 headless:
-	@$(JOBS); \
+	@$(JOBS); $(LOCALDIRS); \
 	hflags='-Isrc/headless -DSC_HEADLESS'; \
 	out='$(EXE)'; [ "$$out" != build/slopcraft ] || out=build/slopcraft-headless; \
 	case `uname -s` in \
@@ -715,15 +748,15 @@ headless:
 	    case "$$out" in *.exe) ;; *) out="$$out.exe" ;; esac; \
 	    audio_obj=src/audio_win32.o; audio_lib='-lwinmm -lws2_32'; os_flags= ;; \
 	  OpenBSD|NetBSD) \
-	    compiler='$(CC)'; audio_obj=src/audio_sndio.o; audio_lib='-lsndio -lm -lpthread'; \
-	    os_flags='-I/usr/local/include'; audio_lib="$$audio_lib -L/usr/local/lib" ;; \
+	    compiler='$(CC)'; audio_obj=src/audio_sndio.o; audio_lib="-lsndio -lm -lpthread $$loc_lb"; \
+	    os_flags="$$loc_cf" ;; \
 	  *) \
-	    compiler='$(CC)'; audio_obj=src/audio_alsa.o; audio_lib='-lasound -lm -lpthread'; \
-	    os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE' ;; \
+	    compiler='$(CC)'; audio_obj=src/audio_alsa.o; audio_lib="-lasound -lm -lpthread $$loc_lb"; \
+	    os_flags="-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE $$loc_cf" ;; \
 	esac; \
 	case "$$AUDIO" in \
-	  alsa)  audio_obj=src/audio_alsa.o;  audio_lib='-lasound -lm -lpthread' ;; \
-	  sndio) audio_obj=src/audio_sndio.o; audio_lib='-lsndio -lm -lpthread' ;; \
+	  alsa)  audio_obj=src/audio_alsa.o;  audio_lib="-lasound -lm -lpthread $$loc_lb" ;; \
+	  sndio) audio_obj=src/audio_sndio.o; audio_lib="-lsndio -lm -lpthread $$loc_lb" ;; \
 	esac; \
 	probe_cc="$$compiler"; probe_flags="$$os_flags"; \
 	dep_cflags=''; dep_ldflags=''; \
@@ -757,7 +790,7 @@ headless:
 # is a compile of its own, so build/.mode stamps it "server" and switching between "make" and "make server"
 # costs a full rebuild, exactly as switching to "make headless" or "make tty" does.
 server:
-	@$(JOBS); \
+	@$(JOBS); $(LOCALDIRS); \
 	hflags='-Isrc/headless -DSC_HEADLESS -DSC_SERVER'; \
 	out='$(EXE)'; [ "$$out" != build/slopcraft ] || out=build/slopcraft-server; \
 	case `uname -s` in \
@@ -770,11 +803,10 @@ server:
 	    case "$$out" in *.exe) ;; *) out="$$out.exe" ;; esac; \
 	    sys_libs='-lws2_32'; os_flags= ;; \
 	  OpenBSD|NetBSD) \
-	    compiler='$(CC)'; sys_libs='-lm -lpthread'; \
-	    os_flags='-I/usr/local/include'; sys_libs="$$sys_libs -L/usr/local/lib" ;; \
+	    compiler='$(CC)'; sys_libs="-lm -lpthread $$loc_lb"; os_flags="$$loc_cf" ;; \
 	  *) \
-	    compiler='$(CC)'; sys_libs='-lm -lpthread'; \
-	    os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE' ;; \
+	    compiler='$(CC)'; sys_libs="-lm -lpthread $$loc_lb"; \
+	    os_flags="-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE $$loc_cf" ;; \
 	esac; \
 	probe_cc="$$compiler"; probe_flags="$$os_flags"; \
 	dep_cflags=''; dep_ldflags=''; \
@@ -865,7 +897,7 @@ server-check: server
 # Objects are shared with the other front ends, so build/.mode gives each of these two its own stamp and
 # switching costs a rebuild.
 tty:
-	@$(JOBS); \
+	@$(JOBS); $(LOCALDIRS); \
 	out='$(EXE)'; [ "$$out" != build/slopcraft ] || out=build/slopcraft-tty; \
 	case `uname -s` in \
 	  MINGW*|MSYS*|CYGWIN*|Windows_NT) \
@@ -878,15 +910,15 @@ tty:
 	    [ ! -f tools/deps/mesa/lib/libEGL.dll.a ] || mesa=tools/deps/mesa; \
 	    audio_obj=src/audio_win32.o; audio_lib='-lwinmm -lws2_32'; os_flags= ;; \
 	  OpenBSD|NetBSD) \
-	    compiler='$(CC)'; audio_obj=src/audio_sndio.o; audio_lib='-lsndio -lm -lpthread'; \
-	    os_flags='-I/usr/local/include'; audio_lib="$$audio_lib -L/usr/local/lib" ;; \
+	    compiler='$(CC)'; audio_obj=src/audio_sndio.o; audio_lib="-lsndio -lm -lpthread $$loc_lb"; \
+	    os_flags="$$loc_cf" ;; \
 	  *) \
-	    compiler='$(CC)'; audio_obj=src/audio_alsa.o; audio_lib='-lasound -lm -lpthread'; \
-	    os_flags='-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE' ;; \
+	    compiler='$(CC)'; audio_obj=src/audio_alsa.o; audio_lib="-lasound -lm -lpthread $$loc_lb"; \
+	    os_flags="-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE $$loc_cf" ;; \
 	esac; \
 	case "$$AUDIO" in \
-	  alsa)  audio_obj=src/audio_alsa.o;  audio_lib='-lasound -lm -lpthread' ;; \
-	  sndio) audio_obj=src/audio_sndio.o; audio_lib='-lsndio -lm -lpthread' ;; \
+	  alsa)  audio_obj=src/audio_alsa.o;  audio_lib="-lasound -lm -lpthread $$loc_lb" ;; \
+	  sndio) audio_obj=src/audio_sndio.o; audio_lib="-lsndio -lm -lpthread $$loc_lb" ;; \
 	esac; \
 	dl_lib=; [ "`uname -s`" != Linux ] || dl_lib=-ldl; \
 	mkdir -p build; \
@@ -1065,9 +1097,13 @@ drm:
 
 exe: $(EXE)
 
+# build/.libs records the link flags, so that tests/run.sh ("make check") links the tests that use the tree's
+# objects against exactly the libraries those objects were built for - the platform's, the audio backend's, LuaJIT
+# when it was found and the speed libraries when they were - on every system, rather than guessing them again.
 $(EXE): $(OBJS) $(TLS_OBJ) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(RES_OBJ) $(FORGE_OBJ)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(OSFLAGS) $(FORGE_FLAGS) -o $(EXE) $(OBJS) $(TLS_OBJ) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(RES_OBJ) $(FORGE_OBJ) $(PLATFORM_LIBS) $(LDEXTRA)
+	echo '$(PLATFORM_LIBS) $(LDEXTRA)' > build/.libs
 
 build/slopcraft_res.o: src/slopcraft.rc build/slopcraft.ico
 	$(WINDRES) -I build -O coff -o build/slopcraft_res.o src/slopcraft.rc
@@ -1077,11 +1113,17 @@ build/slopcraft.ico: tools/gen/mkicon.sh
 
 # One line, not four: PLATFORM_OBJ, AUDIO_OBJ and FORGE_OBJ are empty until a target fills them in, and an empty
 # target list is a syntax error.
-$(OBJS) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(FORGE_OBJ): $(HDRS)
+$(OBJS) $(TLS_OBJ) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(FORGE_OBJ): $(HDRS)
 # forge_bridge.c includes the simulated entities' half of the bridge (slopcraft.forge.Sim)
 src/forge/forge_bridge.o: src/forge/forge_sim.inc
 # forge_ext.c includes FML's plumbing: ChunkDataEvent, missing mappings, the handshake and the rest (fgmisc)
 src/forge/forge_ext.o: src/forge/forge_fml.inc
+# ... and the LWJGL GL natives generated by java/tools/GenGlNatives.java (forge_gl_natives.inc)
+src/forge/forge_ext.o: src/forge/forge_gl_natives.inc
+# mod_lua_sys.c includes the Lua half of the systems API, made of the .lua files by tools/gen/lua2inc.sh
+src/mod_lua_sys.o: src/mod_lua_sys_lua.inc
+src/mod_lua_sys_lua.inc: src/mod_lua_sys.lua src/mod_lua_fluid.lua src/mod_lua_gui.lua src/mod_lua_struct.lua tools/gen/lua2inc.sh
+	sh tools/gen/lua2inc.sh src/mod_lua_sys.lua src/mod_lua_fluid.lua src/mod_lua_gui.lua src/mod_lua_struct.lua > src/mod_lua_sys_lua.inc
 
 .SUFFIXES:
 .SUFFIXES: .c .o
@@ -1185,6 +1227,20 @@ pgo:
 testworlds:
 	@sh tools/testworlds.sh
 
+# The test suites: tests/run.sh, which builds each suite against the objects the last build left in src/ and runs
+# it (logs in build/tmp/test_<suite>.log, a summary at the end, non-zero exit when one failed). Like install it
+# builds nothing of the client itself, so that a release or PGO build is what gets tested: run "make" (or
+# "make release") first, and "make testworlds" once, for the worlds several suites open. SUITES picks some:
+#
+#   make check                          every suite
+#   make check SUITES='server saves'    just those; "sh tests/run.sh --list" names them
+#
+# See docs/manual/ch/17-testing.tex for what each suite covers.
+SUITES =
+
+check: FORCE
+	sh tests/run.sh $(SUITES)
+
 # The manual. Not part of all: it needs a TeX installation, which building the client does not. The rules are the
 # manual's own, in docs/manual/Makefile: it prefers latexmk and falls back to running pdflatex twice, and LaTeX's
 # files go to docs/manual/build/. A per-user TeX Live on Windows is often not on PATH, so add it when it is there.
@@ -1200,8 +1256,8 @@ docs: FORCE
 # --- the dependencies, for Windows only -----------------------------------------------------------------------
 # zlib, libpng, libogg + libvorbis and LibreSSL's libcrypto have to be there before the client will build. Every
 # Unix ships all four as packages, so on Linux, FreeBSD, OpenBSD and NetBSD this target is the wrong answer -
-# install them with pkg_add, pkg or apt (README.md lists the package names) and go straight to "make". Windows
-# ships none of them and has no package manager to ask, which is what this is for: tools/deps/fetch.sh downloads
+# install them with pkg_add, pkg or apt (the manual's ch. 2 lists the package names) and go straight to "make".
+# Windows ships none of them and has no package manager to ask, which is what this is for: tools/deps/fetch.sh downloads
 # the five tarballs named in tools/deps/manifest.txt, checks each against the SHA-256 recorded there and against
 # the project's GPG signature where there is one, and builds them from source with the same bundled clang the
 # client is built with, into tools/deps/include and tools/deps/lib. Static libraries, so the .exe needs no DLLs
@@ -1229,16 +1285,18 @@ deps-clean:
 	sh tools/deps/fetch.sh clean
 
 # --- the optional speed libraries -----------------------------------------------------------------------------
-# libdeflate, libspng and zlib-ng (libspng's inflate), built from the sources already unpacked under
-# tools/deps/src (this does not download anything) with their own CMake and ninja, static, into build/deps - which
-# the REQUIRE fragment then finds on the next build (see FASTLIBS there). Needs cmake and ninja on PATH; a few minutes, most
-# of it zlib-ng's configure. Not part of all: a tree without them is the same game, only slower to load.
+# libdeflate, libspng and zlib-ng (libspng's inflate), built with their own CMake and ninja, static, with $(CC),
+# into build/deps - which the REQUIRE fragment then finds on the next build (see FASTLIBS there). This does not
+# download anything: the sources come from tools/deps/src/dl_*, where "sh tools/deps/fetch.sh fastlibs" puts them
+# (pinned by SHA-256 in tools/deps/manifest.txt). Needs cmake and ninja on PATH; a few minutes, most of it zlib-ng's
+# configure. Not part of all: a tree without them is the same game, only slower to load.
 #
-#   make fastlibs          all three
-#   make fastlibs-clean    remove build/deps; the next build goes back to zlib and libpng alone
+#   sh tools/deps/fetch.sh fastlibs   once: download, verify and unpack the three source archives
+#   make fastlibs                     build all three
+#   make fastlibs-clean               remove build/deps; the next build goes back to zlib and libpng alone
 
 fastlibs:
-	sh tools/deps/fastlibs.sh
+	CC='$(CC)' sh tools/deps/fastlibs.sh
 
 fastlibs-clean:
 	sh tools/deps/fastlibs.sh clean
@@ -1252,7 +1310,7 @@ fastlibs-clean:
 #   make example-mods                       into 1.12.2/mods, the default game directory
 #   make example-mods GAMEDIR=build/testgame   into another one
 #
-# Nothing else in the game directory is touched, and re-running it overwrites only these four entries.
+# Nothing else in the game directory is touched, and re-running it overwrites only those entries.
 
 GAMEDIR = 1.12.2
 
@@ -1278,7 +1336,10 @@ example-mods:
 	echo "mods: start the game and open Mods on the main menu"
 
 # --- installing -----------------------------------------------------------------------------------------------
-# For the Unix systems: "make && make install" (install depends on all, so plain "make install" is enough).
+# For the Unix systems: "make && make install", or "make release && make install". install installs the client
+# that is already built and builds nothing itself: it used to depend on all, and all re-runs the platform target
+# with the default CFLAGS, whose build/.mode stamp differs from a release or PGO build's - so "make release && make
+# install" cleared the optimised objects, rebuilt at -O2 and installed that. With nothing built it stops and says so.
 # DESTDIR stages the install somewhere else, for packaging, and PREFIX decides where it ends up; both are plain
 # macros, and an undefined DESTDIR expands to nothing, so nothing here needs a conditional.
 #
@@ -1296,7 +1357,8 @@ PREFIX = /usr/local
 BINDIR = $(PREFIX)/bin
 MANDIR = $(PREFIX)/share/man/man6
 
-install: all
+install: FORCE
+	@[ -f '$(EXE)' ] || { echo "make install: no $(EXE) - build it first (make, make release or make pgo)" >&2; exit 1; }
 	mkdir -p $(DESTDIR)$(BINDIR)
 	mkdir -p $(DESTDIR)$(MANDIR)
 	cp $(EXE) $(DESTDIR)$(BINDIR)/slopcraft
@@ -1324,7 +1386,7 @@ clean:
 	rm -f build/slopcraft-forge.jar
 	rm -rf build/java build/testmods
 	rm -f build/slopcraft-tty build/slopcraft-tty.exe
-	rm -f build/slopcraft-drm build/.mode
+	rm -f build/slopcraft-drm build/.mode build/.libs
 	rm -f build/slopcraft-server build/slopcraft-server.exe
 	rm -f build/.probe.c build/.probe build/.probe.exe
 	rm -f build/.imports
@@ -1339,4 +1401,4 @@ FORCE:
 
 # .PHONY is POSIX.1-2024; to a POSIX.1-2017 make it is an ordinary target that nothing asks for, so it costs nothing.
 .PHONY: all exe windows linux freebsd openbsd netbsd headless tty tty-link drm server server-check forge release pgo example-mods install uninstall clean docs testworlds deps deps-clean
-.PHONY: fastlibs fastlibs-clean
+.PHONY: fastlibs fastlibs-clean check

@@ -41,7 +41,6 @@ extern void (*g_sv_track_changed_hook)(Entity *e, Entity *player, int added);   
 /* ------------------------------------------------------------------ server_chunks.c (PlayerChunkMap) */
 void sv_chunkmap_init(World *w, int view);
 void sv_chunkmap_free(World *w);
-void sv_chunkmap_rebind(World *old_w, World *new_w);
 void sv_chunkmap_add_player(ServerPlayer *sp);
 void sv_chunkmap_remove_player(ServerPlayer *sp, World *w);
 void sv_chunkmap_update_moving(ServerPlayer *sp);
@@ -62,7 +61,6 @@ void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask);
 Nbt *sv_tile_update_tag(const Nbt *te);
 int  sv_tile_update_packet(Buf *b, World *w, int x, int y, int z);
 void sv_send_block_change(ServerPlayer *sp, World *w, int x, int y, int z);
-void sv_send_tile_entity(ServerPlayer *sp, World *w, int x, int y, int z);
 void sv_send_command_block_update(ServerPlayer *sp, World *w, int x, int y, int z);   /* displayGuiCommandBlock */
 
 /* ------------------------------------------------------------------ server_track.c (EntityTracker) */
@@ -82,11 +80,12 @@ void sv_chunkmap_op(World *w, int op, int cx, int cz, ServerPlayer *sp);
 void sv_track_send_to_tracking(Entity *e, int id, const Buf *b, int and_self);
 int  sv_track_is_tracking(ServerPlayer *sp, Entity *e);
 void sv_track_update_visibility(ServerPlayer *sp);             /* updateVisibility */
+void sv_player_potion_metadata(Entity *player);               /* EntityPlayerMP.updatePotionMetadata (potion.c hook) */
+extern void (*g_player_potion_metadata_hook)(Entity *player);
 void sv_track_set_view(World *w, int view);
 void sv_track_flush_removals(ServerPlayer *sp);                /* EntityPlayerMP.entityRemoveQueue */
 /* entity packets */
 void sv_write_metadata(Buf *b, Entity *e, int all);            /* EntityDataManager entries + 0xFF */
-void sv_write_properties(Buf *b, Entity *e);                   /* SPacketEntityProperties (watched attributes) */
 void sv_write_equipment(Buf *b, Entity *e, int slot);
 void sv_write_effect(Buf *b, int entity_id, int potion, int amplifier, int duration, int ambient, int particles);
 void sv_write_passengers(Buf *b, Entity *e);
@@ -138,8 +137,6 @@ void sv_send_statistics(ServerPlayer *sp);
 void sv_send_tab_complete(ServerPlayer *sp, char (*list)[64], int n);
 int  sv_sound_id(const char *name);                            /* SoundEvent.REGISTRY id, -1 unknown */
 void sv_send_all(int id, const Buf *b);                        /* PlayerList.sendPacketToAllPlayers (remote only) */
-void sv_send_all_in_dim(int dim, int id, const Buf *b);
-void sv_send_near(ServerPlayer *except, double x, double y, double z, double range, int dim, int id, const Buf *b);
 /* ServerWorldEventHandler: chains in front of the client's event hooks (events.h) so that the sounds, world
  * events and particles a world the server owns raises go out as packets to the players who should get them */
 void sv_event_hooks_install(void);
@@ -235,6 +232,7 @@ void sv_scoreboard_hooks_remove(void);
 void sv_props_defaults(ServerProps *p);
 int  sv_props_load(ServerProps *p, const char *path);          /* reads and (re)writes server.properties */
 int  sv_eula_check(const char *dir);
+void sv_eula_create(const char *dir);   /* ServerEula.createEULAFile */
 void sv_userlists_load(void);
 void sv_userlist_save(ServerUserList *l);
 ServerUser *sv_userlist_find(ServerUserList *l, const char *uuid, const char *name);

@@ -593,6 +593,15 @@ void  potion_splash(Entity *potion_entity, const ItemStack *stack, Entity *hit, 
 typedef struct LootCtx { Entity *looted; Entity *killer; Entity *killer_player; float luck; int looting; } LootCtx;
 /* LootTable.generateLootForPools; returns number of stacks written to out (caller frees stacks) */
 int   loot_generate(const char *table, JRandom *rand, const LootCtx *ctx, ItemStack *out, int max);
+int   loot_table_loads(const char *name);   /* the table loads as a table (not the empty one) */
+/* [luasys] Forge's LootFunctionManager.registerFunction / LootConditionManager.registerCondition: a function or a
+ * condition of a mod's own, by its name outside the minecraft namespace (loot.c asks; NULL without mods). validate 1:
+ * whether the name is one and its JSON deserializes (the table is valid); 0: apply it / test it. */
+struct JVal;
+extern int (*g_loot_mod_function_hook)(const char *name, const struct JVal *f, ItemStack *st, JRandom *rand,
+                                       const LootCtx *ctx, int validate);
+extern int (*g_loot_mod_condition_hook)(const char *name, const struct JVal *c, JRandom *rand, const LootCtx *ctx,
+                                        int validate);
 
 /* ------------------------------------------------------------------ entity.c internals */
 Nbt  *nbt_clone(const Nbt *t);                  /* item.c */

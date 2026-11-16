@@ -95,6 +95,14 @@ const char *commands_owner(const char *name);
 /* every command's name and its aliases (NULL when none), in ServerCommandManager's registration order */
 int commands_names(const char **names, const char **alias1, const char **alias2, int max);
 extern const char *(*g_mods_command_owner_hook)(const char *name);
+/* [luaevents] the Lua mods' commands in tab completion (commands.c tab_complete_as; mod_lua.c sets them) */
+extern int (*g_mods_command_names_hook)(const char *sender, struct Entity *who, World *w, int perm, const char *prefix,
+                                        char out[][64], int max);
+extern int (*g_mods_command_complete_hook)(const char *name, const char *sender, struct Entity *who, World *w, int perm,
+                                           int argc, char **argv, char out[][64], int max);
+/* [luastruct] /locate asks it first (mod_lua_struct.c, a Lua mod's own structures): 1 found (*ox, *oz), 0 none, -2
+ * the name is not one of them and the generator answers as before */
+extern int (*g_cmd_locate_hook)(World *w, const char *name, int x, int z, int *ox, int *oz);
 
 void cmdx_fail(void *x, const char *key, int n, ...);                  /* throw new CommandException(key, args) */
 void cmdx_usage(void *x, const char *key);                             /* throw new WrongUsageException(key) */

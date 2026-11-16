@@ -13,9 +13,11 @@
  * the EGL probe fails - always on Windows, where this tree has no Mesa and the bundled toolchain has no EGL -
  * and it is what the DRM front end's software path (-DSC_DRM_SOFT) scans out of a dumb buffer.
  *
- * Correctness and legibility come before speed, deliberately: the target framebuffer is a terminal, a couple of
- * hundred cells across at most, so the whole colour buffer is smaller than one texture tile and there is no reason
- * to write a binner or a SIMD inner loop. What is here is the ordinary fixed-function pipeline, once, in floats:
+ * Correctness and legibility come before speed: a terminal is a couple of hundred cells across, and there is no
+ * binner. But the DRM front end fills a whole screen with it, so the span loop and the fragment stage also have an
+ * SSE2 form (four pixels, or four channels, in the lanes of a register) that computes the same bits as the portable
+ * code, operation for operation; tests/test_gl_soft.c compares the two pixel for pixel (the manual, ch. 16). What
+ * is here is the ordinary fixed-function pipeline, once, in floats:
  *
  *   vertex stage   object -> eye (modelview) -> clip (projection); per-vertex lighting when GL_LIGHTING is on;
  *                  texture coordinates through each unit's texture matrix.
@@ -59,10 +61,21 @@
 #include <GL/gl.h>
 
 #include "gl_fb.h"
+#include "cpu.h"        /* the SSE2 fragment path */
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if SC_X86_SIMD
+#include <immintrin.h>
+#endif
+
+/* Every float operation rounded on its own, so that the SSE2 path (one lane per channel or per pixel, the same
+ * operations in the same order) and the scalar one compute the same bits whatever -march a build is given. */
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 #ifndef GL_BGR
 #define GL_BGR 0x80E0
@@ -709,8 +722,22 @@ void APIENTRY glTexEnvf(GLenum target, GLenum pname, GLfloat param) { glTexEnvi(
 void APIENTRY glTexEnvfv(GLenum t, GLenum p, const GLfloat *v) { if (v) glTexEnvi(t, p, (GLint)v[0]); }
 
 static int wrap_coord(int i, int n, GLint mode) {
-    if (mode == GL_REPEAT) { i %= n; if (i < 0) i += n; return i; }
+    if (mode == GL_REPEAT) {
+        if (!(n & (n - 1))) return i & (n - 1);   /* a power of two (every texture the client makes): the same, no divide */
+        i %= n;
+        if (i < 0) i += n;
+        return i;
+    }
     return i < 0 ? 0 : i >= n ? n - 1 : i;   /* GL_CLAMP / GL_CLAMP_TO_EDGE */
+}
+
+/* (int)floorf(v) without the library call (x86_64 has no rounding instruction before SSE4.1, so floorf is a call
+ * per texture coordinate): truncate, and step down where truncating went up. The same int wherever (int)floorf(v)
+ * is defined; NaN and out-of-range values give what the conversion alone gives, as they did. */
+static inline int ifloor(float v) {
+    int i = (int)v;
+    if ((float)i > v && i != INT_MIN) i--;
+    return i;
 }
 
 /* Nearest or bilinear, base level only. `linear` follows the magnification filter, which is the only one a
@@ -718,14 +745,14 @@ static int wrap_coord(int i, int n, GLint mode) {
 static void tex_sample(const Tex *t, float s, float u, float out[4]) {
     int linear = (t->mag_filter == GL_LINEAR);
     if (!linear) {
-        int x = wrap_coord((int)floorf(s * (float)t->w), t->w, t->wrap_s);
-        int y = wrap_coord((int)floorf(u * (float)t->h), t->h, t->wrap_t);
+        int x = wrap_coord(ifloor(s * (float)t->w), t->w, t->wrap_s);
+        int y = wrap_coord(ifloor(u * (float)t->h), t->h, t->wrap_t);
         const uint8_t *p = t->px + ((size_t)y * (size_t)t->w + (size_t)x) * 4;
         for (int i = 0; i < 4; i++) out[i] = (float)p[i] * (1.0f / 255.0f);
         return;
     }
     float fx = s * (float)t->w - 0.5f, fy = u * (float)t->h - 0.5f;
-    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    int x0 = ifloor(fx), y0 = ifloor(fy);
     float ax = fx - (float)x0, ay = fy - (float)y0;
     int xs[2] = { wrap_coord(x0, t->w, t->wrap_s), wrap_coord(x0 + 1, t->w, t->wrap_s) };
     int ys[2] = { wrap_coord(y0, t->h, t->wrap_t), wrap_coord(y0 + 1, t->h, t->wrap_t) };
@@ -859,33 +886,60 @@ static float blend_factor(GLenum f, int i, const float *src, const float *dst) {
     }
 }
 
+/* What the fragment stage needs to know about the GL state, looked up once per primitive rather than once per
+ * fragment (glEnable's caps are a list, and a fragment asked it four times): nothing a primitive draws can change
+ * any of it. */
+typedef struct {
+    const Tex *tex[UNITS];  /* the unit's texture, NULL when the unit is off or has nothing bound */
+    int replace[UNITS];     /* GL_REPLACE (else GL_MODULATE) */
+    int fog, alpha_test, depth_test, blend;
+    int simd;               /* the SSE2 path (cpu.h) */
+} FragState;
+
+static void frag_setup(FragState *fs) {
+    for (int u = 0; u < UNITS; u++) {
+        Tex *t = S.tex2d[u] ? tex_slot(S.bound[u]) : NULL;
+        fs->tex[u] = t && t->px ? t : NULL;
+        fs->replace[u] = S.env_mode[u] == GL_REPLACE;
+    }
+    fs->fog = enabled(GL_FOG);
+    fs->alpha_test = enabled(GL_ALPHA_TEST);
+    fs->depth_test = enabled(GL_DEPTH_TEST);
+    fs->blend = enabled(GL_BLEND);
+#if SC_X86_SIMD
+    fs->simd = (cpu_features() & CPU_SSE2) != 0;
+#else
+    fs->simd = 0;
+#endif
+}
+
 /* Texture, fog, alpha test, depth test, blend, the two masks. (x, y) is a pixel inside the clip box. */
-static void shade_fragment(int x, int y, float depth, const float *color, const float st[UNITS][2], float eye_z) {
+static void shade_fragment(const FragState *fs, int x, int y, float depth, const float *color, const float st[UNITS][2],
+                           float eye_z) {
     float c[4] = { color[0], color[1], color[2], color[3] };
     size_t idx = (size_t)y * (size_t)g_fb_w + (size_t)x;
+    /* The depth test first: it and the alpha test only ever discard, and nothing between them writes, so taking it
+     * before the texture lookups changes nothing but the work an occluded fragment costs. */
+    if (fs->depth_test && !depth_pass(depth, g_depth[idx])) return;
 
     for (int u = 0; u < UNITS; u++) {
-        Tex *t;
         float tc[4];
-        if (!S.tex2d[u]) continue;
-        t = tex_slot(S.bound[u]);
-        if (!t || !t->px) continue;
-        tex_sample(t, st[u][0], st[u][1], tc);
-        if (S.env_mode[u] == GL_REPLACE) {
+        if (!fs->tex[u]) continue;
+        tex_sample(fs->tex[u], st[u][0], st[u][1], tc);
+        if (fs->replace[u]) {
             c[0] = tc[0]; c[1] = tc[1]; c[2] = tc[2]; c[3] = tc[3];
         } else {                      /* GL_MODULATE, and anything else this file does not model */
             for (int i = 0; i < 4; i++) c[i] *= tc[i];
         }
     }
-    if (enabled(GL_FOG)) {
+    if (fs->fog) {
         float f = fog_factor(eye_z);
         for (int i = 0; i < 3; i++) c[i] = c[i] * f + S.fog_color[i] * (1.0f - f);
     }
-    if (enabled(GL_ALPHA_TEST) && !alpha_pass(c[3])) return;
-    if (enabled(GL_DEPTH_TEST) && !depth_pass(depth, g_depth[idx])) return;
+    if (fs->alpha_test && !alpha_pass(c[3])) return;
 
     uint8_t *px = g_color + idx * 4;
-    if (enabled(GL_BLEND)) {
+    if (fs->blend) {
         float dst[4];
         for (int i = 0; i < 4; i++) dst[i] = (float)px[i] * (1.0f / 255.0f);
         for (int i = 0; i < 4; i++) {
@@ -895,6 +949,114 @@ static void shade_fragment(int x, int y, float depth, const float *color, const 
     }
     for (int i = 0; i < 4; i++) if (S.color_mask[i]) px[i] = to_byte(c[i]);
     if (S.depth_mask) g_depth[idx] = depth;
+}
+
+#if SC_X86_SIMD
+/* The same fragment stage with the four channels in the four lanes of an SSE register: every step above is the same
+ * operation on each channel (or, for fog, on the first three), so doing them side by side rounds each one exactly
+ * as the scalar code does - tests/test_tty_input.c draws scenes both ways and compares every pixel and depth. */
+static inline __m128 texel_sse(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    __m128i z = _mm_setzero_si128(), b = _mm_cvtsi32_si128((int)v);
+    return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(b, z), z));
+}
+
+static __m128 tex_sample_sse(const Tex *t, float s, float u) {
+    const __m128 k = _mm_set1_ps(1.0f / 255.0f);
+    if (t->mag_filter != GL_LINEAR) {
+        int x = wrap_coord(ifloor(s * (float)t->w), t->w, t->wrap_s);
+        int y = wrap_coord(ifloor(u * (float)t->h), t->h, t->wrap_t);
+        return _mm_mul_ps(texel_sse(t->px + ((size_t)y * (size_t)t->w + (size_t)x) * 4), k);
+    }
+    float fx = s * (float)t->w - 0.5f, fy = u * (float)t->h - 0.5f;
+    int x0 = ifloor(fx), y0 = ifloor(fy);
+    float ax = fx - (float)x0, ay = fy - (float)y0;
+    int xs0 = wrap_coord(x0, t->w, t->wrap_s), xs1 = wrap_coord(x0 + 1, t->w, t->wrap_s);
+    int ys0 = wrap_coord(y0, t->h, t->wrap_t), ys1 = wrap_coord(y0 + 1, t->h, t->wrap_t);
+    __m128 c00 = texel_sse(t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs0) * 4);
+    __m128 c10 = texel_sse(t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs1) * 4);
+    __m128 c01 = texel_sse(t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs0) * 4);
+    __m128 c11 = texel_sse(t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs1) * 4);
+    __m128 vax = _mm_set1_ps(ax), vay = _mm_set1_ps(ay), nax = _mm_set1_ps(1.0f - ax), nay = _mm_set1_ps(1.0f - ay);
+    __m128 r0 = _mm_add_ps(_mm_mul_ps(c00, nax), _mm_mul_ps(c10, vax));
+    __m128 r1 = _mm_add_ps(_mm_mul_ps(c01, nax), _mm_mul_ps(c11, vax));
+    return _mm_mul_ps(_mm_add_ps(_mm_mul_ps(r0, nay), _mm_mul_ps(r1, vay)), k);
+}
+
+/* blend_factor for all four channels */
+static __m128 blend_factor_sse(GLenum f, __m128 src, __m128 dst) {
+    const __m128 one = _mm_set1_ps(1.0f);
+    switch (f) {
+    case GL_ZERO: return _mm_setzero_ps();
+    case GL_ONE: return one;
+    case GL_SRC_COLOR: return src;
+    case GL_ONE_MINUS_SRC_COLOR: return _mm_sub_ps(one, src);
+    case GL_DST_COLOR: return dst;
+    case GL_ONE_MINUS_DST_COLOR: return _mm_sub_ps(one, dst);
+    case GL_SRC_ALPHA: return _mm_shuffle_ps(src, src, 0xFF);
+    case GL_ONE_MINUS_SRC_ALPHA: return _mm_sub_ps(one, _mm_shuffle_ps(src, src, 0xFF));
+    case GL_DST_ALPHA: return _mm_shuffle_ps(dst, dst, 0xFF);
+    case GL_ONE_MINUS_DST_ALPHA: return _mm_sub_ps(one, _mm_shuffle_ps(dst, dst, 0xFF));
+    case GL_SRC_ALPHA_SATURATE: {
+        float s3 = _mm_cvtss_f32(_mm_shuffle_ps(src, src, 0xFF)), m = 1.0f - _mm_cvtss_f32(_mm_shuffle_ps(dst, dst, 0xFF));
+        return _mm_setr_ps(s3 < m ? s3 : m, s3 < m ? s3 : m, s3 < m ? s3 : m, 1.0f);
+    }
+    default: return one;
+    }
+}
+
+static void shade_fragment_sse(const FragState *fs, int x, int y, float depth, __m128 c, const float st[UNITS][2],
+                               float eye_z) {
+    size_t idx = (size_t)y * (size_t)g_fb_w + (size_t)x;
+    /* The depth test first: it and the alpha test only ever discard, and nothing between them writes, so taking it
+     * before the texture lookups changes nothing but the work an occluded fragment costs. */
+    if (fs->depth_test && !depth_pass(depth, g_depth[idx])) return;
+    for (int u = 0; u < UNITS; u++) {
+        if (!fs->tex[u]) continue;
+        __m128 tc = tex_sample_sse(fs->tex[u], st[u][0], st[u][1]);
+        c = fs->replace[u] ? tc : _mm_mul_ps(c, tc);
+    }
+    if (fs->fog) {
+        float f = fog_factor(eye_z);
+        __m128 fogged = _mm_add_ps(_mm_mul_ps(c, _mm_set1_ps(f)),
+                                   _mm_mul_ps(_mm_loadu_ps(S.fog_color), _mm_set1_ps(1.0f - f)));
+        __m128 rgb = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+        c = _mm_or_ps(_mm_and_ps(rgb, fogged), _mm_andnot_ps(rgb, c));   /* alpha is not fogged */
+    }
+    if (fs->alpha_test && !alpha_pass(_mm_cvtss_f32(_mm_shuffle_ps(c, c, 0xFF)))) return;
+
+    uint8_t *px = g_color + idx * 4;
+    if (fs->blend) {
+        __m128 dst = _mm_mul_ps(texel_sse(px), _mm_set1_ps(1.0f / 255.0f));
+        __m128 v = _mm_add_ps(_mm_mul_ps(c, blend_factor_sse(S.blend_s, c, dst)),
+                              _mm_mul_ps(dst, blend_factor_sse(S.blend_d, c, dst)));
+        /* clampf: max(0, v) and min(1, v) in this operand order keep a NaN, as the comparisons there do */
+        c = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_setzero_ps(), v));
+    }
+    /* to_byte: (uint8_t)(v * 255 + 0.5) inside (0, 1), 0 at or below, 255 at or above */
+    __m128 le0 = _mm_cmple_ps(c, _mm_setzero_ps()), ge1 = _mm_cmpge_ps(c, _mm_set1_ps(1.0f));
+    __m128i b = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, _mm_set1_ps(255.0f)), _mm_set1_ps(0.5f)));
+    b = _mm_and_si128(b, _mm_set1_epi32(0xFF));
+    b = _mm_andnot_si128(_mm_castps_si128(le0), b);
+    b = _mm_or_si128(_mm_andnot_si128(_mm_castps_si128(le0), _mm_and_si128(_mm_castps_si128(ge1), _mm_set1_epi32(0xFF))),
+                     _mm_andnot_si128(_mm_castps_si128(ge1), b));
+    b = _mm_packs_epi32(b, b);
+    uint32_t out = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(b, b));
+    if (S.color_mask[0] && S.color_mask[1] && S.color_mask[2] && S.color_mask[3]) memcpy(px, &out, 4);
+    else for (int i = 0; i < 4; i++) if (S.color_mask[i]) px[i] = (uint8_t)(out >> (8 * i));
+    if (S.depth_mask) g_depth[idx] = depth;
+}
+#endif
+
+
+/* one fragment, down whichever path frag_setup chose */
+static void fragment(const FragState *fs, int x, int y, float depth, const float *color, const float st[UNITS][2],
+                     float eye_z) {
+#if SC_X86_SIMD
+    if (fs->simd) { shade_fragment_sse(fs, x, y, depth, _mm_loadu_ps(color), st, eye_z); return; }
+#endif
+    shade_fragment(fs, x, y, depth, color, st, eye_z);
 }
 
 /* ================================================================= triangle setup and rasterisation */
@@ -947,6 +1109,8 @@ static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
     /* GL adds the polygon offset in window depth units; without a real depth slope this is the constant term
      * only, which is what the client uses it for (pulling the block outline and the shadow off the surface). */
     float zbias = enabled(GL_POLYGON_OFFSET_FILL) ? S.poly_units * 1e-5f : 0.0f;
+    FragState fs;
+    frag_setup(&fs);
 
     /* Attributes are interpolated as v0 + b1*(v1 - v0) + b2*(v2 - v0) rather than b0*v0 + b1*v1 + b2*v2. The two
      * are the same in exact arithmetic, but not in floating point: b0 + b1 + b2 is only approximately 1, so the
@@ -970,6 +1134,64 @@ static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
         dt1[u] = v1->t[u] - v0->t[u]; dt2[u] = v2->t[u] - v0->t[u];
     }
 
+#if SC_X86_SIMD
+    if (fs.simd) {
+        /* The loop below four pixels at a time: the edge functions, the coverage and range tests and every
+         * interpolated attribute are the same operations on each pixel, in four lanes. The tests are written as
+         * "not less than" and the like so that a NaN passes them as it passes the scalar comparisons. The covered
+         * pixels then go to the fragment stage one by one, left to right, as before. */
+        const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1.0f), half = _mm_set1_ps(0.5f);
+        const __m128 vinv = _mm_set1_ps(inv_area);
+        const __m128 e0y = _mm_set1_ps(e0dy), e1y = _mm_set1_ps(e1dy), e2y = _mm_set1_ps(e2dy);
+        const __m128 v1x = _mm_set1_ps(v1->x), v2x = _mm_set1_ps(v2->x), v0x = _mm_set1_ps(v0->x);
+        const __m128 lanes = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
+        for (int y = y0; y < y1; y++) {
+            float py = (float)y + 0.5f;
+            const __m128 a0 = _mm_set1_ps(e0dx * (py - v1->y)), a1 = _mm_set1_ps(e1dx * (py - v2->y)),
+                         a2 = _mm_set1_ps(e2dx * (py - v0->y));
+            for (int x = x0; x < x1; x += 4) {
+                /* (float)x + 0.5f for x .. x + 3: (float)(x + i) is exact, and so is adding i to (float)x */
+                __m128 px = _mm_add_ps(_mm_add_ps(_mm_set1_ps((float)x), lanes), half);
+                __m128 w0 = _mm_sub_ps(a0, _mm_mul_ps(e0y, _mm_sub_ps(px, v1x)));
+                __m128 w1 = _mm_sub_ps(a1, _mm_mul_ps(e1y, _mm_sub_ps(px, v2x)));
+                __m128 w2 = _mm_sub_ps(a2, _mm_mul_ps(e2y, _mm_sub_ps(px, v0x)));
+                __m128 in = _mm_and_ps(_mm_and_ps(_mm_cmpnlt_ps(w0, zero), _mm_cmpnlt_ps(w1, zero)), _mm_cmpnlt_ps(w2, zero));
+                if (!tl0) in = _mm_andnot_ps(_mm_cmpeq_ps(w0, zero), in);
+                if (!tl1) in = _mm_andnot_ps(_mm_cmpeq_ps(w1, zero), in);
+                if (!tl2) in = _mm_andnot_ps(_mm_cmpeq_ps(w2, zero), in);
+                int m = _mm_movemask_ps(in) & (x1 - x >= 4 ? 15 : (1 << (x1 - x)) - 1);
+                if (!m) continue;
+                __m128 b1 = _mm_mul_ps(w1, vinv), b2 = _mm_mul_ps(w2, vinv);
+#define SPAN_LERP(base, d1, d2) _mm_add_ps(_mm_add_ps(_mm_set1_ps(base), _mm_mul_ps(b1, _mm_set1_ps(d1))), _mm_mul_ps(b2, _mm_set1_ps(d2)))
+                __m128 depth = _mm_add_ps(SPAN_LERP(v0->z, dz1, dz2), _mm_set1_ps(zbias));
+                __m128 iw = SPAN_LERP(v0->iw, dw1, dw2);
+                m &= _mm_movemask_ps(_mm_and_ps(_mm_and_ps(_mm_cmpnlt_ps(depth, zero), _mm_cmpngt_ps(depth, one)),
+                                                _mm_cmpneq_ps(iw, zero)));
+                if (!m) continue;
+                __m128 rw = _mm_div_ps(one, iw);
+                __m128 cr = _mm_mul_ps(SPAN_LERP(v0->r, dr1, dr2), rw), cg = _mm_mul_ps(SPAN_LERP(v0->g, dg1, dg2), rw);
+                __m128 cb = _mm_mul_ps(SPAN_LERP(v0->b, db1, db2), rw), ca = _mm_mul_ps(SPAN_LERP(v0->a, da1, da2), rw);
+                float st4[UNITS][2][4], ez4[4], d4[4];
+                for (int u = 0; u < UNITS; u++) {
+                    _mm_storeu_ps(st4[u][0], _mm_mul_ps(SPAN_LERP(v0->s[u], ds1[u], ds2[u]), rw));
+                    _mm_storeu_ps(st4[u][1], _mm_mul_ps(SPAN_LERP(v0->t[u], dt1[u], dt2[u]), rw));
+                }
+                _mm_storeu_ps(ez4, _mm_mul_ps(SPAN_LERP(v0->ez, de1, de2), rw));
+#undef SPAN_LERP
+                _mm_storeu_ps(d4, depth);
+                _MM_TRANSPOSE4_PS(cr, cg, cb, ca);   /* now one pixel's RGBA per register */
+                __m128 col[4] = { cr, cg, cb, ca };
+                for (; m; m &= m - 1) {
+                    int i = __builtin_ctz((unsigned)m);
+                    float st[UNITS][2];
+                    for (int u = 0; u < UNITS; u++) { st[u][0] = st4[u][0][i]; st[u][1] = st4[u][1][i]; }
+                    shade_fragment_sse(&fs, x + i, y, d4[i], col[i], st, ez4[i]);
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (int y = y0; y < y1; y++) {
         float py = (float)y + 0.5f;
         for (int x = x0; x < x1; x++) {
@@ -994,7 +1216,7 @@ static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
                 st[u][0] = (v0->s[u] + b1 * ds1[u] + b2 * ds2[u]) * rw;
                 st[u][1] = (v0->t[u] + b1 * dt1[u] + b2 * dt2[u]) * rw;
             }
-            shade_fragment(x, y, depth, color, st, (v0->ez + b1 * de1 + b2 * de2) * rw);
+            fragment(&fs, x, y, depth, color, st, (v0->ez + b1 * de1 + b2 * de2) * rw);
         }
     }
 }
@@ -1057,6 +1279,8 @@ static void draw_line(const SV *a, const SV *b) {
     to_window(b, &q);
     clip_box(&bx0, &by0, &bx1, &by1);
     float dx = q.x - p.x, dy = q.y - p.y;
+    FragState fs;
+    frag_setup(&fs);
     int steps = (int)(fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy));
     if (steps > 4096) steps = 4096;
     for (int i = 0; i <= steps; i++) {
@@ -1076,7 +1300,7 @@ static void draw_line(const SV *a, const SV *b) {
         }
         float depth = p.z + (q.z - p.z) * f;
         if (depth < 0.0f || depth > 1.0f) continue;
-        shade_fragment(x, y, depth, color, st, (p.ez + (q.ez - p.ez) * f) * rw);
+        fragment(&fs, x, y, depth, color, st, (p.ez + (q.ez - p.ez) * f) * rw);
     }
 }
 
@@ -1092,7 +1316,9 @@ static void draw_point(const SV *a) {
     float rw = p.iw != 0.0f ? 1.0f / p.iw : 0.0f, color[4], st[UNITS][2];
     color[0] = p.r * rw; color[1] = p.g * rw; color[2] = p.b * rw; color[3] = p.a * rw;
     for (int u = 0; u < UNITS; u++) { st[u][0] = p.s[u] * rw; st[u][1] = p.t[u] * rw; }
-    shade_fragment(x, y, p.z, color, st, p.ez * rw);
+    FragState fs;
+    frag_setup(&fs);
+    fragment(&fs, x, y, p.z, color, st, p.ez * rw);
 }
 
 /* ================================================================= primitive assembly */
@@ -1531,7 +1757,7 @@ void *glfb_proc(const char *name) {
     if (!strcmp(name, "glActiveTexture") || !strcmp(name, "glActiveTextureARB")) return (void *)soft_active_texture;
     if (!strcmp(name, "glClientActiveTexture") || !strcmp(name, "glClientActiveTextureARB"))
         return (void *)soft_client_active_texture;
-    if (!strcmp(name, "glMultiDrawArrays")) return (void *)soft_multi_draw_arrays;
+    if (!strcmp(name, "glMultiDrawArrays") || !strcmp(name, "glMultiDrawArraysEXT")) return (void *)soft_multi_draw_arrays;
     for (size_t i = 0; i < sizeof SOFT_GL11 / sizeof SOFT_GL11[0]; i++)
         if (!strcmp(name, SOFT_GL11[i].name)) return SOFT_GL11[i].fn;
     return NULL;   /* no vertex buffer objects: the chunk renderer keeps its geometry in client memory */
@@ -1620,7 +1846,7 @@ const GLubyte *APIENTRY glGetString(GLenum name) {
     case GL_VENDOR:     return (const GLubyte *)"SlopCraft";
     case GL_RENDERER:   return (const GLubyte *)"soft GL (software rasteriser, src/gl_soft.c)";
     case GL_VERSION:    return (const GLubyte *)"1.1.0 SlopCraft software";
-    case GL_EXTENSIONS: return (const GLubyte *)"GL_ARB_multitexture";
+    case GL_EXTENSIONS: return (const GLubyte *)"GL_ARB_multitexture GL_EXT_multi_draw_arrays";   /* as glfb_proc has */
     default:            return (const GLubyte *)"";
     }
 }

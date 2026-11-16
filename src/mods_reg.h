@@ -235,6 +235,9 @@ void mods_reg_creative_between(int tab, int prev_item, const char *prev_arg, int
 void *world_regids_build(const struct Nbt *level_root, const char *dir);   /* NULL: nothing to translate */
 void world_regids_free(void *maps);
 void world_regids_write(const void *maps, struct Nbt *registries);          /* every registry but blocks */
+/* [luasys] the Lua mods' own registries (sc.registries): told the world's FML/Registries as it opens, and asked to
+ * write theirs into it as it saves */
+void mods_reg_custom_hooks(void (*build)(const struct Nbt *root, const char *dir), void (*write)(struct Nbt *regs));
 void world_regids_chunk(const void *maps, struct Nbt *chunk, int to_world);
 void world_regids_player(const void *maps, struct Nbt *player, int to_world);
 

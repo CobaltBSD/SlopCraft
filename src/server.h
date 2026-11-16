@@ -175,7 +175,6 @@
 #include "entity.h"
 #include "player.h"
 
-#define SERVER_MAX_CONNS 256
 #define SERVER_MAX_PLAYERS 256
 
 /* connection states (EnumConnectionState) */
@@ -233,7 +232,9 @@ typedef struct ServerConn {
     uint32_t profile_hash;     /* the login GameProfile's System.identityHashCode (sv_identity_hash) */
     int profile_complete;      /* tryAcceptPlayer replaced it with the offline profile, which has the UUID */
     char ip[64];               /* EntityPlayerMP.getPlayerIP */
-    int first_read_done;       /* LegacyPingHandler only looks at the first read */
+    int io_thread;             /* the Netty IO thread a socket connection was given (accept order, round robin over
+                                * NioEventLoopGroup's 2 x cores), for the debug lines that name it */
+    int writer_wanted;         /* its writer thread is started when its first packet arrives (server_net.c) */
     int status_handled;        /* NetHandlerStatusServer.handled */
     int login_state;           /* SVL_* */
     int login_timer;           /* connectionTimer: 600 ticks */
@@ -245,7 +246,7 @@ typedef struct ServerConn {
     int closing;               /* a disconnect packet was queued: flush, then close */
     double close_deadline;
     int dead;                  /* closed; removed by the network tick */
-    char reason[256];          /* disconnect reason (plain text, for the log) */
+    char reason[512];          /* disconnect reason (plain text, for the log) */
     int fml_marker;            /* [fgmisc] the handshake's address had FML's marker (C00Handshake.hasFMLMarker) */
     struct FmlConn *fml;       /* [fgmisc] FML's handshake with this client, while it runs (net_fml.c) */
 } ServerConn;
@@ -396,8 +397,15 @@ typedef struct ServerUserList {
     char file[64];
 } ServerUserList;
 
-/* 3 vanilla dimensions plus MAX_MOD_DIMENSIONS (mods.c, 64) mod ones: Advent of Ascension alone has 22 */
-#define SV_MAX_WORLDS 67
+/* 3 vanilla dimensions plus one slot per mod dimension, as many as the mods register: Forge's DimensionManager has
+ * no cap (Advent of Ascension alone has 22, and a pack of dynamic dimensions - RFTools', Mystcraft's - has as many as
+ * its players make). The first SV_WORLDS_INITIAL slots are static storage; sv_worlds_reserve grows past them, and the
+ * arrays it outgrows are kept (never freed), so a reader on another thread still holds valid memory. */
+#define SV_WORLDS_INITIAL 67
+#define SV_MAX_WORLDS (g_sv_world_cap)
+extern int g_sv_world_cap;
+void sv_worlds_reserve(int n);   /* at least n slots in g_server.worlds / world_owned (server_net.c) */
+void sv_worlds_bind(void);       /* after g_server was cleared (memset): its slots point at the storage again */
 
 typedef struct Server {
     int running;
@@ -451,11 +459,11 @@ typedef struct Server {
      * (sv_dim_index). world_owned: opened (and freed) by the server. Before the mod slots existed,
      * sv_dim_index sent every dimension that was not -1 or 1 to slot 0, so travelling to a mod dimension
      * installed it over the overworld. */
-    World *worlds[SV_MAX_WORLDS];
-    int world_owned[SV_MAX_WORLDS];
+    World **worlds;            /* SV_MAX_WORLDS of them (sv_worlds_reserve) */
+    int *world_owned;
     /* connections and players */
-    ServerConn *conns[SERVER_MAX_CONNS];
-    int conn_count;
+    ServerConn **conns;        /* NetworkSystem.networkManagers: grows as needed, no fixed cap (server_net.c conn_add) */
+    int conn_count, conn_cap;
     ServerPlayer *players[SERVER_MAX_PLAYERS];   /* playerEntityList, in join order */
     int player_count;
     int64_t tick_counter;
@@ -542,8 +550,6 @@ int  server_lan_public(void);                    /* IntegratedServer.getPublic: 
 /* all non-spectator players sleep long enough (WorldServer.areAllPlayersAsleep); single player: the local player */
 int  server_all_players_asleep(World *w);
 void server_wake_all_players(World *w);          /* WorldServer.wakeAllPlayers */
-/* world.c hook: a chunk is within radius chunks of any player of w (random ticks, unloading) */
-int  server_chunk_near_player(World *w, int cx, int cz, int radius);
 
 /* ------------------------------------------------------------------ connections (server_net.c) */
 void sv_disconnect(ServerConn *c, const char *json_reason);   /* SPacketDisconnect (login or play) + close */
@@ -571,6 +577,13 @@ void sv_md5(const uint8_t *p, size_t n, uint8_t out[16]);
 /* the status response JSON (ServerStatusResponse.Serializer); malloc'd */
 char *sv_status_json(void);
 void sv_refresh_status(void);                    /* refreshStatusNextTick */
+/* LegacyPingHandler (server_net.c): which pre-1.7 ping the bytes of a connection's first read are (0 "<1.3", 1
+ * "1.4-1.5", 2 "1.6"; -1 none: they go on to the decoder), and the kick packet that answers it */
+int  sv_legacy_ping_kind(const uint8_t *p, size_t n);
+void sv_legacy_ping_reply(int kind, const char *motd, int online, int max, Buf *out);
+/* NettyPacketDecoder (server_net.c): Packet.readPacketData of serverbound packet id in connection state (SVC_*)
+ * over body; 1 when the decoder refuses it, with disconnect.genericReason's text ("Internal Exception: ...") in out */
+int  sv_decode_packet(int state, int compression, int id, const PRead *body, char *out, size_t n);
 int  sv_load_favicon(const char *path);          /* server-icon.png: must be 64x64 */
 
 /* ------------------------------------------------------------------ JSON text components */
@@ -587,6 +600,7 @@ ServerPlayer *sv_player_of(const Entity *e);                  /* NULL when e is 
 
 /* A Forge mod's Container as a server window (server_window.c, GUI_FORGE; the Java half is slopcraft.forge.Guis).
  * The Forge layer installs the hooks; stacks cross as NBT (an "Items" list with "Slot" ordinals). */
+struct Container;
 typedef struct SvForgeWindowHooks {
     uint8_t *(*read)(int handle, int tick, size_t *len);        /* malloc'd; tick runs detectAndSendChanges first */
     void (*write)(int handle, const uint8_t *nbt, size_t len);
@@ -598,6 +612,17 @@ typedef struct SvForgeWindowHooks {
      * the player's cursor stack (*cursor, updated); 1 and *got set when it did, 0 to use the engine's port */
     int  (*click)(int handle, int slot, int button, int mode, ItemStack *cursor, ItemStack *got);
     int  (*can_take)(int handle, int ordinal);                   /* Slot.canTakeStack(player) */
+    /* [luagui] the Lua API's containers (mod_lua_gui.c) are the same windows with hooks of their own - each window
+     * keeps the set it was opened with (sv_window_open_forge_hooks) - and these are theirs, NULL in the Forge layer's
+     * set: load / store move the own slots straight between the mirror and the mod's inventories in place of read /
+     * write (load's tick as read's); transfer is the Container's transferStackInSlot over the window's real slots (1
+     * and *ret, a copy, when it ran; 0 for the default rule); taken is Slot.onTake; button is Container.enchantItem
+     * (CPacketEnchantItem: 1 when the container took it) */
+    void (*load)(int handle, ItemStack *mirror, int n, int tick);
+    void (*store)(int handle, ItemStack *mirror, int n);
+    int  (*transfer)(int handle, struct Container *c, int index, ItemStack *ret);
+    void (*taken)(int handle, int ordinal, const ItemStack *taken);
+    int  (*button)(int handle, int id);
 } SvForgeWindowHooks;
 extern SvForgeWindowHooks g_sv_forge_window_hooks;
 /* layout[i] >= 0: the mod's own slot of that ordinal; < 0: the player's inventory slot -1 - layout[i]. The window
@@ -619,6 +644,9 @@ int sv_window_open_mod(ServerPlayer *sp, ItemStack *items, int n, const char *ty
 void sv_window_property(ServerPlayer *sp, int window_id, int prop, int value);
 int sv_window_open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id, int x, int y, int z,
                          const int *layout, int n);
+/* [luagui] the same with the window's own hooks (the Forge layer's calls above use g_sv_forge_window_hooks) */
+int sv_window_open_forge_hooks(ServerPlayer *sp, const SvForgeWindowHooks *hooks, int handle, const char *mod, int gui_id,
+                               int x, int y, int z, const int *layout, int n);
 void sv_send_payload(ServerPlayer *sp, const char *channel, const uint8_t *data, size_t len);   /* server_send.c */
 void sv_accept_player(ServerConn *c);                          /* NetHandlerLoginServer.tryAcceptPlayer */
 void sv_login_tick(ServerConn *c);                             /* NetHandlerLoginServer.update */

@@ -120,6 +120,28 @@ int main(int argc, char **argv) {
         free(ser); free(ser2); nbt_free(again);
         nbt_free(lvl);
     }
+
+    /* nbt_parse: a list's count is checked against the bytes left before its child array is allocated. A 13-byte
+     * file claiming 16M compounds is refused (it used to allocate 128 MB first); a list that fits still parses, and
+     * so does an empty list of TAG_End, as vanilla writes one */
+    {
+        static const uint8_t big[] = {10, 0, 0, 9, 0, 1, 'L', 10, 0, 0xFF, 0xFF, 0xFF, 0};
+        CHECK(nbt_parse(big, sizeof big) == NULL);
+        static const uint8_t fits[] = {10, 0, 0, 9, 0, 1, 'L', 10, 0, 0, 0, 2, 0, 0, 0};
+        Nbt *f = nbt_parse(fits, sizeof fits);
+        CHECK(f && nbt_get(f, "L") && nbt_get(f, "L")->count == 2);
+        nbt_free(f);
+        static const uint8_t ints2[] = {10, 0, 0, 9, 0, 1, 'L', 3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0};
+        CHECK((f = nbt_parse(ints2, sizeof ints2)) != NULL && nbt_get(f, "L")->count == 2);
+        nbt_free(f);
+        static const uint8_t ints3[] = {10, 0, 0, 9, 0, 1, 'L', 3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0};
+        CHECK(nbt_parse(ints3, sizeof ints3) == NULL);
+        static const uint8_t empty_end[] = {10, 0, 0, 9, 0, 1, 'L', 0, 0, 0, 0, 0, 0};
+        CHECK((f = nbt_parse(empty_end, sizeof empty_end)) != NULL && nbt_get(f, "L")->count == 0);
+        nbt_free(f);
+        static const uint8_t end_items[] = {10, 0, 0, 9, 0, 1, 'L', 0, 0, 0, 0, 3, 0};
+        CHECK(nbt_parse(end_items, sizeof end_items) == NULL);
+    }
     printf(fails ? "%d FAILURES\n" : "all core tests passed\n", fails);
     return fails != 0;
 }

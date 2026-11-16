@@ -69,6 +69,9 @@ int  models_init(void);
 /* Requires a GL context, and must follow models_init: the atlas bitmap is released once it has been uploaded. */
 void models_upload_atlas(int mipmap_levels);
 void models_atlas_no_mipmap(void);                /* setBlurMipmap(false, false) on the atlas (binds it) */
+/* TextureUtil.generateMipmapData as the atlas upload runs it: levels[1..levels] newly allocated, levels[0] = lvl0.
+ * Exposed for tests/test_integration.c, which compares it with Math.pow on every texel of the atlas. */
+uint8_t **models_generate_mips(const uint8_t *lvl0, int w, int h, int levels);
 void models_restore_atlas_filter(void);           /* restoreLastBlurMipmap (binds the atlas) */
 void models_tick_animations(void);
 void models_tick_animations_n(int n);             /* n ticks of it, each sprite uploaded once */

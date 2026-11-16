@@ -24,8 +24,37 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>          /* sysconf: the processor count Netty sizes its event loop group by */
+#endif
 
-Server g_server;
+/* the world slots (server.h SV_MAX_WORLDS): static storage for the first SV_WORLDS_INITIAL, the heap past them */
+static World *g_sv_worlds0[SV_WORLDS_INITIAL];
+static int g_sv_owned0[SV_WORLDS_INITIAL];
+static World **g_sv_worlds = g_sv_worlds0;
+static int *g_sv_owned = g_sv_owned0;
+int g_sv_world_cap = SV_WORLDS_INITIAL;
+Server g_server = {.worlds = g_sv_worlds0, .world_owned = g_sv_owned0};
+
+/* g_server was cleared: its slots are the current storage again (every one of them NULL by then) */
+void sv_worlds_bind(void) {
+    g_server.worlds = g_sv_worlds;
+    g_server.world_owned = g_sv_owned;
+}
+
+void sv_worlds_reserve(int n) {
+    if (n <= g_sv_world_cap) return;
+    int cap = g_sv_world_cap;
+    while (cap < n) cap *= 2;
+    World **w = xcalloc((size_t)cap, sizeof *w);
+    int *o = xcalloc((size_t)cap, sizeof *o);
+    memcpy(w, g_sv_worlds, sizeof *w * (size_t)g_sv_world_cap);
+    memcpy(o, g_sv_owned, sizeof *o * (size_t)g_sv_world_cap);
+    /* the old arrays are not freed: another thread may be reading a slot through them right now */
+    g_sv_worlds = g_server.worlds = w;
+    g_sv_owned = g_server.world_owned = o;
+    g_sv_world_cap = cap;
+}
 
 #define PROTOCOL_340 340
 #define VERSION_NAME "1.12.2"
@@ -352,6 +381,175 @@ static void conn_remove(int i) {
     g_server.conns[i] = g_server.conns[--g_server.conn_count];
 }
 
+/* NetworkSystem.networkManagers: a list with no fixed size, so a connection is never refused for the number of
+ * others (handshaking, status and login ones included); what removes the idle ones is the same as vanilla's,
+ * ReadTimeoutHandler(30) and the login handler's 600 ticks */
+static void conn_add(ServerConn *c) {
+    if (g_server.conn_count == g_server.conn_cap) {
+        int cap = g_server.conn_cap ? g_server.conn_cap * 2 : 16;
+        g_server.conns = xrealloc(g_server.conns, (size_t)cap * sizeof *g_server.conns);
+        g_server.conn_cap = cap;
+    }
+    g_server.conns[g_server.conn_count++] = c;
+}
+
+/* the list itself, once no connection is left in it (before g_server is cleared) */
+static void conns_release(void) {
+    free(g_server.conns);
+    g_server.conns = NULL;
+    g_server.conn_count = g_server.conn_cap = 0;
+}
+
+/* ------------------------------------------------------------------ LegacyPingHandler
+ * The first handler of NetworkSystem's child pipeline ("legacy_query"): a client older than 1.7 opens with 0xFE,
+ * which no 1.7+ frame starts with in practice, and is answered with a pre-netty kick packet (0xFF, a short length,
+ * UTF-16BE chars) holding the server's description - the "<1.3" form for a bare FE, the "§1" form for FE 01 (1.4-1.5)
+ * and for the full FE 01 FA "MC|PingHost" packet (1.6). Anything else, including a 0xFE read that fails the checks or
+ * runs short, goes on to the frame decoder with the handler removed. It looks at the connection's first read only,
+ * on the network thread (net_conn_set_first_read_handler), so the server's fields it reports are a copy the server
+ * thread refreshes every network tick, as RCON's query thread gets them (server_rcon.c). */
+static NetMutex *g_legacy_lock;
+static struct { char motd[256]; int online, max; } g_legacy_snap;
+static int g_legacy_accepts;   /* connections accepted, for the Netty IO thread a debug line names */
+
+/* NioEventLoopGroup(0): NettyRuntime.availableProcessors() * 2 threads, a new channel registered with the next.
+ * Counted once, by server_listen (before an OpenBSD server's pledge, server_main.c). */
+static int g_netty_threads;
+static int netty_io_threads(void) {
+    if (g_netty_threads) return g_netty_threads;
+#ifdef _WIN32
+    const char *s = getenv("NUMBER_OF_PROCESSORS");
+    long n = s ? atol(s) : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    g_netty_threads = n > 0 ? (int)n * 2 : 2;
+    return g_netty_threads;
+}
+
+static void legacy_snapshot(void) {
+    if (!g_legacy_lock) return;
+    net_mutex_lock(g_legacy_lock);
+    snprintf(g_legacy_snap.motd, sizeof g_legacy_snap.motd, "%s", g_server.motd);
+    g_legacy_snap.online = g_server.player_count;      /* getCurrentPlayerCount */
+    g_legacy_snap.max = g_server.max_players;
+    net_mutex_unlock(g_legacy_lock);
+}
+
+/* String.toCharArray of UTF-8 text, each char written as ByteBuf.writeChar does (big-endian) */
+static size_t legacy_put_chars(Buf *b, const char *s) {
+    size_t units = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        uint32_t cp;
+        if (*p < 0x80) cp = *p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            p += 4;
+        } else cp = 0xFFFD, p++;
+        if (cp >= 0x10000) {
+            uint32_t v = cp - 0x10000;
+            pw_i16(b, (int)(0xD800 + (v >> 10)));
+            pw_i16(b, (int)(0xDC00 + (v & 0x3FF)));
+            units += 2;
+        } else {
+            pw_i16(b, (int)cp);
+            units++;
+        }
+    }
+    return units;
+}
+
+/* LegacyPingHandler's checks over the bytes of one read: 0 the <1.3 form, 1 the 1.4-1.5 form, 2 the 1.6 form, -1
+ * not a legacy ping (or one that fails a check or reads past the end, which throws: either way the bytes go on to
+ * the decoder) */
+int sv_legacy_ping_kind(const uint8_t *p, size_t n) {
+    if (n < 1 || p[0] != 0xFE) return -1;
+    if (n == 1) return 0;
+    if (n == 2) return p[1] == 1 ? 1 : -1;
+    PRead r;
+    pr_init(&r, p + 1, n - 1);
+    int ok = pr_u8(&r) == 1;
+    ok &= pr_u8(&r) == 250;
+    int len = pr_i16(&r);
+    if (len < 0) return -1;                         /* readBytes(negative): IllegalArgumentException */
+    const uint8_t *s = pr_ptr(&r, (size_t)len * 2);
+    static const char HOST[] = "MC|PingHost";
+    int same = s && len == (int)(sizeof HOST - 1);
+    for (int i = 0; same && i < len; i++) same = s[2 * i] == 0 && s[2 * i + 1] == (uint8_t)HOST[i];
+    ok &= same;
+    int rest = pr_u16(&r);                          /* readUnsignedShort: the length of what follows */
+    ok &= pr_u8(&r) >= 73;                          /* the protocol version */
+    int hl = pr_i16(&r);
+    if (hl < 0) return -1;
+    pr_ptr(&r, (size_t)hl * 2);                     /* the host name */
+    ok &= 3 + hl * 2 + 4 == rest;
+    ok &= pr_i32(&r) <= 65535;                      /* the port, a signed int */
+    ok &= pr_remaining(&r) == 0;
+    if (r.err) return -1;
+    return ok ? 2 : -1;
+}
+
+/* the reply, getStringBuffer: 0xFF, writeShort(chars.length), then every char with writeChar (UTF-16BE) */
+void sv_legacy_ping_reply(int kind, const char *motd, int online, int max, Buf *out) {
+    size_t at = out->len;
+    pw_u8(out, 0xFF);
+    pw_i16(out, 0);                                 /* the char count, filled in below */
+    char on[16], mx[16];
+    snprintf(on, sizeof on, "%d", online);          /* getCurrentPlayerCount, getMaxPlayers */
+    snprintf(mx, sizeof mx, "%d", max);
+    size_t units = 0;
+    if (kind == 0) {
+        /* String.format("%s<section sign>%d<section sign>%d", getMOTD(), getCurrentPlayerCount(), getMaxPlayers()) */
+        const char *parts[5] = {motd, "\xC2\xA7", on, "\xC2\xA7", mx};
+        for (int i = 0; i < 5; i++) units += legacy_put_chars(out, parts[i]);
+    } else {
+        /* String.format("<section sign>1<NUL>%d<NUL>%s<NUL>%s<NUL>%d<NUL>%d", 127, getMinecraftVersion(), getMOTD(), ...):
+         * the NULs are chars of their own */
+        const char *parts[6] = {"\xC2\xA7" "1", "127", VERSION_NAME, motd, on, mx};
+        for (int i = 0; i < 6; i++) {
+            if (i) { pw_i16(out, 0); units++; }
+            units += legacy_put_chars(out, parts[i]);
+        }
+    }
+    out->data[at + 1] = (uint8_t)(units >> 8);
+    out->data[at + 2] = (uint8_t)units;
+}
+
+/* InetSocketAddress.getAddress() + ":" + getPort() as "{}:{}" prints them: "/127.0.0.1:54321" - which is the
+ * remote address's own toString */
+static int legacy_ping_first_read(NetConn *nc, const uint8_t *p, size_t n, Buf *reply) {
+    ServerConn *c = (ServerConn *)nc;               /* the NetConn is the ServerConn's first member */
+    int kind = sv_legacy_ping_kind(p, n);
+    if (kind < 0) return 0;
+    char motd[256];
+    int online = 0, max = 0;
+    net_mutex_lock(g_legacy_lock);
+    snprintf(motd, sizeof motd, "%s", g_legacy_snap.motd);
+    online = g_legacy_snap.online;
+    max = g_legacy_snap.max;
+    net_mutex_unlock(g_legacy_lock);
+    /* LOGGER.debug: below the level vanilla's log4j2.xml prints, so only with SC_LOG_DEBUG set */
+    if (getenv("SC_LOG_DEBUG")) {
+        static const char *const FORM[3] = {"<1.3.x", "1.4-1.5.x", "1.6"};
+        char thread[48];
+        snprintf(thread, sizeof thread, "Netty %sServer IO #%d",
+#ifdef __linux__
+                 "Epoll ",
+#else
+                 "",
+#endif
+                 c->io_thread);
+        sv_log_thread(thread, "DEBUG", "Ping: (%s) from %s", FORM[kind], c->addr);
+    }
+    sv_legacy_ping_reply(kind, motd, online, max, reply);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ NetHandlerHandshakeTCP */
 static void handle_handshake(ServerConn *c, int id, PRead *r) {
     if (id != 0x00) { c->conn.closed = 1; return; }
@@ -415,8 +613,16 @@ static void handle_status(ServerConn *c, int id, PRead *r) {
 
 /* ------------------------------------------------------------------ NetHandlerLoginServer (offline mode) */
 static void handle_login(ServerConn *c, int id, PRead *r) {
-    if (id != 0x00) { c->conn.closed = 1; return; }   /* 0x01 encryption response: online mode is unsupported */
-    if (c->login_state != SVL_HELLO) { c->conn.closed = 1; return; }   /* Validate "Unexpected hello packet" */
+    /* The login handler runs on the network thread, so what its Validate.validState throws reaches exceptionCaught
+     * as it is: disconnect.genericReason "Internal Exception: java.lang.IllegalStateException: ...". In offline mode
+     * the state never is KEY, so a CPacketEncryptionResponse is always unexpected. */
+    if (id != 0x00 || c->login_state != SVL_HELLO) {
+        if (!c->reason[0])
+            snprintf(c->reason, sizeof c->reason, "Internal Exception: java.lang.IllegalStateException: Unexpected %s packet",
+                     id == 0x00 ? "hello" : "key");
+        c->conn.closed = 1;
+        return;
+    }
     pr_string(r, c->name, sizeof c->name, 16);
     if (r->err || !c->name[0]) { c->conn.closed = 1; return; }
     sv_offline_uuid(c->name, c->uuid);
@@ -431,6 +637,217 @@ static void handle_login(ServerConn *c, int id, PRead *r) {
     }
     /* isServerInOnlineMode() is always false here, so processLoginStart takes the offline branch */
     c->login_state = SVL_READY_TO_ACCEPT;
+}
+
+/* ------------------------------------------------------------------ NettyPacketDecoder
+ * The decoder reads every packet whole (Packet.readPacketData) before any handler sees it, on the network thread:
+ * an id the state does not have is "Bad packet id N", a read that runs past the end or a field that is out of range
+ * throws, and a packet whose readPacketData left bytes behind is "Packet S/N (Name) was larger than I expected,
+ * found K bytes extra whilst reading packet N". Each is an exception inside decode, so ByteToMessageDecoder wraps it
+ * in a DecoderException and NetworkManager.exceptionCaught closes the channel with disconnect.genericReason
+ * "Internal Exception: " + that exception: nothing is sent, the packet is never handled, and the handler's
+ * onDisconnect logs the reason ("<name> lost connection: Internal Exception: ..."). sv_decode_packet runs the
+ * vanilla readPacketData of every serverbound packet over a copy of the packet before conn_poll hands it to its
+ * handler. A LocalChannel (the integrated server's pipe) has no decoder: its packets are never checked. */
+static const char *const CP_NAMES[CP_COUNT] = {
+    "CPacketConfirmTeleport", "CPacketTabComplete", "CPacketChatMessage", "CPacketClientStatus", "CPacketClientSettings",
+    "CPacketConfirmTransaction", "CPacketEnchantItem", "CPacketClickWindow", "CPacketCloseWindow", "CPacketCustomPayload",
+    "CPacketUseEntity", "CPacketKeepAlive", "CPacketPlayer", "Position", "PositionRotation", "Rotation",
+    "CPacketVehicleMove", "CPacketSteerBoat", "CPacketPlaceRecipe", "CPacketPlayerAbilities", "CPacketPlayerDigging",
+    "CPacketEntityAction", "CPacketInput", "CPacketRecipeInfo", "CPacketResourcePackStatus", "CPacketSeenAdvancements",
+    "CPacketHeldItemChange", "CPacketCreativeInventoryAction", "CPacketUpdateSign", "CPacketAnimation", "CPacketSpectate",
+    "CPacketPlayerTryUseItemOnBlock", "CPacketPlayerTryUseItem"
+};
+typedef char sv_cp_names_cover_every_id[sizeof CP_NAMES / sizeof CP_NAMES[0] == CP_COUNT ? 1 : -1];
+
+typedef struct {
+    PRead r;
+    const char *thrown;        /* an exception of the packet's own (not a ByteBuf read), as Throwable.toString */
+    char buf[96];
+} SvDec;
+
+/* PacketBuffer.readEnumValue: getEnumConstants()[readVarInt()]; an index outside the array throws Java 8's
+ * ArrayIndexOutOfBoundsException, whose message is the index */
+static int dec_enum(SvDec *d, int count) {
+    int v = pr_varint(&d->r);
+    if (d->r.err || d->thrown) return -1;
+    if (v < 0 || v >= count) {
+        snprintf(d->buf, sizeof d->buf, "java.lang.ArrayIndexOutOfBoundsException: %d", v);
+        d->thrown = d->buf;
+        d->r.err = 1;          /* the reads stop here */
+        return -1;
+    }
+    return v;
+}
+
+static void dec_string(SvDec *d, int max) { if (!d->thrown) pr_string(&d->r, NULL, 0, max); }
+
+static void dec_stack(SvDec *d) {           /* PacketBuffer.readItemStack */
+    if (d->thrown) return;
+    ItemStack s = pr_slot(&d->r);
+    stack_free(&s);
+}
+
+/* StringUtils.isBlank: empty, or only chars Character.isWhitespace accepts */
+static int java_blank(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        uint32_t cp;
+        int n = 1;
+        if (*p < 0x80) cp = *p;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); n = 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            n = 3;
+        } else return 0;
+        int ws = (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x1680 ||
+                 (cp >= 0x2000 && cp <= 0x2006) || (cp >= 0x2008 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+                 cp == 0x205F || cp == 0x3000;
+        if (!ws) return 0;
+        p += n;
+    }
+    return 1;
+}
+
+/* the readPacketData of serverbound packet id in state (SVC_*) */
+static void dec_read(SvDec *d, int state, int id) {
+    PRead *r = &d->r;
+    switch (state) {
+    case SVC_HANDSHAKE:        /* C00Handshake; EnumConnectionState.getById answers null for a bad state, no throw */
+        pr_varint(r); dec_string(d, 255); pr_u16(r); pr_varint(r);
+        return;
+    case SVC_STATUS:
+        if (id == 1) pr_i64(r);  /* CPacketPing; CPacketServerQuery reads nothing */
+        return;
+    case SVC_LOGIN:
+        if (id == 0) {           /* CPacketLoginStart: new GameProfile(null, readString(16)) */
+            char name[17 * 4];
+            pr_string(r, name, sizeof name, 16);
+            if (!r->err && java_blank(name)) d->thrown = "java.lang.IllegalArgumentException: Name and ID cannot both be blank";
+        } else {                 /* CPacketEncryptionResponse: two readByteArray(), each bounded by what is left */
+            size_t n;
+            free(pr_bytearray(r, &n, pr_remaining(r)));
+            free(pr_bytearray(r, &n, pr_remaining(r)));
+        }
+        return;
+    default: break;
+    }
+    switch (id) {
+    case CP_CONFIRM_TELEPORT: pr_varint(r); break;
+    case CP_TAB_COMPLETE:
+        dec_string(d, 32767); pr_bool(r);
+        if (pr_bool(r)) pr_i64(r);
+        break;
+    case CP_CHAT: dec_string(d, 256); break;
+    case CP_CLIENT_STATUS: dec_enum(d, 2); break;                 /* PERFORM_RESPAWN, REQUEST_STATS */
+    case CP_CLIENT_SETTINGS:
+        dec_string(d, 16); pr_i8(r);
+        dec_enum(d, 3);                                           /* EnumChatVisibility */
+        pr_bool(r); pr_u8(r);
+        dec_enum(d, 2);                                           /* EnumHandSide */
+        break;
+    case CP_CONFIRM_TRANSACTION: pr_i8(r); pr_i16(r); pr_i8(r); break;
+    case CP_ENCHANT_ITEM: pr_i8(r); pr_i8(r); break;
+    case CP_CLICK_WINDOW:
+        pr_i8(r); pr_i16(r); pr_i8(r); pr_i16(r);
+        dec_enum(d, 7);                                           /* ClickType */
+        dec_stack(d);
+        break;
+    case CP_CLOSE_WINDOW: pr_i8(r); break;
+    case CP_CUSTOM_PAYLOAD:
+        dec_string(d, 20);
+        if (r->err) break;
+        if (pr_remaining(r) > 32767) { d->thrown = "java.io.IOException: Payload may not be larger than 32767 bytes"; break; }
+        pr_ptr(r, pr_remaining(r));                               /* the data: everything that is left */
+        break;
+    case CP_USE_ENTITY: {
+        pr_varint(r);
+        int action = dec_enum(d, 3);                              /* INTERACT, ATTACK, INTERACT_AT */
+        if (action == 2) { pr_f32(r); pr_f32(r); pr_f32(r); }
+        if (action == 0 || action == 2) dec_enum(d, 2);           /* EnumHand */
+        break;
+    }
+    case CP_KEEP_ALIVE: pr_i64(r); break;
+    case CP_PLAYER: pr_u8(r); break;
+    case CP_PLAYER_POSITION: pr_f64(r); pr_f64(r); pr_f64(r); pr_u8(r); break;
+    case CP_PLAYER_POSITION_ROTATION: pr_f64(r); pr_f64(r); pr_f64(r); pr_f32(r); pr_f32(r); pr_u8(r); break;
+    case CP_PLAYER_ROTATION: pr_f32(r); pr_f32(r); pr_u8(r); break;
+    case CP_VEHICLE_MOVE: pr_f64(r); pr_f64(r); pr_f64(r); pr_f32(r); pr_f32(r); break;
+    case CP_STEER_BOAT: pr_bool(r); pr_bool(r); break;
+    case CP_PLACE_RECIPE: pr_i8(r); pr_varint(r); pr_bool(r); break;
+    case CP_PLAYER_ABILITIES: pr_i8(r); pr_f32(r); pr_f32(r); break;
+    case CP_PLAYER_DIGGING:
+        dec_enum(d, 7);                                           /* CPacketPlayerDigging.Action */
+        pr_i64(r); pr_u8(r);                                      /* EnumFacing.byIndex: never out of range */
+        break;
+    case CP_ENTITY_ACTION: pr_varint(r); dec_enum(d, 9); pr_varint(r); break;
+    case CP_INPUT: pr_f32(r); pr_f32(r); pr_i8(r); break;
+    case CP_RECIPE_INFO: {
+        int purpose = dec_enum(d, 2);                             /* SHOWN, SETTINGS */
+        if (purpose == 0) pr_i32(r);
+        else if (purpose == 1) { pr_bool(r); pr_bool(r); }
+        break;
+    }
+    case CP_RESOURCE_PACK_STATUS: dec_enum(d, 4); break;
+    case CP_SEEN_ADVANCEMENTS:
+        if (dec_enum(d, 2) == 0) dec_string(d, 32767);            /* OPENED_TAB: readResourceLocation */
+        break;
+    case CP_HELD_ITEM_CHANGE: pr_i16(r); break;
+    case CP_CREATIVE_INVENTORY_ACTION: pr_i16(r); dec_stack(d); break;
+    case CP_UPDATE_SIGN:
+        pr_i64(r);
+        for (int i = 0; i < 4; i++) dec_string(d, 384);
+        break;
+    case CP_ANIMATION: dec_enum(d, 2); break;
+    case CP_SPECTATE: pr_i64(r); pr_i64(r); break;
+    case CP_TRY_USE_ITEM_ON_BLOCK:
+        pr_i64(r);
+        dec_enum(d, 6);                                           /* EnumFacing */
+        dec_enum(d, 2);                                           /* EnumHand */
+        pr_f32(r); pr_f32(r); pr_f32(r);
+        break;
+    case CP_TRY_USE_ITEM: dec_enum(d, 2); break;
+    default: break;
+    }
+}
+
+/* EnumConnectionState.getId and the serverbound packets of each state */
+static int dec_state_id(int state) { return state == SVC_HANDSHAKE ? -1 : state == SVC_STATUS ? 1 : state == SVC_LOGIN ? 2 : 0; }
+static int dec_packet_count(int state) { return state == SVC_HANDSHAKE ? 1 : state == SVC_PLAY ? CP_COUNT : 2; }
+static const char *dec_packet_name(int state, int id) {
+    static const char *const STATUS[2] = {"CPacketServerQuery", "CPacketPing"};
+    static const char *const LOGIN[2] = {"CPacketLoginStart", "CPacketEncryptionResponse"};
+    return state == SVC_HANDSHAKE ? "C00Handshake" : state == SVC_STATUS ? STATUS[id] : state == SVC_LOGIN ? LOGIN[id] : CP_NAMES[id];
+}
+
+/* NettyPacketDecoder.decode for one packet: 0 when it decodes, 1 when it does not, with the reason
+ * exceptionCaught gives (disconnect.genericReason's "Internal Exception: ...") in out */
+int sv_decode_packet(int state, int compression, int id, const PRead *body, char *out, size_t n) {
+    if (id < 0 || id >= dec_packet_count(state)) { net_bad_packet_id_text(id, out, n); return 1; }
+    SvDec d;
+    memset(&d, 0, sizeof d);
+    pr_init(&d.r, body->data, body->len);
+    dec_read(&d, state, id);
+    if (d.thrown) {
+        snprintf(out, n, "Internal Exception: io.netty.handler.codec.DecoderException: %s", d.thrown);
+        return 1;
+    }
+    if (d.r.err) {
+        char ex[320];
+        size_t id_len = (size_t)net_varint_size(id);
+        /* NettyCompressionDecoder inflates a frame of threshold bytes or more into a heap buffer */
+        int heap = compression >= 0 && id_len + body->len >= (size_t)compression;
+        if (!pr_exception_text(&d.r, id_len, heap, ex, sizeof ex)) snprintf(ex, sizeof ex, "java.io.IOException");
+        snprintf(out, n, "Internal Exception: io.netty.handler.codec.DecoderException: %s", ex);
+        return 1;
+    }
+    if (pr_remaining(&d.r) > 0) {
+        snprintf(out, n, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet %d/%d (%s) "
+                 "was larger than I expected, found %d bytes extra whilst reading packet %d",
+                 dec_state_id(state), id, dec_packet_name(state, id), (int)pr_remaining(&d.r), id);
+        return 1;
+    }
+    return 0;
 }
 
 static void conn_poll(ServerConn *c) {
@@ -453,6 +870,21 @@ static void conn_poll(ServerConn *c) {
             }
             return;
         }
+        if (c->writer_wanted) {
+            /* the first packet: from here on something may be sent (server_network_tick) */
+            c->writer_wanted = 0;
+            if (net_conn_start_writer(&c->conn) != 0)
+                sv_warn("no network writer thread for %s; it is written from the server thread", c->addr);
+        }
+        if (!c->conn.pipe) {
+            char why[sizeof c->reason];
+            if (sv_decode_packet(c->state, c->conn.compression, id, &body, why, sizeof why)) {
+                /* closeChannel: no packet is sent; the reason is what onDisconnect logs */
+                if (!c->reason[0]) snprintf(c->reason, sizeof c->reason, "%s", why);
+                c->conn.closed = 1;
+                return;
+            }
+        }
         switch (c->state) {
         case SVC_HANDSHAKE: handle_handshake(c, id, &body); break;
         case SVC_STATUS:    handle_status(c, id, &body); break;
@@ -474,7 +906,6 @@ static void conn_poll(ServerConn *c) {
  * is never sent over a local endpoint, because there is nothing to compress for. */
 int server_accept_local(NetConn *client, char *err, size_t errlen) {
     if (!g_server.running) { snprintf(err, errlen, "no server running"); return -1; }
-    if (g_server.conn_count >= SERVER_MAX_CONNS) { snprintf(err, errlen, "too many connections"); return -1; }
     NetPipe *p = net_pipe_new();
     ServerConn *c = xcalloc(1, sizeof *c);
     net_conn_init_pipe(&c->conn, p, 1);
@@ -486,7 +917,7 @@ int server_accept_local(NetConn *client, char *err, size_t errlen) {
     snprintf(c->addr, sizeof c->addr, "local:E:%08x", (unsigned)sv_identity_hash());
     java_player_ip(c->addr, c->ip, sizeof c->ip);
     c->last_read = net_time();
-    g_server.conns[g_server.conn_count++] = c;
+    conn_add(c);
     return 0;
 }
 
@@ -505,6 +936,9 @@ int server_listen(const char *ip, int port, char *err, size_t errlen) {
     g_server.listener = s;
     g_server.port = p;
     g_server.running = 1;
+    if (!g_legacy_lock) g_legacy_lock = net_mutex_new();   /* before any connection's reader thread exists */
+    legacy_snapshot();
+    netty_io_threads();
     sv_log("Starting Minecraft server on %s:%d", ip && *ip ? ip : "*", p);
     return 0;
 }
@@ -555,7 +989,7 @@ int sv_dim_index(int dim) {
     if (dim == 1) return 2;
     if (dim != 0 && g_mods_dim_slot_hook) {
         int slot = g_mods_dim_slot_hook(dim);
-        if (slot >= 0 && 3 + slot < SV_MAX_WORLDS) return 3 + slot;
+        if (slot >= 0) { sv_worlds_reserve(3 + slot + 1); return 3 + slot; }
     }
     return 0;
 }
@@ -650,12 +1084,12 @@ static void sv_drop_closed_conns(void) {
 
 void server_network_tick(void) {
     if (!g_server.running) return;
+    if (g_server.listener) legacy_snapshot();   /* what LegacyPingHandler reports, as of this tick */
     /* NetworkSystem.networkTick: accept everything waiting, then poll every connection. A split single player
      * runs with no listening socket at all until the world is opened to LAN; only the pipe endpoints exist. */
     while (g_server.listener) {
         NetSocket s = net_sock_accept(g_server.listener, 0);
         if (s == NET_INVALID_SOCKET) break;
-        if (g_server.conn_count >= SERVER_MAX_CONNS) { net_sock_close(s); continue; }
         net_sock_set_blocking(s, 0);
         ServerConn *c = xcalloc(1, sizeof *c);
         net_conn_init(&c->conn, s);
@@ -665,18 +1099,22 @@ void server_network_tick(void) {
         if (!net_sock_peer_string(s, c->addr, sizeof c->addr))   /* InetSocketAddress.toString */
             snprintf(c->addr, sizeof c->addr, "/0.0.0.0:0");
         java_player_ip(c->addr, c->ip, sizeof c->ip);
-        /* NetworkSystem's child pipeline starts with ReadTimeoutHandler(30), in every state: the connection is read
-         * on a network thread of its own (net.h, net_conn_start_reader), which measures the silence however long a
-         * server tick takes and queues what arrives for conn_poll, in order. The integrated server's own pipe has
-         * no such handler, as a LocalChannel has none. */
+        c->io_thread = g_legacy_accepts++ % netty_io_threads();
+        /* NetworkSystem's child pipeline starts with LegacyPingHandler, then ReadTimeoutHandler(30), in every
+         * state: the connection is read on a network thread of its own (net.h, net_conn_start_reader), which
+         * looks at the first read for a pre-1.7 server list ping, measures the silence however long a server tick
+         * takes and queues what arrives for conn_poll, in order. The integrated server's own pipe has neither, as
+         * a LocalChannel has none. */
+        net_conn_set_first_read_handler(&c->conn, legacy_ping_first_read);
         if (net_conn_start_reader(&c->conn, NULL, 30.0) != 0)
             sv_warn("no network thread for %s; it is read from the server thread", c->addr);
         /* and what is sent to it is framed, compressed and written on a thread of its own too, as Netty's event loop
          * does it: a chunk's deflate (0.4 ms) is the larger half of sending it, and the server thread only
-         * serialises the packet (net.h, net_conn_start_writer). SC_NET_WRITER=0 keeps it on the server thread. */
-        else if (!(getenv("SC_NET_WRITER") && atoi(getenv("SC_NET_WRITER")) == 0) && net_conn_start_writer(&c->conn) != 0)
-            sv_warn("no network writer thread for %s; it is written from the server thread", c->addr);
-        g_server.conns[g_server.conn_count++] = c;
+         * serialises the packet (net.h, net_conn_start_writer). SC_NET_WRITER=0 keeps it on the server thread.
+         * Nothing is sent to a connection before its first packet arrives, so the thread is started then
+         * (conn_poll): a socket that is opened and left silent costs one thread until its read timeout, not two. */
+        else c->writer_wanted = !(getenv("SC_NET_WRITER") && atoi(getenv("SC_NET_WRITER")) == 0);
+        conn_add(c);
     }
     for (int i = 0; i < g_server.conn_count; i++) conn_poll(g_server.conns[i]);
     server_flush_all();
@@ -691,8 +1129,10 @@ void server_network_tick(void) {
 /* One block-change listener per world slot. The listener signature carries no World (the context is the Game the
  * client's own renderer listener wants), so the slot is baked into one thin function per slot instead - the three
  * vanilla dimensions and the mod dimensions after them (sv_dim_index). Whatever was installed on the world before
- * is chained in front, which for a world the server owns is nothing: no renderer is looking at it. */
-static BlockChangeListener sv_prev_block_change[SV_MAX_WORLDS];
+ * is chained in front, which for a world the server owns is nothing: no renderer is looking at it. Past the
+ * SV_WORLDS_INITIAL slots that have a function of their own (a mod dimension beyond the 64th) the world is one the
+ * server opened itself, with no listener and no context of its own: the context becomes the World (sv_bc_far). */
+static BlockChangeListener sv_prev_block_change[SV_WORLDS_INITIAL];
 
 static void sv_block_change_at(int idx, void *ctx, int x, int y, int z, BState o, BState n, int flags) {
     if (sv_prev_block_change[idx]) sv_prev_block_change[idx](ctx, x, y, z, o, n, flags);
@@ -718,8 +1158,15 @@ static const BlockChangeListener SV_BC[] = {
     sv_bc49, sv_bc50, sv_bc51, sv_bc52, sv_bc53, sv_bc54, sv_bc55, sv_bc56, sv_bc57, sv_bc58, sv_bc59, sv_bc60,
     sv_bc61, sv_bc62, sv_bc63, sv_bc64, sv_bc65, sv_bc66,
 };
-/* one listener per slot: a slot without one read past the table (SV_MAX_WORLDS grew and this did not) */
-typedef char sv_bc_covers_every_slot[sizeof SV_BC / sizeof SV_BC[0] == SV_MAX_WORLDS ? 1 : -1];
+/* one listener per static slot: a slot without one read past the table (SV_WORLDS_INITIAL grew and this did not) */
+typedef char sv_bc_covers_every_slot[sizeof SV_BC / sizeof SV_BC[0] == SV_WORLDS_INITIAL ? 1 : -1];
+
+/* a slot past the table's: the context is the World itself */
+static void sv_bc_far(void *ctx, int x, int y, int z, BState o, BState n, int flags) {
+    World *w = ctx;
+    (void)o; (void)n;
+    if (g_server.running && (flags & SET_SEND_TO_CLIENT) && w) sv_chunkmap_block_changed(w, x, y, z);
+}
 
 /* the whole of what makes a World a WorldServer here: the block-change listener the PlayerChunkMap needs, the
  * chunk map itself and the EntityTracker */
@@ -730,7 +1177,11 @@ static void sv_install_world(int idx, World *w, int owned) {
     /* [adv] WorldServer.init of the overworld: new AdvancementManager(<world>/data/advancements) - the world's own
      * advancements over the built-in ones, for as long as this server runs (a WorldServerMulti shares it) */
     if (idx == 0) advancements_server_open(w->dir, w->read_only);
-    if (w->on_block_change != SV_BC[idx]) {
+    if (idx >= SV_WORLDS_INITIAL) {
+        if (w->on_block_change && w->on_block_change != sv_bc_far)
+            sv_warn("dimension %d already has a block listener: its players see no block changes", w->dimension);
+        else { w->on_block_change = sv_bc_far; w->listener_ctx = w; }
+    } else if (w->on_block_change != SV_BC[idx]) {
         sv_prev_block_change[idx] = w->on_block_change;
         w->on_block_change = SV_BC[idx];
     }
@@ -768,8 +1219,12 @@ static void sv_uninstall_world(int idx) {
     sv_track_free(w);
     sv_chunkmap_free(w);
     if (w->border.listener == sv_world_border_changed) w->border.listener = NULL;
-    if (w->on_block_change == SV_BC[idx]) w->on_block_change = sv_prev_block_change[idx];
-    sv_prev_block_change[idx] = NULL;
+    if (idx >= SV_WORLDS_INITIAL) {
+        if (w->on_block_change == sv_bc_far) { w->on_block_change = NULL; w->listener_ctx = NULL; }
+    } else {
+        if (w->on_block_change == SV_BC[idx]) w->on_block_change = sv_prev_block_change[idx];
+        sv_prev_block_change[idx] = NULL;
+    }
     int owned = g_server.world_owned[idx];
     g_server.worlds[idx] = NULL;
     g_server.world_owned[idx] = 0;
@@ -785,7 +1240,9 @@ static void sv_uninstall_world(int idx) {
     }
 }
 
-/* the cached "players" sample of the status response (ServerStatusResponse.Players.setPlayers) */
+/* the cached "players" sample of the status response (ServerStatusResponse.Players.setPlayers): MinecraftServer.tick
+ * takes min(players, 12) consecutive players from a random start (MathHelper.getInt(random, 0, count - n)) and
+ * Collections.shuffle's them */
 static void sv_refresh_status_players(void) {
     free(g_server.status_players_json);
     g_server.status_players_json = NULL;
@@ -793,14 +1250,22 @@ static void sv_refresh_status_players(void) {
     Buf b = {0};
     pw_bytes(&b, (const uint8_t *)",\"sample\":[", 11);
     int n = g_server.player_count > 12 ? 12 : g_server.player_count;
+    int span = g_server.player_count - n;
+    int start = span > 0 ? jr_next_int_n(&g_server.rand, span + 1) : 0;
+    ServerPlayer *pick[12];
+    for (int i = 0; i < n; i++) pick[i] = g_server.players[start + i];
+    for (int i = n; i > 1; i--) {
+        int j = jr_next_int_n(&g_server.rand, i);
+        ServerPlayer *t = pick[i - 1]; pick[i - 1] = pick[j]; pick[j] = t;
+    }
     for (int i = 0; i < n; i++) {
         if (i) pw_u8(&b, ',');
         pw_bytes(&b, (const uint8_t *)"{\"id\":", 6);
         char uuid[37];
-        net_uuid_to_string(g_server.players[i]->uuid, uuid);
+        net_uuid_to_string(pick[i]->uuid, uuid);
         sv_json_escape(&b, uuid);
         pw_bytes(&b, (const uint8_t *)",\"name\":", 8);
-        sv_json_escape(&b, g_server.players[i]->name);
+        sv_json_escape(&b, pick[i]->name);
         pw_u8(&b, '}');
     }
     pw_u8(&b, ']');
@@ -904,7 +1369,11 @@ int server_start_split(Game *g, const char *world_dir, const char *level_name, c
         if (!w) { snprintf(err, errlen, "could not create the world in %s", world_dir); return -1; }
     }
     if (s_demo_next) sv_demo_world_info(w);
+    conns_release();                   /* no connection is left; the list goes with the rest */
     memset(&g_server, 0, sizeof g_server);
+    sv_worlds_bind();
+    jr_seed(&g_server.rand, util_wall_millis() * 1000003LL);   /* MinecraftServer.random = new Random() */
+    g_player_potion_metadata_hook = sv_player_potion_metadata;
     g_server.g = g;
     g_server.demo = s_demo_next;
     g_server.dedicated = 0;
@@ -1018,15 +1487,23 @@ int server_start_dedicated(Game *g, const char *dir, const char *level, int port
     ServerProps props;
     char path[1200];
     snprintf(path, sizeof path, "%s/server.properties", dir);
+    /* MinecraftServer.main checks eula.txt before the server exists (nothing else is read or written first): not
+     * accepted, it logs the line below, writes the file again with eula=false and returns */
+    if (!sv_eula_check(dir)) {
+        sv_log_thread("main", "INFO", "You need to agree to the EULA in order to run the server. Go to eula.txt for more info.");
+        sv_eula_create(dir);
+        if (errlen) err[0] = 0;
+        return -2;
+    }
+    conns_release();                   /* no connection is left; the list goes with the rest */
     memset(&g_server, 0, sizeof g_server);
+    sv_worlds_bind();
+    jr_seed(&g_server.rand, util_wall_millis() * 1000003LL);   /* MinecraftServer.random = new Random() */
+    g_player_potion_metadata_hook = sv_player_potion_metadata;
     snprintf(g_server.data_dir, sizeof g_server.data_dir, "%s", dir);
     sv_props_load(&props, path);
     if (level && level[0]) snprintf(props.level_name, sizeof props.level_name, "%s", level);
     if (port >= 0) props.server_port = port;
-    if (!sv_eula_check(dir)) {
-        snprintf(err, errlen, "You need to agree to the EULA in order to run the server. Go to eula.txt for more info.");
-        return -1;
-    }
     /* Mojang session authentication needs sessionserver.mojang.com and is not implemented (server.h), so an
      * online-mode server would let anybody in under any name.  Refuse rather than pretend. */
     if (props.online_mode) {
@@ -1344,7 +1821,9 @@ void server_stop(void) {
     dragon_fight_free(NULL);
     free(g_server.status_players_json);
     free(g_server.favicon);
+    conns_release();                   /* no connection is left; the list goes with the rest */
     memset(&g_server, 0, sizeof g_server);
+    sv_worlds_bind();
     net_local_endpoint = NULL;
 }
 
@@ -1563,7 +2042,14 @@ static void sv_tick_worlds_and_trackers(Game *g) {
         svt_mark(SVT_CHUNKS);
     }
     if (g_server.tick_counter % 20 == 0) sv_broadcast_time();
-    if (g_server.status_refresh_ns == 0) { sv_refresh_status_players(); g_server.status_refresh_ns = 1; }
+    /* nanoTimeSinceStatusRefresh: the sample is redrawn every 5 seconds (and at once after a join or a leave) */
+    {
+        int64_t now_ns = (int64_t)(net_time() * 1e9);
+        if (g_server.status_refresh_ns == 0 || now_ns - g_server.status_refresh_ns >= 5000000000LL) {
+            sv_refresh_status_players();
+            g_server.status_refresh_ns = now_ns ? now_ns : 1;
+        }
+    }
     server_flush_all();
     sv_drop_closed_conns();
 }
@@ -1715,11 +2201,6 @@ int server_has_thread(void) { return g_server.thread != NULL; }
 int server_pvp_allowed(const Entity *victim) {
     if (!g_server.running || !victim || victim->kind != ENT_PLAYER) return 1;
     return sv_player_of(victim) ? g_server.pvp : 1;
-}
-
-int server_chunk_near_player(World *w, int cx, int cz, int radius) {
-    if (!g_server.running) return 0;
-    return sv_chunkmap_near_player(w, cx, cz, radius);
 }
 
 int server_all_players_asleep(World *w) {

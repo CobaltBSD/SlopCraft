@@ -1,0 +1,7 @@
+{
+    "id": "copperflow",
+    "name": "Copperflow",
+    "version": "1.0.0",
+    "description": "Forge's systems from Lua: a fluid with its block and bucket, a smelter with a screen of its own that fills a tank, and a chunk loader that keeps its chunk loaded across restarts.",
+    "entry": "init.lua"
+}

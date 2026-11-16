@@ -269,11 +269,6 @@ int model_quad_count(const Model *m) {
     return n;
 }
 
-void model_free_gl(Model *m) {
-    for (int i = 0; i < m->part_count; i++)
-        if (m->parts[i]->compiled) { glDeleteLists(m->parts[i]->list, 1); m->parts[i]->compiled = 0; }
-}
-
 /* ------------------------------------------------------------------ ModelBiped */
 MPart *mdl_biped_arm(ModelBiped *m, int side) { return side == SIDE_LEFT ? m->left_arm : m->right_arm; }
 

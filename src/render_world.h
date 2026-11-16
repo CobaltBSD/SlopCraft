@@ -62,5 +62,9 @@ void rw_render_item_activation(int scaled_w, int scaled_h, float partial);   /* 
 /* EntityRenderer.lightmapUpdateNeeded: set by every rw_tick, cleared by rw_update_lightmap (renderWorld recomputes the
  * lightmap on the first frame after each tick with that frame's partial tick) */
 int  rw_lightmap_update_needed(void);
+/* EntityRenderer.renderWorld's pass with "3D Anaglyph" (0 cyan, 1 red; 2 without it), for the camera, sky, clouds
+ * and hand of that pass */
+void rw_set_anaglyph_pass(int pass);
+int  rw_anaglyph_pass(void);
 
 #endif

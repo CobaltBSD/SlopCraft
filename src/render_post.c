@@ -294,6 +294,10 @@ void post_apply(int w, int h, float partial) {
         glPopAttrib();
         return;
     }
+    /* The CPU passes below stand in for the GLSL ones only on a GL without framebuffers or shaders (the OpenGL 1.1
+     * fallback DESIGN allows). With them there but "Use FBOs" off, vanilla's groups have no framebuffers to draw
+     * through and nothing of them shows: so here. */
+    if (gl_caps()->shaders && !getenv("SC_NO_SHADERS")) return;
     target_size(&t_main, w, h);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, t_main.px);
@@ -351,6 +355,5 @@ void post_apply(int w, int h, float partial) {
     glMatrixMode(GL_PROJECTION);
     glPopMatrix();
     glMatrixMode(GL_MODELVIEW);
-    glPopAttrib();
-    glDepthMask(GL_TRUE);
+    glPopAttrib();   /* (GL_DEPTH_BUFFER_BIT: the depth mask as it was) */
 }

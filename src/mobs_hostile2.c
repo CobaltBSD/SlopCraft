@@ -208,10 +208,14 @@ static void guardian_update_animation(Entity *e) {
     else g->spikes += (1.0f - g->spikes) * 0.06f;
     if (g->moving && e->inWater) {
         Vec3d lk = entity_look(e, 0.0f);
-        for (int i = 0; i < 2; i++)
-            world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width - lk.x * 1.5,
-                                 e->posY + jr_next_double(R(e)) * (double)e->height - lk.y * 1.5,
-                                 e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width - lk.z * 1.5, 0.0, 0.0, 0.0, 0);
+        for (int i = 0; i < 2; i++) {
+            double rv0 = jr_next_double(R(e));
+            double rv1 = jr_next_double(R(e));
+            double rv2 = jr_next_double(R(e));
+            world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + (rv0 - 0.5) * (double)e->width - lk.x * 1.5,
+                                 e->posY + rv1 * (double)e->height - lk.y * 1.5,
+                                 e->posZ + (rv2 - 0.5) * (double)e->width - lk.z * 1.5, 0.0, 0.0, 0.0, 0);
+        }
     }
     if (g->target_id) {
         if (g->attack_time < guardian_attack_duration(e)) g->attack_time++;
@@ -490,7 +494,7 @@ static void sattack_update(Entity *e, AITask *t) {
             int f = SHD(e)->attach_face;
             Entity *b = shulker_bullet_create(e->world, e, tg, f <= 1 ? 1 : f <= 3 ? 2 : 0);
             if (b) world_add_entity(e->world, b);
-            entity_play_sound(e, "entity.shulker.shoot", 2.0f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
+            entity_play_sound(e, "entity.shulker.shoot", 2.0f, jr_float_diff(R(e)) * 0.2f + 1.0f);
         }
     } else {
         entity_vt(e)->set_attack_target(e, NULL);
@@ -541,12 +545,14 @@ static void shulker_push_entities(Entity *e) {
     double d3 = dn - dp;
     if (d3 <= 0.0) return;
     const int *o = FACE_OFF[d->attach_face ^ 1];
-    Entity *list[64];
-    int n = world_entities_in_aabb(e->world, e, e->bb, NULL, NULL, list, 64);
+    Entity *local[64], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(e->world, e, e->bb, NULL, NULL, local, 64, &n);
     for (int i = 0; i < n; i++) {
         if (entity_is_type(list[i], "shulker") || list[i]->noClip) continue;
         entity_move(list[i], 4 /* MoverType.SHULKER */, (double)o[0] * d3, (double)o[1] * d3, (double)o[2] * d3);
     }
+    if (list != local) free(list);
 }
 
 /* the client half of EntityShulker.onUpdate (audit: only the lid eased here; the body did not follow the attachment
@@ -1222,10 +1228,14 @@ static void illusioner_ghost_update(Entity *e) {
             d->ghost[1][i][1] = (float)(v > 0 ? v : 0);
             d->ghost[1][i][2] = (-6.0f + (float)jr_next_int_n(R(e), 13)) * 0.5f;
         }
-        for (int i = 0; i < 16; i++)
-            world_spawn_particle(w, PT_CLOUD, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
-                                 e->posY + jr_next_double(R(e)) * (double)e->height,
-                                 e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width, 0.0, 0.0, 0.0, 0);
+        for (int i = 0; i < 16; i++) {
+            double rv0 = jr_next_double(R(e));
+            double rv1 = jr_next_double(R(e));
+            double rv2 = jr_next_double(R(e));
+            world_spawn_particle(w, PT_CLOUD, e->posX + (rv0 - 0.5) * (double)e->width,
+                                 e->posY + rv1 * (double)e->height,
+                                 e->posZ + (rv2 - 0.5) * (double)e->width, 0.0, 0.0, 0.0, 0);
+        }
         world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.illusion_illager.mirror_move", SC_HOSTILE, 1.0f, 1.0f);
     } else if (e->hurtTime == e->maxHurtTime - 1) {
         d->ghost_time = 3;
@@ -1613,11 +1623,17 @@ static void wither_particles(Entity *e) {
     int armored = e->health <= entity_max_health(e) / 2.0f;
     for (int k = 0; k < 3; k++) {
         double hx = wither_head_x(e, k), hy = wither_head_y(e, k), hz = wither_head_z(e, k);
-        world_spawn_particle(e->world, PT_SMOKE_NORMAL, hx + jr_next_gaussian(R(e)) * (double)0.3f, hy + jr_next_gaussian(R(e)) * (double)0.3f,
-                             hz + jr_next_gaussian(R(e)) * (double)0.3f, 0, 0, 0, 0);
+        double rv0 = jr_next_gaussian(R(e));
+        double rv1 = jr_next_gaussian(R(e));
+        double rv2 = jr_next_gaussian(R(e));
+        world_spawn_particle(e->world, PT_SMOKE_NORMAL, hx + rv0 * (double)0.3f, hy + rv1 * (double)0.3f,
+                             hz + rv2 * (double)0.3f, 0, 0, 0, 0);
         if (!armored || jr_next_int_n(&e->world->rand, 4) != 0) continue;
-        world_spawn_particle(e->world, PT_SPELL_MOB, hx + jr_next_gaussian(R(e)) * (double)0.3f, hy + jr_next_gaussian(R(e)) * (double)0.3f,
-                             hz + jr_next_gaussian(R(e)) * (double)0.3f, (double)0.7f, (double)0.7f, 0.5, 0);
+        rv0 = jr_next_gaussian(R(e));
+        rv1 = jr_next_gaussian(R(e));
+        rv2 = jr_next_gaussian(R(e));
+        world_spawn_particle(e->world, PT_SPELL_MOB, hx + rv0 * (double)0.3f, hy + rv1 * (double)0.3f,
+                             hz + rv2 * (double)0.3f, (double)0.7f, (double)0.7f, 0.5, 0);
     }
     if (d->invul > 0) {
         for (int k = 0; k < 3; k++) {

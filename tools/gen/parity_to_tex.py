@@ -173,11 +173,16 @@ DOMAIN_TITLES = {
     'blocks': 'Blocks and tile entities', 'items': 'Items, recipes and loot', 'entities': 'Entities',
     'worldgen': 'World generation', 'rendering': 'Rendering', 'sound': 'Sound', 'gui': 'User interface',
     'commands': 'Commands', 'network': 'Multiplayer and save formats', 'ultrafps': 'UltraFPS mode',
+    'modding': 'The Lua modding API, against Forge',
 }
 
 # reports of a mode rather than of vanilla's systems: their own tables (gen-<name>.tex) are made, but their entries
 # are deviations the mode is allowed (docs/DESIGN.md), not parity gaps, so the summary and its totals leave them out
 MODES = {'ultrafps'}
+# reports measured against Forge rather than vanilla (docs/parity/modding.md: the Lua API's coverage of Forge 1.12.2):
+# their tables are made like any other (ch. 19 inputs gen-modding.tex), but they are no difference from vanilla, so the
+# summary of differences leaves them out as it leaves the modes out
+NOT_VANILLA = MODES | {'modding'}
 
 
 def emit_summary(all_entries):
@@ -217,7 +222,7 @@ def main():
         domain = fn[:-3]
         entries, coverage, verified = parse(os.path.join(PARITY, fn))
         counts = emit(domain, entries, coverage, verified)
-        if domain not in MODES:
+        if domain not in NOT_VANILLA:
             all_entries.append((domain, entries))
             for s in SECTIONS:
                 total[s] += counts[s]

@@ -98,7 +98,13 @@ scale or unicode font change.
 The platform layer delivers key, character, mouse and wheel events. \texttt{handle\_event} in \src{game.c} sends them
 to the open screen if there is one. F11 toggles full screen even while a screen is open. Without a screen and with a
 world, a key press updates the key binding state (\java{KeyBinding.setKeyBindState} and \java{onTick}) and runs the
-in-game shortcuts:
+in-game shortcuts. When several bindings share a key, vanilla's \java{KeyBinding.HASH} holds only one of them: the one
+\java{resetKeyBindingArrayAndHash} put last, in the order of the \java{java.util.HashMap} of descriptions (reproduced from
+their \java{String.hashCode}), and that one alone is pressed and held. With the Forge layer running, or once a mod
+has registered a binding, Forge's \java{KeyBindingMap} decides instead: every binding of the key is held, and the press
+goes to the first of them in the same order whose conflict context is active (Forge's fourteen \texttt{IN\_GAME}
+bindings --- movement, sneak, sprint, attack, chat, player list, command, perspective, cinematic camera, swap hands
+--- are not while a screen is open).
 
 \begin{itemize}[nosep]
   \item Escape opens the pause menu; F1 toggles the HUD, F3 the debug screen; the perspective, screenshot and full
@@ -327,7 +333,8 @@ scroll offset trimmed to the inner width; a selection is drawn as \java{drawSele
 with the text by the inverting logic operation. While focused, and for three ticks out of every six, the cursor is a
 \texttt{0xFFD0D0D0} bar one pixel wide inside the text or an underscore at its end. Typing replaces the selection with
 any character except controls, delete and the section sign (\java{ChatAllowedCharacters}) if it fits the maximum
-length. Backspace and Delete remove the selection or a code point, with Control a word (\java{deleteWords}); the
+length; text inserted by the program (tab completion, a pasted line) goes through the same \java{writeText}, which
+counts UTF-16 units and never splits a character. Backspace and Delete remove the selection or a code point, with Control a word (\java{deleteWords}); the
 arrows move by a code point or with Control by a word, and with Shift extend the selection, as Home and End do;
 Control+A selects everything, Control+C copies, Control+X cuts and Control+V pastes through the same filter. A click
 focuses the field and places the cursor at the clicked character. A screen may give a field a validator
@@ -708,7 +715,8 @@ vanilla.
 
 \section{Chat, sleeping and tab completion}
 
-\java{GuiChat} (\src{gui\_chat.c}) is an unbordered text field of 256 bytes along the bottom of the screen on a
+\java{GuiChat} (\src{gui\_chat.c}) is an unbordered text field of 256 characters (UTF-16 units, as a Java string
+counts them) along the bottom of the screen on a
 \texttt{0x80000000} strip, focused and unable to lose focus. The keys are vanilla's:
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
@@ -734,8 +742,8 @@ Clipboard, Yes, No) when Prompt on Links is on. Hovering shows the hover text as
 
 Tab completion follows \java{TabCompleter}. In single player the candidates come from the integrated command system
 (\texttt{commands\_tab\_complete}); on a server a tab-complete packet is sent and the answer is used on the next Tab.
-The first Tab of a new request replaces the word with the candidates' common prefix if that is longer than the word
-(ignoring case); otherwise, and on every further Tab, the word is replaced by the next candidate in turn. When there
+The first Tab of a new request replaces the word with the candidates' common prefix (whole characters only) if that
+differs from the word (ignoring case); otherwise, and on every further Tab, the word is replaced by the next candidate in turn. When there
 is more than one candidate, the list is shown as one chat line separated by commas, which the next list replaces. Any
 other key starts a new request.
 
@@ -956,11 +964,13 @@ mipmaps); full screen and vsync apply at once; the unicode font reloads the glyp
         vanilla (\java{OpenGlHelper.vboSupported}), a driver with neither OpenGL~1.5 nor
         \texttt{ARB\_vertex\_buffer\_object} gets the list without ``Use VBOs'' --- vanilla stops copying at that entry,
         which drops entity shadows too. Use VBOs switches the chunk renderer between buffer objects and client arrays
-        from the next start (the picture is the same either way). Changing the GUI scale lays the screen out again. The anaglyph setting lasts for the session only and is always saved as off.
+        from the next start (the picture is the same either way). Changing the GUI scale lays the screen out again. 3D Anaglyph draws the world twice, red and cyan, for red--cyan
+        glasses (Chapter~\ref{ch:rendering}); switching it reloads every resource, as vanilla does.
   \item \textbf{Music \& sounds} (\java{GuiScreenOptionsSounds}): a full-width master slider, the nine other
         categories in two columns (``OFF'' at 0, else a percentage), and Show Subtitles.
   \item \textbf{Controls} (\java{GuiControls}): invert mouse, sensitivity, touchscreen (stored, no effect) and auto-jump
-        at the top, then \java{GuiKeyBindingList}: the bindings sorted by category (movement, gameplay, inventory,
+        (on by default: walking into a one-block step jumps by itself, as \java{EntityPlayerSP.updateAutoJump} decides
+        it after every move) at the top, then \java{GuiKeyBindingList}: the bindings sorted by category (movement, gameplay, inventory,
         creative, multiplayer, UI, miscellaneous) and within a category by translated name, each with its name, a
         75-pixel button showing the key (\java{GameSettings.getKeyDisplayString}: LWJGL's key names, mouse buttons
         as ``Button $n$'', a bound character as itself) and a 50-pixel Reset button that is enabled only for a
@@ -978,7 +988,8 @@ mipmaps); full screen and vsync apply at once; the unicode font reloads the glyp
         speech synthesizer was found). The size options split the chat again as they change.
   \item \textbf{Skin customization} (\java{GuiCustomizeSkin}): the seven model parts (cape, jacket, sleeves, trouser
         legs, hat) and the main hand. The parts are stored as \texttt{modelPart\_}\emph{part} lines in
-        \texttt{options.txt} and sent to the server, which shares them with the other players. Players' skins come
+        \texttt{options.txt} and sent to the server the moment they change, which shares them with the other
+        players. Players' skins come
         from Mojang's session servers in vanilla, which this client does not contact (DESIGN.md's first exception), so
         what the parts change depends on the default skins.
   \item \textbf{Resource packs} (\java{GuiScreenResourcePacks}): the packs in \texttt{resourcepacks} in the available
@@ -990,7 +1001,9 @@ mipmaps); full screen and vsync apply at once; the unicode font reloads the glyp
 \subsection{The options file}
 
 \texttt{options.txt} in the game directory is read and written in vanilla's format, one \texttt{key:value} per line,
-so the same file works with the Java client. The keys the client uses:
+so the same file works with the Java client. Every save ends, as \java{GameSettings.saveOptions} does, by sending the
+client settings (language, view distance, chat visibility and colours, model parts, main hand) to the server while
+the player is in a world --- in single player too, where the integrated server reads them. The keys the client uses:
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.34\linewidth}>{\raggedright\arraybackslash}p{0.60\linewidth}@{}}
 \toprule

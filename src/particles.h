@@ -30,6 +30,7 @@ void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);
 int  particles_count(void);
 int  particles_queued(void);
 void particles_debug_motion(int i, double *mx, double *my, double *mz);
+void particles_debug_set_view(double x, double y, double z);   /* a view position, as particles_render leaves one */
 void particles_debug_get(int i, int *type, double *x, double *y, double *z, float *r, float *g, float *b, int *tex);
 
 #endif

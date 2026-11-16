@@ -668,9 +668,10 @@ public final class Draw {
         Host.log(0, sb.toString());
     }
 
-    private static void post(net.minecraftforge.fml.common.eventhandler.Event e) {
-        try { MinecraftForge.EVENT_BUS.post(e); }
-        catch (Throwable t) { Host.log(1, "forge: a handler of " + e.getClass().getSimpleName() + " failed: " + t); }
+    /** EVENT_BUS.post: true when a handler cancelled the event */
+    private static boolean post(net.minecraftforge.fml.common.eventhandler.Event e) {
+        try { return MinecraftForge.EVENT_BUS.post(e); }
+        catch (Throwable t) { Host.log(1, "forge: a handler of " + e.getClass().getSimpleName() + " failed: " + t); return false; }
     }
 
     private static void world(float partial) {
@@ -678,12 +679,22 @@ public final class Draw {
         post(new net.minecraftforge.client.event.RenderWorldLastEvent(null, partial));
     }
 
-    /** RenderGameOverlayEvent.Pre and Post for one element of the HUD, as GuiIngameForge posts them around drawing it
-     *  (the engine draws the element itself: a cancelled Pre does not hide it) */
-    private static void element(net.minecraftforge.client.event.RenderGameOverlayEvent parent,
-                                net.minecraftforge.client.event.RenderGameOverlayEvent.ElementType type) {
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, type));
+    /** the elements whose RenderGameOverlayEvent.Pre a handler cancelled in the last HUD pass, one bit per
+     *  ElementType ordinal (the engine's HUD_EL_* are the same numbers); the engine leaves those out of the next
+     *  frame's HUD (mods.c mods_event_render_overlay), as GuiIngameForge's "if (pre(type)) return;" leaves them out */
+    private static int hudCancelled;
+    public static int hudCancelledMask() { return hudCancelled; }
+
+    /** RenderGameOverlayEvent.Pre and Post for one element of the HUD, as GuiIngameForge posts them around drawing it:
+     *  no Post for a cancelled Pre. True when it was cancelled. */
+    private static boolean element(net.minecraftforge.client.event.RenderGameOverlayEvent parent,
+                                   net.minecraftforge.client.event.RenderGameOverlayEvent.ElementType type) {
+        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, type))) {
+            hudCancelled |= 1 << type.ordinal();
+            return true;
+        }
         post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, type));
+        return false;
     }
 
     /* GuiIngameForge.renderGameOverlay's order: everything inside ALL, each element between its own Pre and Post,
@@ -694,7 +705,13 @@ public final class Draw {
         Minecraft mc = Minecraft.getMinecraft();
         net.minecraft.client.gui.ScaledResolution res = new net.minecraft.client.gui.ScaledResolution(mc);
         net.minecraftforge.client.event.RenderGameOverlayEvent parent = new net.minecraftforge.client.event.RenderGameOverlayEvent(partial, res);
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.ALL));
+        hudCancelled = 0;
+        // renderGameOverlay: "if (pre(ALL)) return;" - none of the HUD, and no element's events
+        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.ALL))) {
+            hudCancelled = 1 << ElementType.ALL.ordinal();
+            hudTail(partial, res);
+            return;
+        }
         net.minecraftforge.client.GuiIngameForge.left_height = 39;
         net.minecraftforge.client.GuiIngameForge.right_height = 39;
         element(parent, ElementType.HELMET);
@@ -709,41 +726,52 @@ public final class Draw {
                 float max = player.getMaxHealth(), absorb = player.getAbsorptionAmount();
                 int rows = net.minecraft.util.math.MathHelper.ceil((max + absorb) / 2.0F / 10.0F);
                 int rowHeight = Math.max(10 - (rows - 2), 3);
-                element(parent, ElementType.HEALTH);
-                net.minecraftforge.client.GuiIngameForge.left_height += rows * rowHeight;
-                if (rowHeight != 10) net.minecraftforge.client.GuiIngameForge.left_height += 10 - rowHeight;
-                element(parent, ElementType.ARMOR);
-                if (player.getTotalArmorValue() > 0) net.minecraftforge.client.GuiIngameForge.left_height += 10;
+                // (a cancelled element returns before it raises left_height / right_height, as in GuiIngameForge)
+                if (!element(parent, ElementType.HEALTH)) {
+                    net.minecraftforge.client.GuiIngameForge.left_height += rows * rowHeight;
+                    if (rowHeight != 10) net.minecraftforge.client.GuiIngameForge.left_height += 10 - rowHeight;
+                }
+                if (!element(parent, ElementType.ARMOR) && player.getTotalArmorValue() > 0)
+                    net.minecraftforge.client.GuiIngameForge.left_height += 10;
                 if (!(player.getRidingEntity() instanceof net.minecraft.entity.EntityLivingBase)) {
-                    element(parent, ElementType.FOOD);
-                    net.minecraftforge.client.GuiIngameForge.right_height += 10;
+                    if (!element(parent, ElementType.FOOD)) net.minecraftforge.client.GuiIngameForge.right_height += 10;
                 }
                 element(parent, ElementType.HEALTHMOUNT);
-                element(parent, ElementType.AIR);
-                if (player.getAir() < 300) net.minecraftforge.client.GuiIngameForge.right_height += 10;
+                if (!element(parent, ElementType.AIR) && player.getAir() < 300)
+                    net.minecraftforge.client.GuiIngameForge.right_height += 10;
                 element(parent, ElementType.EXPERIENCE);
             } catch (Throwable t) { Host.log(1, "forge: the HUD's bars: " + t); }
         }
         element(parent, ElementType.POTION_ICONS);
         element(parent, ElementType.SUBTITLES);
         java.util.ArrayList<String> left = new java.util.ArrayList<>(), right = new java.util.ArrayList<>();
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.TEXT));
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Text(parent, left, right));
-        // GuiIngameForge.renderHUDText: the lists down the left and right edges
-        net.minecraft.client.gui.FontRenderer fr = mc.fontRenderer;
-        for (int i = 0; i < left.size(); i++) if (left.get(i) != null) fr.drawStringWithShadow(left.get(i), 2, 2 + i * 10, 0xE0E0E0);
-        for (int i = 0; i < right.size(); i++) {
-            String s = right.get(i);
-            if (s != null) fr.drawStringWithShadow(s, width - fr.getStringWidth(s) - 2, 2 + i * 10, 0xE0E0E0);
+        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.TEXT))) {
+            hudCancelled |= 1 << ElementType.TEXT.ordinal();
+        } else {
+            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Text(parent, left, right));
+            // GuiIngameForge.renderHUDText: the lists down the left and right edges
+            net.minecraft.client.gui.FontRenderer fr = mc.fontRenderer;
+            for (int i = 0; i < left.size(); i++) if (left.get(i) != null) fr.drawStringWithShadow(left.get(i), 2, 2 + i * 10, 0xE0E0E0);
+            for (int i = 0; i < right.size(); i++) {
+                String s = right.get(i);
+                if (s != null) fr.drawStringWithShadow(s, width - fr.getStringWidth(s) - 2, 2 + i * 10, 0xE0E0E0);
+            }
+            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.TEXT));
         }
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.TEXT));
         // GuiIngameForge.renderChat: RenderGameOverlayEvent.Chat (its Pre, at the chat's corner: 0, height - 48), the
         // chat, then Post(CHAT) - with GuiNewChat's lines the engine's as they are drawn (r4: Quark's item icons read
         // them and the corner)
         try { mc.ingameGUI.getChatGUI().sc_refresh(); } catch (Throwable t) { Host.log(1, "forge: the chat's lines: " + t); }
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Chat(parent, 0, height - 48));
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.CHAT));
+        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Chat(parent, 0, height - 48)))
+            hudCancelled |= 1 << ElementType.CHAT.ordinal();
+        else
+            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.CHAT));
         post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.ALL));
+        hudTail(partial, res);
+    }
+
+    /** what follows the HUD whether or not it was drawn */
+    private static void hudTail(float partial, net.minecraft.client.gui.ScaledResolution res) {
         // RenderTickEvent.END, after the frame's HUD: what a mod draws in it is drawn over the HUD, as in vanilla
         post(new net.minecraftforge.fml.common.gameevent.TickEvent.RenderTickEvent(
             net.minecraftforge.fml.common.gameevent.TickEvent.Phase.END, partial));

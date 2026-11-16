@@ -377,8 +377,8 @@ static int sheep_interact(Entity *e, Entity *player, int hand) {
             Entity *it = entity_spawn_item(e->world, e->posX, e->posY + 1.0, e->posZ, stack_make(ID_WOOL, 1, d->color));
             it->pickupDelay = 10;
             it->motionY += (double)(jr_next_float(R(e)) * 0.05f);
-            it->motionX += (double)((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.1f);
-            it->motionZ += (double)((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.1f);
+            it->motionX += (double)(jr_float_diff(R(e)) * 0.1f);
+            it->motionZ += (double)(jr_float_diff(R(e)) * 0.1f);
         }
         damage_held(player, hand, 1);
         entity_play_sound(e, "entity.sheep.shear", 1.0f, 1.0f);
@@ -504,7 +504,7 @@ static void chicken_living_update(Entity *e) {
     chicken_update_flap(e);
     ChickenData *d = DATA(e, ChickenData);
     if (!(entity_vt(e)->is_child(e) || d->jockey || --d->egg_time > 0)) {
-        entity_play_sound(e, "entity.chicken.egg", 1.0f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
+        entity_play_sound(e, "entity.chicken.egg", 1.0f, jr_float_diff(R(e)) * 0.2f + 1.0f);
         entity_drop_item(e, stack_make(I_EGG, 1, 0), 0.0f);
         d->egg_time = jr_next_int_n(R(e), 6000) + 6000;
     }
@@ -722,7 +722,7 @@ static void rabbit_jump(Entity *e) {
 
 static void rabbit_set_jumping(Entity *e, int j) {
     e->isJumping = j;
-    if (j) entity_play_sound(e, "entity.rabbit.jump", entity_vt(e)->sound_volume(e), ((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f) * 0.8f);
+    if (j) entity_play_sound(e, "entity.rabbit.jump", entity_vt(e)->sound_volume(e), (jr_float_diff(R(e)) * 0.2f + 1.0f) * 0.8f);
 }
 
 static void rabbit_start_jumping(Entity *e) {
@@ -805,7 +805,7 @@ void rabbit_handle_status(Entity *e, int state) {
 static int rabbit_attack_as_mob(Entity *e, Entity *t) {
     DamageSource s = ds_mob(e);
     if (DATA(e, RabbitData)->type == 99) {
-        entity_play_sound(e, "entity.rabbit.attack", 1.0f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
+        entity_play_sound(e, "entity.rabbit.attack", 1.0f, jr_float_diff(R(e)) * 0.2f + 1.0f);
         return entity_attack_from(t, &s, 8.0f);
     }
     return entity_attack_from(t, &s, 3.0f);
@@ -998,7 +998,7 @@ static void wolf_update_animation(Entity *e) {
         d->is_shaking = 0;
         d->shake = d->prev_shake = 0.0f;
     } else if ((d->is_wet || d->is_shaking) && d->is_shaking) {
-        if (d->shake == 0.0f) entity_play_sound(e, "entity.wolf.shake", 0.4f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
+        if (d->shake == 0.0f) entity_play_sound(e, "entity.wolf.shake", 0.4f, jr_float_diff(R(e)) * 0.2f + 1.0f);
         d->prev_shake = d->shake;
         d->shake += 0.05f;
         if (d->prev_shake >= 2.0f) { d->is_wet = d->is_shaking = 0; d->prev_shake = d->shake = 0.0f; }

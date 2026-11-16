@@ -377,7 +377,7 @@ typedef struct {
  * store: the client's copy of a map is whatever SPacketMaps has told it, the server's is the file on disk. So the
  * store hangs on the World (World.map_store, freed by maps_free) and store_bind points g_store at it. */
 static MapStore g_store_none;                   /* w == NULL: a scratch store bound to no directory */
-static MapStore *g_store_cur = &g_store_none;
+static __thread MapStore *g_store_cur = &g_store_none;   /* per thread: the client's and the server's binds */
 #define g_store (*g_store_cur)
 
 void (*g_maps_texture_free)(unsigned gl_texture);   /* set by render_map.c */

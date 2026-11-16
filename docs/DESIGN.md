@@ -8,6 +8,7 @@ SlopCraft has 100% feature parity with Vanilla Minecraft 1.12.2, with the ONLY e
 - pledge/unveil sandboxing
 - The LuaJIT API
 - All deviations that improve performance/QoL while not meaningfully altering worldgen, gameplay or compatibility are allowed.
+- The F3 debug screen's Java line: without the Forge layer no Java runtime is running, so it reads "SlopCraft <build> 64bit" instead of "Java: <version> 64bit" (with the Forge layer it is vanilla's).
 
 In the source tree, utilize the `docs/parity` directory to identify and address any parity issues, as well as the manual found in `docs/manual`. It is critical that Vanilla SlopCraft appears indistinguishable from regular Minecraft when playing -- worlds from one should load the same in the other, and Minecraft servers should be fully playable in SlopCraft. It is critical that all tick-dependent functionality (such as certain redstone contraptions) behave identically to regular Minecraft.
 

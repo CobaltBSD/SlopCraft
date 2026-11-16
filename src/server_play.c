@@ -68,6 +68,73 @@ int sv_filter_item_name(const char *in, char *out, size_t n) {
     return chars <= 30;
 }
 
+/* One UTF-8 sequence at q: its code point and length (a truncated or stray byte is one unit of its own value). */
+static unsigned sv_utf8_next(const unsigned char *q, size_t *len_out) {
+    size_t len = *q < 0x80 ? 1 : (*q & 0xE0) == 0xC0 ? 2 : (*q & 0xF0) == 0xE0 ? 3 : (*q & 0xF8) == 0xF0 ? 4 : 1;
+    for (size_t i = 1; i < len; i++) if ((q[i] & 0xC0) != 0x80) { len = 1; break; }
+    unsigned cp;
+    switch (len) {
+    case 1:  cp = q[0]; break;
+    case 2:  cp = (unsigned)(q[0] & 0x1F) << 6 | (unsigned)(q[1] & 0x3F); break;
+    case 3:  cp = (unsigned)(q[0] & 0x0F) << 12 | (unsigned)(q[1] & 0x3F) << 6 | (unsigned)(q[2] & 0x3F); break;
+    default: cp = (unsigned)(q[0] & 0x07) << 18 | (unsigned)(q[1] & 0x3F) << 12 |
+                  (unsigned)(q[2] & 0x3F) << 6 | (unsigned)(q[3] & 0x3F); break;
+    }
+    *len_out = len;
+    return cp;
+}
+
+/* Java 8's Character.isWhitespace (Unicode 6.2: U+180E is still a space separator; the no-break spaces are not) */
+static int sv_java_whitespace(unsigned c) {
+    if (c == 0x20 || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F)) return 1;
+    return c == 0x1680 || c == 0x180E || (c >= 0x2000 && c <= 0x2006) || (c >= 0x2008 && c <= 0x200A) ||
+           c == 0x2028 || c == 0x2029 || c == 0x205F || c == 0x3000;
+}
+
+/* commons-lang3 StringUtils.normalizeSpace (3.5, what 1.12.2 ships) in place: runs of whitespace become one space,
+ * U+00A0 becomes a space without counting as whitespace, leading and trailing whitespace go, and then String.trim
+ * takes every char <= U+0020 off both ends - so a stray control character at either end disappears rather than
+ * getting the player kicked. The result is never longer than the input. */
+static void sv_normalize_space(char *s) {
+    unsigned char *q = (unsigned char *)s, *w = (unsigned char *)s;
+    int start = 1, ws = 0;
+    while (*q) {
+        size_t len;
+        unsigned c = sv_utf8_next(q, &len);
+        if (!sv_java_whitespace(c)) {
+            start = 0;
+            ws = 0;
+            if (c == 0xA0) *w++ = ' ';
+            else { memmove(w, q, len); w += len; }
+        } else {
+            if (ws == 0 && !start) *w++ = ' ';
+            ws++;
+        }
+        q += len;
+    }
+    if (start) { s[0] = 0; return; }
+    if (ws > 0) w--;
+    *w = 0;
+    size_t n = strlen(s), b = 0;
+    while (n > 0 && (unsigned char)s[n - 1] <= 0x20) n--;
+    while (b < n && (unsigned char)s[b] <= 0x20) b++;
+    memmove(s, s + b, n - b);
+    s[n - b] = 0;
+}
+
+/* ChatAllowedCharacters.isAllowedCharacter over every char of the message: not U+00A7, not below U+0020, not
+ * U+007F. Code points, not bytes: 0xA7 is also the second byte of letters such as ç (C3 A7) or Korean syllables. */
+static int sv_chat_allowed(const char *s) {
+    const unsigned char *q = (const unsigned char *)s;
+    while (*q) {
+        size_t len;
+        unsigned c = sv_utf8_next(q, &len);
+        if (c == 0xA7 || c < 0x20 || c == 0x7F) return 0;
+        q += len;
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------ the MC|... payloads single player used to run locally
  * Single player reaches the integrated server over the pipe like any client, so the handlers that used to run on
  * the client's own world (the command block, command block minecart and structure block editors, books, and
@@ -631,7 +698,7 @@ static void process_digging(ServerPlayer *sp, PRead *r) {
     int action = pr_varint(r);
     int x, y, z;
     pr_position(r, &x, &y, &z);
-    int face = pr_u8(r);
+    int face = pr_u8(r) % 6;                 /* EnumFacing.byIndex(readUnsignedByte()): abs(index % 6) */
     if (r->err) return;
     Player *p = sp->p;
     World *w = p->e.world;
@@ -790,7 +857,7 @@ static void process_use_entity(ServerPlayer *sp, PRead *r) {
 static void process_chat(ServerPlayer *sp, PRead *r) {
     char msg[1100];
     pr_string(r, msg, sizeof msg, 256);
-    if (r->err || !msg[0]) return;
+    if (r->err) return;
     if (sp->settings.chat_visibility == 2) {
         char *json = sv_translate_json_color("chat.cannotSend", "red", 0, NULL);
         sv_send_chat_json(sp, json, CHAT_SYSTEM);
@@ -798,11 +865,11 @@ static void process_chat(ServerPlayer *sp, PRead *r) {
         return;
     }
     sv_mark_active(sp);
-    for (unsigned char *q = (unsigned char *)msg; *q; q++)
-        if (*q < 0x20 || *q == 0x7F || *q == 0xA7) {   /* ChatAllowedCharacters */
-            sv_disconnect_tr(sp->c, "multiplayer.disconnect.illegal_characters");
-            return;
-        }
+    sv_normalize_space(msg);
+    if (!sv_chat_allowed(msg)) {
+        sv_disconnect_tr(sp->c, "multiplayer.disconnect.illegal_characters");
+        return;
+    }
     if (msg[0] == '/') {
         /* CommandHandler.executeCommand with this EntityPlayerMP as the ICommandSender: its own position, world
          * and permission level, and every reply goes back to it as an SPacketChat (commands_execute_remote).
@@ -821,10 +888,7 @@ static void process_chat(ServerPlayer *sp, PRead *r) {
         char *replaced = NULL, *line = NULL;
         if (!mods_event_chat_ex(sp->name, msg, &replaced, &line)) return;
         if (replaced) {
-            int bad = 0;
-            for (unsigned char *q = (unsigned char *)replaced; *q; q++)
-                if (*q < 0x20 || *q == 0x7F || *q == 0xA7) bad = 1;
-            if (!bad) snprintf(msg, sizeof msg, "%s", replaced);
+            if (sv_chat_allowed(replaced)) snprintf(msg, sizeof msg, "%s", replaced);
             free(replaced);
         }
         if (line) {
@@ -992,7 +1056,11 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         break;
     }
     case CP_PLAYER_ABILITIES: {
-        int flags = pr_u8(r);
+        /* CPacketPlayerAbilities: the flags byte, flySpeed, walkSpeed. processPlayerAbilities takes only isFlying
+         * from it (and only while allowFlying); the speeds and the other flags are the client's to report, not to set */
+        int flags = pr_i8(r);
+        pr_f32(r);
+        pr_f32(r);
         if (r->err) break;
         p->is_flying = (flags & 2) && p->allow_flying;
         break;
@@ -1007,7 +1075,7 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
     case CP_UPDATE_SIGN: {
         int x, y, z;
         pr_position(r, &x, &y, &z);
-        char lines[4][256];
+        char lines[4][384 * 4 + 1];   /* CPacketUpdateSign: 384 chars, up to 4 UTF-8 bytes each */
         for (int i = 0; i < 4; i++) pr_string(r, lines[i], sizeof lines[i], 384);
         if (r->err) break;
         Nbt *te = tile_get(p->e.world, x, y, z);
@@ -1040,9 +1108,9 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
     }
     case CP_CLICK_WINDOW: sv_window_click(sp, r); break;
     case CP_CONFIRM_TRANSACTION: {
-        int window = pr_u8(r);
+        int window = pr_i8(r);               /* readByte: compared with Container.windowId as it is */
         int action = pr_i16(r);
-        int accepted = pr_bool(r);
+        int accepted = pr_bool(r);           /* readByte() != 0, which processConfirmTransaction never looks at */
         if (!r->err) sv_window_confirm(sp, window, action, accepted);
         break;
     }

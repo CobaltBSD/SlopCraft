@@ -515,6 +515,16 @@ static int chest_correct_meta(W *w, int x, int y, int z) {
     return f;
 }
 
+/* [luastruct] for a Lua mod's StructureComponent (mod_lua_struct.c): setBlockState's withMirror then withRotation
+ * (mirror 0 NONE, 1 LEFT_RIGHT, 2 FRONT_BACK; rotation 0 NONE, 1 CW90, 2 CW180, 3 CCW90), and generateChest's
+ * BlockChest.correctFacing as the chest's metadata */
+uint16_t structs_piece_state(uint16_t v, int mirror, int rotation) {
+    if (mirror != MIRROR_NONE) v = leg_mirror(v, mirror);
+    if (rotation != ROT_NONE) v = leg_rotate(v, rotation);
+    return v;
+}
+int structs_chest_meta(W *w, int x, int y, int z) { return chest_correct_meta(w, x, y, z); }
+
 /* StructureComponent.generateChest(world, bb, rand, BlockPos, loot, state) ; state 0 = correctFacing */
 static int pchest_at(W *w, const SBB *clip, JRandom *rand, int x, int y, int z, uint16_t state, const char *loot) {
     if (!sbb_inside(clip, x, y, z) || gw_id(w, x, y, z) == B_CHEST) return 0;

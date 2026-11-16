@@ -474,57 +474,136 @@ Player *entity_player(Entity *e) { return e && e->kind == ENT_PLAYER ? e->player
 /* Clears every pointer other entities hold to `gone` (targets, riders, AI task state). */
 volatile unsigned g_entity_riding_epoch;
 
+/* what one other entity o holds of gone, cleared (entity_forget_references' loop body) */
+static void forget_in(Entity *o, Entity *gone) {
+    if (o->riding == gone) { o->riding = NULL; entity_riding_changed(); }
+    for (int k = 0; k < o->passenger_count; k++) {
+        if (o->passengers[k] != gone) continue;
+        memmove(&o->passengers[k], &o->passengers[k + 1], sizeof(Entity *) * (size_t)(o->passenger_count - k - 1));
+        o->passenger_count--; k--;
+        entity_riding_changed();
+    }
+    Living *lv = o->lv;
+    if (lv) {
+        if (lv->attacking_player == gone) lv->attacking_player = NULL;
+        if (lv->revenge_target == gone) lv->revenge_target = NULL;
+        if (lv->last_attacked == gone) lv->last_attacked = NULL;
+        if (lv->attack_target == gone) lv->attack_target = NULL;
+        if (lv->leash_holder == gone) leash_clear(o, 1, 1);
+        for (int k = 0; k < lv->seen_count; k++) if (lv->seen[k] == gone) lv->seen[k] = NULL;
+        for (int k = 0; k < lv->unseen_count; k++) if (lv->unseen[k] == gone) lv->unseen[k] = NULL;
+        for (int k = 0; k < lv->task_count; k++) {
+            AITask *t = &lv->tasks[k];
+            if (t->target == gone || t->target2 == gone) {
+                if (t->using_) { t->using_ = 0; if (t->target == gone) t->target = NULL; if (t->target2 == gone) t->target2 = NULL; if (t->cls->reset) t->cls->reset(o, t); }
+                if (t->target == gone) t->target = NULL;
+                if (t->target2 == gone) t->target2 = NULL;
+            }
+        }
+        for (int k = 0; k < lv->ttask_count; k++) {
+            AITask *t = &lv->ttasks[k];
+            if (t->target == gone || t->target2 == gone) {
+                if (t->using_) { t->using_ = 0; if (t->target == gone) t->target = NULL; if (t->target2 == gone) t->target2 = NULL; if (t->cls->reset) t->cls->reset(o, t); }
+                if (t->target == gone) t->target = NULL;
+                if (t->target2 == gone) t->target2 = NULL;
+            }
+        }
+    }
+    const EntityVT *vt = o->type || o->kind == ENT_PLAYER ? entity_vt(o) : NULL;
+    if (vt && vt->forget) vt->forget(o, gone);
+}
+
+/* what entity_forget_references does for gone itself before the other entities: its parts first (a multi-part
+ * entity's parts go with it: nothing may keep pointing at them either), then World.onEntityRemoved - the EntityTracker
+ * keeps an Entity * per entry and this is the last moment it is valid, the caller frees it next (server.h) - and the
+ * villages' aggressors */
+void sv_track_entity_removed(World *w, Entity *e);   /* server_track.c */
+
 void entity_forget_references(World *w, Entity *gone) {
     if (!w || !w->entities) return;
-    /* a multi-part entity's parts go with it: nothing may keep pointing at them either */
     Entity **parts;
     int np = entity_parts(gone, &parts);
     for (int k = 0; k < np; k++) entity_forget_references(w, parts[k]);
-    /* World.onEntityRemoved: the EntityTracker keeps an Entity * per entry and this is the last moment it is
-     * valid - the caller frees it next (server.h) */
-    void sv_track_entity_removed(World *w, Entity *e);   /* server_track.c */
     sv_track_entity_removed(w, gone);
     villages_forget_entity(w, gone);
     EntityList *l = w->entities;
     for (int i = 0; i < l->count; i++) {
         Entity *o = l->items[i];
         if (o == gone) continue;
-        if (o->riding == gone) { o->riding = NULL; entity_riding_changed(); }
-        for (int k = 0; k < o->passenger_count; k++) {
-            if (o->passengers[k] != gone) continue;
-            memmove(&o->passengers[k], &o->passengers[k + 1], sizeof(Entity *) * (size_t)(o->passenger_count - k - 1));
-            o->passenger_count--; k--;
-            entity_riding_changed();
-        }
-        Living *lv = o->lv;
-        if (lv) {
-            if (lv->attacking_player == gone) lv->attacking_player = NULL;
-            if (lv->revenge_target == gone) lv->revenge_target = NULL;
-            if (lv->last_attacked == gone) lv->last_attacked = NULL;
-            if (lv->attack_target == gone) lv->attack_target = NULL;
-            if (lv->leash_holder == gone) leash_clear(o, 1, 1);
-            for (int k = 0; k < lv->seen_count; k++) if (lv->seen[k] == gone) lv->seen[k] = NULL;
-            for (int k = 0; k < lv->unseen_count; k++) if (lv->unseen[k] == gone) lv->unseen[k] = NULL;
-            for (int k = 0; k < lv->task_count; k++) {
-                AITask *t = &lv->tasks[k];
-                if (t->target == gone || t->target2 == gone) {
-                    if (t->using_) { t->using_ = 0; if (t->target == gone) t->target = NULL; if (t->target2 == gone) t->target2 = NULL; if (t->cls->reset) t->cls->reset(o, t); }
-                    if (t->target == gone) t->target = NULL;
-                    if (t->target2 == gone) t->target2 = NULL;
-                }
-            }
-            for (int k = 0; k < lv->ttask_count; k++) {
-                AITask *t = &lv->ttasks[k];
-                if (t->target == gone || t->target2 == gone) {
-                    if (t->using_) { t->using_ = 0; if (t->target == gone) t->target = NULL; if (t->target2 == gone) t->target2 = NULL; if (t->cls->reset) t->cls->reset(o, t); }
-                    if (t->target == gone) t->target = NULL;
-                    if (t->target2 == gone) t->target2 = NULL;
-                }
-            }
-        }
-        const EntityVT *vt = o->type || o->kind == ENT_PLAYER ? entity_vt(o) : NULL;
-        if (vt && vt->forget) vt->forget(o, gone);
+        forget_in(o, gone);
     }
+}
+
+/* [simperf] entity_forget_references(w, gone[i]) for i = 0..n-1, as those n calls in a row do it - the same calls of
+ * forget_in, the tracker and the villages, in the same order - in O(n + entities) instead of O(n * entities): the
+ * world's entities are looked at once, against a set of the gone ones (and their parts), and only those that hold one
+ * of them are visited for each. The others' visits did nothing: forget_in changes an entity only where it holds the
+ * gone one, and what a visit runs (an AI task's resetTask, leash_clear's lead drop) changes that entity's own state,
+ * never makes another entity point at a removed one, which are out of the world's list by now. vt->forget is not
+ * readable from outside, so an entity whose type has one (the firework rocket) is always visited. */
+static int forget_set_has(const Entity *const *set, unsigned mask, const Entity *p) {
+    for (unsigned h = (unsigned)((((uintptr_t)p >> 4) * 2654435761u) & mask); set[h]; h = (h + 1) & mask)
+        if (set[h] == p) return 1;
+    return 0;
+}
+static int forget_holds(const Entity *o, const Entity *const *set, unsigned mask) {
+#define HELD(p) ((p) && forget_set_has(set, mask, (p)))
+    if (HELD(o->riding)) return 1;
+    for (int k = 0; k < o->passenger_count; k++) if (HELD(o->passengers[k])) return 1;
+    const Living *lv = o->lv;
+    if (lv) {
+        if (HELD(lv->attacking_player) || HELD(lv->revenge_target) || HELD(lv->last_attacked) || HELD(lv->attack_target) ||
+            HELD(lv->leash_holder))
+            return 1;
+        for (int k = 0; k < lv->seen_count; k++) if (HELD(lv->seen[k])) return 1;
+        for (int k = 0; k < lv->unseen_count; k++) if (HELD(lv->unseen[k])) return 1;
+        for (int k = 0; k < lv->task_count; k++) if (HELD(lv->tasks[k].target) || HELD(lv->tasks[k].target2)) return 1;
+        for (int k = 0; k < lv->ttask_count; k++) if (HELD(lv->ttasks[k].target) || HELD(lv->ttasks[k].target2)) return 1;
+    }
+#undef HELD
+    const EntityVT *vt = o->type || o->kind == ENT_PLAYER ? entity_vt((Entity *)o) : NULL;
+    return vt && vt->forget;
+}
+
+static void forget_expand(Entity *gone, Entity ***v, int *n, int *cap) {
+    Entity **parts;
+    int np = entity_parts(gone, &parts);
+    for (int k = 0; k < np; k++) forget_expand(parts[k], v, n, cap);
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *v = xrealloc(*v, sizeof **v * (size_t)*cap); }
+    (*v)[(*n)++] = gone;
+}
+
+static void forget_references_batch(World *w, Entity **gone, int n) {
+    if (!w || !w->entities || n <= 0) return;
+    if (n == 1) { entity_forget_references(w, gone[0]); return; }
+    Entity **g = NULL;   /* the order entity_forget_references meets them in: each one's parts, then itself */
+    int ng = 0, gcap = 0;
+    for (int i = 0; i < n; i++) forget_expand(gone[i], &g, &ng, &gcap);
+    int scap = 16;
+    while (scap < ng * 2) scap *= 2;
+    const Entity **set = xcalloc((size_t)scap, sizeof *set);
+    for (int i = 0; i < ng; i++) {
+        unsigned h = (unsigned)((((uintptr_t)g[i] >> 4) * 2654435761u) & (unsigned)(scap - 1));
+        while (set[h] && set[h] != g[i]) h = (h + 1) & (unsigned)(scap - 1);
+        set[h] = g[i];
+    }
+    EntityList *l = w->entities;
+    Entity **holders = NULL;
+    int nh = 0;
+    for (int i = 0; i < l->count; i++) {
+        Entity *o = l->items[i];
+        if (!forget_holds(o, set, (unsigned)scap - 1)) continue;
+        if (!holders) holders = xmalloc(sizeof *holders * (size_t)l->count);
+        holders[nh++] = o;
+    }
+    for (int i = 0; i < ng; i++) {
+        sv_track_entity_removed(w, g[i]);
+        villages_forget_entity(w, g[i]);
+        for (int k = 0; k < nh; k++) if (holders[k] != g[i]) forget_in(holders[k], g[i]);
+    }
+    free(holders);
+    free(set);
+    free(g);
 }
 
 void world_remove_entity_ptr(World *w, Entity *e) {
@@ -601,11 +680,11 @@ void world_remove_dead_entities(World *w) {
         entity_remove_passengers(e);
     }
     int j = 0;
-    Entity **dead = NULL; int nd = 0;
+    Entity **dead = NULL; int nd = 0, dcap = 0;
     for (int i = 0; i < l->count; i++) {
         Entity *e = l->items[i];
         if (e->isDead && !e->player) {
-            dead = xrealloc(dead, sizeof(Entity *) * (size_t)(nd + 1));
+            if (nd == dcap) { dcap = dcap ? dcap * 2 : 64; dead = xrealloc(dead, sizeof(Entity *) * (size_t)dcap); }
             dead[nd++] = e;
             eg_unfile(l, e);
             l->players_dirty = 1;
@@ -614,7 +693,7 @@ void world_remove_dead_entities(World *w) {
         l->items[j++] = e;
     }
     l->count = j;
-    for (int i = 0; i < nd; i++) entity_forget_references(w, dead[i]);
+    forget_references_batch(w, dead, nd);   /* [simperf] entity_forget_references of each, in this order */
     for (int i = 0; i < nd; i++) entity_free(dead[i]);
     free(dead);
     id_rebuild(l);
@@ -622,10 +701,11 @@ void world_remove_dead_entities(World *w) {
 
 /* [player agent] one dead entity out of the world now (World.updateEntities' removeEntity + onEntityRemoved); its
  * index in the list, or INT_MAX when it was not removed */
-static int remove_dead_now(World *w, Entity *e) {
+static int remove_dead_now(World *w, Entity *e, int hint) {
     EntityList *l = elist(w);
-    int at = -1;
-    for (int i = 0; i < l->count; i++) if (l->items[i] == e) { at = i; break; }
+    int at = -1;   /* [simperf] hint: where the caller just had it (an entity is in the list once) */
+    if (hint >= 0 && hint < l->count && l->items[hint] == e) at = hint;
+    else for (int i = 0; i < l->count; i++) if (l->items[i] == e) { at = i; break; }
     if (at < 0 || e->player) return 0x7fffffff;
     if (e->riding) entity_dismount(e);
     entity_remove_passengers(e);
@@ -695,6 +775,41 @@ int world_entities_in_aabb(World *w, Entity *except, AABB box, EntityFilter filt
     }
     if (c != local) free(c);
     return n;
+}
+
+/* world_entities_in_aabb without a cap: every match, into local when it fits, else a malloc'd array the caller frees
+ * when it is not local - for the callers whose result depends on the whole of vanilla's list (its size, an RNG bound,
+ * each entity acted on) */
+Entity **world_entities_in_aabb_alloc(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **local,
+                                      int local_cap, int *count) {
+    *count = 0;
+    if (!w || !w->entities) return local;
+    int nc;
+    Entity **c = eg_query_copy(w->entities, box, local, local_cap, &nc);
+    int n = 0;
+    for (int i = 0; i < nc; i++) {
+        Entity *e = c[i];
+        if (e == except || e->isDead) continue;
+        if (filter && !filter(e, ctx)) continue;
+        c[n++] = e;
+    }
+    *count = n;
+    return c;
+}
+
+/* World.getEntitiesWithinAABB as Chunk's lists answer it, dead entities included (they stay filed until World.
+ * updateEntities reaches them): every match, in chunk order, into local when it fits, else a malloc'd array the caller
+ * frees when it is not local. The filter must not query again. */
+Entity **world_entities_in_aabb_all(World *w, AABB box, EntityFilter filter, void *ctx, Entity **local, int local_cap,
+                                    int *count) {
+    *count = 0;
+    if (!w || !w->entities) return local;
+    int nc;
+    Entity **c = eg_query_copy(w->entities, box, local, local_cap, &nc);
+    int n = 0;
+    for (int i = 0; i < nc; i++) if (!filter || filter(c[i], ctx)) c[n++] = c[i];
+    *count = n;
+    return c;
 }
 
 int world_entities_in_aabb_parts(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **out, int max) {
@@ -1135,8 +1250,10 @@ void entity_create_running_particles(Entity *e) {
     BState s = world_get_state(e->world, x, y, z);
     if (bs_block(s)->cls->render_type(bs_block(s), s) == RENDER_INVISIBLE) return;
     int sid; int meta = block_state_to_legacy(s, &sid);
-    world_spawn_particle(e->world, PT_BLOCK_CRACK, e->posX + ((double)jr_next_float(&e->rand) - 0.5) * (double)e->width, e->bb.minY + 0.1,
-                         e->posZ + ((double)jr_next_float(&e->rand) - 0.5) * (double)e->width, -e->motionX * 4.0, 1.5, -e->motionZ * 4.0,
+    float rv0 = jr_next_float(&e->rand);
+    float rv1 = jr_next_float(&e->rand);
+    world_spawn_particle(e->world, PT_BLOCK_CRACK, e->posX + ((double)rv0 - 0.5) * (double)e->width, e->bb.minY + 0.1,
+                         e->posZ + ((double)rv1 - 0.5) * (double)e->width, -e->motionX * 4.0, 1.5, -e->motionZ * 4.0,
                          sid | (meta << 12));
 }
 
@@ -1148,7 +1265,7 @@ void entity_do_water_splash(Entity *e) {
     if (f > 1.0f) f = 1.0f;
     const char *snd = e->kind == ENT_PLAYER ? "entity.player.splash"
                     : hostile_swim_sounds(e) ? "entity.hostile.splash" : "entity.generic.splash";
-    entity_play_sound(e, snd, f, 1.0f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
+    entity_play_sound(e, snd, f, 1.0f + jr_float_diff(&e->rand) * 0.4f);
     float fy = (float)floor_i(e->bb.minY);
     for (int i = 0; (float)i < 1.0f + e->width * 20.0f; i++) {
         float a = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
@@ -1392,6 +1509,14 @@ void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {
         if (e->world && !e->world->is_remote && !e->isDead && dx * dx + dy * dy + dz * dz > 0.0) hanging_broken_by_move(e);
         return;
     }
+    /* EntityPlayerSP.move: updateAutoJump with how far the move took the local player (the only Player of a
+     * client world) */
+    if (e->player && e->world && e->world->is_remote) {
+        double x0 = e->posX, z0 = e->posZ;
+        entity_move_impl(e, move_type, dx, dy, dz);
+        player_update_auto_jump(e->player, (float)(e->posX - x0), (float)(e->posZ - z0));
+        return;
+    }
     entity_move_impl(e, move_type, dx, dy, dz);
     /* EntityArrow.move: an arrow stuck in the ground takes the block it was moved into (a piston pushing it) */
     if (e->kind == ENT_ARROW) arrow_after_move(e);
@@ -1529,9 +1654,9 @@ static void entity_move_impl(Entity *e, int move_type, double dx, double dy, dou
                 if (f > 1.0f) f = 1.0f;
                 const char *swim = e->kind == ENT_PLAYER ? "entity.player.swim" : hostile_swim_sounds(e) ? "entity.hostile.swim" : "entity.generic.swim";
                 if (e->kind == ENT_PLAYER)
-                    world_play_sound(w, NULL, e->posX, e->posY, e->posZ, swim, SC_PLAYERS, f, 1.0f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.4f);
+                    world_play_sound(w, NULL, e->posX, e->posY, e->posZ, swim, SC_PLAYERS, f, 1.0f + jr_float_diff(&w->rand) * 0.4f);
                 else
-                    entity_play_sound(e, swim, f, 1.0f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
+                    entity_play_sound(e, swim, f, 1.0f + jr_float_diff(&e->rand) * 0.4f);
             } else {
                 play_step_sound(e, bx, by, bz, bb_block);
             }
@@ -1557,7 +1682,7 @@ static void entity_move_impl(Entity *e, int move_type, double dx, double dy, dou
     }
     if (wet && !e->isImmuneToFire && e->fire > 0) {
         /* Entity.playSound with the entity's own Random (audit: players drew from World.rand) */
-        entity_play_sound(e, "entity.generic.extinguish_fire", 0.7f, 1.6f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
+        entity_play_sound(e, "entity.generic.extinguish_fire", 0.7f, 1.6f + jr_float_diff(&e->rand) * 0.4f);
         e->fire = e->kind == ENT_PLAYER ? -20 : -1;
     }
 }
@@ -2303,7 +2428,7 @@ Entity *entity_create_by_name(World *w, const char *name) {
 
 /* The IEntityLivingData argument of the onInitialSpawn call in progress. Nested spawns made from inside one
  * (zombie chicken jockeys, spider jockey skeletons) pass null, so the pointer is saved and restored around each call. */
-static SpawnGroupData *g_spawn_group;
+static __thread SpawnGroupData *g_spawn_group;
 SpawnGroupData *entity_spawn_group(void) { return g_spawn_group; }
 
 void entity_after_spawn_init_group(Entity *e, SpawnGroupData *g) {
@@ -2729,6 +2854,10 @@ static int tracking_range(const Entity *e) {
         int r = 0, f = 0, v = 0;
         return g_mods_entity_tracking_hook && g_mods_entity_tracking_hook(e->type, &r, &f, &v) ? r : 64;
     }
+    if (e->type->legacy_id >= 300 && g_mods_entity_tracking_hook) {   /* [luaevents] a Lua type's tracking = {...} */
+        int r = 0, f = 0, v = 0;
+        if (g_mods_entity_tracking_hook(e->type, &r, &f, &v)) return r;
+    }
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
         if (entity_is_type(e, T[i].n) || (entity_type_base_name(e->type) && !strcmp(entity_type_base_name(e->type), T[i].n))) return T[i].r;
     return (e->type->flags & ETF_LIVING) ? 80 : 0;   /* IAnimals: every other mob */
@@ -2803,10 +2932,10 @@ void entity_on_item_pickup(Entity *collector, Entity *item, int amount) {
     World *w = item->world;
     if (item->kind == ENT_XP_ORB)
         world_play_sound(w, NULL, item->posX, item->posY, item->posZ, "entity.experience_orb.pickup", SC_PLAYERS, 0.1f,
-                         (jr_next_float(&av) - jr_next_float(&av)) * 0.35f + 0.9f);
+                         jr_float_diff(&av) * 0.35f + 0.9f);
     else
         world_play_sound(w, NULL, item->posX, item->posY, item->posZ, "entity.item.pickup", SC_PLAYERS, 0.2f,
-                         (jr_next_float(&av) - jr_next_float(&av)) * 1.4f + 2.0f);
+                         jr_float_diff(&av) * 1.4f + 2.0f);
     /* ParticleItemPickup (particles.c): vx = collector id, param = the packet's amount */
     world_spawn_particle(w, PT_ITEM_TAKE, item->posX, item->posY, item->posZ, (double)collector->id, 0, 0, amount);
     item->tracked = 2;
@@ -2833,7 +2962,7 @@ void world_update_entities(World *w) {
         Entity *e = world_entity_at(w, i);
         if (e->kind == ENT_PLAYER || !e->type || !entity_is_type(e, "lightning_bolt")) continue;
         if (!e->isDead) tick_one(w, e);
-        if (e->isDead && remove_dead_now(w, e) <= i) i--;   /* [player agent] weatherEffects.remove(i--) */
+        if (e->isDead && remove_dead_now(w, e, i) <= i) i--;   /* [player agent] weatherEffects.remove(i--) */
     }
     for (int i = 0; i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
@@ -2847,7 +2976,7 @@ void world_update_entities(World *w) {
         /* [player agent] World.updateEntities removes a dead entity right after its own turn: one killed by an
          * entity later in the list stays (dead) in the lists until the next tick reaches it - it still counts for
          * the spawn caps that run first */
-        if (e->isDead && remove_dead_now(w, e) <= i) i--;
+        if (e->isDead && remove_dead_now(w, e, i) <= i) i--;
     }
     for (int i = 0; i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
@@ -2910,11 +3039,24 @@ Entity *world_ray_trace_entities(World *w, Entity *viewer, Vec3d from, Vec3d to,
 /* ------------------------------------------------------------------ item entities (EntityItem) */
 /* java.lang.Math.random(): one shared Random that is NOT the world's, so drawing from it never shifts the world RNG
  * stream (EntityItem's constructor, WorldEntitySpawner and BlockLiquid all use it). */
-static JRandom g_math_random;
-static int g_math_random_init;
+static volatile int64_t g_math_seed = 8682522807148012LL & ((1LL << 48) - 1);   /* setSeed's scramble undone */
+static int32_t math_random_next(int bits) {
+    /* Random.next: compareAndSet on the seed, so the integrated server's thread and the client's both draw from it
+     * without a lock and without tearing it */
+    int64_t old, nx;
+    do {
+        old = g_math_seed;
+        nx = (int64_t)(((uint64_t)old * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1));
+#if defined(__GNUC__) || defined(__clang__)
+    } while (!__sync_bool_compare_and_swap(&g_math_seed, old, nx));
+#else
+    } while ((g_math_seed = nx, 0));
+#endif
+    return (int32_t)((uint64_t)nx >> (48 - bits));
+}
 double java_math_random(void) {
-    if (!g_math_random_init) { jr_seed(&g_math_random, 0x5DEECE66DLL ^ 8682522807148012LL); g_math_random_init = 1; }
-    return jr_next_double(&g_math_random);
+    int64_t hi = (int64_t)math_random_next(26) << 27;   /* nextDouble, the 26 bits first */
+    return (double)(hi + math_random_next(27)) * (1.0 / (double)(1LL << 53));
 }
 
 Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack) {
@@ -3041,9 +3183,11 @@ static int item_filter_any(Entity *o, void *ctx) { (void)ctx; return o->kind == 
 
 /* EntityItem.searchForOtherItemsNearby: every EntityItem in the box grown by 0.5 horizontally (itself included) */
 static void item_merge_nearby(Entity *e) {
-    Entity *list[256];
-    int n = world_entities_in_aabb(e->world, NULL, aabb_grow(e->bb, 0.5, 0.0, 0.5), item_filter_any, NULL, list, 256);
+    Entity *local[256], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(e->world, NULL, aabb_grow(e->bb, 0.5, 0.0, 0.5), item_filter_any, NULL, local, 256, &n);
     for (int i = 0; i < n; i++) item_combine(e, list[i]);
+    if (list != local) free(list);
 }
 
 /* EntityItem.onUpdate (audit: Entity.onUpdate ran after the movement instead of first, the lava bounce drew from
@@ -3062,8 +3206,8 @@ static void tick_item(Entity *e) {
     if (moved || e->ticksExisted % 25 == 0) {
         if (blk_material(world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ))) == &MAT_LAVA) {
             e->motionY = (double)0.2f;
-            e->motionX = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
-            e->motionZ = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
+            e->motionX = (double)(jr_float_diff(&e->rand) * 0.2f);
+            e->motionZ = (double)(jr_float_diff(&e->rand) * 0.2f);
             entity_play_sound(e, "entity.generic.burn", 0.4f, 2.0f + jr_next_float(&e->rand) * 0.4f);
         }
         if (!w->is_remote) item_merge_nearby(e);
@@ -3247,11 +3391,13 @@ static void falling_fall(Entity *e, float dist, float mult) {
     int n = (int)ceil(dist - 1.0f);
     if (!d->hurt_entities || n <= 0) return;
     int anvil = BS_ID(e->fallTile) == ID_ANVIL;
-    Entity *list[64];
-    int c = world_entities_in_aabb(e->world, e, e->bb, NULL, NULL, list, 64);
+    Entity *local[64], **list;
+    int c;
+    list = world_entities_in_aabb_alloc(e->world, e, e->bb, NULL, NULL, local, 64, &c);
     int dmg = floor_i((float)n * d->fall_hurt_amount);
     if (dmg > d->fall_hurt_max) dmg = d->fall_hurt_max;
     for (int i = 0; i < c; i++) entity_attack(list[i], anvil ? DMG_ANVIL : DMG_FALLING_BLOCK, (float)dmg);
+    if (list != local) free(list);
     if (anvil && (double)jr_next_float(&e->rand) < (double)0.05f + (double)n * 0.05) {
         int meta = block_state_to_legacy(e->fallTile, &(int){0});
         int dmgv = (meta >> 2) + 1;
@@ -3464,7 +3610,7 @@ const char *entity_get_string(const Entity *e, const char *key, const char *def)
         if (vt->get_string) { const char *s = vt->get_string(e, key); if (s) return s; }
     }
     if (!strcmp(key, "owner_uuid") && e->lv && e->lv->has_owner) {
-        static char buf[40];
+        static __thread char buf[40];
         uuid_to_string(e->lv->owner_most, e->lv->owner_least, buf);
         return buf;
     }

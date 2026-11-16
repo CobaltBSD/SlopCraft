@@ -83,15 +83,27 @@ unsigned cpu_features(void) {
     return cached;
 }
 
+void cpu_force_mask(unsigned mask) {
+    cached = detect(NULL, 0) & mask;
+    cached_ready = 1;
+}
+
 static void feature_names(unsigned f, char *out, int n) {
     static const struct { unsigned bit; const char *name; } N[] = {
         {CPU_SSE2, "SSE2"}, {CPU_SSSE3, "SSSE3"}, {CPU_SSE41, "SSE4.1"}, {CPU_SSE42, "SSE4.2"}, {CPU_POPCNT, "POPCNT"},
         {CPU_PCLMUL, "PCLMUL"}, {CPU_AVX, "AVX"}, {CPU_AVX2, "AVX2"}, {CPU_FMA, "FMA"}, {CPU_BMI2, "BMI2"},
     };
     int at = 0;
+    if (n <= 0) return;
     out[0] = 0;
-    for (size_t i = 0; i < sizeof N / sizeof N[0]; i++)
-        if (f & N[i].bit) at += snprintf(out + at, (size_t)(n - at > 0 ? n - at : 0), "%s%s", at ? " " : "", N[i].name);
+    /* snprintf returns the length it wanted, not what it wrote: clamp to what fits, so that out + at never points
+     * past the end of out (a truncated list is still NUL-terminated by the call that filled it). */
+    for (size_t i = 0; i < sizeof N / sizeof N[0] && at < n - 1; i++)
+        if (f & N[i].bit) {
+            int w = snprintf(out + at, (size_t)(n - at), "%s%s", at ? " " : "", N[i].name);
+            if (w < 0) break;
+            at = w < n - 1 - at ? at + w : n - 1;
+        }
     if (!at) snprintf(out, (size_t)n, "none");
 }
 

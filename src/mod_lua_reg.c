@@ -1671,7 +1671,8 @@ void modlua_reg_ench_effect_fn(const char *full, const char *which, Entity *a, E
 /* an offer a mod's trade function returned: {buy = stack or "spec", buy2, sell, max_uses, uses, reward_exp} */
 static ItemStack offer_stack(int t, const char *k) {
     ItemStack s = stack_make(0, 0, 0);
-    lua_getfield(L, t, k);
+    lua_pushstring(L, k);             /* [luaevents] raw, and nothing below raises: the offers are the mod's tables */
+    lua_rawget(L, t);
     if (lua_isstring(L, -1)) {
         char name[160];
         int meta = 0, count = 1;
@@ -1684,10 +1685,10 @@ static ItemStack offer_stack(int t, const char *k) {
         if (it) s = stack_make(it->id, count, meta);
     } else if (lua_istable(L, -1)) {
         int st = lua_gettop(L);
-        const char *n = tstr(L, st, "item", "");
+        const char *n = modlua_rstr(L, st, "item", "");
         const Item *it = n[0] ? item_by_name(n) : NULL;
-        if (it) s = stack_make(it->id, (int)tnum(L, st, "count", 1), (int)tnum(L, st, "damage", 0));
-        const char *pt = tstr(L, st, "potion", "");
+        if (it) s = stack_make(it->id, modlua_rint(L, st, "count", 1), modlua_rint(L, st, "damage", 0));
+        const char *pt = modlua_rstr(L, st, "potion", "");
         if (it && pt[0]) { s.tag = nbt_new(TAG_COMPOUND, "tag"); nbt_set_string(s.tag, "Potion", pt); }
     }
     lua_pop(L, 1);
@@ -1722,8 +1723,8 @@ void modlua_reg_trade_fn(int handle, Entity *villager, JRandom *r) {
             if (lua_istable(L, o)) {
                 ItemStack a = offer_stack(o, "buy"), b = offer_stack(o, "buy2"), c = offer_stack(o, "sell");
                 if (!stack_empty(&a) && !stack_empty(&c))
-                    villager_add_trade(villager, a, b, c, (int)tnum(L, o, "uses", 0), (int)tnum(L, o, "max_uses", 7),
-                                       tbool(L, o, "reward_exp", 1));
+                    villager_add_trade(villager, a, b, c, modlua_rint(L, o, "uses", 0), modlua_rint(L, o, "max_uses", 7),
+                                       modlua_rbool(L, o, "reward_exp", 1));
                 else { stack_free(&a); stack_free(&b); stack_free(&c); }
             }
             lua_pop(L, 1);

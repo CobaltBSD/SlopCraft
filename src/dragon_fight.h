@@ -120,8 +120,6 @@ void end_podium_generate(struct World *w, int x, int y, int z, int active);
 /* ------------------------------------------------------------------ end gateways (end_gateway.c) */
 /* WorldGenEndGateway.generate (5x5x5 bedrock frame with an END_GATEWAY in the middle). */
 void end_gateway_generate(struct World *w, int x, int y, int z);
-/* Same, and marks the tile entity so it teleports exactly to (ex, ey, ez) (TileEntityEndGateway.setExactPosition). */
-void end_gateway_generate_exact(struct World *w, int x, int y, int z, int ex, int ey, int ez);
 /* TileEntityEndGateway.teleportEntity: teleports the first entity standing in the gateway block, generating the
  * far-island exit portal on first use. Returns 1 when an entity was teleported. Called from tile_tick.c. */
 int  end_gateway_teleport(struct World *w, int x, int y, int z, int *cooldown);

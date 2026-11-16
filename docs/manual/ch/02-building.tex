@@ -33,6 +33,8 @@ make tty              # build/slopcraft-tty: no window system either, but a pict
 make forge            # the same client plus the optional Forge layer (Chapter 19); needs a JDK
 make release          # the same client with -O3 and link-time optimisation
 make pgo              # release plus profile-guided optimisation (a training run)
+make check            # the test suites against what was built (Chapter 17); builds nothing
+make install          # Unix: install what was built (below); builds nothing
 make clean
 make docs             # the manual; not part of the default target
 \end{lstlisting}
@@ -47,9 +49,15 @@ a front end skips the detection:
 
 \begin{lstlisting}
 make windows          # WGL + waveOut
-make linux            # Xlib + GLX + ALSA   (make freebsd is the same)
-make openbsd          # Xlib + GLX + sndio  (make netbsd is the same)
+make linux            # Xlib + GLX + ALSA
+make freebsd          # the same, with X11 and the packages from /usr/local
+make openbsd          # Xlib + GLX + sndio, X11 from /usr/X11R6 and packages from /usr/local
+make netbsd           # Xlib + GLX + sndio, X11 from /usr/X11R7 and pkgsrc from /usr/pkg
 \end{lstlisting}
+
+\noindent NetBSD's run-time linker searches neither \src{/usr/X11R7/lib} nor \src{/usr/pkg/lib}, so that target
+records both in the binary with \texttt{-Wl,-R}, as pkgsrc's own builds do; FreeBSD's already searches
+\src{/usr/local/lib}. The headless, terminal and server front ends take the same directories on each BSD.
 
 \noindent Every macro can be overridden on the command line, and the override is passed through to the second make
 untouched; only the ones left alone are filled in by the detection:
@@ -366,9 +374,17 @@ make fastlibs-clean    # remove build/deps; the next build is zlib and libpng al
 \end{lstlisting}
 
 \noindent \texttt{make fastlibs} runs \src{tools/deps/fastlibs.sh}. It downloads nothing: the sources are expected
-already unpacked under \src{tools/deps/src/dl\_\emph{name}/}, and each is configured with its own CMake and built
-with \texttt{ninja} --- so \texttt{cmake} and \texttt{ninja} have to be on \texttt{PATH} --- static, with the same
-compiler as the client (the bundled llvm-mingw on Windows). The output goes to \src{build/deps} of the tree it is run
+already unpacked under \src{tools/deps/src/dl\_\emph{name}/}, which is what
+\begin{lstlisting}
+sh tools/deps/fetch.sh fastlibs     # once: download, verify, unpack
+\end{lstlisting}
+\noindent does, from the release archives pinned by SHA-256 in \src{tools/deps/manifest.txt} --- the archives GitHub
+generates for each release tag, since none of the three projects publishes a checksum list or a signature;
+the manifest records the commit each archive names, which is the independent check. Each library is configured
+with its own CMake and built with \texttt{ninja} --- so \texttt{cmake} and \texttt{ninja} have to be on
+\texttt{PATH} --- static, with the same compiler as the client: the Makefile passes its \texttt{CC} (\texttt{cc}
+unless overridden, and on Windows the bundled llvm-mingw's), and the script run by hand defaults to \texttt{cc},
+then \texttt{clang}, then \texttt{gcc}. The output goes to \src{build/deps} of the tree it is run
 in, not \src{tools/deps}, so a checkout's libraries are its own. zlib-ng is built in its native API
 (\texttt{zng\_*}, \texttt{<zlib-ng.h>}, \texttt{libz-ng.a}), not its zlib-compatible one, so it sits beside the stock
 zlib instead of replacing it: saves have to keep being written by stock zlib (\S\ref{sec:compression}). libspng is
@@ -376,8 +392,10 @@ compiled against it through a small \texttt{zlib.h} that the script writes into 
 dozen zlib names \texttt{spng.c} calls onto zlib-ng's.
 
 The REQUIRE fragment of the Makefile looks for them after the required libraries, in \src{build/deps} and nowhere
-else, with the same compile-and-link probe; each one found adds its \texttt{SC\_HAVE\_} define and its library, and
-the line it prints shows them first:
+else, with the same compile-and-link probe --- one that calls a real entry point of each
+(\texttt{libdeflate\_alloc\_decompressor}, \texttt{spng\_ctx\_new} linked with zlib-ng), so an archive that is
+present but broken is left out rather than failing the client's link; each one found adds its \texttt{SC\_HAVE\_}
+define and its library, and the line it prints shows them first:
 
 \begin{lstlisting}
 make: system libraries:-Lbuild/deps/lib -ldeflate -lspng -lz-ng -Ltools/deps/lib -lz ...
@@ -775,6 +793,27 @@ chosen at run time by \texttt{plat\_is\_headless()}:
 stdio rpath wpath cpath inet dns mcast
 \end{lstlisting}
 
+\noindent plus \texttt{prot\_exec} in a build that compiles machine code while it runs: one with the Lua layer
+(\texttt{-DSC\_HAVE\_LUA}), whose LuaJIT makes its traces executable as it records them, or one with the Forge
+layer, whose JVM goes on JIT-compiling. Both happen after the lock, and without the promise the first compiled
+trace is a \texttt{SIGABRT}.
+
+The dedicated server (\texttt{build/slopcraft-server}) has a list of its own, from \texttt{sandbox\_lock\_server},
+which \src{src/server\_main.c} calls once the world is open and the game port, RCON and query are bound --- the
+headless list without \texttt{mcast} (a dedicated server has no LAN detector and never opens to LAN), with
+\texttt{prot\_exec} only for the Lua mods' JIT, since the Forge layer does not run there:
+
+\begin{lstlisting}
+stdio rpath wpath cpath inet dns
+\end{lstlisting}
+
+\noindent There is no \texttt{flock}: \texttt{session.lock} is written, not locked, as vanilla's is. Nothing is
+started either, so there is no \texttt{proc} or \texttt{exec}. Its view is the install root (\texttt{r}), the
+server directory and the world directory (\texttt{rwc}; \flag{--universe} can put the world outside the server
+directory), the resolver's three files, \texttt{/etc/localtime} and \texttt{/usr/share/zoneinfo} (\texttt{r}, for
+\texttt{localtime(3)}) and \texttt{/dev/null}. It downloads nothing, so it has no trust anchors in its view, and it
+needs no \texttt{/dev/urandom} (\texttt{arc4random\_buf}).
+
 The DRM/KMS front end (\texttt{make drm}, \S\ref{sec:drmbuild}) gets a third list, chosen at compile time by
 \texttt{-DSC\_DRM} rather than at run time --- it is the windowed list with \texttt{proc} and \texttt{exec}
 removed:
@@ -823,11 +862,22 @@ game's own paths come from \texttt{main}, because only \texttt{main} knows them:
 \texttt{/tmp/.X11-unix} and \texttt{\$XAUTHORITY} (or
 \texttt{\$HOME/.Xauthority}); \texttt{/tmp/sndio}, \texttt{/tmp/sndio-<uid>}, \texttt{/tmp/aucat-<uid>},
 \texttt{/dev/audio0}, \texttt{/dev/audioctl0} and \texttt{\$HOME/.sndio}; \texttt{/usr/X11R6},
-\texttt{/usr/local}, \texttt{/usr/lib}, \texttt{/usr/libexec} and \texttt{/usr/bin} read-and-execute for the
-driver's \texttt{dlopen} and for \texttt{xdg-open}; Mesa's shader cache
+\texttt{/usr/local}, \texttt{/usr/lib} and \texttt{/usr/libexec} read-only, for the driver's \texttt{dlopen} ---
+\texttt{ld.so} opens an object for reading and maps it, and mapping it executable is \texttt{prot\_exec}'s
+business, not the view's; \texttt{x} is \texttt{execve(2)}'s permission. The only things executed are the two
+programs the link opener tries, \texttt{/usr/local/bin/xdg-open} and \texttt{/usr/local/bin/firefox}, and
+\texttt{/bin/sh}, which runs \texttt{xdg-open} (a shell script, whose interpreter the kernel looks up within the
+same \texttt{execve}): those three are \texttt{rx}, and nothing else is. \texttt{execlp} tries each directory of
+\texttt{PATH} and simply finds nothing in the others. What the launcher and the browser do afterwards is not
+bounded by the view, which stays behind with the old image, as the pledge does (there are no execpromises). The
+DRM front end execs nothing and unveils none of the three. Then Mesa's shader cache
 (\texttt{\$MESA\_SHADER\_CACHE\_DIR}, \texttt{\$XDG\_CACHE\_HOME}, else \texttt{\$HOME/.cache});
-\texttt{/etc/resolv.conf}, \texttt{/etc/hosts} and \texttt{/etc/services}; and \texttt{/dev/urandom} and
-\texttt{/dev/null}. The headless build unveils only the last five. A build with \texttt{-DSC\_DRM} adds the
+\texttt{/etc/resolv.conf}, \texttt{/etc/hosts} and \texttt{/etc/services}; the trust anchors of the first
+\texttt{https://} resource-pack download, which \src{src/tls/net\_tls.c} reads only then, long after the lock ---
+\texttt{\$JAVA\_HOME}'s \texttt{cacerts} (a JDK under \texttt{<root>/tools} is in the root already), else
+LibreSSL's default \texttt{/etc/ssl/cert.pem} and \texttt{/etc/ssl/certs}, never \texttt{/etc/ssl/private}; and
+\texttt{/dev/urandom} and \texttt{/dev/null}. The headless build unveils only the resolver's three files, the
+trust anchors and those two devices. A build with \texttt{-DSC\_DRM} adds the
 device nodes the DRM front end holds open for the whole run and gives the console back through:
 \texttt{/dev/wskbd} and \texttt{/dev/wskbd0}, \texttt{/dev/wsmouse} and \texttt{/dev/wsmouse0},
 \texttt{/dev/ttyC0} to \texttt{/dev/ttyC5} and \texttt{/dev/ttyCcfg}.
@@ -896,6 +946,33 @@ with the client's own PNG reader, turns them into 32-bit icons, and sets the 16$
 bar) and the 32$\times$32 one as the big (taskbar, Alt+Tab) icon, both on the window class and with
 \texttt{WM\_SETICON}. When the asset index lacks them it uses the executable's icon resource instead, and failing
 that the stock application icon. The X11 front end sets no icon.
+
+\section{Installing}
+\label{sec:install}
+
+Optional, and for the Unix systems: the client runs perfectly well from \src{build/}. \texttt{make install} copies
+exactly two files --- the executable, under the name \texttt{slopcraft} whatever \texttt{EXE} it was built as, and
+the manual page \src{docs/slopcraft.6} --- and \texttt{make uninstall} removes the same two. It installs the client
+that is already built and does not build one itself, so a \texttt{make release} or \texttt{make pgo} binary is
+installed as it is rather than replaced by a default build; run \texttt{make} (or \texttt{make release}) first, and
+\texttt{make install} stops with a message when there is nothing to install. \texttt{PREFIX} decides where the files
+end up and \texttt{DESTDIR} stages them somewhere else for packaging; both are plain macros, and the same ones go to
+\texttt{make uninstall}:
+
+\begin{lstlisting}
+make install                          # /usr/local/bin/slopcraft, /usr/local/share/man/man6/slopcraft.6
+make install PREFIX="$HOME/.local"    # a per-user install
+make install DESTDIR=/tmp/pkg         # staged under /tmp/pkg/usr/local, for a package
+make uninstall                        # removes those two files again
+\end{lstlisting}
+
+\noindent It uses \texttt{mkdir -p}, \texttt{cp} and \texttt{chmod} rather than \texttt{install(1)}, which is not a
+POSIX utility. The game data is not installed: \texttt{resources/}, \texttt{assets/} and the game directory are the
+player's own and stay where they are. The client looks for them in the current directory, its parent and its
+grandparent, and then in the parent of the executable's directory --- which for an installed binary is
+\texttt{PREFIX}, where they are not --- so run an installed \texttt{slopcraft} from the tree, or point it there with
+\flag{--root} (and \flag{--gamedir} for the game directory). After installing, \texttt{man slopcraft} is the option
+reference (\S\ref{sec:import-jar} for the first run).
 
 \section{The manual}
 

@@ -179,6 +179,22 @@ over a loopback connection, as vanilla does \(em so this only moves the server's
 takes this shape whatever the option says, and says so in the log, because the mod runtime runs on the game thread
 and nowhere else.
 .TP
+.B \-\-server-thread
+The default, spelled out.
+Accepted so that older command lines keep working, and left out of
+.BR \-\-help .
+With both, the last one given wins.
+.TP
+.B \-\-no-mods
+Do not load
+.IR <gamedir>/mods ,
+neither the Lua mods nor the Forge ones: the client is then exactly vanilla.
+.TP
+.B \-\-demo
+Demo mode, as the launcher's
+.BR \-\-demo :
+the title screen offers only the demo world, which can be played for five in-game days.
+.TP
 .B \-\-ultrafps
 UltraFPS mode: trade fidelity for frame rate and memory where a constrained machine pays most \(em render scale,
 draw distances, particle limits, sky and weather, texture resolution, memory caps \(em with each trade set on the
@@ -439,6 +455,27 @@ for this run.
 .TP
 .B \-\-nogui
 Accepted and ignored; there is no server GUI.
+.PP
+And
+.BR MinecraftServer.main 's
+other options:
+.TP
+.B \-\-demo
+A demo server: a new world is the demo world, and every player plays in demo mode.
+.TP
+.B \-\-bonusChest
+A world created by this run gets the bonus chest.
+.TP
+.BI \-\-singleplayer " name"
+The server's owner
+.RB ( MinecraftServer.setServerOwner ).
+.TP
+.BI \-\-universe " dir"
+The folder the world is in, created if it is missing; the default is the server directory.
+.TP
+.B \-\-no-mods
+Do not load the Lua mods in
+.IR <dir>/mods .
 .TP
 .BR \-h ", " \-\-help ", " \-V ", " \-\-version
 As for the client.
@@ -450,8 +487,10 @@ with the vanilla defaults, creates
 and the four user lists, generates the world named by
 .B level-name
 and prints
-.B "Done! For help, type \(dqhelp\(dq"
-when it is ready.
+.B "Done (\fIt\fPs)! For help, type \(dqhelp\(dq or \(dq?\(dq"
+when it is ready, where
+.I t
+is the start-up time in seconds, to three decimals.
 .PP
 Lines typed at standard input are commands, run as the server itself: vanilla's
 .B MinecraftServer
@@ -503,10 +542,13 @@ identified by name only, with the offline UUID
 Do not put a server like this on the internet; use the whitelist.
 .PP
 .I eula.txt
-is written and read in vanilla's format, but created already accepted, with a comment saying why: SlopCraft is an
-independent reimplementation and not Mojang's software, so Mojang's EULA does not cover it. Setting
+is vanilla's: the first start creates it with
 .B eula=false
-still stops the server, because that is what the format means.
+and exits with
+.IR "You need to agree to the EULA in order to run the server. Go to eula.txt for more info." ;
+set
+.B eula=true
+in it to start the server.
 .SH OPEN TO LAN
 The pause menu's
 .B Open to LAN
@@ -665,6 +707,10 @@ processors, at most four; 0 leaves the writer alone).
 Set to 0, the server frames and compresses what it sends on its own thread instead of on a writer thread per
 remote connection.
 .TP
+.B SC_LOG_DEBUG
+The server also prints the log lines vanilla writes at debug level, which its logging configuration hides (the
+legacy server-list pings).
+.TP
 .B SC_FAST_CLOUDS
 Draw the flat fast clouds even with the clouds option set to Fancy.
 .TP
@@ -686,6 +732,114 @@ integrated server's own thread.
 .TP
 .B SC_CONVERT_SHOT
 A PNG path: write the first frame of the old-save conversion screen there.
+.PP
+These are for measuring:
+.TP
+.B SC_TIMELOG
+Log the wall-clock seconds since start-up at each step of it and at the first frames, and the asset prefetch's
+read and wait times.
+.TP
+.B SC_STREAMLOG
+Once a second while a world is open, log the frame rate, the visible and rebuilt chunk sections, the loaded
+chunks, the chunks generated and read from disk, the chunks received and the chunk provider's time: how fast a
+world fills in.
+.TP
+.B SC_MESHLOG
+Every 1000 chunk sections meshed, log the batcher threads' CPU time per section (cycles on Windows, microseconds
+elsewhere) and the quads per section.
+.TP
+.B SC_EDITLAG
+Log how long after a block changed its section's new mesh was on screen.
+.TP
+.B SC_SOUNDLOG
+Log one line per sound started: the event, the position, the volume and the pitch.
+.TP
+.B SC_JNILOG
+Every five seconds, log per call site and thread how often the mods' code was entered and how long the bus lock
+was held and waited for; for the Forge layer, each entry is one crossing into the JVM.
+.PP
+These compare a path with the one it replaced:
+.TP
+.BI SC_TRANSVBO= 0
+Draw the translucent layer on the client-array path, one draw per section, instead of from its region's vertex
+buffer.
+.TP
+.BI SC_REBUILD_ALL= 1
+Take every section inside the render distance as a rebuild candidate, not only the ones the visibility walk
+reached.
+.TP
+.BI SC_MESH_FILL= 1
+Also mesh the sections the visibility walk never reached, with what the frontier leaves idle.
+Measured, and off by default.
+.TP
+.B SC_NO_BUILD_NOW
+Do not compile the dirty sections near the eye at once on the drawing thread
+.RB ( RenderGlobal.setupTerrain 's
+updateChunkNow); they wait for the batcher threads, and a broken block can be drawn a frame late.
+.TP
+.B SC_NO_SHADERS
+No GLSL post-processing
+.RB ( ShaderGroup ):
+the glowing outline and a mod's shader are off and the three spectator views fall back to the CPU path, as on a
+card without shaders.
+.TP
+.BI SC_SIMD= level
+Cap the SIMD paths chosen at start-up:
+.B none
+(or
+.BR 0 ,
+.BR c ),
+.BR sse2 ,
+.BR sse41 ,
+.B avx
+or
+.BR avx2 .
+The results are identical at every level.
+.PP
+Threads and budgets:
+.TP
+.BI SC_GEN_WORKERS= N
+The number of world generation threads that generate chunks ahead of the server (default 2 with four or more
+processors, 1 with three, none below; at most 4; 0 turns them off).
+.TP
+.BI SC_CHUNK_BUDGET_MS= N
+The milliseconds per tick the server's
+.B PlayerChunkMap
+may spend on chunks, in place of vanilla's 50 (10 when the integrated server ticks on the frame loop).
+A fixed budget makes two builds' runs comparable.
+.TP
+.BI SC_GEN_YIELD= 0
+Forge layer: a mod's world generation holds the bus lock to its end instead of yielding it at the safe points
+found with JVMTI.
+.PP
+Screenshots, the splash and the terminal:
+.TP
+.B SC_NO_ANIM
+Freeze every animated texture on its first frame, so that two runs' screenshots differ only in what is being
+compared.
+.TP
+.BI SC_SPLASH_SHOTS= dir
+Save the frames of the Forge loading splash, and every loading frame drawn outside the frame loop, as PNGs in
+.IR dir .
+.TP
+.BI SC_SPLASH_THREAD= 0
+Draw the Forge loading splash on the client's thread instead of a thread of its own.
+.TP
+.BI SC_TTY_INPUT= source
+Terminal front end: take the keyboard from
+.B kitty
+(the kitty keyboard protocol),
+.B x11
+(the X server's key state) or
+.B timing
+(releases inferred from the auto-repeat) for the key releases, falling back to timing, instead of the best of the
+three that works
+.RB ( auto ,
+the default).
+.TP
+.BI SC_TTY_LOG= file
+Terminal front end: where the log goes when standard error is the terminal (default
+.IR slopcraft-tty.log ).
 .TP
 .B SC_NO_UNVEIL
 OpenBSD only: skip the
@@ -694,6 +848,11 @@ calls that restrict the process to the game root, the game directory and the pat
 the resolver need.  For a driver that reaches for a path the list does not know about.
 .BR pledge (2)
 is applied either way and there is no switch that turns it off; if it fails, the client exits.
+.PP
+.B SC_ANIMCHECK
+and
+.BR SC_SPANBULK ,
+named in the performance chapter of the manual, were removed with the code they measured and are ignored.
 .SH FILES
 Two directories matter, and
 .B \-\-root
@@ -861,8 +1020,6 @@ slopcraft \-\-world "My World" \-\-look 45 20 \\
 .BR make (1),
 .BR pledge (2)
 .PP
-.IR README.md ,
-and
 .I docs/manual/manual.pdf
 (built with
 .BR "make docs" ),
@@ -873,20 +1030,14 @@ There is no launcher and no authentication.
 .B \-\-username
 sets a name, not a session: a server in online mode will refuse the join.
 .IP \(bu 2
-A resource pack a server offers over
-.B http://
-or
-.B https://
-is answered with
-.BR FAILED_DOWNLOAD ,
-because the client contains no HTTP or TLS code.
-.B level://
-packs, which a world sends from its own save folder, do work.
-.IP \(bu 2
 Options are parsed in order and the last of a repeated option wins, except
 .BR \-\-exec ,
 which accumulates.
-No option is a toggle and none can be switched off again, there is no
+The only options that undo each other are
+.B \-\-server-thread
+and
+.BR \-\-no-server-thread ;
+no other can be switched off again once given, there is no
 .B \-\-
 end-of-options marker, and short options do not cluster \(em there are only two of them.
 .IP \(bu 2

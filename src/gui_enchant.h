@@ -32,7 +32,6 @@ int  ench_min_enchantability(int id, int level);
 int  ench_max_enchantability(int id, int level);
 int  ench_rarity_weight(int id);                     /* 10 / 5 / 2 / 1 */
 int  ench_is_treasure(int id);
-int  ench_is_curse(int id);
 int  ench_type_can_enchant(int id, int item_id);     /* enchantment.type.canEnchantItem */
 int  ench_type_class_can(int type, int item_id);     /* EnumEnchantmentType (ET_* order) .canEnchantItem */
 int  ench_type_by_name(const char *name);            /* "all", "armor", "armor_feet" .. "wearable"; -1 */

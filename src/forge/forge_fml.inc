@@ -363,8 +363,7 @@ static jstring JNICALL n_fml_option_label(JNIEnv *env, jclass c, jint opt) {
 /* GameSettings.saveOptions: options.txt, then sendSettingsToServer (CPacketClientSettings while there is a player) */
 static void JNICALL n_fml_options_save(JNIEnv *env, jclass c) {
     (void)env; (void)c;
-    gui_save_options(&g_game);
-    if (g_game.player) net_send_client_settings();
+    gui_save_options(&g_game);   /* (which sends the settings itself) */
 }
 
 static void JNICALL n_fml_options_send(JNIEnv *env, jclass c) {
@@ -619,15 +618,16 @@ static jstring JNICALL n_fml_shader_name(JNIEnv *env, jclass c) {
     return n ? fj_str(env, n) : NULL;
 }
 
-/* ItemRenderer.resetEquippedProgress (op 0) / updateEquippedItem (op 1): the engine's animation of the main hand's
- * item (render_entities.c; the off hand's is not animated there) */
+/* ItemRenderer.resetEquippedProgress (op 0) / updateEquippedItem (op 1): the engine's ItemRenderer, both hands
+ * (render_entities.c) */
+void item_renderer_update_equipped(Player *p);
+void item_renderer_reset_equipped(int hand);
 static void JNICALL n_fml_equip(JNIEnv *env, jclass c, jint op, jint hand) {
     (void)env; (void)c;
     Player *p = g_game.player;
     if (!ext_client_thread() || !p) return;
-    if (op == 0) { if (hand == 0) p->equipped_progress = 0.0f; return; }
-    p->prev_equipped_progress = p->equipped_progress;
-    p->equipped_progress = clampf(p->equipped_progress + 0.4f, 0.0f, 1.0f);
+    if (op == 0) { item_renderer_reset_equipped(hand ? 1 : 0); return; }
+    item_renderer_update_equipped(p);
 }
 
 /* PlayerControllerMP.processRightClickBlock with the client's player: the engine's use of the hand's item on the block

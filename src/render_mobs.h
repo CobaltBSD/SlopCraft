@@ -96,10 +96,12 @@ struct LivingRenderer {
     void *data;
 };
 
-/* The Forge layer around the engine's drawing of a living thing (src/forge/forge_ext.c; NULL without it):
+/* The mods around the engine's drawing of a living thing ([luaevents]: mods.c sets these once a mod is loaded and hands
+ * each call to the Forge layer's half, g_mods_forge_rm_*, then to the Lua mods' events; NULL without mods):
  *  - g_rm_render_event_hook: Forge's RenderLivingEvent.Pre / Post around RenderLivingBase.doRender, and for a
  *    player RenderPlayerEvent.Pre / Post around RenderPlayer.doRender (player 1) - phase 0 before, which cancels the
- *    drawing when it answers non-zero, and 1 after; what the handlers draw is drawn where the event is posted;
+ *    drawing when it answers non-zero, and 1 after; what the handlers draw is drawn where the event is posted; 2 and 3
+ *    the RenderLivingEvent.Specials.Pre / Post around RenderLivingBase.renderName (the name tag; 2 cancels it);
  *  - g_rm_layers_hook: the layers a mod added to the renderer of the thing's kind (a player's skin map renderer, a
  *    vanilla mob's renderer: RenderLivingBase.addLayer), drawn after the engine's own layers with the model posed as
  *    the engine posed its own, at the model's matrix;
@@ -166,5 +168,8 @@ void render_entity_outline_overlay(int width, int height);
 /* ---- tile entity renderer hooks used by entity layers (render_tile.c) ---- */
 /* TileEntitySkullRenderer.renderSkull(x, y, z, facing, rotation, skullType, profile, destroyStage, animateTicks); facing Facing */
 void render_tile_skull(float x, float y, float z, int facing, float rotation, int skull_type, const Nbt *owner, float anim);
+
+/* defined in render_mobs.c and used elsewhere (they had no prototype) */
+void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
 
 #endif

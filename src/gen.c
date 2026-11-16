@@ -688,6 +688,7 @@ static Nbt *gw_tile(World *w, int x, int y, int z, const char *te_id) {
     nbt_set_int(t, TAG_INT, "y", y);
     nbt_set_int(t, TAG_INT, "z", z);
     nbt_add(l, t);
+    c->te_gen++;   /* [simperf] tile_list_changed (tileentity.c, which the generator does not link) */
     c->is_modified = 1;
     return t;
 }
@@ -735,11 +736,13 @@ void gw_set_tile_nbt(World *w, int x, int y, int z, const Nbt *data) {
             t->v.i = o->v.i;   /* [blocks] the same TileEntity read from the data: it keeps its tick order */
             nbt_free(o);
             l->children[i] = t;
+            c->te_gen++;   /* [simperf] tile_list_changed */
             c->is_modified = 1;
             return;
         }
     }
     nbt_add(l, t);
+    c->te_gen++;   /* [simperf] tile_list_changed */
     c->is_modified = 1;
 }
 

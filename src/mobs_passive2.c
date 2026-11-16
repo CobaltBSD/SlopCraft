@@ -467,7 +467,7 @@ int horse_open_inventory(Entity *e, Entity *player) {
 
 static void horse_eating_sound(Entity *e) {
     horse_open_mouth(e);
-    if (!e->silent) entity_play_sound(e, "entity.horse.eat", 1.0f, 1.0f + (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f);
+    if (!e->silent) entity_play_sound(e, "entity.horse.eat", 1.0f, 1.0f + jr_float_diff(R(e)) * 0.2f);
 }
 
 static int horse_handle_eating(Entity *e, Entity *player, ItemStack *st) {
@@ -488,14 +488,17 @@ static int horse_handle_eating(Entity *e, Entity *player, ItemStack *st) {
     }
     if (e->health < entity_max_health(e) && f > 0.0f) { living_heal(e, f); bl = 1; }
     if (horse_is_child(e) && n > 0) {
-        world_spawn_particle(e->world, PT_VILLAGER_HAPPY, e->posX + (double)(jr_next_float(R(e)) * e->width * 2.0f) - (double)e->width,
-                             e->posY + 0.5 + (double)(jr_next_float(R(e)) * e->height), e->posZ + (double)(jr_next_float(R(e)) * e->width * 2.0f) - (double)e->width, 0, 0, 0, 0);
+        float rv0 = jr_next_float(R(e));
+        float rv1 = jr_next_float(R(e));
+        float rv2 = jr_next_float(R(e));
+        world_spawn_particle(e->world, PT_VILLAGER_HAPPY, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width,
+                             e->posY + 0.5 + (double)(rv1 * e->height), e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width, 0, 0, 0, 0);
         ageable_age_up(e, n, 0);
         bl = 1;
     }
     if (n2 > 0 && (bl || !hflag(e, HS_TAME)) && d->temper < horse_max_temper(e)) { bl = 1; horse_increase_temper(e, n2); }
     if (bl) {
-        if (d->htype == HT_LLAMA) { if (!e->silent) entity_play_sound(e, "entity.llama.eat", 1.0f, 1.0f + (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f); }
+        if (d->htype == HT_LLAMA) { if (!e->silent) entity_play_sound(e, "entity.llama.eat", 1.0f, 1.0f + jr_float_diff(R(e)) * 0.2f); }
         else horse_eating_sound(e);
     }
     return bl;
@@ -565,7 +568,7 @@ static int horse_interact(Entity *e, Entity *player, int hand) {
         if (!bl && !d->chested && st->id == ID_CHEST) {
             d->chested = 1;
             const char *snd = d->htype == HT_MULE ? "entity.mule.chest" : d->htype == HT_LLAMA ? "entity.llama.chest" : "entity.donkey.chest";
-            entity_play_sound(e, snd, 1.0f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
+            entity_play_sound(e, snd, 1.0f, jr_float_diff(R(e)) * 0.2f + 1.0f);
             bl = 1;
         }
         if (!(bl || horse_is_child(e) || hflag(e, HS_SADDLED) || st->id != 329)) { horse_open_gui(e, player); return 1; }
@@ -942,7 +945,7 @@ static void llama_ranged(Entity *e, Entity *target, float f) {
     double dz = target->posZ - e->posZ;
     float h = (float)sqrt(dx * dx + dz * dz) * 0.2f;
     projectile_shoot(spit, dx, dy + (double)h, dz, 1.5f, 10.0f);
-    world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, "entity.llama.spit", SC_NEUTRAL, 1.0f, 1.0f + (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f);
+    world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, "entity.llama.spit", SC_NEUTRAL, 1.0f, 1.0f + jr_float_diff(R(e)) * 0.2f);
     world_add_entity(e->world, spit);
     HD(e)->did_spit = 1;
 }
@@ -1244,7 +1247,7 @@ static int parrot_interact(Entity *e, Entity *player, int hand) {
     Living *lv = e->lv;
     if (!lv->tamed && !stack_empty(st) && (st->id == PARROT_ITEMS[0] || st->id == PARROT_ITEMS[1] || st->id == PARROT_ITEMS[2] || st->id == PARROT_ITEMS[3])) {
         shrink(player, st);
-        if (!e->silent) entity_play_sound(e, "entity.parrot.eat", 1.0f, 1.0f + (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f);
+        if (!e->silent) entity_play_sound(e, "entity.parrot.eat", 1.0f, 1.0f + jr_float_diff(R(e)) * 0.2f);
         if (e->world->is_remote) return 1;   /* [particles] the taming and its effect are the server's (!world.isRemote) */
         if (jr_next_int_n(R(e), 10) == 0 && mods_event_animal_tame(e, player)) { tameable_set_tamed_by(e, player); tameable_play_tame_effect(e, 1); }
         else tameable_play_tame_effect(e, 0);
@@ -1410,7 +1413,7 @@ static int bat_can_spawn(Entity *e) {
     return living_can_spawn_here_default(e);   /* audit: super.getCanSpawnHere() (EntityLiving: block below) */
 }
 static float bat_volume(Entity *e) { (void)e; return 0.1f; }
-static float bat_pitch(Entity *e) { return ((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f) * 0.95f; }
+static float bat_pitch(Entity *e) { return (jr_float_diff(R(e)) * 0.2f + 1.0f) * 0.95f; }
 static const char *bat_ambient(Entity *e) { return bat_hanging(e) && jr_next_int_n(R(e), 4) != 0 ? NULL : "entity.bat.ambient"; }
 static const char *bat_hurt(Entity *e, const DamageSource *s) { (void)e; (void)s; return "entity.bat.hurt"; }
 static const char *bat_death(Entity *e) { (void)e; return "entity.bat.death"; }
@@ -2408,9 +2411,13 @@ static void golem_step_particles(Entity *e) {
         BState s = world_get_state(e->world, x, y, z);
         if (blk_material(s) != &MAT_AIR) {
             int id; int meta = block_state_to_legacy(s, &id);
-            world_spawn_particle(e->world, PT_BLOCK_CRACK, e->posX + ((double)jr_next_float(R(e)) - 0.5) * (double)e->width, e->bb.minY + 0.1,
-                                 e->posZ + ((double)jr_next_float(R(e)) - 0.5) * (double)e->width, 4.0 * ((double)jr_next_float(R(e)) - 0.5), 0.5,
-                                 ((double)jr_next_float(R(e)) - 0.5) * 4.0, id | (meta << 12));
+            float rv0 = jr_next_float(R(e));
+            float rv1 = jr_next_float(R(e));
+            float rv2 = jr_next_float(R(e));
+            float rv3 = jr_next_float(R(e));
+            world_spawn_particle(e->world, PT_BLOCK_CRACK, e->posX + ((double)rv0 - 0.5) * (double)e->width, e->bb.minY + 0.1,
+                                 e->posZ + ((double)rv1 - 0.5) * (double)e->width, 4.0 * ((double)rv2 - 0.5), 0.5,
+                                 ((double)rv3 - 0.5) * 4.0, id | (meta << 12));
         }
     }
 }
@@ -2476,7 +2483,6 @@ static int golem_get_int(const Entity *e, const char *k, int *o) {
     if (!strcmp(k, "iron_golem.player_created")) { *o = d->player_created; return 1; }
     return 0;
 }
-void iron_golem_set_player_created(Entity *e, int v) { if (entity_is_type(e, "villager_golem")) DATA(e, GolemData)->player_created = v; }
 
 static int golem_set_int(Entity *e, const char *k, int v) {
     if (!strcmp(k, "iron_golem.player_created")) { DATA(e, GolemData)->player_created = v != 0; return 1; }

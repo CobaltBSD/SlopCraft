@@ -69,7 +69,6 @@ void   model_set_angles(Model *m, float f, float f2, float f3, float f4, float f
 void   model_living_anims(Model *m, Entity *e, float f, float f2, float partial);
 int    model_box_count(const Model *m);                               /* total ModelBox count over boxList */
 int    model_quad_count(const Model *m);
-void   model_free_gl(Model *m);                                       /* delete display lists (context loss) */
 
 /* Registry of built models by key, so tests can enumerate them: model_get("ModelZombie") builds on first use. */
 typedef Model *(*ModelFactory)(void);

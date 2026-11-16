@@ -8,6 +8,7 @@
 #include "events.h"
 #include "crafting.h"
 #include "tile_tick.h"
+#include "sc_thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -97,31 +98,117 @@ static Nbt **te_list(World *w, int x, int z, int create) {
     return c->tile_entities_nbt ? &c->tile_entities_nbt : NULL;
 }
 
-Nbt *tile_get(World *w, int x, int y, int z) {
-    Nbt **l = te_list(w, x, z, 0);
-    if (!l) return NULL;
-    for (int i = 0; i < (*l)->count; i++) {
-        Nbt *t = (*l)->children[i];
-        if (nbt_int(t, "x", 0) == x && nbt_int(t, "y", -1) == y && nbt_int(t, "z", 0) == z) return t;
-    }
-    return NULL;
+/* [simperf] Chunk.tileEntities is a HashMap<BlockPos, TileEntity>: the position index of a chunk's list (Chunk.te_index),
+ * so a lookup no longer walks the list reading three tags per compound (a chunk of 256 hoppers made every hopper's
+ * tick walk the list several times over). It answers exactly what the walk did - the first compound in list order
+ * whose x / y / z (nbt_int, y defaulting to -1) are the position - and is rebuilt on the first lookup after anything
+ * changed the list: every writer of a TileEntities list bumps Chunk.te_gen (tile_list_changed), and the list pointer,
+ * its children array and its count are checked as well. One table per chunk, one malloc block (world.c frees it). */
+typedef struct { int x, y, z, idx; } TeSlot;   /* idx -1: empty */
+typedef struct TeIndex {
+    const Nbt *list;
+    Nbt **children;
+    int count, cap;
+    uint32_t gen;
+    TeSlot slot[];
+} TeIndex;
+
+static unsigned te_slot_hash(int x, int y, int z) {
+    return ((unsigned)x * 73856093u) ^ ((unsigned)y * 19349663u) ^ ((unsigned)z * 83492791u);
 }
 
-void tile_remove(World *w, int x, int y, int z) {
-    Nbt **l = te_list(w, x, z, 0);
-    if (!l) return;
-    Nbt *list = *l;
+static TeIndex *te_index_build(Chunk *c) {
+    const Nbt *list = c->tile_entities_nbt;
+    int cap = 16;
+    while (cap < list->count * 2) cap *= 2;
+    TeIndex *ix = c->te_index;
+    if (!ix || ix->cap < cap || ix->cap > cap * 8) {
+        free(ix);
+        ix = xmalloc(sizeof(TeIndex) + sizeof(TeSlot) * (size_t)cap);
+        ix->cap = cap;
+        c->te_index = ix;
+    }
+    for (int i = 0; i < ix->cap; i++) ix->slot[i].idx = -1;
+    unsigned mask = (unsigned)ix->cap - 1;
     for (int i = 0; i < list->count; i++) {
-        Nbt *t = list->children[i];
-        if (nbt_int(t, "x", 0) == x && nbt_int(t, "y", -1) == y && nbt_int(t, "z", 0) == z) {
-            nbt_free(t);
-            memmove(list->children + i, list->children + i + 1, sizeof(Nbt *) * (size_t)(list->count - i - 1));
-            list->count--;
-            Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
-            if (c) c->is_modified = 1;
-            return;
+        const Nbt *t = list->children[i];
+        int x = (int)nbt_int(t, "x", 0), y = (int)nbt_int(t, "y", -1), z = (int)nbt_int(t, "z", 0);
+        unsigned h = te_slot_hash(x, y, z) & mask;
+        for (;; h = (h + 1) & mask) {
+            TeSlot *s = &ix->slot[h];
+            if (s->idx < 0) { s->x = x; s->y = y; s->z = z; s->idx = i; break; }
+            if (s->x == x && s->y == y && s->z == z) break;   /* a later duplicate: the walk found the first */
         }
     }
+    ix->list = list;
+    ix->children = list->children;
+    ix->count = list->count;
+    ix->gen = c->te_gen;
+    return ix;
+}
+
+void tile_list_changed(Chunk *c) { if (c) c->te_gen++; }
+
+/* the compound of the list at x/y/z, through the index. A chunk mesh build's thread (a flower pot's actual state reads
+ * its tile) walks the list as before instead: the index belongs to the world's own thread, which may be rebuilding it. */
+static Nbt *te_find(Chunk *c, int x, int y, int z, int *at) {
+    const Nbt *list = c->tile_entities_nbt;
+    if (!list || list->count == 0) return NULL;
+    if (world_chunk_view_active()) {
+        for (int i = 0; i < list->count; i++) {
+            Nbt *t = list->children[i];
+            if (nbt_int(t, "x", 0) == x && nbt_int(t, "y", -1) == y && nbt_int(t, "z", 0) == z) {
+                if (at) *at = i;
+                return t;
+            }
+        }
+        return NULL;
+    }
+    TeIndex *ix = c->te_index;
+    if (!ix || ix->list != list || ix->children != list->children || ix->count != list->count || ix->gen != c->te_gen)
+        ix = te_index_build(c);
+    unsigned mask = (unsigned)ix->cap - 1;
+    for (unsigned h = te_slot_hash(x, y, z) & mask;; h = (h + 1) & mask) {
+        const TeSlot *s = &ix->slot[h];
+        if (s->idx < 0) return NULL;
+        if (s->x == x && s->y == y && s->z == z) {
+            if (at) *at = s->idx;
+            return list->children[s->idx];
+        }
+    }
+}
+
+/* tile_get on a chunk already in hand (tile_tick.c's bookkeeping, which must not touch Chunk.unload_queued) */
+Nbt *tile_peek(Chunk *c, int x, int y, int z) { return c ? te_find(c, x, y, z, NULL) : NULL; }
+
+Nbt *tile_get(World *w, int x, int y, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    return c ? te_find(c, x, y, z, NULL) : NULL;
+}
+
+/* The client world's tile entities are read by the chunk mesh threads (a flower pot's contents, for its model and its
+ * tint) while the game thread edits them (SPacketUpdateTileEntity, a chunk's tile entity tags, a block broken or
+ * placed). On a remote world those edits and those reads hold this lock; it is recursive, so an edit may call
+ * another (update_tile_entity -> tile_get_or_create). The server's worlds are never meshed and never take it. */
+static ScMutex g_client_te_lock;
+__attribute__((constructor)) static void client_te_lock_init(void) { sc_rmutex_init(&g_client_te_lock); }
+void tile_client_lock(World *w) { if (w && w->is_remote) sc_mutex_lock(&g_client_te_lock); }
+void tile_client_unlock(World *w) { if (w && w->is_remote) sc_mutex_unlock(&g_client_te_lock); }
+
+void tile_remove(World *w, int x, int y, int z) {
+    tile_client_lock(w);
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    int i = -1;
+    Nbt *t = c ? te_find(c, x, y, z, &i) : NULL;
+    if (t) {
+        Nbt *list = c->tile_entities_nbt;
+        nbt_free(t);
+        memmove(list->children + i, list->children + i + 1, sizeof(Nbt *) * (size_t)(list->count - i - 1));
+        list->count--;
+        tile_list_changed(c);
+        c->is_modified = 1;
+    }
+    tile_client_unlock(w);
 }
 
 /* [blocks] World.tickableTileEntities is a list in the order tile entities joined the world: a chunk's own in the
@@ -139,6 +226,7 @@ void tile_order_assign(World *w, Nbt *t, int x, int y, int z) {
     if (!t || t->type != TAG_COMPOUND) return;
     if (++w->tile_order_seq == 0) w->tile_order_seq = 1;
     t->v.i = (int64_t)((uint64_t)te_pos_hash(x, y, z) << 32 | w->tile_order_seq);
+    tile_list_changed(world_chunk_peek(w, x >> 4, z >> 4));   /* [simperf] tile_tick.c's list looks at the chunk again */
 }
 
 uint32_t tile_order_key(const Nbt *t, int x, int y, int z) {
@@ -179,22 +267,31 @@ void tile_put_back(World *w, int x, int y, int z, Nbt *t) {
     Nbt **l = te_list(w, x, z, 1);
     if (!l) { nbt_free(t); return; }
     Nbt *list = *l;
-    for (int i = 0; i < list->count; i++) {
-        Nbt *o = list->children[i];
-        if (nbt_int(o, "x", 0) == x && nbt_int(o, "y", -1) == y && nbt_int(o, "z", 0) == z) {
-            nbt_free(o);
-            list->children[i] = t;
-            mark_chunk_modified(w, x, z);
-            return;
-        }
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    int i = -1;
+    Nbt *o = te_find(c, x, y, z, &i);
+    if (o) {
+        nbt_free(o);
+        list->children[i] = t;
+    } else {
+        nbt_add(list, t);
     }
-    nbt_add(list, t);
+    tile_list_changed(c);
     mark_chunk_modified(w, x, z);
 }
 
 void tile_spawner_defaults(Nbt *t, const char *entity);
 
+static Nbt *tile_get_or_create_unlocked(World *w, int x, int y, int z);
+
 Nbt *tile_get_or_create(World *w, int x, int y, int z) {
+    tile_client_lock(w);
+    Nbt *t = tile_get_or_create_unlocked(w, x, y, z);
+    tile_client_unlock(w);
+    return t;
+}
+
+static Nbt *tile_get_or_create_unlocked(World *w, int x, int y, int z) {
     Nbt *t = tile_get(w, x, y, z);
     if (t) return t;
     int bid = BS_ID(world_get_state(w, x, y, z));
@@ -234,6 +331,7 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z) {
     nbt_add(*l, t);
     tile_order_assign(w, t, x, y, z);   /* World.setTileEntity -> addTileEntity: last in the tickable list */
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    tile_list_changed(c);
     if (c) c->is_modified = 1;
     return t;
 }
@@ -480,8 +578,8 @@ int tile_comparator_output(World *w, int x, int y, int z) {
  * small Gaussian velocity. Takes ownership of st. */
 Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);   /* entity.c */
 void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st) {
-    static JRandom r;
-    static int ready;
+    static __thread JRandom r;
+    static __thread int ready;
     if (!ready) { jr_seed(&r, (int64_t)time(NULL) * 1000000007LL ^ (int64_t)clock() ^ INT64_C(0x2545F4914F6CDD1D)); ready = 1; }
     float fx = jr_next_float(&r) * 0.8f + 0.1f, fy = jr_next_float(&r) * 0.8f + 0.1f, fz = jr_next_float(&r) * 0.8f + 0.1f;
     while (st.count > 0) {
@@ -590,16 +688,24 @@ ItemStack tile_banner_item(World *w, int x, int y, int z) {
 }
 
 int tile_flower_pot_contents(World *w, int x, int y, int z, int *damage) {
+    tile_client_lock(w);                    /* a mesh thread may be asking (see tile_client_lock) */
+    int r;
     Nbt *t = tile_get(w, x, y, z);
-    if (!t) return -1;
-    *damage = (int)nbt_int(t, "Data", 0);
-    Nbt *item = nbt_get(t, "Item");
-    if (!item) return 0;
-    if (item->type == TAG_STRING) {
-        const Item *it = item_by_name(item->str);
-        return it ? it->id : 0;
+    if (!t) {
+        r = -1;
+    } else {
+        *damage = (int)nbt_int(t, "Data", 0);
+        Nbt *item = nbt_get(t, "Item");
+        if (!item) r = 0;
+        else if (item->type == TAG_STRING) {
+            const Item *it = item_by_name(item->str);
+            r = it ? it->id : 0;
+        } else {
+            r = (int)item->v.i;
+        }
     }
-    return (int)item->v.i;
+    tile_client_unlock(w);
+    return r;
 }
 
 void tile_flower_pot_set(World *w, int x, int y, int z, int item_id, int damage) {

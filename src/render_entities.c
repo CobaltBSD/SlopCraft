@@ -465,6 +465,80 @@ static void render_overlays(Game *g, float partial) {
     if (alpha_was) glEnable(GL_ALPHA_TEST);
 }
 
+/* ------------------------------------------------------------------ ItemRenderer's equip state
+ * One per client, as EntityRenderer.itemRenderer is: it outlives worlds, dimensions and respawns. The shown stacks
+ * (itemStackMainHand / itemStackOffHand) are references in vanilla: kept here as copies that carry the shown
+ * object's identity (ItemStack.uid), drawn from the live stack while it is still the same object. */
+static float equip_main, equip_main_prev, equip_off, equip_off_prev;
+static ItemStack shown_main, shown_off;
+
+/* Objects.equals(shown, held): the same ItemStack object (an empty stack is ItemStack.EMPTY). Forge's
+ * ForgeHooksClient.shouldCauseReequipAnimation is its negation for every item that keeps Item's default
+ * shouldCauseReequipAnimation (!oldStack.equals(newStack)): empty to empty never, empty to a stack always. */
+static int same_stack(const ItemStack *shown, const ItemStack *held) {
+    if (stack_empty(shown) || stack_empty(held)) return stack_empty(shown) && stack_empty(held);
+    return shown->uid == held->uid;
+}
+
+static void set_shown(ItemStack *shown, const ItemStack *held) {   /* itemStackMainHand = itemStack */
+    if (same_stack(shown, held) && !stack_empty(held)) return;
+    stack_free(shown);
+    if (stack_empty(held)) { memset(shown, 0, sizeof *shown); return; }
+    *shown = stack_copy(held);
+    shown->uid = held->uid;   /* the same object */
+}
+
+/* the stack the renderer draws for a hand: the live one while it is the shown object (changed in place, as the
+ * reference shows it), else the copy of the shown one */
+static const ItemStack *shown_stack(const ItemStack *shown, const ItemStack *held) {
+    return !stack_empty(shown) && same_stack(shown, held) ? held : shown;
+}
+
+/* ItemRenderer.updateEquippedItem, from EntityRenderer.updateRenderer once a tick while the game runs */
+void item_renderer_update_equipped(Player *p) {
+    equip_main_prev = equip_main;
+    equip_off_prev = equip_off;
+    const ItemStack *main = player_held(p), *off = &p->offhand;
+    if (player_is_rowing_boat(p)) {
+        equip_main = clampf(equip_main - 0.4f, 0.0f, 1.0f);
+        equip_off = clampf(equip_off - 0.4f, 0.0f, 1.0f);
+    } else {
+        float f = player_attack_strength(p, 1.0f);   /* getCooledAttackStrength(1.0F) */
+        equip_main += clampf((same_stack(&shown_main, main) ? f * f * f : 0.0f) - equip_main, -0.4f, 0.4f);
+        equip_off += clampf((float)(same_stack(&shown_off, off) ? 1 : 0) - equip_off, -0.4f, 0.4f);
+    }
+    if (equip_main < 0.1f) set_shown(&shown_main, main);
+    if (equip_off < 0.1f) set_shown(&shown_off, off);
+}
+
+/* ItemRenderer.resetEquippedProgress(hand) */
+void item_renderer_reset_equipped(int hand) {
+    if (hand == 0) equip_main = 0.0f;
+    else equip_off = 0.0f;
+}
+
+/* the state, for the tests: hand 0 main / 1 off; *prev the previous tick's progress */
+float item_renderer_equipped(int hand, float *prev) {
+    if (prev) *prev = hand ? equip_off_prev : equip_main_prev;
+    return hand ? equip_off : equip_main;
+}
+
+/* EntityRenderer.renderHand's matrices: the hand's projection (getFOVModifier without the setting, the far plane at
+ * twice the render distance) and an identity view, each shifted for the eye of a "3D Anaglyph" pass */
+static void hand_projection(Game *g, Player *p, float partial) {
+    int pass = rw_anaglyph_pass();
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    if (g_options.anaglyph) glTranslatef((float)(-(pass * 2 - 1)) * 0.07f, 0.0f, 0.0f);
+    float fov = rw_fov(g->world, p, partial, 0);
+    double zn = 0.05, zf = g_options.render_distance * 16 * 2.0, top = zn * tan(fov * M_PI / 360.0);
+    double aspect = (double)g->display_width / (double)(g->display_height ? g->display_height : 1);
+    glFrustum(-top * aspect, top * aspect, -top, top, zn, zf);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    if (g_options.anaglyph) glTranslatef((float)(pass * 2 - 1) * 0.1f, 0.0f, 0.0f);
+}
+
 void render_hand(Game *g, float partial) {
     Player *p = g->player;
     if (!p) return;
@@ -473,41 +547,18 @@ void render_hand(Game *g, float partial) {
         /* EntityRenderer.renderHand posts Forge's RenderHandEvent whatever the view; with no hand to draw it is all
          * that happens (what a handler draws, in the hand's projection) */
         if (!g_rm_hand_hook) return;
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        float fov = rw_fov(g->world, p, partial, 0);
-        double zn = 0.05, zf = g_options.render_distance * 16 * 2.0, top = zn * tan(fov * M_PI / 360.0);
-        double aspect = (double)g->display_width / (double)(g->display_height ? g->display_height : 1);
-        glFrustum(-top * aspect, top * aspect, -top, top, zn, zf);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
+        hand_projection(g, p, partial);
         g_rm_hand_hook(-1, partial, 0.0f, 0.0f, 0.0f, NULL);
         return;
     }
     if (g_options.hide_gui || p->game_type == 3) {   /* no hand or item, but EntityRenderer.renderHand still draws the overlays */
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        float fov = rw_fov(g->world, p, partial, 0);
-        double zn = 0.05, zf = g_options.render_distance * 16 * 2.0, top = zn * tan(fov * M_PI / 360.0);
-        double aspect = (double)g->display_width / (double)(g->display_height ? g->display_height : 1);
-        glFrustum(-top * aspect, top * aspect, -top, top, zn, zf);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
+        hand_projection(g, p, partial);
         glEnable(GL_DEPTH_TEST);
         if (g_rm_hand_hook) g_rm_hand_hook(-1, partial, 0.0f, 0.0f, 0.0f, NULL);
         render_overlays(g, partial);
         return;
     }
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    {
-        float fov = rw_fov(g->world, p, partial, 0);
-        double zn = 0.05, zf = g_options.render_distance * 16 * 2.0, top = zn * tan(fov * M_PI / 360.0);
-        double aspect = (double)g->display_width / (double)(g->display_height ? g->display_height : 1);
-        glFrustum(-top * aspect, top * aspect, -top, top, zn, zf);
-    }
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
+    hand_projection(g, p, partial);
     glPushMatrix();
     /* hurt camera + bobbing (same as the world camera) */
     Entity *e = &p->e;
@@ -542,40 +593,44 @@ void render_hand(Game *g, float partial) {
     glRotatef((yaw - arm_yaw) * 0.1f, 0.0f, 1.0f, 0.0f);
     float swing = e->isSwingInProgress ? ((float)e->swingProgressInt + partial) / 6.0f : 0.0f;
     if (e->isSwingInProgress && swing > 1.0f) swing = 1.0f;
-    float equip = 1.0f - (p->prev_equipped_progress + (p->equipped_progress - p->prev_equipped_progress) * partial);
+    /* renderItemInFirstPerson(partial): f6 / f8, one per hand */
+    float equip = 1.0f - (equip_main_prev + (equip_main - equip_main_prev) * partial);
+    float equip_o = 1.0f - (equip_off_prev + (equip_off - equip_off_prev) * partial);
     glEnable(GL_NORMALIZE);
     glEnable(GL_DEPTH_TEST);
     rm_lightmap_begin();   /* EntityRenderer.renderHand: enableLightmap around renderItemInFirstPerson */
-    ItemStack *held = player_held(p);
+    /* itemStackMainHand / itemStackOffHand: what is shown, which lags the held stacks while they re-equip */
+    const ItemStack *held = shown_stack(&shown_main, player_held(p));
+    const ItemStack *held_off = shown_stack(&shown_off, &p->offhand);
     /* renderItemInFirstPerson(partial): a bow being drawn hides the other hand */
     int draw_main = 1, draw_off = 1;
     if (player_is_hand_active(p)) {
         int ah = player_active_hand(p);
-        const ItemStack *active = ah ? &p->offhand : held;
+        const ItemStack *active = ah ? &p->offhand : player_held(p);   /* getActiveItemStack */
         if (item_use_action(active) == 4) { draw_main = ah == 0; draw_off = !draw_main; }
     }
     int swing_hand = e->swinging_hand;
     /* ForgeHooksClient.renderSpecificFirstPersonHand: RenderSpecificHandEvent for each hand that is drawn, which a
      * handler cancels to draw that hand's item itself */
     if (draw_main && g_rm_hand_hook && g_rm_hand_hook(0, partial, pitch, swing_hand == 0 ? swing : 0.0f, equip, held)) draw_main = 0;
-    if (draw_off && g_rm_hand_hook && g_rm_hand_hook(1, partial, pitch, swing_hand == 1 ? swing : 0.0f, 0.0f, &p->offhand)) draw_off = 0;
+    if (draw_off && g_rm_hand_hook && g_rm_hand_hook(1, partial, pitch, swing_hand == 1 ? swing : 0.0f, equip_o, held_off)) draw_off = 0;
     if (draw_main) {
         float s = swing_hand == 0 ? swing : 0.0f;
         glPushMatrix();
         if (stack_empty(held)) render_arm(g, p, equip, s);
-        else if (maps_stack_is_map(held) && stack_empty(&p->offhand)) render_map_first_person(p, partial, pitch, equip, s);
+        else if (maps_stack_is_map(held) && stack_empty(held_off)) render_map_first_person(p, partial, pitch, equip, s, held);
         else if (maps_stack_is_map(held)) render_map_first_person_side(p, equip, g_options.main_hand_right, s, held);
         else render_held_item_first_person(g, p, partial, 0, s, held, equip);
         glPopMatrix();
     }
-    if (draw_off && !stack_empty(&p->offhand)) {
+    if (draw_off && !stack_empty(held_off)) {
         float s = swing_hand == 1 ? swing : 0.0f;
-        if (maps_stack_is_map(&p->offhand)) {
+        if (maps_stack_is_map(held_off)) {
             glPushMatrix();
-            render_map_first_person_side(p, 0.0f, !g_options.main_hand_right, s, &p->offhand);
+            render_map_first_person_side(p, equip_o, !g_options.main_hand_right, s, held_off);
             glPopMatrix();
         } else {
-            render_held_item_first_person(g, p, partial, 1, s, &p->offhand, 0.0f);
+            render_held_item_first_person(g, p, partial, 1, s, held_off, equip_o);
         }
     }
     rm_lightmap_end();
@@ -610,7 +665,7 @@ static void damaged_check_world(World *w) {
 
 /* RenderGlobal.sendBlockBreakProgress: progress 0..9 creates / moves / updates the breaker's entry, anything else
  * removes it */
-void render_block_break_progress(int breaker, int x, int y, int z, int progress) {
+static void render_block_break_progress(int breaker, int x, int y, int z, int progress) {
     int i;
     for (i = 0; i < damaged_n; i++) if (damaged[i].breaker == breaker) break;
     if (progress < 0 || progress >= 10) {
@@ -671,8 +726,6 @@ static int damaged_cmp(const void *a, const void *b) {
     if (bx != by) return bx < by ? -1 : 1;
     return x->order < y->order ? -1 : x->order > y->order;
 }
-
-int render_damaged_count(void) { return damaged_n; }
 
 /* PlayerControllerMP.onPlayerDamageBlock / resetBlockRemoving: the local player's own entry */
 static void damaged_update_local(void) {
@@ -755,19 +808,12 @@ void render_block_damage(Game *g, float partial) {
     models_restore_atlas_filter();
 }
 
-/* the damage stage of the block entity at x/y/z for TileEntityRendererDispatcher (-1 when none): RenderGlobal
- * .renderEntities draws hasCustomBreakingProgress block entities a second time with their destroy stage */
-int render_damage_stage_at(int x, int y, int z) {
-    for (int i = 0; i < damaged_n; i++)
-        if (damaged[i].x == x && damaged[i].y == y && damaged[i].z == z) return damaged[i].damage;
-    return -1;
-}
 /* ------------------------------------------------------------------ rain and snow */
 
 /* Chunk.getPrecipitationHeight: first block from the top that blocks movement or is liquid, cached per column in
  * Chunk.precipitation_height (world.c resets entries to -999 when a block in the column changes). Unlike the light
  * heightmap this stops at glass, so rain does not fall through glass roofs. */
-int render_precipitation_height(World *w, int x, int z) {
+static int render_precipitation_height(World *w, int x, int z) {
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (!c) return world_get_height(w, x, z);
     int col = (x & 15) | (z & 15) << 4;
@@ -802,8 +848,8 @@ static void add_rain_particles(Game *g) {
     if (g_options.particles == 1) n3 >>= 1;
     else if (g_options.particles == 2) n3 = 0;
     for (int i = 0; i < n3; i++) {
-        int px = bx + jr_next_int_n(&r, 10) - jr_next_int_n(&r, 10);
-        int pz = bz + jr_next_int_n(&r, 10) - jr_next_int_n(&r, 10);
+        int px = bx + jr_int_diff(&r, 10);
+        int pz = bz + jr_int_diff(&r, 10);
         int py = render_precipitation_height(w, px, pz);
         int biome = world_get_biome(w, px, pz);
         if (py > by + 10 || py < by - 10 || gen_biome_rainfall(biome) <= 0.0f ||

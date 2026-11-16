@@ -395,11 +395,15 @@ static int try_place_contained_liquid(World *w, int x, int y, int z, int block_i
     if (!world_is_air(w, x, y, z) && !not_solid && !replaceable) return 0;
     if (w->dimension == -1 && block_id == ID_FLOWING_WATER) {   /* WorldProvider.doesWaterVaporize */
         world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, "block.fire.extinguish", SC_BLOCKS, 0.5f,
-                         2.6f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.8f);
+                         2.6f + jr_float_diff(&w->rand) * 0.8f);
         /* World.spawnParticle at Math.random offsets: a server world's shows nothing, and World.rand is not drawn */
-        for (int i = 0; i < 8; i++)
-            world_spawn_particle(w, PT_SMOKE_LARGE, (double)x + java_math_random(), (double)y + java_math_random(),
-                                 (double)z + java_math_random(), 0, 0, 0, 0);
+        for (int i = 0; i < 8; i++) {
+            double rv0 = java_math_random();
+            double rv1 = java_math_random();
+            double rv2 = java_math_random();
+            world_spawn_particle(w, PT_SMOKE_LARGE, (double)x + rv0, (double)y + rv1,
+                                 (double)z + rv2, 0, 0, 0, 0);
+        }
         return 1;
     }
     if ((not_solid || replaceable) && !m->liquid) world_destroy_block(w, x, y, z, 1);

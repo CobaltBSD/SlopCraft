@@ -109,8 +109,10 @@ public abstract class MinecraftServer implements net.minecraft.command.ICommandS
     public int getTickCounter() { return tickCounter; }
     public long getCurrentTime() { return System.currentTimeMillis(); }
     public static long getCurrentTimeMillis() { return System.currentTimeMillis(); }
+    /** vanilla's: the fixer the integrated server was made with, which under Forge is Minecraft's - the game's one
+     *  (FMLCommonHandler.getDataFixer) */
     public synchronized net.minecraft.util.datafix.DataFixer getDataFixer() {
-        if (dataFixer == null) dataFixer = new net.minecraftforge.common.util.CompoundDataFixer(net.minecraft.util.datafix.DataFixesManager.createFixer());
+        if (dataFixer == null) dataFixer = net.minecraftforge.fml.common.FMLCommonHandler.instance().getDataFixer();
         return dataFixer;
     }
     public String getName() { return "Server"; }

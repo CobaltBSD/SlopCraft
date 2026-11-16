@@ -1901,7 +1901,11 @@ log says what was found:
 \end{lstlisting}
 
 \noindent \texttt{SC\_SIMD} caps it --- \texttt{none} for the portable C everywhere, or \texttt{sse2},
-\texttt{sse41}, \texttt{avx}, \texttt{avx2} --- which is how the paths are compared with each other.
+\texttt{sse41}, \texttt{avx}, \texttt{avx2} --- which is how the paths are compared with each other in the game
+and in the benchmarks. The tests do it inside one process instead: \texttt{cpu\_force\_mask} sets the feature set
+to what the CPU has under a mask of the test's choosing, so a test runs a piece of work with the mask at 0 (the
+portable C), again with everything, and compares the two results byte for byte. Each SIMD path below has such a
+test, named where the path is described.
 
 FMA is detected and never used, and that is a decision rather than an omission. A fused multiply-add rounds once
 where Java rounds the product and then the sum, so any FMA in worldgen or in the simulation would move results off
@@ -2022,6 +2026,127 @@ stored state through \java{Block.getStateFromMeta} and back; runs of the same id
 2.39\,Mcycles a chunk ($-27\,\%$) with that and the inline block look-up together, the chunks unchanged (the mesh
 checksum above is computed from them).
 
+\subsection{The section codecs in SSE2 and SSSE3}
+
+Those two passes were then measured again over every section of the halloween save's four region files (4096
+chunks, 21\,136 sections), and most of what was left turned out to be per-entry work that vectorises: the same
+question asked of each of 4096 entries when the answer only changes where an entry differs from the one before it,
+and nibble arrays taken apart and put together one nibble at a time. The rule is the one above --- the same bytes and
+the same values --- and each path has the portable C beside it for \texttt{SC\_SIMD=none} and for other
+architectures.
+
+\paragraph{Where an entry changes.} A section is mostly runs: in the halloween save one entry in eight differs from
+the one before it. \texttt{PCMPEQW} of eight entries against the same eight shifted by one gives, in one movemask,
+the places where a run starts; everything that is a function of the entry --- its palette index, its stored state,
+what it adds to \java{blockRefCount} and \java{tickRefCount}, its light opacity --- is computed there and written or
+counted for the whole run. That is the palette pass of \java{BlockStateContainer.write} (the palette itself searched
+eight entries at a time), the conversion from saved to stored states in \java{AnvilChunkLoader.readChunkFromNBT}, and
+\java{ExtendedBlockStorage.recalculateRefCounts}, which the region loader, the generator and the client's chunk
+packet all call and which until now asked the block registry about every one of the 4096 entries.
+
+\paragraph{The 4-bit form.} 19\,797 of the 21\,136 sections have a palette of sixteen or fewer and go out with 4~bits
+an entry, where \java{BitArray} never splits an entry across two longs: sixteen to a long, entry~$j$ in bits
+$4j..4j+3$. Writing them packs 32 indices into two longs with one shift, two masks and a \texttt{PACKUSWB} (SSE2).
+Reading them splits every byte's two nibbles and interleaves them back into entry order, and the palette lookup is
+two \texttt{PSHUFB} (SSSE3) --- one table for the low bytes of the sixteen ids, one for the high bytes --- with FML's
+remap and the general loop's ``an index past the palette is air'' folded into the table first. The other widths
+keep the general loop.
+
+\paragraph{Blocks, Add and Data.} Loading a section joins a byte array and two nibble arrays into 4096 saved values,
+and saving splits them again; both are sixteen entries a step in SSE2 (the nibbles split and interleaved, or packed
+pairwise, beside \java{Blocks}).
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{kcycles} & \textbf{Before} & \textbf{Portable C} & \textbf{SSE2 / SSSE3} \\
+\midrule
+\endhead
+\java{BlockStateContainer.write}, per section & 101 & 39 & 19 \\
+\java{BlockStateContainer.read}, per section  & 52  & 12 & 7 (SSSE3; 12 with SSE2 alone) \\
+\java{readChunkFromNBT}, per chunk            & 789 & 729 & 540 \\
+\java{writeChunkToNBT}, per chunk             & 263 & 263 & 115 \\
+\bottomrule
+\end{longtable}
+
+\noindent The chunk figures are the whole of \texttt{chunk\_from\_nbt} and \texttt{chunk\_to\_nbt} --- entities,
+tile entities and ticks included --- on NBT already parsed, so the read and the inflate are not in them. The hash of
+every packet, every block, every count and every re-serialised chunk is the same in all three columns.
+\src{tests/test\_net.c} runs \java{BlockStateContainer.write} and \java{read} on every CPU level against the general
+loop as it was before, written out in the test, over 1500 sections of every palette size from 1 to 300 with runs
+and noise, ids up to \texttt{0xFFFF}, FML's remap on and off, and the stream cut short, padded and garbled: 48\,000
+comparisons of bytes, blocks, error flags and read positions. \src{tests/test\_saves.c} does the same for the section
+conversion and the reference counts, over every section of every chunk of the test worlds (21\,825) and 600 random
+ones with and without \java{Add} and \java{Data}.
+
+\subsection{The sky light map}
+
+\java{Chunk.generateSkylightMap}, which ends every generated chunk, walks each of the 256 columns from the top down
+twice: once for the height map (the first block with a light opacity) and once for the sky light (15 until that
+block, then each block takes its opacity off, or 1 where it has none). Every step asked the block registry for an
+opacity through a function pointer. Each column's answer depends only on the layers above it, so walking the layers
+for all 256 columns at once gives every column what walking it alone gives; that is what the SSE2 path does, the
+light of a row of sixteen columns in one register (\texttt{PSUBUSB} saturates at the 0 where a column stops) and the
+sixteen nibbles of a row merged into place by mask, with each layer's opacities read once per run of equal blocks as
+above. It stops at the layer where every column has its height and no column has light left. 35 instead of
+145\,kcycles a chunk --- about one per cent of generating one. The game takes it where nobody is told of light
+changes (the generation pool's workers and the server's worlds), because the client's world notifies the renderer of
+every nibble written and the order of those calls would differ; and it hands the chunk to the per-column loop if any
+block's opacity is outside 0..255, which only a mod could arrange. \src{tests/test\_saves.c} runs both on every
+chunk of the test worlds (4114) and compares heights, the lowest height, the precipitation heights and every sky
+light nibble.
+
+\subsection{The mipmaps}
+
+\java{TextureUtil.generateMipmapData} computes \texttt{Math.pow(v, 1/2.2)} per channel per pixel, and that is
+almost all it does: over every block and item texture of the default resources (1055 sprite frames, 101\,915 mip
+pixels) it costs 56\,Mcycles, some 17\,ms of every resource reload. A table indexed by output byte cannot replace
+\texttt{pow} without assuming that the C library's \texttt{pow} is monotonic in its last place, which no standard
+promises, and \texttt{pow} has no SIMD form that rounds as the library's does. What can be done exactly is to not ask twice:
+\texttt{blend\_colors} remembers the answer for the exact double it was asked, in a 4096-entry table keyed on its
+bits. A hit is the value the call would return, whatever the library's \texttt{pow} does, and the flat areas of
+textures ask the same means over and over --- the cost fell to 34\,Mcycles ($-40\,\%$). Larger tables did no better.
+\src{tests/test\_integration.c} compares every mip level of the stitched atlas ($1024\times512$, four levels) with
+vanilla's code using \texttt{pow} on every texel, through both of \java{blendColors}' branches: identical.
+
+\subsection{The software rasteriser}
+
+\src{src/gl\_soft.c}, the terminal and DRM front ends' GL (Chapter~\ref{ch:building}), was written for legibility
+first, ``no reason to write a SIMD inner loop'' for a terminal a couple of hundred cells across. On the DRM front end
+it fills the screen, though, and at $1920\times1080$ a frame of a terrain-like test scene (6000 textured, lit,
+fogged, alpha-tested block faces, 1000 blended ones and a GUI pass) cost 960\,Mcycles. Four changes, all exact:
+\begin{itemize}[nosep]
+  \item the per-fragment state (each unit's texture, and the four \gl{glEnable} flags the fragment stage reads, which
+        are a list and were searched four times a fragment) is looked up once per primitive;
+  \item \texttt{(int)floorf(v)} for texture coordinates is a truncation and a compare --- the x86\_64 baseline has no
+        rounding instruction, so \texttt{floorf} was a library call --- and \gl{GL\_REPEAT} on a power-of-two texture
+        is a mask instead of a division;
+  \item the depth test comes before the texture lookups: it and the alpha test only ever discard, and nothing
+        between them writes;
+  \item with SSE2, the span loop does four pixels at a time --- the three edge functions, the coverage and range
+        tests (written as ``not less than'' and the like so that a NaN passes them as it passes the scalar ones) and
+        every interpolated attribute, including the $1/w$ division, are the same operation on each pixel in four
+        lanes --- and the fragment stage has a channel per lane: the texel fetch and bilinear filter, the modulate,
+        the fog, the blend with every factor and \texttt{to\_byte}'s rounding and clamping. The covered pixels still
+        go through the fragment stage one at a time, left to right.
+\end{itemize}
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Mcycles a frame} & \textbf{Before} & \textbf{Portable C} & \textbf{SSE2} \\
+\midrule
+\endhead
+$640\times360$   & 119--128 & 101 & 74--77 ($-40\,\%$) \\
+$1920\times1080$ & 960      & 783 & 532 ($-45\,\%$) \\
+\bottomrule
+\end{longtable}
+
+\noindent Every frame hashes the same in all three columns. \src{tests/test\_gl\_soft.c} (the \texttt{gl\_soft}
+suite) draws twelve scenes with the portable C and with SSE2 and compares the colour buffers byte for byte: nearest
+and bilinear sampling, repeat and clamp, power-of-two and $24\times24$ textures, negative coordinates, modulate and
+replace, the three fog modes, every alpha and depth function, all 121 pairs of blend factors, colour masks, culling,
+the scissor, polygon offset, lines, points and triangles clipped by the near plane. It prints each scene's hash, and
+built against the file as it was before these changes it prints the same twelve.
+
 \subsection{The release build}
 
 \texttt{make} builds with \texttt{-O2}, as it always has. \texttt{make release} builds the same client with
@@ -2063,13 +2188,27 @@ driver's \gl{glTexSubImage2D} calls (\S\ref{sec:negative}). The one piece of it 
 interpolated sprites (command blocks, magma, prismarine), mixes some 4800 pixels a tick, a few hundredths of a
 millisecond however it is done.
 
-\paragraph{The mipmaps.} \java{TextureUtil.generateMipmapData} is a \texttt{pow} per channel per pixel and could
-be a table, but a table only reproduces \texttt{pow} if the C library's \texttt{pow} is monotonic in the last place,
-which no standard promises and which the atlas would then depend on; it runs once per resource load.
+\paragraph{The noise's leading elements.} What is left of \java{NoiseGeneratorImproved.populateNoiseArray} after
+the reorganisation above is mostly the elements that start a run in $y$: eight hashes, eight gradients and four
+lerps each. The gradients were tried in SSE2, two lanes at a time with the operations in Java's order --- exact,
+since each lane is the scalar expression --- and lost: 1.24 against 1.16\,Mcycles for one chunk's calls, because the
+twenty-four table reads a leading element needs had to be put into vectors one double at a time (the target has no
+gather), which costs more than the multiplies it saves. AVX, with four lanes, would gather twice as much per
+multiply saved. It was taken out again.
+
+\paragraph{The mesher's arithmetic.} Ambient occlusion's four corner averages and four brightness sums, and the
+vertex colours, are float and integer work that SSE could do four at a time exactly. Before writing it, its whole
+worth was measured by deleting it: with the averages, the sums and the colour multiplies replaced by constants
+(the world reads kept), a build of the halloween save's 600 sections near the origin took 2125--2195 against
+2187--2237\,kcycles a section, at most 3\,\%, inside the harness's spread --- and a SIMD version would keep the
+shuffles that gather the operands. A build is the world reads and the per-block calls, which is what the cache and
+the skip above went after. Left alone.
 
 \paragraph{Light propagation.} \java{World.checkLightFor} is a breadth-first walk whose every step depends on the
-last; there is nothing in it for SIMD, and it is about 3\,\% of the server thread while travelling. What did help
-it is the mesher's cache above, which takes the client's light reads during a build off the chunk path.
+last, in an order vanilla's queue fixes; there is nothing in it for SIMD, and it is about 3\,\% of the server thread
+while travelling. What did help it is the mesher's cache above, which takes the client's light reads during a build
+off the chunk path. The one light computation that is a scan rather than a walk, \java{generateSkylightMap}, is
+vectorised (above).
 
 \paragraph{Smaller changes to the mesher that did not show.} Before the cache and the skip, three changes that
 each removed instructions from the per-block path were measured and made no difference beyond the harness's
@@ -2080,9 +2219,20 @@ the last of them is worth 1--2\,\% (2705 against 2740\,kcycles a section, three 
 but they were never where the time went. The time was in asking the same questions again, and the answer was to
 stop asking.
 
-\paragraph{AVX2.} The test machine has no AVX2, so no AVX2 path was written: a path nobody has run is a path
-nobody has checked against the portable one, and every path here is required to agree with it. The dispatch in
-\src{src/cpu.c} has the level ready for when one is.
+\paragraph{AVX2 and BMI2.} The test machine has neither, so no path uses them: a path nobody has run is a path
+nobody has checked against the portable one, and every path here is required to agree with it. Both had obvious
+uses --- \texttt{PDEP}/\texttt{PEXT} for the 5- to 8-bit \java{BitArray} widths the SSE paths leave to the
+general loop, \texttt{VPSHUFB} on 32 entries for the 4-bit read --- but those widths are 6\,\% of real sections and
+the 4-bit read is 7\,kcycles a section already. The dispatch in \src{src/cpu.c} has the levels ready, and the tests
+above run every level the CPU has, so a path added for them is checked the day it runs on such a machine.
+
+\paragraph{The default build's flags.} \texttt{make}'s own \texttt{CFLAGS} now say \texttt{-ffp-contract=off} as
+the release flags do, and so do the test suites' (\src{tests/run.sh}). Nothing in the default build can contract
+today --- the default x86\_64 target has no FMA, and no function is compiled for an FMA or AVX2 target --- but a
+\texttt{CFLAGS} built from it with a \texttt{-march} added could, under clang, in any file that does not include
+\src{src/util.h}, whose pragma is what stops it everywhere else (gcc in \texttt{-std=c99} does not contract at
+all); and the SIMD paths and their portable twins are compared on the assumption that neither fuses.
+\src{src/gl\_soft.c}, which does not include \src{src/util.h}, has the pragma itself.
 
 \paragraph{Third-party libraries.} Two would pay, and neither is fetched here. \emph{libdeflate}
 (github.com/ebiggers/libdeflate) decompresses DEFLATE two to three times faster than zlib, and decompression ---
@@ -2326,6 +2476,87 @@ loading render distance 16, peak private bytes & 585--633\,MB & 768--816\,MB \\
 resident memory and a quarter more committed, for no measurable CPU in the threaded workloads, is not what UltraFPS
 mode or anybody else wants; the UCRT heap stays. \src{tools/deps/fastlibs.sh} no longer builds it.
 
+\section{The server's tick under load}
+\label{sec:perf-simload}
+
+The world tick proper is half a millisecond on an ordinary scene (Section~\ref{sec:perf-tick}), and that figure hid
+costs that grow with what the player has built. Three of them grew faster than linearly: a chunk full of hoppers,
+a large explosion, and many entities dying at once. All the changes below are bookkeeping; none of them changes
+what ticks, in which order, or which \java{java.util.Random} draws are made, and each was proved so the same way.
+
+\paragraph{How it was checked.} A harness (kept out of the tree) builds three deterministic scenes in
+\texttt{flat\_test} and runs the server's tick over them: (1) about 2100 tile entities --- a chunk with 256 hoppers
+over 256 chests, 512 hopper and full-chest pairs idling over three more chunks, 16 furnaces fed from the top and
+the side with a hopper pulling from below, 16 brewing stands --- with a hopper broken and placed again every seven
+ticks and items dropped onto the top layer; (2) twelve power-4 explosions in a 25-block cube of dirt, sand and TNT
+in air, then 120 ticks of the chain reactions and falling sand; (3) 300 mobs of eight kinds and 1500 items on a
+stone floor, 40 of them killed a tick for 60 ticks, then the entities of eight chunks unloaded at once. After every
+phase it hashes the blocks, every tile entity's NBT in list order, every entity (type, position, motion, targets,
+health, riding) and \java{World.rand}'s state. Built once against the objects as they were and once against the
+new ones, the hashes agree at every one of the eighteen points, tick by tick through the hopper scene. (Two things
+had to be pinned for a run to agree even with itself: entity \java{Random}s are seeded from the clock, as
+\java{new Random()} is, and so is the attribute modifiers' UUID source; the harness links a fixed clock.)
+
+\begin{longtable}{@{}lrr@{}}
+\toprule
+\textbf{Scene} & \textbf{Before} & \textbf{After} \\
+\midrule
+\endhead
+Tile entities: whole tick & 289\,ms & 34\,ms \\
+Tile entities: the tile entity pass alone & 289\,ms & 24\,ms \\
+One power-4 explosion in the TNT field & 11.4\,ms & 3.6\,ms \\
+Ticks after the explosions (tile entity scene still loaded) & 598\,ms & 77\,ms \\
+Mobs and items, 40 deaths a tick (tile entity scene still loaded) & 350\,ms & 43\,ms \\
+\bottomrule
+\end{longtable}
+
+\noindent Interleaved single runs on a machine other builds were sharing; the ratios held over repeated runs, the
+absolute figures moved by about a third.
+
+\paragraph{The tickable list.} \java{World.tickableTileEntities} was rebuilt every tick: every compound of every
+loaded chunk's \texttt{TileEntities} list was read for its id and position, compared against the tickable ids,
+and the result sorted by order key. Then every tile entity's update looked itself and its neighbours up with
+\java{getTileEntity}, which walked the chunk's list reading three tags per compound --- in a chunk of 256 hoppers,
+some two million string compares a tick. The list is now kept from tick to tick in key order
+(\src{src/tile\_tick.c}, \texttt{tick\_scan}): a chunk's compounds are read again only after the list changed, which
+every writer of it records (\texttt{Chunk.te\_gen}), and a chunk's position lookups go through an index of its list
+(\src{src/tileentity.c}, \texttt{tile\_get}) that answers what the walk answered, the first compound at the
+position. An entry whose tile entity is gone is dropped as the pass starts; one that comes back (a furnace put
+back by \java{BlockFurnace.setState}) comes back with a change to its chunk. A mod's tile entity is still asked
+every pass whether it ticks. \texttt{test\_tiles} checks the order against what \java{World.updateEntities} gives:
+mod tiles in five chunks tick in the order they were made, a hopper made between two of them ticks between them,
+one made again goes last, one put back keeps its place, one removed during the pass is skipped and one made during
+it ticks first in the next.
+
+\paragraph{The hopper's write-back.} A hopper reads every inventory it looks at from the tiles' \texttt{Items}
+and writes it back after (so a comparator asked mid-transfer reads what vanilla has in memory). The write rebuilt
+the whole list, so a hopper idling in front of a full chest rebuilt 32 stacks' worth of NBT a tick; that was three
+quarters of the tile entity pass once the lookups were gone. The rebuild is skipped when the list there already
+is, node for node, what it would make --- the same tags in the same order with the same names, types and values ---
+and the chunk is still marked modified as the rebuild marked it. A list in any other form (an older save's slot
+order, an int \texttt{Count}, an unknown item) is rewritten on the first look exactly as before.
+
+\paragraph{The explosion's set.} \java{Explosion.doExplosionA} adds every block its rays cross to a
+\java{HashSet}; the C kept the set as an array and searched all of it before every add, about 31\,000 ray steps
+against up to a thousand positions per explosion. The search is a hash table now, beside the array that keeps the
+insertion order the set's iteration order is computed from; \texttt{test\_blocks} compares the positions of three
+explosions, in order, with the earlier engine's.
+
+\paragraph{Entities leaving together.} When a chunk unloads (and when a client removes what the server told it
+to), its entities leave at once, and every other entity's pointers to each of them were cleared by a walk of the
+whole world per removed entity --- per pair, the AI tasks of both lists and the senses' lists. That is one walk now,
+against a set of the removed entities; only the entities that hold one of them are visited for each, in the same
+order the walks visited them. \texttt{test\_mobs} removes the same scene both ways and finds the same entities,
+targets and dropped leads.
+
+\paragraph{Smaller things.} An avoid-entity task (a wolf's, every tick, for every entity near it) matched names by
+copying the name list and \texttt{strtok}'ing it, which was a fifth of the mobs scene; it reads the list in place.
+Every chunk read and compressed packet made and freed a libdeflate decompressor; a few are kept for reuse. The
+chunk mesher's sort and face grouping keep their scratch arrays per thread instead of four to six allocations per
+layer of every section. And a connection's output that the kernel could not take at once used to wait for the
+reader thread's 50\,ms read poll, one send buffer per poll; the thread now waits for the socket to become writable
+as well.
+
 \section{Things that were tried and did not pay}
 \label{sec:negative}
 
@@ -2336,7 +2567,7 @@ from waits for it or makes the driver copy the texture. So every frame of every 
 levels, was put once into a texture of its own when the atlas is uploaded (256 frames, $1024\times128$), and a tick's
 frame changes became GPU copies --- one framebuffer draw per mip level of texel-aligned quads with nearest sampling,
 or, where the driver has it, one \gl{glCopyImageSubData} per sprite and level. Both are exact: with
-\texttt{SC\_ANIMCHECK} reading the atlas back after every tick, 54\,510 and 18\,585 copied sprite levels compared
+\texttt{SC\_ANIMCHECK} (a switch since removed, with the copies) reading the atlas back after every tick, 54\,510 and 18\,585 copied sprite levels compared
 byte for byte with what the upload writes, and none differed. Both are much slower. Three arms, interleaved:
 
 \begin{longtable}{@{}lrrr@{}}
@@ -2382,7 +2613,7 @@ $O(n_{\mathit{free}})$ --- a scan for the place and a \texttt{memmove} of the ta
 spans per layer, sixty-four in all. Replacing those sixty-four inserts with one sorted merge per layer, plus a
 shortcut for the last column of a region (whose buffers and free lists \texttt{region\_release} is about to delete
 anyway), leaves the same fully coalesced list and so cannot change anything but the time. It does not change the
-time either. With the two paths in one binary behind \texttt{SC\_SPANBULK} and the arms interleaved, the worst
+time either. With the two paths in one binary behind \texttt{SC\_SPANBULK} (removed with the change) and the arms interleaved, the worst
 frame of a second spent 18.4 and 19.0\,ms in \texttt{col\_free} with the old path and 21.4 and 19.9 with the new
 one, dropping the same 58 columns; the travelling frame rate is the same to within its own spread either way. So
 the 18\,ms is somewhere else in \texttt{col\_free} --- the sixty-four \texttt{free} calls, or the

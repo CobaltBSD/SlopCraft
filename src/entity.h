@@ -415,6 +415,14 @@ void   entity_collect_collision_boxes(World *w, Entity *except, AABB area, BoxLi
 typedef int (*EntityFilter)(Entity *e, void *ctx);
 /* World.getEntitiesWithinAABBExcludingEntity with an optional filter; returns count written (<= max) */
 int     world_entities_in_aabb(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **out, int max);
+/* world_entities_in_aabb with no cap: the matches go into local when they fit, else into a malloc'd array; the result
+ * is that array (free it when it is not local) */
+Entity **world_entities_in_aabb_alloc(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **local,
+                                      int local_cap, int *count);
+/* World.getEntitiesWithinAABB with dead entities still filed (killed this tick), unbounded: the matches go into local
+ * when they fit, else into a malloc'd array; the result is that array (free it when it is not local) */
+Entity **world_entities_in_aabb_all(World *w, AABB box, EntityFilter filter, void *ctx, Entity **local, int local_cap,
+                                    int *count);
 /* World.getClosestPlayer (max_dist < 0: unlimited); spectators excluded when exclude_spectators */
 Entity *world_closest_player(World *w, double x, double y, double z, double max_dist, int exclude_spectators);
 int     world_is_any_player_within(World *w, double x, double y, double z, double range);

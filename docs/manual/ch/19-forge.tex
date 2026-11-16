@@ -451,6 +451,23 @@ mod's blockstate and model JSON is loaded by Forge's
         Forge's chunk capabilities (\java{AttachCapabilitiesEvent<Chunk>}), saved in the chunk's
         \texttt{Level.ForgeCaps} and read back as it loads. The compound crosses to Java only while a handler
         listens for the event or a chunk has capabilities.
+  \item[Data fixers] There is one data fixer, as in Forge: \java{FMLCommonHandler.getDataFixer},
+        \java{FMLClientHandler}'s, \java{Minecraft}'s and \java{MinecraftServer}'s are the same
+        \java{CompoundDataFixer} (\src{java/full/slopcraft/forge/DataFixers.java}), the one
+        \java{DataFixesManager.createFixer} makes, vanilla's fixes on it. A mod's \java{init(modid, version)} gives it
+        a data version in the engine's fixer too (\src{src/datafix.c} \texttt{datafix\_mod\_init}, through
+        \src{src/forge/forge\_ext.c}), and from then on every chunk, \src{level.dat} and player file the engine saves
+        carries \texttt{ForgeDataVersion} --- \texttt{minecraft} 1343 and each mod's version --- beside
+        \texttt{DataVersion}, as \java{writeVersionData} writes it. As such data loads, each mod whose version there
+        is older than its own (or that it does not name) has its fixes of each type the data holds that are newer than
+        that version run on it, in its \java{ModFixs}' order, after vanilla's fixes and before vanilla's walkers carry
+        the fixer into the chunk's entities, tile entities and their items, as \java{CompoundDataFixer.process} runs
+        them. A mod's walkers (\java{registerWalker}) run on every compound of their type after vanilla's, and the
+        \java{IDataFixerData} they are handed carries the engine's fixer into what they find. A compound crosses to
+        Java only for a mod that has a fix of its type newer than the data. A world saved with no mod that has a data
+        version is written exactly as before; what a mod runs through the fixer itself (its own files, vanilla's
+        \java{TemplateManager} reading a structure) is Forge's code over the same object. The Lua mods have the
+        same fixer (chapter~\ref{ch:modding}).
   \item[Reach] Forge's \java{EntityPlayer.REACH\_DISTANCE} (\texttt{generic.reachDistance}, 5) is one of the engine's
         attributes, which a player has while a mod is loaded (\src{src/entity\_living.c}): saved with the player and
         sent to the clients as a watched attribute, as by a Forge server, so a mod's modifier on it is the engine's
@@ -734,7 +751,10 @@ mod's blockstate and model JSON is loaded by Forge's
         \java{drawWorldBackground}, \java{mouseClicked}). \java{displayGuiScreen(new GuiInventory(player))} opens
         the engine's inventory. The HUD posts \java{RenderGameOverlayEvent.Pre} and \java{Post} for each element, in
         \java{GuiIngameForge}'s order and with its \java{left\_height} and \java{right\_height} kept as it keeps them
-        (AppleSkin draws its saturation over the food bar); FML's \java{RenderTickEvent} brackets the frame, and
+        (AppleSkin draws its saturation over the food bar). A cancelled \java{Pre} leaves its element out --- no
+        \java{Post} for it, nothing added to the bar heights, and the engine does not draw that part of the HUD
+        (\java{ALL}: none of it); because the layer's HUD pass runs after the engine's HUD, whose drawing it records its
+        mods' over, the engine leaves the element out from the next frame on; FML's \java{RenderTickEvent} brackets the frame, and
         \java{WorldTickEvent} is posted for the server's worlds only, as FML posts it.
   \item[Textures a mod makes] A \java{DynamicTexture}'s pixels (a picture a mod draws, a map tile) are the
         engine's texture under the name it is bound by --- the resource the \java{TextureManager} registered it as
@@ -1333,8 +1353,9 @@ These differ from Forge and could be made the same; they are open work, not limi
   \item[A full registry] Forge's registries end at 4095 for blocks (a chunk stores \texttt{(id << 4) | meta}) and
         31999 for items, and a registration past that throws (``Invalid id 4096 - maximum id range exceeded.''), which
         FML turns into a crash. The engine's own tables have the same limits --- 4096 block ids, item ids up to
-        31999 (\texttt{ITEM\_ID\_LIMIT}), and as many entities, creative tabs and materials as Forge has, 64 mod
-        dimensions --- so they are never the smaller; a registration either of them refuses for want of room
+        31999 (\texttt{ITEM\_ID\_LIMIT}), and as many entities, creative tabs and materials as Forge has; and, as
+        Forge's \java{DimensionManager} has no limit on dimensions, neither has the engine (the server's world slots
+        grow with them: \texttt{sv\_worlds\_reserve} in \src{src/server\_net.c}) --- so they are never the smaller; a registration either of them refuses for want of room
         (\texttt{mods\_registry\_full} in \src{src/mods.h}, Forge's exception in \java{Host.modError}) stops the game
         when loading is over, on the same screen, with what was refused. It used to be skipped with a line in the log:
         with Advent of Ascension's 1400 blocks, 2700 items and 740 entities the engine's old tables (1024 blocks,

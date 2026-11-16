@@ -22,6 +22,7 @@ void sandbox_unveil(const char *path, const char *perms) { (void)path; (void)per
 void sandbox_unveil_dir(const char *path) { (void)path; }
 void sandbox_unveil_parent(const char *file) { (void)file; }
 void sandbox_lock(int headless) { (void)headless; }
+void sandbox_lock_server(void) {}
 
 #else
 
@@ -71,6 +72,24 @@ static void unveil_home(const char *rel, const char *perms, int create) {
     snprintf(path, sizeof path, "%s/%s", home, rel);
     if (create) sandbox_unveil_dir(path);
     else sandbox_unveil(path, perms);
+}
+
+/* The trust anchors src/tls/net_tls.c reads for the first https:// download (a server's resource pack).  Its SSL_CTX
+ * is made on first use, which is long after the lock, so whatever it reads has to be in the view: the JRE's
+ * cacerts under $JAVA_HOME (a JDK under <root>/tools is inside the root, readable already), else what
+ * SSL_CTX_set_default_verify_paths names - LibreSSL's /etc/ssl/cert.pem, and the hashed /etc/ssl/certs directory
+ * beside it.  The two of them only: /etc/ssl/private stays out of the view. */
+static void unveil_trust_store(void) {
+    const char *jh = getenv("JAVA_HOME");
+    if (jh && jh[0]) {
+        char p[1400];
+        snprintf(p, sizeof p, "%s/jre/lib/security/cacerts", jh);   /* a Java 8 JDK */
+        sandbox_unveil(p, "r");
+        snprintf(p, sizeof p, "%s/lib/security/cacerts", jh);       /* a JRE, Java 9+ */
+        sandbox_unveil(p, "r");
+    }
+    sandbox_unveil("/etc/ssl/cert.pem", "r");
+    sandbox_unveil("/etc/ssl/certs", "r");
 }
 
 /* The paths that are not ours: the X server, the GL driver, sndio and the resolver.  Only for the windowed
@@ -143,12 +162,15 @@ static void unveil_system_paths(void) {
     unveil_home(".sndio", "rwc", 0);         /* the sndiod authentication cookie */
 
     /* The shared libraries: X11 and Mesa live in /usr/X11R6, ports in /usr/local, ld.so and libc in /usr/lib.
-     * Read and execute only.  The GL driver is dlopened during plat_init, before this runs, but a driver that
-     * loads a second module lazily (llvmpipe falling back, a vendor layer) would fail without it. */
-    sandbox_unveil("/usr/X11R6", "rx");
-    sandbox_unveil("/usr/local", "rx");
-    sandbox_unveil("/usr/lib", "rx");
-    sandbox_unveil("/usr/libexec", "rx");
+     * Read only.  The GL driver is dlopened during plat_init, before this runs, but a driver that loads a second
+     * module lazily (llvmpipe falling back, a vendor layer) would fail without it.  dlopen needs no "x": ld.so
+     * open(2)s the object for reading and mmap(2)s it, and mapping it executable is the prot_exec promise's
+     * business, not unveil's - "x" is execve(2)'s permission, and nothing under these trees is exec'd by the
+     * game except the launchers below. */
+    sandbox_unveil("/usr/X11R6", "r");
+    sandbox_unveil("/usr/local", "r");
+    sandbox_unveil("/usr/lib", "r");
+    sandbox_unveil("/usr/libexec", "r");
     sandbox_unveil("/usr/share", "r");       /* locale and terminfo */
     sandbox_unveil("/etc/X11", "r");
 
@@ -165,12 +187,20 @@ static void unveil_system_paths(void) {
     sandbox_unveil("/etc/hosts", "r");
     sandbox_unveil("/etc/services", "r");
 
-    /* xdg-open / firefox for a chat link or the "open folder" buttons.  Only the directories the launcher can
-     * live in, plus what it needs to read to work out the browser. */
-    sandbox_unveil("/bin", "rx");
-    sandbox_unveil("/usr/bin", "rx");
-    sandbox_unveil("/usr/local/bin", "rx");
+#ifndef SC_DRM
+    /* xdg-open / firefox for a chat link or the "open folder" buttons (platform_x11.c plat_open_url, execlp in a
+     * grandchild).  Only the two programs it execs, where the packages put them, and /bin/sh: xdg-open is a
+     * "#!/bin/sh" script, and the kernel looks the interpreter up within the same execve(2), under this view.
+     * execlp tries every directory of PATH in turn; in the others the name is simply not there (ENOENT) and it
+     * goes on to the next.  What the launcher and the browser then do is not bounded by this view: execve(2)
+     * leaves the unveil state behind with the old image, and pledge is not carried across either (no
+     * execpromises).  The DRM front end execs nothing and has no exec promise, so it unveils none of this. */
+    sandbox_unveil("/usr/local/bin/xdg-open", "rx");
+    sandbox_unveil("/usr/local/bin/firefox", "rx");
+    sandbox_unveil("/bin/sh", "rx");
+#endif
 
+    unveil_trust_store();                    /* https:// resource packs (net_http.c) */
     sandbox_unveil("/dev/urandom", "r");     /* net_crypto.c, for the multiplayer handshake */
     sandbox_unveil("/dev/null", "rw");
     sandbox_unveil("/dev/tty", "rw");        /* the terminal front end; it only uses stdin/stdout, but cheap */
@@ -180,7 +210,21 @@ static void unveil_system_paths_headless(void) {
     sandbox_unveil("/etc/resolv.conf", "r");
     sandbox_unveil("/etc/hosts", "r");
     sandbox_unveil("/etc/services", "r");
+    unveil_trust_store();                    /* the headless client downloads a server's resource pack too */
     sandbox_unveil("/dev/urandom", "r");
+    sandbox_unveil("/dev/null", "rw");
+}
+
+/* The dedicated server (server_main.c): files and the network, as the headless client, minus what only a client
+ * does - it downloads nothing (no trust store), resolves no server address after it has bound its own (but RCON
+ * and query run on, and "dns" with the resolver's files is cheaper than an abort on some later lookup), and
+ * never needs /dev/urandom (arc4random_buf). localtime(3) may re-read the zone file, so the zone database is in. */
+static void unveil_system_paths_server(void) {
+    sandbox_unveil("/etc/resolv.conf", "r");
+    sandbox_unveil("/etc/hosts", "r");
+    sandbox_unveil("/etc/services", "r");
+    sandbox_unveil("/etc/localtime", "r");
+    sandbox_unveil("/usr/share/zoneinfo", "r");
     sandbox_unveil("/dev/null", "rw");
 }
 
@@ -227,8 +271,27 @@ static void unveil_system_paths_headless(void) {
 /* The headless build opens no display, no GL driver and no audio device (sound_init_offline), and its
  * plat_open_url only logs - so everything above that exists for a driver, a socket or a subprocess goes.  What is
  * left is files and the network, which is a good demonstration of what the windowed build is paying for.  mcast
- * stays: a script can open the multiplayer screen, and the LAN detector runs there too. */
-#define PLEDGE_HEADLESS "stdio rpath wpath cpath inet dns mcast"
+ * stays: a script can open the multiplayer screen, and the LAN detector runs there too.  prot_exec comes back in a
+ * build with something that compiles machine code while it runs: LuaJIT's JIT (SC_HAVE_LUA) mprotects its traces
+ * executable as it records them, and the JVM of the Forge layer (FORGE) goes on JIT-compiling for the whole run -
+ * both after this lock, and either one without the promise is a SIGABRT at its first compiled trace. */
+#if defined(SC_HAVE_LUA) || defined(FORGE)
+#define PLEDGE_JIT " prot_exec"
+#else
+#define PLEDGE_JIT ""
+#endif
+#define PLEDGE_HEADLESS "stdio rpath wpath cpath inet dns mcast" PLEDGE_JIT
+
+/* The dedicated server (sandbox_lock_server): the headless list minus mcast - it has no multiplayer screen and no
+ * LAN detector, and it never opens to LAN either (that is the integrated server's /publish) - so files (the
+ * world, the player data, the JSON lists, crash reports), the listening socket, RCON and query, and the
+ * resolver.  No flock: session.lock is written, not locked, as vanilla's is.  No proc or exec: nothing is started.
+ * prot_exec only for the Lua mods' JIT; the Forge layer does not run on the dedicated server. */
+#ifdef SC_HAVE_LUA
+#define PLEDGE_SERVER "stdio rpath wpath cpath inet dns prot_exec"
+#else
+#define PLEDGE_SERVER "stdio rpath wpath cpath inet dns"
+#endif
 
 /* The DRM/KMS front end (make drm) is the windowed list minus two promises and plus nothing:
  *   proc, exec  go.  plat_open_url on a bare console has nothing to hand a URL to and only logs it, so nothing
@@ -350,6 +413,20 @@ void sandbox_lock(int headless) {
             fatal("unveil(NULL, NULL) failed: %s", strerror(errno));
     }
     /* Mandatory.  Carrying on unsandboxed after this fails is not an option the user asked for. */
+    promises = pledge_or_reduce(promises);
+    log_info("sandbox: pledge(\"%s\")%s", promises, unveil_off() ? "" : ", unveil locked");
+}
+
+void sandbox_lock_server(void) {
+    const char *promises = PLEDGE_SERVER;
+
+    if (unveil_off()) {
+        log_warn("SC_NO_UNVEIL set: the filesystem is not restricted (pledge still applies)");
+    } else {
+        unveil_system_paths_server();
+        if (unveil(NULL, NULL) == -1)
+            fatal("unveil(NULL, NULL) failed: %s", strerror(errno));
+    }
     promises = pledge_or_reduce(promises);
     log_info("sandbox: pledge(\"%s\")%s", promises, unveil_off() ? "" : ", unveil locked");
 }

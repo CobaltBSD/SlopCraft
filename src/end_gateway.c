@@ -45,11 +45,6 @@ static void gateway_set_exit(World *w, int x, int y, int z, int ex, int ey, int 
     if (exact) nbt_set_int(t, TAG_BYTE, "ExactTeleport", 1);
 }
 
-void end_gateway_generate_exact(World *w, int x, int y, int z, int ex, int ey, int ez) {
-    end_gateway_generate(w, x, y, z);
-    gateway_set_exit(w, x, y, z, ex, ey, ez, 1);
-}
-
 /* WorldGenEndIsland (only used when a gateway has to make its own landing spot) */
 static void end_island(World *w, JRandom *rand, int x, int y, int z) {
     float f = (float)(jr_next_int_n(rand, 3) + 4);

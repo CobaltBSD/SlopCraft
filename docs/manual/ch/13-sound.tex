@@ -54,7 +54,11 @@ Sound uses up to three threads:
 \end{description}
 
 All shared state --- the voices, the cache entries, the load queue --- is guarded by one mutex. The mixer holds it
-while it mixes one block of at most 1024 frames.
+while it mixes one block of at most 1024 frames, but not while it decodes: before each block the streaming voices'
+decoders are taken out of their voices under the lock, the frames the block needs are decoded with the lock released,
+and the decoders are put back (or closed, when the game stopped the sound meanwhile). The game thread's play, update
+and tick calls therefore never wait for a Vorbis decode, and the samples are the same as if the decode had run under
+the lock.
 
 \section{The registry: \texttt{sounds.json}}
 
@@ -147,7 +151,8 @@ A request goes through the steps of \java{SoundManager.playSound}, in its order:
 \end{enumerate}
 
 Sounds that were decoded before start at once. The first time a non-streaming sound is played, its decoding is
-queued on the loader thread and the voice stays silent until the samples are ready, then starts from the beginning;
+queued on the loader thread --- the queue has no limit, so no sound is ever dropped for a burst of new ones --- and
+the voice stays silent until the samples are ready, then starts from the beginning;
 decoded sounds stay cached until the game exits. A streaming sound likewise waits for its decoder to open.
 
 \subsection{Voices}

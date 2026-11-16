@@ -25,7 +25,6 @@ extern const char *const FACE_NAME[6];
 /* Horizontal index (EnumFacing.getHorizontalIndex): south=0, west=1, north=2, east=3 */
 extern const Facing HORIZONTAL[4];
 int facing_horizontal_index(Facing f);
-Facing facing_from_name(const char *name);  /* returns -1 as Facing on failure */
 Facing facing_rotate_y(Facing f);           /* clockwise seen from above */
 Facing facing_rotate_y_ccw(Facing f);
 
@@ -78,16 +77,10 @@ int     jr_next_bool(JRandom *r);
 float   jr_next_float(JRandom *r);
 double  jr_next_double(JRandom *r);
 double  jr_next_gaussian(JRandom *r);
-
-/* 4x4 column-major float matrices for rendering */
-typedef struct { float m[16]; } Mat4;
-Mat4 mat4_identity(void);
-Mat4 mat4_mul(Mat4 a, Mat4 b);
-Mat4 mat4_perspective(float fovy_deg, float aspect, float znear, float zfar);
-Mat4 mat4_ortho(float l, float r, float b, float t, float n, float f);
-Mat4 mat4_translate(float x, float y, float z);
-Mat4 mat4_rotate(float deg, float x, float y, float z);
-Mat4 mat4_scale(float x, float y, float z);
-Vec3f mat4_transform(Mat4 m, Vec3f v);
+/* rand.nextFloat() - rand.nextFloat() (and the double and nextInt(bound) forms) with the left draw first, as Java
+ * evaluates it: C leaves the two operands of a - b unsequenced, so writing it inline is compiler-dependent */
+float   jr_float_diff(JRandom *r);
+double  jr_double_diff(JRandom *r);
+int32_t jr_int_diff(JRandom *r, int32_t bound);
 
 #endif

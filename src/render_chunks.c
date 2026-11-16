@@ -27,6 +27,7 @@
 #include "options.h"
 #include "ultrafps.h"   /* UltraFPS: builder threads, uploads per frame, biome blend, mesh copies */
 #include "render_gl.h"   /* UltraFPS: the GLSL terrain program and its vertex */
+#include "render_shader.h"   /* gl_caps: which of the entry points below the GL really has */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,18 +135,26 @@ static void vbo_init(void) {
     static int tried;
     if (tried) return;
     tried = 1;
-    p_active_texture = (PFNActiveTexture)plat_gl_proc("glActiveTexture");
-    p_client_active_texture = (PFNActiveTexture)plat_gl_proc("glClientActiveTexture");
-    if (!getenv("SC_NO_MULTIDRAW")) p_multi_draw_arrays = (PFNMultiDrawArrays)plat_gl_proc("glMultiDrawArrays");
-    p_copy_buffer_sub_data = (PFNCopyBufferSubData)plat_gl_proc("glCopyBufferSubData");
+    /* each entry point only where the version or the extension string promises it: a non-NULL pointer is no proof
+     * (GLX hands out stubs for any name) */
+    const GlCaps *caps = gl_caps();
+    int v = caps->version;
+    p_active_texture = (PFNActiveTexture)gl_proc_checked(v >= 13, "glActiveTexture", caps->multitexture, "glActiveTextureARB");
+    p_client_active_texture = (PFNActiveTexture)gl_proc_checked(v >= 13, "glClientActiveTexture", caps->multitexture,
+                                                                "glClientActiveTextureARB");
+    if (!getenv("SC_NO_MULTIDRAW"))
+        p_multi_draw_arrays = (PFNMultiDrawArrays)gl_proc_checked(v >= 14, "glMultiDrawArrays", caps->multi_draw,
+                                                                  "glMultiDrawArraysEXT");
+    /* ARB_copy_buffer names its entry point without a suffix */
+    p_copy_buffer_sub_data = (PFNCopyBufferSubData)gl_proc_checked(caps->copy_buffer, "glCopyBufferSubData", 0, NULL);
     g_mt = p_active_texture && p_client_active_texture && getenv("SC_NO_LIGHTMAP_TEX") == NULL;
     log_info("chunks: lightmap %s", g_mt ? "texture on unit 1" : "applied on the CPU");
     if (!g_options.use_vbo) { log_info("chunks: vertex buffers disabled by useVbo"); return; }
-    p_gen_buffers = (PFNGenBuffers)plat_gl_proc("glGenBuffers");
-    p_delete_buffers = (PFNDeleteBuffers)plat_gl_proc("glDeleteBuffers");
-    p_bind_buffer = (PFNBindBuffer)plat_gl_proc("glBindBuffer");
-    p_buffer_data = (PFNBufferData)plat_gl_proc("glBufferData");
-    p_buffer_sub_data = (PFNBufferSubData)plat_gl_proc("glBufferSubData");
+    p_gen_buffers = (PFNGenBuffers)gl_proc_checked(v >= 15, "glGenBuffers", caps->vbo_arb, "glGenBuffersARB");
+    p_delete_buffers = (PFNDeleteBuffers)gl_proc_checked(v >= 15, "glDeleteBuffers", caps->vbo_arb, "glDeleteBuffersARB");
+    p_bind_buffer = (PFNBindBuffer)gl_proc_checked(v >= 15, "glBindBuffer", caps->vbo_arb, "glBindBufferARB");
+    p_buffer_data = (PFNBufferData)gl_proc_checked(v >= 15, "glBufferData", caps->vbo_arb, "glBufferDataARB");
+    p_buffer_sub_data = (PFNBufferSubData)gl_proc_checked(v >= 15, "glBufferSubData", caps->vbo_arb, "glBufferSubDataARB");
     g_vbo_ok = p_gen_buffers && p_delete_buffers && p_bind_buffer && p_buffer_data && p_buffer_sub_data;
     log_info("chunks: vertex buffers %s", g_vbo_ok ? "enabled" : "unavailable, using client arrays");
     /* UltraFPS (ultrafps.h): the region buffers hold 16-byte vertices drawn by a GLSL program where the GL has one
@@ -761,12 +770,17 @@ void chunks_init(World *w, const RenderSettings *s) {
 
 static void light_set_clear(void);   /* RenderGlobal.setLightUpdates, below */
 
+/* mods_models.c: what the mods resolved per position for the world that stops being drawn (and the models it outlived),
+ * dropped once no batcher thread can be reading them. NULL until a mod gives a position a model. */
+void (*g_chunks_world_released_hook)(void);
+
 void chunks_shutdown(void) {
     thread_guard_client_only("chunks_shutdown");
     /* Nothing may still be reading the world or a column: take back what the batcher has not started, wait for what
      * it has, and throw away what it produced. */
     pool_cancel_queued();
     pool_drain();
+    if (g_chunks_world_released_hook) g_chunks_world_released_hook();
     if (g_meshlog > 0) meshlog_report();
     if (g_w) g_w->rendered = 0;
     for (BuildJob *j = g_done_head; j;) {
@@ -804,6 +818,11 @@ void chunks_quiesce(void) {
 }
 
 void chunks_settings_changed(const RenderSettings *s) {
+    /* the batcher threads read g_set, the leaves and biome-blend flags and the block renderer's sprite cache while
+     * they mesh: they stop first, as for a reload, and every section is built again below anyway */
+    thread_guard_client_only("chunks_settings_changed");
+    pool_cancel_queued();
+    pool_drain();
     apply_settings(s);
     for (int i = 0; i < COL_BUCKETS; i++)
         for (Column *c = g_cols[i]; c; c = c->next)
@@ -934,10 +953,23 @@ static int cmp_quad_desc(const void *a, const void *b) {
     return qa->idx - qb->idx;   /* stable */
 }
 
+/* [simperf] scratch for sort_quads and group_mesh, kept per thread (they run on the batcher threads, and sort_quads
+ * on the game thread too) instead of four to six mallocs per layer of every section built: grows, never shrinks */
+static __thread void *t_rc_scratch[4];
+static __thread size_t t_rc_scratch_cap[4];
+static void *rc_scratch(int k, size_t n) {
+    if (n > t_rc_scratch_cap[k]) {
+        free(t_rc_scratch[k]);
+        t_rc_scratch_cap[k] = n + n / 2;
+        t_rc_scratch[k] = xmalloc(t_rc_scratch_cap[k]);
+    }
+    return t_rc_scratch[k];
+}
+
 static void sort_quads(RMesh *m, float cx, float cy, float cz) {
     int n = m->count / 4;
     if (n < 2) return;
-    QuadSort *q = xmalloc(sizeof(QuadSort) * (size_t)n);
+    QuadSort *q = rc_scratch(0, sizeof(QuadSort) * (size_t)n);
     for (int i = 0; i < n; i++) {
         const Vertex *v = &m->v[i * 4];
         float x = (v[0].x + v[1].x + v[2].x + v[3].x) * 0.25f - cx;
@@ -947,15 +979,15 @@ static void sort_quads(RMesh *m, float cx, float cy, float cz) {
         q[i].idx = i;
     }
     qsort(q, (size_t)n, sizeof(QuadSort), cmp_quad_desc);
-    Vertex *nv = xmalloc(sizeof(Vertex) * (size_t)m->cap);
-    RVAttr *na = xmalloc(sizeof(RVAttr) * (size_t)m->cap);
+    /* the quads in sorted order, back into the mesh's own arrays from a copy of them */
+    Vertex *sv = rc_scratch(1, sizeof(Vertex) * (size_t)n * 4);
+    RVAttr *sa = rc_scratch(2, sizeof(RVAttr) * (size_t)n * 4);
+    memcpy(sv, m->v, sizeof(Vertex) * (size_t)n * 4);
+    memcpy(sa, m->a, sizeof(RVAttr) * (size_t)n * 4);
     for (int i = 0; i < n; i++) {
-        memcpy(&nv[i * 4], &m->v[q[i].idx * 4], sizeof(Vertex) * 4);
-        memcpy(&na[i * 4], &m->a[q[i].idx * 4], sizeof(RVAttr) * 4);
+        memcpy(&m->v[i * 4], &sv[q[i].idx * 4], sizeof(Vertex) * 4);
+        memcpy(&m->a[i * 4], &sa[q[i].idx * 4], sizeof(RVAttr) * 4);
     }
-    free(m->v); free(m->a);
-    m->v = nv; m->a = na;
-    free(q);
 }
 
 /* ======================================================================== building */
@@ -1049,9 +1081,9 @@ static void group_mesh(RMesh *m, FaceGroup *groups, int enabled) {
         groups[6].count = m->count;
         return;
     }
-    /* per call, not a shared scratch buffer: this runs on the batcher threads */
-    uint8_t *face = xmalloc((size_t)nq);
-    float *plane = xmalloc(sizeof(float) * (size_t)nq);
+    /* the thread's own scratch (rc_scratch), not a shared buffer: this runs on the batcher threads */
+    uint8_t *face = rc_scratch(3, (size_t)nq);
+    float *plane = rc_scratch(0, sizeof(float) * (size_t)nq);
     int counts[7] = {0, 0, 0, 0, 0, 0, 0};
     for (int i = 0; i < nq; i++) {
         face[i] = (uint8_t)quad_facing(&m->v[i * 4], &plane[i]);
@@ -1083,9 +1115,7 @@ static void group_mesh(RMesh *m, FaceGroup *groups, int enabled) {
     free(m->a);
     m->v = nv;
     m->a = na;
-    m->cap = m->count;      /* the regrouped arrays are exactly count long */
-    free(face);
-    free(plane);
+    m->cap = m->count;      /* the regrouped arrays are exactly count long (and keep the mesh no bigger than that) */
 }
 
 /* RenderChunk.rebuildChunk for one section. Returns total quads. */

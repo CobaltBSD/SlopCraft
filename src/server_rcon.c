@@ -201,6 +201,15 @@ static char *rcon_run_on_server(const char *cmd) {
     RconReq *q = xcalloc(1, sizeof *q);
     q->cmd = xstrdup(cmd);
     net_mutex_lock(g_req_lock);
+    if (g_rcon_stop) {
+        /* rcon_stop has set the flag and released (or is about to release) everything queued: a command arriving
+         * now would wait for a server thread that no longer polls the queue, and rcon_stop's join would wait for
+         * this thread */
+        net_mutex_unlock(g_req_lock);
+        free(q->cmd);
+        free(q);
+        return NULL;
+    }
     if (g_req_tail) g_req_tail->next = q; else g_req_head = q;
     g_req_tail = q;
     net_mutex_unlock(g_req_lock);

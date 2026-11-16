@@ -95,8 +95,8 @@ static void xp_tick(Entity *e) {
     if (!e->no_gravity) e->motionY -= 0.029999999329447746;
     if (blk_material(world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ))) == &MAT_LAVA) {
         e->motionY = 0.20000000298023224;
-        e->motionX = (double)((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f);
-        e->motionZ = (double)((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f);
+        e->motionX = (double)(jr_float_diff(R(e)) * 0.2f);
+        e->motionZ = (double)(jr_float_diff(R(e)) * 0.2f);
         entity_play_sound(e, "entity.generic.burn", 0.4f, 2.0f + jr_next_float(R(e)) * 0.4f);
     }
     entity_push_out_of_blocks(e, e->posX, (e->bb.minY + e->bb.maxY) / 2.0, e->posZ);
@@ -241,8 +241,12 @@ Entity *world_spawn_lightning(World *w, double x, double y, double z, int effect
     if (!effect_only && gamerule_bool(w, "doFireTick", 1) && (w->info.difficulty == 2 || w->info.difficulty == 3) &&
         world_is_area_loaded(w, bx - 10, by - 10, bz - 10, bx + 10, by + 10, bz + 10)) {
         bolt_place_fire(e, bx, by, bz);
-        for (int i = 0; i < 4; i++)
-            bolt_place_fire(e, bx + jr_next_int_n(R(e), 3) - 1, by + jr_next_int_n(R(e), 3) - 1, bz + jr_next_int_n(R(e), 3) - 1);
+        for (int i = 0; i < 4; i++) {
+            int rv0 = jr_next_int_n(R(e), 3);
+            int rv1 = jr_next_int_n(R(e), 3);
+            int rv2 = jr_next_int_n(R(e), 3);
+            bolt_place_fire(e, bx + rv0 - 1, by + rv1 - 1, bz + rv2 - 1);
+        }
     }
     return world_add_entity(w, e);
 }
@@ -256,7 +260,7 @@ static int bolt_filter(Entity *o, void *ctx) {
 }
 
 /* Entity.onStruckByLightning (overrides that call super, e.g. EntityCreeper, use this first) */
-void entity_struck_by_lightning_default(Entity *o) {
+static void entity_struck_by_lightning_default(Entity *o) {
     entity_attack(o, DMG_LIGHTNING, 5.0f);   /* DamageSource.LIGHTNING_BOLT: not fire damage, fire-immune mobs are hurt too */
     o->fire++;
     if (o->fire == 0) entity_set_fire(o, 8);
@@ -337,10 +341,12 @@ void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thunderin
         int y = world_get_precipitation_height(w, x, z);   /* getPrecipitationHeight: stops at glass, unlike the light heightmap */
         /* adjustPosToNearbyEntity */
         AABB box = aabb_grow(aabb(x, y, z, x, 256.0, z), 3.0, 3.0, 3.0);
-        Entity *ents[32];
-        int ne = world_entities_in_aabb(w, NULL, box, living_sky_filter, NULL, ents, 32);
-        if (ne > 0) {
-            Entity *t = ents[jr_next_int_n(&w->rand, ne)];
+        Entity *local[32], **ents;
+        int ne;   /* every one: the draw is bounded by the whole list's size */
+        ents = world_entities_in_aabb_alloc(w, NULL, box, living_sky_filter, NULL, local, 32, &ne);
+        Entity *t = ne > 0 ? ents[jr_next_int_n(&w->rand, ne)] : NULL;
+        if (ents != local) free(ents);
+        if (t) {
             x = floor_i(t->posX); y = floor_i(t->posY + 0.5); z = floor_i(t->posZ);   /* getPosition() */
         } else if (y == -1) {
             y += 2;
@@ -523,8 +529,9 @@ static void cloud_tick(Entity *e) {
         sp[n].ambient = d->effects[i].ambient; sp[n].particles = d->effects[i].particles; n++;
     }
     if (n == 0) { d->hit_count = 0; return; }
-    Entity *list[64];
-    int c = world_entities_in_aabb(w, NULL, e->bb, cloud_living_filter, NULL, list, 64);
+    Entity *local[64], **list;
+    int c;
+    list = world_entities_in_aabb_alloc(w, NULL, e->bb, cloud_living_filter, NULL, local, 64, &c);
     Entity *owner = d->owner_id ? world_entity_by_id(w, d->owner_id) : NULL;
     for (int i = 0; i < c; i++) {
         Entity *t = list[i];
@@ -541,14 +548,15 @@ static void cloud_tick(Entity *e) {
         }
         if (d->radius_on_use != 0.0f) {
             f += d->radius_on_use;
-            if (f < 0.5f) { entity_set_dead(e); return; }
+            if (f < 0.5f) { entity_set_dead(e); break; }
             cloud_set_radius(e, f);
         }
         if (d->duration_on_use != 0) {
             d->duration += d->duration_on_use;
-            if (d->duration <= 0) { entity_set_dead(e); return; }
+            if (d->duration <= 0) { entity_set_dead(e); break; }
         }
     }
+    if (list != local) free(list);
 }
 
 static const char *PARTICLE_NAMES[49] = {
@@ -926,8 +934,9 @@ static void boat_tick(Entity *e) {
         }
     }
     entity_do_block_collisions(e);
-    Entity *list[32];
-    int n = world_entities_in_aabb(w, e, aabb_grow(e->bb, 0.2f, -0.01f, 0.2f), boat_team_filter, e, list, 32);
+    Entity *local[32], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(w, e, aabb_grow(e->bb, 0.2f, -0.01f, 0.2f), boat_team_filter, e, local, 32, &n);
     Entity *ctrl = e->passenger_count ? e->passengers[0] : NULL;
     int can_pick = !(ctrl && ctrl->kind == ENT_PLAYER);
     for (int i = 0; i < n; i++) {
@@ -940,6 +949,7 @@ static void boat_tick(Entity *e) {
         }
         entity_apply_entity_collision(o, e);
     }
+    if (list != local) free(list);
 }
 
 static int boat_attack_from(Entity *e, const DamageSource *s, float amount) {
@@ -1232,7 +1242,7 @@ void moving_sound_guardian(Entity *guardian) {
 /* EntityMinecartContainer.addLoot(player): the pending loot table is rolled the first time the inventory is touched,
  * seeded with lootTableSeed (0 = new Random()), and cleared so it happens once. Every IInventory method calls
  * addLoot(null); only EntityMinecartChest.createContainer passes the player, for LootContext.Builder.withLuck. */
-void minecart_add_loot(Entity *e, Entity *player) {
+static void minecart_add_loot(Entity *e, Entity *player) {
     if (!e || !e->data || e->kind != ENT_VEHICLE || !strstr(entity_type_name(e), "minecart")) return;
     CartData *d = CAD(e);
     if (!d->loot_table[0] || (e->world && e->world->is_remote)) return;
@@ -1715,17 +1725,16 @@ static void cart_hopper_tick(Entity *e) {
 
 /* Exposed for tile_tick.c: the chest / hopper minecart occupying a block, so a hopper can use it as a source or a
  * target (TileEntityHopper.getInventoryAtPosition entity part). Its slots are minecart_inventory(). */
+static int container_cart_filter(Entity *e, void *ctx) {
+    (void)ctx;
+    if (e->isDead || e->kind != ENT_VEHICLE || !e->data || !strstr(entity_type_name(e), "minecart")) return 0;
+    int mt = CAD(e)->mtype;
+    return mt == MC_CHEST || mt == MC_HOPPER;
+}
 Entity *minecart_container_at(World *w, int x, int y, int z) {
-    Entity *list[16];
+    Entity *list[1];
     AABB box = aabb(x, y, z, x + 1.0, y + 1.0, z + 1.0);
-    int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 16);
-    for (int i = 0; i < n; i++) {
-        if (list[i]->isDead || list[i]->kind != ENT_VEHICLE || !list[i]->data) continue;
-        if (!strstr(entity_type_name(list[i]), "minecart")) continue;
-        int mt = CAD(list[i])->mtype;
-        if (mt == MC_CHEST || mt == MC_HOPPER) return list[i];
-    }
-    return NULL;
+    return world_entities_in_aabb(w, NULL, box, container_cart_filter, NULL, list, 1) > 0 ? list[0] : NULL;
 }
 
 /* getTeamCollisionPredicate(cart) (commands agent: scoreboard team collisionRule) */
@@ -1780,8 +1789,9 @@ static void cart_tick_body(Entity *e) {
     double dy = (double)wrapf(e->rotationYaw - e->prevRotationYaw);
     if (dy < -170.0 || dy >= 170.0) { e->rotationYaw += 180.0f; d->in_reverse = !d->in_reverse; }
     entity_set_rotation(e, e->rotationYaw, e->rotationPitch);
-    Entity *list[32];
-    int n = world_entities_in_aabb(w, e, aabb_grow(e->bb, 0.2f, 0.0, 0.2f), cart_team_filter, e, list, 32);
+    Entity *local[32], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(w, e, aabb_grow(e->bb, 0.2f, 0.0, 0.2f), cart_team_filter, e, local, 32, &n);
     if (d->mtype == MC_RIDEABLE && e->motionX * e->motionX + e->motionZ * e->motionZ > 0.01) {
         for (int i = 0; i < n; i++) {
             Entity *o = list[i];
@@ -1800,6 +1810,7 @@ static void cart_tick_body(Entity *e) {
             if (ovt->apply_collision) ovt->apply_collision(o, e);
         }
     }
+    if (list != local) free(list);
     entity_handle_water_movement(e);
     /* the subclasses' onUpdate after super.onUpdate (audit: the furnace fuel and the TNT fuse ran before the move, and
      * carts burnt / took lava damage like other entities, which EntityMinecart's own onUpdate never does) */
@@ -1877,8 +1888,8 @@ static void cart_apply_collision(Entity *e, Entity *o) {
 
 /* InventoryHelper.spawnItemStack with InventoryHelper's own static Random: a 0.1..0.9 offset, parts of 10..30 */
 static void inventory_helper_spawn(World *w, double x, double y, double z, ItemStack st) {
-    static JRandom r;
-    static int init;
+    static __thread JRandom r;
+    static __thread int init;
     if (!init) { jr_seed(&r, 0x5DEECE66DLL ^ 31337LL); init = 1; }
     float fx = jr_next_float(&r) * 0.8f + 0.1f, fy = jr_next_float(&r) * 0.8f + 0.1f, fz = jr_next_float(&r) * 0.8f + 0.1f;
     while (st.count > 0) {
@@ -2388,16 +2399,17 @@ static int hang_hit_by_entity(Entity *e, Entity *attacker) {
     return 1;
 }
 /* EntityLeashKnot.getKnotForPosition */
+static int knot_at_filter(Entity *e, void *ctx) {
+    const int *p = ctx;
+    if (e->isDead || e->kind != ENT_HANGING || !is_knot(e)) return 0;
+    HangData *d = HGD(e);
+    return d->tx == p[0] && d->ty == p[1] && d->tz == p[2];
+}
 Entity *leash_knot_at(World *w, int x, int y, int z) {
-    Entity *list[16];
+    Entity *list[1];
+    int pos[3] = {x, y, z};
     AABB box = aabb(x - 1.0, y - 1.0, z - 1.0, x + 1.0, y + 1.0, z + 1.0);
-    int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 16);
-    for (int i = 0; i < n; i++) {
-        if (list[i]->isDead || list[i]->kind != ENT_HANGING || !is_knot(list[i])) continue;
-        HangData *d = HGD(list[i]);
-        if (d->tx == x && d->ty == y && d->tz == z) return list[i];
-    }
-    return NULL;
+    return world_entities_in_aabb(w, NULL, box, knot_at_filter, pos, list, 1) > 0 ? list[0] : NULL;
 }
 
 /* EntityLeashKnot.createKnot (forceSpawn: the knot is added even where a normal hanging entity would not fit) */
@@ -2837,7 +2849,9 @@ Entity *firework_create(World *w, double x, double y, double z, const ItemStack 
     e->motionX = jr_next_gaussian(R(e)) * 0.001;
     e->motionZ = jr_next_gaussian(R(e)) * 0.001;
     e->motionY = 0.05;
-    d->lifetime = 10 * flight + jr_next_int_n(R(e), 6) + jr_next_int_n(R(e), 7);
+    int rv0 = jr_next_int_n(R(e), 6);
+    int rv1 = jr_next_int_n(R(e), 7);
+    d->lifetime = 10 * flight + rv0 + rv1;
     return e;
 }
 static int fw_living(Entity *o, void *ctx) { (void)ctx; return entity_is_living(o) && entity_is_alive(o); }
@@ -2890,9 +2904,12 @@ static void firework_tick(Entity *e) {
     if (d->life == 0 && !e->silent && !w->is_remote)
         world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.firework.launch", SC_AMBIENT, 3.0f, 1.0f);
     d->life++;
-    if (w->is_remote && d->life % 2 < 2)
-        world_spawn_particle(w, PT_FIREWORKS_SPARK, e->posX, e->posY - 0.3, e->posZ, jr_next_gaussian(R(e)) * 0.05, -e->motionY * 0.5,
-                             jr_next_gaussian(R(e)) * 0.05, 0);
+    if (w->is_remote && d->life % 2 < 2) {
+        double rv0 = jr_next_gaussian(R(e));
+        double rv1 = jr_next_gaussian(R(e));
+        world_spawn_particle(w, PT_FIREWORKS_SPARK, e->posX, e->posY - 0.3, e->posZ, rv0 * 0.05, -e->motionY * 0.5,
+                             rv1 * 0.05, 0);
+    }
     if (!w->is_remote && d->life > d->lifetime) {
         world_set_entity_state(e, 17);
         int n = firework_explosions(e);
@@ -2903,8 +2920,9 @@ static void firework_tick(Entity *e) {
                 bs.name = "fireworks"; bs.flags |= DS_EXPLOSION;
                 entity_attack_from(d->boosted, &bs, dmg);
             }
-            Entity *list[32];
-            int c = world_entities_in_aabb(w, e, aabb_grow(e->bb, 5.0, 5.0, 5.0), fw_living, NULL, list, 32);
+            Entity *local[32], **list;
+            int c;
+            list = world_entities_in_aabb_alloc(w, e, aabb_grow(e->bb, 5.0, 5.0, 5.0), fw_living, NULL, local, 32, &c);
             for (int i = 0; i < c; i++) {
                 Entity *t = list[i];
                 if (t == d->boosted || entity_dist_sq(e, t) > 25.0) continue;
@@ -2922,6 +2940,7 @@ static void firework_tick(Entity *e) {
                 s.name = "fireworks"; s.flags |= DS_EXPLOSION;
                 entity_attack_from(t, &s, f2);
             }
+            if (list != local) free(list);
         }
         entity_set_dead(e);
     }
@@ -3057,8 +3076,10 @@ void ender_eye_trail(Entity *e) {
                                  e->motionX, e->motionY, e->motionZ, 0);
         return;
     }
-    world_spawn_particle(e->world, PT_PORTAL, e->posX - e->motionX * 0.25 + jr_next_double(R(e)) * 0.6 - 0.3, e->posY - e->motionY * 0.25 - 0.5,
-                         e->posZ - e->motionZ * 0.25 + jr_next_double(R(e)) * 0.6 - 0.3, e->motionX, e->motionY, e->motionZ, 0);
+    double rv0 = jr_next_double(R(e));
+    double rv1 = jr_next_double(R(e));
+    world_spawn_particle(e->world, PT_PORTAL, e->posX - e->motionX * 0.25 + rv0 * 0.6 - 0.3, e->posY - e->motionY * 0.25 - 0.5,
+                         e->posZ - e->motionZ * 0.25 + rv1 * 0.6 - 0.3, e->motionX, e->motionY, e->motionZ, 0);
 }
 
 static void eye_tick(Entity *e) {

@@ -31,6 +31,11 @@ uint32_t tile_order_key(const Nbt *t, int x, int y, int z);
 void     tile_order_chunk_loaded(World *w, Chunk *c);
 void     tile_spawners_chunk_read(World *w, Chunk *c);   /* TileEntity.create's readFromNBT of a loaded chunk's spawners */
 void     tile_put_back(World *w, int x, int y, int z, Nbt *t);
+/* [simperf] a chunk's TileEntities list changed (a compound added, removed or replaced, the list freed or replaced):
+ * the position index and the tickable list look at it again. Code outside tileentity.c that writes the list itself
+ * calls this (or bumps Chunk.te_gen where it cannot link tileentity.c). */
+void     tile_list_changed(Chunk *c);
+Nbt     *tile_peek(Chunk *c, int x, int y, int z);   /* tile_get within c, through the index */
 
 /* A mod's tile entity with items (mods.h ModTileProvider.item_*), as a hopper reaches it: Forge's
  * VanillaInventoryCodeHooks over the tile entity's IItemHandler. mods_tiles.c sets these while a provider exists
@@ -82,5 +87,12 @@ void block_piston_tile_update(World *w, int x, int y, int z);
 int       potion_helper_is_reagent(const ItemStack *ingredient);
 int       potion_helper_has_conversions(const ItemStack *potion, const ItemStack *ingredient);
 ItemStack potion_helper_do_reaction(const ItemStack *ingredient, const ItemStack *potion);   /* fresh copy */
+
+/* defined in tile_tick.c and used elsewhere (they had no prototype) */
+void tile_piston_set_actual(World *w, int x, int y, int z, BState s);
+int tile_piston_actual(World *w, int x, int y, int z, BState *out);
+void tile_tick_forget_world(World *w);
+int *tile_gateway_cooldown(World *w, int x, int y, int z);
+int tile_dropper_insert(World *w, int x, int y, int z, int side, const ItemStack *one);
 
 #endif

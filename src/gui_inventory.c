@@ -78,7 +78,7 @@ Entity *player_toss_stack_entity(Player *p, ItemStack st, int trace) {
     float a = jr_next_float(&e->rand) * 6.2831855f;
     f = 0.02f * jr_next_float(&e->rand);
     it->motionX += cos((double)a) * (double)f;
-    it->motionY += (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.1f);
+    it->motionY += (double)(jr_float_diff(&e->rand) * 0.1f);
     it->motionZ += sin((double)a) * (double)f;
     /* ForgeHooks.onPlayerTossEvent: ItemTossEvent; a cancelled toss has no item (it leaves the world before its
      * first tick, and the stack is gone from the player, as under Forge) */

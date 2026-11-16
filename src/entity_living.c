@@ -513,7 +513,7 @@ float living_sound_pitch(Entity *e) {
     const EntityVT *vt = entity_vt(e);
     if (vt->sound_pitch) return vt->sound_pitch(e);
     int child = vt->is_child ? vt->is_child(e) : 0;
-    return (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + (child ? 1.5f : 1.0f);
+    return jr_float_diff(&e->rand) * 0.2f + (child ? 1.5f : 1.0f);
 }
 
 void living_play_living_sound(Entity *e) {
@@ -528,7 +528,7 @@ void living_play_hurt_sound(Entity *e, const DamageSource *src) {
     const char *s = vt->hurt_sound ? vt->hurt_sound(e, src) : NULL;
     if (e->kind == ENT_PLAYER) {
         s = src->type == DMG_ON_FIRE ? "entity.player.hurt_on_fire" : src->type == DMG_DROWN ? "entity.player.hurt_drown" : "entity.player.hurt";
-        entity_play_sound(e, s, 1.0f, (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f);
+        entity_play_sound(e, s, 1.0f, jr_float_diff(&e->rand) * 0.2f + 1.0f);
         return;
     }
     if (s) entity_play_sound(e, s, vt->sound_volume(e), living_sound_pitch(e));
@@ -720,8 +720,8 @@ void living_render_broken_item(Entity *e, const ItemStack *st) {
 /* AttributeModifier(name, amount, op) takes its UUID from MathHelper.getRandomUUID(ThreadLocalRandom.current()), NOT
  * from the entity's Random: drawing it from e->rand would shift every later roll on the mob off vanilla's sequence. */
 void living_random_uuid(int64_t *most, int64_t *least) {
-    static JRandom r;
-    static int seeded;
+    static __thread JRandom r;   /* ThreadLocalRandom */
+    static __thread int seeded;
     if (!seeded) { jr_seed(&r, (int64_t)time(NULL) ^ 0x3C6EF372FE94F82ALL); seeded = 1; }
     *most = (jr_next_long(&r) & ~(int64_t)0xF000) | 0x4000;
     *least = (int64_t)(((uint64_t)jr_next_long(&r) & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL);
@@ -1262,7 +1262,7 @@ void ai_tasks_update(Entity *e, int target_list) {
     Living *lv = entity_living(e);
     AITask *list = task_list(e, target_list, &count, &cap, &tick, &disabled);
     int n = *count;
-    static int order_counter;
+    static __thread int order_counter;
     if ((*tick)++ % 3 == 0) {
         for (int i = 0; i < n; i++) {
             AITask *t = &list[i];
@@ -1378,10 +1378,14 @@ void ageable_client_update(Entity *e) {
     if (!lv || !is_type_flag(e, ETF_AGEABLE)) return;
     if (is_type_flag(e, ETF_ANIMAL)) lv->in_love = 0;
     if (lv->forced_age_timer <= 0) return;
-    if (lv->forced_age_timer % 4 == 0)
-        world_spawn_particle(e->world, PT_VILLAGER_HAPPY, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                             e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
-                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, 0, 0, 0, 0);
+    if (lv->forced_age_timer % 4 == 0) {
+        float rv0 = jr_next_float(&e->rand);
+        float rv1 = jr_next_float(&e->rand);
+        float rv2 = jr_next_float(&e->rand);
+        world_spawn_particle(e->world, PT_VILLAGER_HAPPY, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width,
+                             e->posY + 0.5 + (double)(rv1 * e->height),
+                             e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width, 0, 0, 0, 0);
+    }
     lv->forced_age_timer--;
 }
 
@@ -1398,7 +1402,7 @@ void living_client_air_update(Entity *e) {
     if (e->air != -20) return;
     e->air = 0;
     for (int i = 0; i < 8; i++) {
-        float a = jr_next_float(&e->rand) - jr_next_float(&e->rand), b = jr_next_float(&e->rand) - jr_next_float(&e->rand), c = jr_next_float(&e->rand) - jr_next_float(&e->rand);
+        float a = jr_float_diff(&e->rand), b = jr_float_diff(&e->rand), c = jr_float_diff(&e->rand);
         world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + a, e->posY + b, e->posZ + c, e->motionX, e->motionY, e->motionZ, 0);
     }
 }
@@ -1420,7 +1424,7 @@ void living_base_update(Entity *e) {
                 if (e->air == -20) {
                     e->air = 0;
                     for (int i = 0; i < 8; i++) {
-                        float a = jr_next_float(&e->rand) - jr_next_float(&e->rand), b = jr_next_float(&e->rand) - jr_next_float(&e->rand), c = jr_next_float(&e->rand) - jr_next_float(&e->rand);
+                        float a = jr_float_diff(&e->rand), b = jr_float_diff(&e->rand), c = jr_float_diff(&e->rand);
                         world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + a, e->posY + b, e->posZ + c, e->motionX, e->motionY, e->motionZ, 0);
                     }
                     entity_attack(e, DMG_DROWN, 2.0f);
@@ -1714,9 +1718,12 @@ void living_on_living_update(Entity *e) {
             lv->in_love--;
             if (lv->in_love % 10 == 0) {
                 double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-                world_spawn_particle(e->world, PT_HEART, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                                     e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
-                                     e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
+                float rv0 = jr_next_float(&e->rand);
+                float rv1 = jr_next_float(&e->rand);
+                float rv2 = jr_next_float(&e->rand);
+                world_spawn_particle(e->world, PT_HEART, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width,
+                                     e->posY + 0.5 + (double)(rv1 * e->height),
+                                     e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width, a, b, c, 0);
             }
         }
     }
@@ -1898,9 +1905,12 @@ static void explosion_poof(Entity *e);   /* below, living_spawn_explosion_partic
 static void living_seven_particles(Entity *e, int pt) {
     for (int i = 0; i < 7; i++) {
         double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-        world_spawn_particle(e->world, pt, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                             e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
-                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
+        float rv0 = jr_next_float(&e->rand);
+        float rv1 = jr_next_float(&e->rand);
+        float rv2 = jr_next_float(&e->rand);
+        world_spawn_particle(e->world, pt, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width,
+                             e->posY + 0.5 + (double)(rv1 * e->height),
+                             e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width, a, b, c, 0);
     }
 }
 
@@ -1950,9 +1960,12 @@ void world_set_entity_state(Entity *e, int state) {
         if (villager && (state == 12 || state == 13 || state == 14)) {
             for (int i = 0; i < 5; i++) {
                 double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-                world_spawn_particle(w, pt, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                                     e->posY + 1.0 + (double)(jr_next_float(&e->rand) * e->height),
-                                     e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
+                float rv0 = jr_next_float(&e->rand);
+                float rv1 = jr_next_float(&e->rand);
+                float rv2 = jr_next_float(&e->rand);
+                world_spawn_particle(w, pt, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width,
+                                     e->posY + 1.0 + (double)(rv1 * e->height),
+                                     e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width, a, b, c, 0);
             }
             break;
         }
@@ -2015,10 +2028,14 @@ void world_set_entity_state(Entity *e, int state) {
         break;
     case 15: /* audit: EntityWitch.handleStatusUpdate - the bound nextInt(35) + 10 is re-rolled every iteration */
         if (e->type && entity_is_type(e, "witch"))
-            for (int i = 0; i < jr_next_int_n(&e->rand, 35) + 10; i++)
-                world_spawn_particle(w, PT_SPELL_WITCH, e->posX + jr_next_gaussian(&e->rand) * (double)0.13f,
-                                     e->bb.maxY + 0.5 + jr_next_gaussian(&e->rand) * (double)0.13f,
-                                     e->posZ + jr_next_gaussian(&e->rand) * (double)0.13f, 0.0, 0.0, 0.0, 0);
+            for (int i = 0; i < jr_next_int_n(&e->rand, 35) + 10; i++) {
+                double rv0 = jr_next_gaussian(&e->rand);
+                double rv1 = jr_next_gaussian(&e->rand);
+                double rv2 = jr_next_gaussian(&e->rand);
+                world_spawn_particle(w, PT_SPELL_WITCH, e->posX + rv0 * (double)0.13f,
+                                     e->bb.maxY + 0.5 + rv1 * (double)0.13f,
+                                     e->posZ + rv2 * (double)0.13f, 0.0, 0.0, 0.0, 0);
+            }
         break;
     default: break;
     }
@@ -2036,15 +2053,18 @@ void living_spawn_explosion_particles(Entity *e) {
 static void explosion_poof(Entity *e) {
     for (int i = 0; i < 20; i++) {
         double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-        world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width - a * 10.0,
-                             e->posY + (double)(jr_next_float(&e->rand) * e->height) - b * 10.0,
-                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width - c * 10.0, a, b, c, 0);
+        float rv0 = jr_next_float(&e->rand);
+        float rv1 = jr_next_float(&e->rand);
+        float rv2 = jr_next_float(&e->rand);
+        world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width - a * 10.0,
+                             e->posY + (double)(rv1 * e->height) - b * 10.0,
+                             e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width - c * 10.0, a, b, c, 0);
     }
 }
 
 int entity_attack_from(Entity *e, const DamageSource *s, float amount) {
     /* the entity whose mod's attackEntityFrom is running: its super.attackEntityFrom comes back here, to vanilla's */
-    static Entity *in_mod;
+    static __thread Entity *in_mod;
     if (!e) return 0;
     if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_attack_from_hook && e != in_mod) {
         Entity *outer = in_mod;
@@ -2182,8 +2202,10 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
         if (src) {
             double dx = src->posX - e->posX, dz = src->posZ - e->posZ;
             while (dx * dx + dz * dz < 1.0E-4) {   /* [player agent] Math.random, not the world's */
-                dx = (java_math_random() - java_math_random()) * 0.01;
-                dz = (java_math_random() - java_math_random()) * 0.01;
+                double r0 = java_math_random(), r1 = java_math_random();   /* Java's left-to-right order */
+                dx = (r0 - r1) * 0.01;
+                r0 = java_math_random(); r1 = java_math_random();
+                dz = (r0 - r1) * 0.01;
             }
             e->attackedAtYaw = (float)(mh_atan2(dz, dx) * 57.2957763671875 - (double)e->rotationYaw);
             if (p || vt->knock_back) {
@@ -2203,7 +2225,7 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
                 return !blocked || f > 0.0f;
             }
             if (p) {
-                if (full) entity_play_sound(e, "entity.player.death", 1.0f, (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f);
+                if (full) entity_play_sound(e, "entity.player.death", 1.0f, jr_float_diff(&e->rand) * 0.2f + 1.0f);
                 p->dead = 1;
                 e->health = 0.0f;
                 entity_status_broadcast(e, 3);   /* EntityLivingBase.onDeath: world.setEntityState(this, 3) */
@@ -2352,9 +2374,12 @@ void living_on_death_update(Entity *e) {
 void living_death_poof(Entity *e) {
     for (int i = 0; i < 20; i++) {
         double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-        world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                             e->posY + (double)(jr_next_float(&e->rand) * e->height),
-                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
+        float rv0 = jr_next_float(&e->rand);
+        float rv1 = jr_next_float(&e->rand);
+        float rv2 = jr_next_float(&e->rand);
+        world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(rv0 * e->width * 2.0f) - (double)e->width,
+                             e->posY + (double)(rv1 * e->height),
+                             e->posZ + (double)(rv2 * e->width * 2.0f) - (double)e->width, a, b, c, 0);
     }
 }
 

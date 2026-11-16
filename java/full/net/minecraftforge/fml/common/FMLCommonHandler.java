@@ -17,13 +17,10 @@ public class FMLCommonHandler {
     public EventBus bus() { return MinecraftForge.EVENT_BUS; }
     public MinecraftServer getMinecraftServerInstance() { return slopcraft.forge.Peers.server(); }
     public boolean shouldServerBeKilledQuietly() { return false; }
-    /** Forge's CompoundDataFixer, over a vanilla DataFixer of the 1.12.2 data version: a mod registers its own fixers
-     *  on it (ModFixs); the engine converts vanilla's data itself, so what it holds is only ever the mods' */
-    private net.minecraftforge.common.util.CompoundDataFixer sc_dataFixer;
-    public synchronized net.minecraftforge.common.util.CompoundDataFixer getDataFixer() {
-        if (sc_dataFixer == null) sc_dataFixer = new net.minecraftforge.common.util.CompoundDataFixer(new net.minecraft.util.datafix.DataFixer(1343));
-        return sc_dataFixer;
-    }
+    /** Forge's CompoundDataFixer, the game's one (slopcraft.forge.DataFixers): createFixer's, vanilla's fixes on it,
+     *  which FMLClientHandler, Minecraft and MinecraftServer answer too. A mod's init and walkers reach the engine,
+     *  which writes ForgeDataVersion and runs the mod's fixes on the data it loads (src/datafix.c) */
+    public net.minecraftforge.common.util.CompoundDataFixer getDataFixer() { return slopcraft.forge.DataFixers.get(); }
     public String getModName() { return "fml,forge"; }
     public net.minecraftforge.fml.common.ModContainer findContainerFor(Object mod) {
         return mod instanceof String ? slopcraft.forge.ModLoader.byId((String) mod) : slopcraft.forge.ModLoader.containerFor(mod);

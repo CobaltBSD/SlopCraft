@@ -24,7 +24,7 @@ unsigned int getuid(void);
 
 #include "../../src/sandbox.c"
 
-/* The two calls main makes, so the header is checked against the definitions as well. */
+/* The calls the two mains make (game.c, server_main.c), so the header is checked against the definitions as well. */
 void unixcheck_openbsd_use(const char *root, const char *game_dir, const char *shot);
 void unixcheck_openbsd_use(const char *root, const char *game_dir, const char *shot) {
     sandbox_unveil(root, "r");
@@ -32,4 +32,5 @@ void unixcheck_openbsd_use(const char *root, const char *game_dir, const char *s
     sandbox_unveil_parent(shot);
     sandbox_lock(0);
     sandbox_lock(1);
+    sandbox_lock_server();
 }

@@ -1,0 +1,6 @@
+{
+    "conditions": [ { "type": "forge:mod_loaded", "modid": "blockguard" } ],
+    "type": "minecraft:crafting_shapeless",
+    "ingredients": [ { "item": "minecraft:obsidian" }, { "item": "minecraft:glowstone_dust" } ],
+    "result": { "item": "minecraft:obsidian", "count": 2 }
+}

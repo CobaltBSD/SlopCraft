@@ -773,6 +773,24 @@ static int t_inv_size(World *w, int x, int y, int z) {
     return inv ? inv->size : 0;
 }
 
+/* [luagui] a tile's inventory as mod_lua_gui.c's containers reach it, with the bus lock held: its stacks (NULL when the
+ * position has none), size and getInventoryStackLimit; isItemValidForSlot; markDirty (on_change and the comparators) */
+ItemStack *modlua_ent_inv(World *w, int x, int y, int z, int *size, int *limit) {
+    LuaInv *inv = w && !w->is_remote ? inv_find(w, x, y, z) : NULL;
+    if (!inv) return NULL;
+    if (size) *size = inv->size;
+    if (limit) *limit = inv->limit;
+    return inv->items;
+}
+int modlua_ent_inv_valid(World *w, int x, int y, int z, int slot, const ItemStack *st) {
+    LuaInv *inv = w ? inv_find(w, x, y, z) : NULL;
+    return inv && slot >= 0 && slot < inv->size ? inv_valid(inv, slot, st) : 1;
+}
+void modlua_ent_inv_changed(World *w, int x, int y, int z) {
+    LuaInv *inv = w ? inv_find(w, x, y, z) : NULL;
+    if (inv) inv_changed(inv);
+}
+
 void modlua_ent_tile_provider(ModTileProvider *p) {
     g_mods_tile_inv_size_hook = t_inv_size;
     p->read = t_read;
@@ -1220,6 +1238,16 @@ static int stack_cap_def(lua_State *ls, const char *name) {
     return 0;
 }
 
+/* [luaevents] the mod that registered the capability whose definition is at def (a string kept in the registry's
+ * table, so the pointer outlives the pop) */
+static const char *cap_mod(lua_State *ls, int def) {
+    const char *m;
+    lua_getfield(ls, def, "mod");
+    m = lua_tostring(ls, -1);
+    lua_pop(ls, 1);
+    return m ? m : "";
+}
+
 /* AttachCapabilitiesEvent<ItemStack>: does the capability (its definition at def) attach to this stack */
 static int cap_attaches(lua_State *ls, int def, const ItemStack *s) {
     int r = 0;
@@ -1240,9 +1268,10 @@ static int cap_attaches(lua_State *ls, int def, const ItemStack *s) {
     if (r) return 1;
     lua_getfield(ls, def, "attach");
     if (lua_isfunction(ls, -1)) {
+        /* [luaevents] the capability's mod's code, behind its error boundary (it was a bare pcall: an error was
+         * neither said nor held against the mod, and the running mod was whoever asked) */
         push_stack_t(ls, s);
-        if (lua_pcall(ls, 1, 1, 0) == 0) r = lua_toboolean(ls, -1);
-        lua_pop(ls, 1);
+        if (modlua_call_as(cap_mod(ls, def), 1, 1)) { r = lua_toboolean(ls, -1); lua_pop(ls, 1); }
         return r;
     }
     lua_pop(ls, 1);
@@ -1255,7 +1284,7 @@ static void push_cap_default(lua_State *ls, int def, const ItemStack *s) {
     lua_getfield(ls, def, "default");
     if (lua_isfunction(ls, -1)) {
         push_stack_t(ls, s);
-        if (lua_pcall(ls, 1, 1, 0) != 0) { lua_pop(ls, 1); lua_newtable(ls); }
+        if (!modlua_call_as(cap_mod(ls, def), 1, 1)) lua_newtable(ls);   /* [luaevents] as attach's */
     } else if (lua_istable(ls, -1)) {
         Nbt *n = modlua_to_nbt(ls, -1, "");   /* a copy, through its saved form */
         lua_pop(ls, 1);
@@ -1264,6 +1293,22 @@ static void push_cap_default(lua_State *ls, int def, const ItemStack *s) {
         if (!lua_istable(ls, -1)) { lua_pop(ls, 1); lua_newtable(ls); }
     } else { lua_pop(ls, 1); lua_newtable(ls); }
     if (!lua_istable(ls, -1)) { lua_pop(ls, 1); lua_newtable(ls); }
+}
+
+/* [luaevents] a reference as it is now, copied field by field into a table of the runtime's own: what is written
+ * back when the call returns is the stack it named when it was read, whatever the mod does to its table after
+ * (ref.slot = {} made the write-back raise outside any protected call) */
+static void push_ref_copy(lua_State *ls, int idx) {
+    static const char *const FIELDS[] = {"_ref", "player", "slot", "remote", "dimension", "x", "y", "z", "id", NULL};
+    idx = idx < 0 ? lua_gettop(ls) + idx + 1 : idx;
+    lua_createtable(ls, 0, 9);
+    for (int i = 0; FIELDS[i]; i++) {
+        lua_pushstring(ls, FIELDS[i]);
+        lua_rawget(ls, idx);
+        int t = lua_type(ls, -1);
+        if (t == LUA_TSTRING || t == LUA_TNUMBER || t == LUA_TBOOLEAN) lua_setfield(ls, -2, FIELDS[i]);
+        else lua_pop(ls, 1);
+    }
 }
 
 /* sc.capabilities.get(name, "stack", ref): the capability's data on the stack (nil when it does not attach there) */
@@ -1288,25 +1333,37 @@ static int stack_cap_get(lua_State *ls) {
     if (mine && mine->type == TAG_COMPOUND) modlua_push_nbt(ls, mine);
     else push_cap_default(ls, def, s);
     int data = lua_gettop(ls);
-    lua_createtable(ls, 0, 4);
-    lua_pushvalue(ls, 3); lua_setfield(ls, -2, "ref");
+    lua_createtable(ls, 0, 5);
+    push_ref_copy(ls, 3); lua_setfield(ls, -2, "ref");   /* [luaevents] a copy: the mod's own table may change */
     lua_pushnumber(ls, (double)s->uid); lua_setfield(ls, -2, "uid");
     lua_pushstring(ls, name); lua_setfield(ls, -2, "name");
+    lua_pushstring(ls, cur_mod(ls)); lua_setfield(ls, -2, "mod");
     lua_pushvalue(ls, data); lua_setfield(ls, -2, "data");
     lua_rawseti(ls, pend, (int)lua_objlen(ls, pend) + 1);
     lua_pushvalue(ls, data);
     return 1;
 }
 
-/* the tables read in this call, into their stacks */
+/* the tables read in this call, into their stacks. mod_lua.c runs this under a protected call; when it raises, the
+ * mod whose table it was writing is g_flush_mod (modlua_ent_flush_failed) */
+static char g_flush_mod[64];
+
+const char *modlua_ent_flush_failed(void) {
+    lua_newtable(L);                 /* what was left is dropped: written again it would raise again */
+    reg_set(&K_PENDING);
+    return g_flush_mod[0] ? g_flush_mod : NULL;
+}
+
 void modlua_ent_flush(void) {
     if (!L) return;
     int top = lua_gettop(L);
+    g_flush_mod[0] = 0;
     reg_get(&K_PENDING);
     int pend = lua_gettop(L), n = (int)lua_objlen(L, pend);
     for (int i = 1; i <= n; i++) {
         lua_rawgeti(L, pend, i);
         int e = lua_gettop(L);
+        snprintf(g_flush_mod, sizeof g_flush_mod, "%s", tstr(L, e, "mod", ""));
         const char *name = tstr(L, e, "name", "");
         unsigned uid = (unsigned)tnum(L, e, "uid", -1);
         lua_getfield(L, e, "ref");

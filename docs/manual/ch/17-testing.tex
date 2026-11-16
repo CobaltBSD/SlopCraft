@@ -15,14 +15,40 @@ There are three kinds of check in this project, and they answer different questi
         identical output, and recording where it would not.
 \end{description}
 
-Every test file's header comment carries its own build command; they are deliberately self-contained rather than
-driven by a single runner, because they link different subsets of the client.
+Every test file's header comment carries its own build command, because they link different subsets of the
+client; \src{tests/run.sh} --- what \texttt{make check} runs --- knows all of them and is the way to run the suite.
 
 \section{The suite}
+\label{sec:make-check}
 
-Before the first run, build the test worlds the suite opens: \texttt{make}, then
-\texttt{sh tools/testworlds.sh}. They live under \src{build/testgame/saves} and are declared in
-\src{tests/testworlds.h}; \S\ref{sec:testworlds} says what each one is and why.
+Before the first run, build the client and the test worlds the suite opens: \texttt{make}, then
+\texttt{make testworlds} (which runs \src{tools/testworlds.sh}). They live under \src{build/testgame/saves} and are
+declared in \src{tests/testworlds.h}; \S\ref{sec:testworlds} says what each one is and why. Then:
+
+\begin{lstlisting}
+make check                          # every suite: sh tests/run.sh
+make check SUITES='server saves'    # just those
+sh tests/run.sh --list              # the suite names
+\end{lstlisting}
+
+\noindent Each suite is built into \src{build/tmp/test\_\emph{suite}} and run from the directory it expects (below),
+with its output in \src{build/tmp/test\_\emph{suite}.log}; the last three lines of each are printed as it goes, a
+one-line-per-suite summary at the end, and the exit status is non-zero when any suite failed. \texttt{make check}
+builds nothing of the client: the suites that drive the whole engine link the objects the last build left in
+\src{src/} (with \src{src/game.c} compiled once more, its \texttt{main} renamed), so a \texttt{make release} or
+\texttt{make pgo} tree is tested as it was built. They are linked against \src{build/.libs}, the link flags the
+Makefile recorded when it linked the client --- the platform's libraries, the audio backend, LuaJIT and the speed
+libraries as its probe found them --- so the same command works on Windows, Linux, OpenBSD and the other BSDs. The
+smaller suites (\texttt{core}, \texttt{net}, \texttt{gen}, \texttt{render\_chunks}, \texttt{sound\_mix} and the
+rest) compile the few sources they need themselves, with each system's audio backend. \texttt{particles} is one of
+them too, but is run by name only for now (\texttt{make check SUITES=particles}): four of its checks predate the
+view-entity test in \texttt{particles\_spawn}.
+
+A suite whose prerequisite is missing says so and is counted as skipped rather than failed: \texttt{mods} and
+\texttt{luareg} when the build has no LuaJIT, \texttt{forge} when there is no JDK, \texttt{png} without
+\src{build/deps} (\texttt{make fastlibs}). None of them is specific to Windows. Not every file in the table below
+is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl}, \src{test\_models\_entity},
+\src{test\_vorbis} and \src{test\_sound\_play} are still built and run by hand, from the commands in their headers.
 
 \begin{longtable}{@{}p{0.30\linewidth}p{0.64\linewidth}@{}}
 \toprule
@@ -137,6 +163,117 @@ for that, link the windowed backend instead, as the header explains, and watch i
 \src{test\_sound\_play} plays through the audio device by default, but \flag{--offline} skips the device
 and takes the same path a machine with no sound card takes, which checks strictly more --- the mixed samples
 themselves, not merely that the device calls are harmless.
+
+\section{The scripts in tests/scripts}
+\label{sec:test-scripts}
+
+\src{tests/scripts} holds the frame-timed input scripts for \flag{--script} (\S\ref{sec:running-script}) that the parity
+reports in \src{docs/parity} cite as the scripted checks behind their entries. Each run writes its screenshots
+(\texttt{shot} lines) relative to the working directory, to be inspected by eye. They run against the test game
+directory, never the real \src{1.12.2/saves}; \texttt{--new-world} adds a throwaway world of its own beside the ones
+the suite uses:
+
+\begin{lstlisting}
+build/slopcraft --gamedir build/testgame --new-world <name> <seed> --script tests/scripts/<script>.txt
+\end{lstlisting}
+
+\noindent \src{gui\_cred.txt}, \src{gui\_lan.txt} and \src{hud6.txt} start on the main menu, so they run without
+\flag{--new-world}. \src{gui\_lan.txt} expects a LAN announcement on 224.0.2.60:4445, which
+\texttt{python tests/scripts/lan\_send.py} sends.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
+\toprule
+\textbf{Script} & \textbf{Checks} \\
+\midrule
+\endhead
+\src{hud1.txt} \dots\ \src{hud6.txt} & the HUD: absorption and poison hearts, effect icons, the pumpkin blur, the F3
+  layout, tooltips, the game-over screen, the language screen \\
+\src{gui\_spec.txt}     & the spectator menu (open, select, scroll, close) and subtitles \\
+\src{gui\_cred.txt}     & the credits from the main menu's copyright line, the end poem scrolling \\
+\src{gui\_cmd.txt}      & the command block editor (modes, conditional, the output toggle) \\
+\src{gui\_struct.txt}   & the structure block editor in every mode \\
+\src{gui\_rb.txt}       & the recipe book's alternatives overlay \\
+\src{gui\_lan.txt}      & LAN world discovery in the multiplayer list \\
+\src{gui\_misc.txt}     & the hotbar pop animation, the error screen ignoring Escape \\
+\src{items1.txt}        & buckets, item use and the inventory \\
+\src{scoreboard1.txt}, \src{scoreboard2.txt} & the sidebar, the tab list's objective and name tags with team
+  colours (\texttt{--new-world sbshot 7}) \\
+\src{worldgen1.txt}, \src{worldgen2.txt} & spectator fly-overs of villages, huts, mesa, monuments and mansions
+  (seed 1234567890123) \\
+\src{pgo.txt}           & the training run of \texttt{make pgo} (\S\ref{sec:release-build}) \\
+\bottomrule
+\end{longtable}
+
+\noindent The headless build (\texttt{make headless}) runs the same scripts with no window system and no GL, so a
+scripted run can share the machine with whoever is using it: the world ticks, the commands run, the GUI lays itself
+out and the sounds are mixed, but a \texttt{shot} is a flat rectangle of the colour the frame cleared to.
+Screenshots meant for the eye come from the windowed build (\flag{--no-show} keeps its window off the screen on
+Windows).
+
+The developer operations \texttt{freeze} and \texttt{glpath} together draw one frame twice, once with a GL fast path
+and once without, and \texttt{python tests/scripts/pngdiff.py A.png B.png [DIFF.png]} (it needs numpy) compares
+the two shots: the number of differing pixels, the largest channel difference, a histogram of the per-pixel
+difference and, optionally, a difference image.
+
+\section{The test mods}
+\label{sec:test-mods}
+
+\src{java/testmods} holds Forge 1.12.2 mods written against the real Forge API, each the acceptance test for one part
+of the Forge layer (Chapter~\ref{ch:forge}). Each directory has \src{src/} (MCP-named sources), usually
+\src{resources/}, and becomes \src{build/testmods/<name>.jar}, reobfuscated to SRG names as a released mod is, so it
+is loaded through the path a downloaded mod would take. A directory with a \src{needs-full-shim} file compiles only
+against the full shim (\S\ref{sec:forge-shims} of the Forge chapter): the loader-only build skips it and says so.
+
+\begin{lstlisting}
+make forge                                   the client, the shim and every test mod this machine can build
+make -f java/Makefile ROOT=. testmods        the loader-only shim's mods (hellomod)
+make -f java/Makefile ROOT=. full full-mods  the full shim and the mods that need it
+\end{lstlisting}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Mod} & \textbf{What it checks} \\
+\midrule
+\endhead
+\src{hellomod}    & the loader alone: an ordinary \java{@Mod} with \java{@Mod.Instance}, \java{@SidedProxy},
+  \java{@Mod.EventHandler}, \java{@SubscribeEvent} and an \texttt{mcmod.info}, touching no \java{net.minecraft}
+  class. It logs every FML callback as it arrives and writes the sequence to
+  \src{<gamedir>/config/hellomod-stages.txt}, which \src{tests/test\_forge.c} reads back; on the Mods screen it is
+  \emph{Hello Mod 1.0.0}, \emph{Forge - hellomod.jar}. It builds against the loader-only shim too, and is the Forge
+  mod \texttt{make example-mods} installs \\
+\src{coppercraft} & the bridge, as a released mod does it: copper ingot and wand (\java{RegistryEvent.Register<Item>}),
+  copper ore dropping the ingot (\java{Register<Block>}), a copper golem (\java{EntityRegistry.registerModEntity}),
+  the Copper Flats dimension (\java{DimensionType.register}, \java{DimensionManager.registerDimension}) and the
+  27-slot Copper Forge screen (\java{NetworkRegistry.registerGuiHandler}). The wand opens the screen and, sneaking,
+  travels to the dimension and back. It is the twin of the Lua \src{docs/examples/mods/coppercraft} and has the same
+  mod id, so it goes into a game directory of its own (\texttt{build/forgegame/mods}) \\
+\src{coretest}    & a coremod: an \java{IFMLLoadingPlugin} named by \texttt{FMLCorePlugin} in its manifest, whose
+  \java{IClassTransformer} rewrites \java{CoreTest.patched()} to return \texttt{true}, and an \java{@Mod} in the same
+  jar that logs \texttt{coretest: patched() = true, the transformer saw N net.minecraft classes} --- \texttt{false}
+  means the transformer never ran on the mod's class, a count of 0 that it never saw the game's \\
+\src{eventtest}   & Forge's game events, with a few changed so a scripted run sees the change (no fall damage, an
+  emerald from a zombie, a diamond from dirt); \src{config/eventtest.txt} \\
+\src{terraintest} & the terrain events and a Forge fluid; what it denies or replaces is chosen in
+  \src{config/terraintest.properties} \\
+\src{regtest}     & enchantments and potions reaching the engine's registries, \java{MissingMappings} across two
+  phases, \java{PotionBrewEvent}; \src{config/regtest.txt} \\
+\src{luaregtest}  & a potion, an enchantment, a biome, a villager profession and a sound event registered beside the
+  Lua \src{coppermagic} example, numbered after the Lua mod's entries; \src{config/luaregtest.txt} \\
+\src{fgmisctest}  & FML's plumbing: \java{ChunkDataEvent}, chunk capabilities, \java{MissingMappings} for renamed
+  blocks and items, the reach attribute, LWJGL's input queues, a mod's own advancement trigger;
+  \src{config/fgmisctest.txt} \\
+\src{rendertest}  & drawing past \java{GlStateManager}: a framebuffer of its own, a vertex buffer, a GLSL program,
+  layers on players, re-skinned mobs; \src{config/rendertest.txt} and a screenshot \\
+\src{guitest}     & a screen or the HUD drawing with the fog, the light map and texture units past 0, vanilla's
+  \java{GuiCrafting} with no server window, a loading-screen frame, the chat's line lists;
+  \src{config/guitest.txt} and a screenshot \\
+\src{stubtest}    & engine members that once answered a constant, each called from the server player's 40th tick
+  and on the client; a \texttt{PASS} or \texttt{FAIL} line each in \src{config/stubtest.txt} \\
+\bottomrule
+\end{longtable}
+
+\noindent A new test mod is a new directory: copy one, rename the package and the \texttt{modid}, and the
+\texttt{testmods} and \texttt{full-mods} targets pick it up.
 
 \section{Comparing against the real client}
 \label{sec:vanillaref}

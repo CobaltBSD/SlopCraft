@@ -164,6 +164,34 @@ mesa         26.2.1
 mesa-devel   26.2.1  e4aad15f50ca12914d0e3e5c191f5ea006d5f1a042690cebfe2d85cc56eafe72  https://github.com/pal1000/mesa-dist-win/releases/download/26.2.1/mesa3d-26.2.1-devel-mingw.7z
 mesa-release 26.2.1  cbc2679d25a513ce02c79957f3c3eb9061ccf286dfd6495388687dc8a445964e  https://github.com/pal1000/mesa-dist-win/releases/download/26.2.1/mesa3d-26.2.1-release-mingw.7z
 
+# ---------------------------------------------------------------------------------------------------------------
+# THE OPTIONAL SPEED LIBRARIES - "sh tools/deps/fetch.sh fastlibs", then "make fastlibs".
+#
+# libdeflate, zlib-ng and libspng: the "optimized third-party libraries" of docs/DESIGN.md, which the client links
+# when build/deps has them and builds without otherwise (docs/manual ch. 2, "The optional speed libraries"). Not
+# part of "make deps", and fetch.sh does not build them: "fetch.sh fastlibs" downloads, verifies and unpacks the
+# three archives below into tools/deps/src/dl_<name>/, which is where tools/deps/fastlibs.sh ("make fastlibs")
+# builds them from. The sixth field is that directory.
+#
+# None of the three projects publishes a checksum list or a signature for these releases; the archives are the
+# ones GitHub generates for each release tag, so the caveat on LuaJIT's record above applies to them word for
+# word. Each archive's pax header names the commit it was made from, which is the independent check:
+#
+#	libdeflate v1.22	2335c047e91cac6fd04cb0fd2769380395149f15
+#	zlib-ng 2.2.2		c939498c7f2a1d645833a98251365e2c814fd736
+#	libspng v0.7.4		fb768002d4288590083a476af628e51c3f1d47cd
+#
+# The SHA-256s were computed on 2026-11-10 from the archives already under tools/deps/src/dl_*/ (from which the
+# libraries in build/deps had been built and measured), not taken from an upstream list - there is none. On
+# 2026-11-16 all three were downloaded again from the URLs below and gave the same SHA-256s. To check one by hand:
+# download the URL, compare the hash, and compare the unpacked tree with a "git clone" of the tag.
+#
+#	name  version  sha256  url  tree  directory
+
+libdeflate 1.22   7f343c7bf2ba46e774d8a632bf073235e1fd27723ef0a12a90f8947b7fe851d6  https://github.com/ebiggers/libdeflate/archive/refs/tags/v1.22.tar.gz  libdeflate-1.22  dl_libdeflate
+zlib-ng    2.2.2  fcb41dd59a3f17002aeb1bb21f04696c9b721404890bb945c5ab39d2cb69654c  https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.2.2.tar.gz  zlib-ng-2.2.2  dl_zlibng
+libspng    0.7.4  47ec02be6c0a6323044600a9221b049f63e1953faf816903e7383d4dc4234487  https://github.com/randy408/libspng/archive/refs/tags/v0.7.4.tar.gz  libspng-0.7.4  dl_spng
+
 # The detached signatures, for the three that have one. Same order of fields, minus the version: the URL is
 # fetched next to the tarball and checked against the pinned fingerprint.
 #

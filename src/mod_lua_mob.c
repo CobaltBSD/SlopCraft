@@ -666,11 +666,13 @@ static void mob_frame(void *ctx, int passes, float partial, int width, int heigh
             lua_pushinteger(L, e->hurtTime); lua_setfield(L, -2, "hurt_time");
             modlua_run_as(mod, w, 3, 0);
         }
-        /* what the function left in the pose table, read back */
+        /* what the function left in the pose table, read back - raw and without raising ([luaevents]: the pose is
+         * the mod's table, and pose.claw.rx = "x" ended the process from here, outside any protected call) */
         for (int k = 0; k < d->nparts; k++) {
-            lua_getfield(L, pose, d->parts[k].name);
-            for (int j = 0; j < 9; j++) p->v[k][j] = lua_istable(L, -1) ? (float)tnum(L, lua_gettop(L), F[j], d->parts[k].rest[j]) : d->parts[k].rest[j];
-            p->show[k] = (uint8_t)(lua_istable(L, -1) ? tbool(L, lua_gettop(L), "visible", !d->parts[k].hidden) : !d->parts[k].hidden);
+            lua_pushstring(L, d->parts[k].name);
+            lua_rawget(L, pose);
+            for (int j = 0; j < 9; j++) p->v[k][j] = (float)modlua_rnum(L, -1, F[j], d->parts[k].rest[j]);
+            p->show[k] = (uint8_t)modlua_rbool(L, -1, "visible", !d->parts[k].hidden);
             lua_pop(L, 1);
         }
         lua_settop(L, base);

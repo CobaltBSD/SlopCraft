@@ -887,8 +887,12 @@ static void throwable_impact(Entity *e, RayHit *h) {
             end_gateway_teleport_entity(w, h->x, h->y, h->z, e);
             return;
         }
-        for (int i = 0; i < 32; i++)
-            world_spawn_particle(w, PT_PORTAL, e->posX, e->posY + jr_next_double(R(e)) * 2.0, e->posZ, jr_next_gaussian(R(e)), 0.0, jr_next_gaussian(R(e)), 0);
+        for (int i = 0; i < 32; i++) {
+            double rv0 = jr_next_double(R(e));
+            double rv1 = jr_next_gaussian(R(e));
+            double rv2 = jr_next_gaussian(R(e));
+            world_spawn_particle(w, PT_PORTAL, e->posX, e->posY + rv0 * 2.0, e->posZ, rv1, 0.0, rv2, 0);
+        }
         /* audit: a player thrower only teleports when connected, in this world and not sleeping; otherwise nothing
          * happens (the non-player branch is for mobs only) */
         if (thrower && thrower->kind == ENT_PLAYER) {
@@ -1003,8 +1007,12 @@ void throwable_client_impact(Entity *e) {
         if (projectile_thrower(e)) e->isDead = 1;
         return;
     }
-    for (int i = 0; i < 32; i++)
-        world_spawn_particle(w, PT_PORTAL, e->posX, e->posY + jr_next_double(R(e)) * 2.0, e->posZ, jr_next_gaussian(R(e)), 0.0, jr_next_gaussian(R(e)), 0);
+    for (int i = 0; i < 32; i++) {
+        double rv0 = jr_next_double(R(e));
+        double rv1 = jr_next_gaussian(R(e));
+        double rv2 = jr_next_gaussian(R(e));
+        world_spawn_particle(w, PT_PORTAL, e->posX, e->posY + rv0 * 2.0, e->posZ, rv1, 0.0, rv2, 0);
+    }
 }
 
 static void throwable_tick(Entity *e) {
@@ -1088,7 +1096,7 @@ static void throwable_write(Entity *e, Nbt *t) {
     if (entity_is_type(e, "potion") && !stack_empty(&d->item)) nbt_add(t, stack_to_nbt(&d->item, "Potion"));
 }
 static const ItemStack *thrown_display(const Entity *e) {
-    static ItemStack icons[6];
+    static __thread ItemStack icons[6];
     ProjData *d = PD(e);
     if (entity_is_type(e, "potion")) return &d->item;
     int id = entity_is_type(e, "snowball") ? I_SNOWBALL : entity_is_type(e, "egg") ? I_EGG : entity_is_type(e, "ender_pearl") ? I_ENDER_PEARL
@@ -1127,13 +1135,15 @@ static void spit_tick(Entity *e) {
     /* restoreOwnerFromSave: once, a llama with that UUID within 15 blocks */
     if (d->spit_owner_pending) {
         d->spit_owner_pending = 0;
-        Entity *list[64];
-        int n = world_entities_in_aabb(w, NULL, aabb_grow(e->bb, 15.0, 15.0, 15.0), NULL, NULL, list, 64);
+        Entity *local[64], **list;
+        int n;
+        list = world_entities_in_aabb_alloc(w, NULL, aabb_grow(e->bb, 15.0, 15.0, 15.0), NULL, NULL, local, 64, &n);
         for (int i = 0; i < n; i++)
             if (entity_is_type(list[i], "llama") && list[i]->uuid_most == d->owner_most && list[i]->uuid_least == d->owner_least) {
                 d->shooter_id = list[i]->id;
                 break;
             }
+        if (list != local) free(list);
     }
     Entity *owner = projectile_thrower(e);
     /* getHitEntity: every non-spectator entity but the owner (no canBeCollidedWith test); blocks without a
@@ -1244,14 +1254,16 @@ static void fireball_impact(Entity *e, RayHit *h) {
                 area_effect_cloud_setup(c, 3.0f, 0.0f, 20, 600, 2);
                 area_effect_cloud_add_effect(c, EFF_INSTANT_DAMAGE, 1, 1, 0, 1);
                 /* the cloud moves onto the first living entity (grow(4, 2, 4)) closer than 4 blocks */
-                Entity *list[64];
+                Entity *local[64], **list;
                 HitCtx hc = {NULL, NULL, RC_ANY_ENTITY};
-                int n = world_entities_in_aabb(w, NULL, aabb_grow(e->bb, 4.0, 2.0, 4.0), hit_filter, &hc, list, 64);
+                int n;
+                list = world_entities_in_aabb_alloc(w, NULL, aabb_grow(e->bb, 4.0, 2.0, 4.0), hit_filter, &hc, local, 64, &n);
                 for (int i = 0; i < n; i++) {
                     if (!entity_is_living(list[i]) || entity_dist_sq(e, list[i]) >= 16.0) continue;
                     entity_set_position(c, list[i]->posX, list[i]->posY, list[i]->posZ);
                     break;
                 }
+                if (list != local) free(list);
                 world_play_event(w, NULL, 2006, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ), 0);
                 world_add_entity(w, c);
             }
@@ -1428,12 +1440,14 @@ static Entity *bullet_target(Entity *e) {
 /* EntityShulkerBullet.onUpdate: a saved owner / target is looked up once, among the living entities in the box
  * (X-2, Y-2, Z-2)..(X+2, Y+2, Z+2) around the block position saved with its UUID; returns the entity id or 0 */
 static int bullet_resolve(World *w, const int pos[3], int64_t most, int64_t least) {
-    Entity *list[64];
+    Entity *local[64], **list;
     AABB box = aabb(pos[0] - 2.0, pos[1] - 2.0, pos[2] - 2.0, pos[0] + 2.0, pos[1] + 2.0, pos[2] + 2.0);
-    int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 64);
-    for (int i = 0; i < n; i++)
-        if (entity_is_living(list[i]) && list[i]->uuid_most == most && list[i]->uuid_least == least) return list[i]->id;
-    return 0;
+    int n, id = 0;
+    list = world_entities_in_aabb_alloc(w, NULL, box, NULL, NULL, local, 64, &n);
+    for (int i = 0; i < n && !id; i++)
+        if (entity_is_living(list[i]) && list[i]->uuid_most == most && list[i]->uuid_least == least) id = list[i]->id;
+    if (list != local) free(list);
+    return id;
 }
 
 /* EntityShulkerBullet.selectNextMoveDirection (axis = the axis to avoid, -1 for none) */
@@ -1650,7 +1664,11 @@ static void hook_catching_fish(Entity *e, int bx, int by, int bz) {
     if (d->ticks_catchable > 0) {
         d->ticks_catchable--;
         if (d->ticks_catchable <= 0) { d->ticks_caught_delay = 0; d->ticks_catchable_delay = 0; }
-        else e->motionY -= 0.2 * (double)jr_next_float(R(e)) * (double)jr_next_float(R(e));
+        else {
+            float rv0 = jr_next_float(R(e));
+            float rv1 = jr_next_float(R(e));
+            e->motionY -= 0.2 * (double)rv0 * (double)rv1;
+        }
         return;
     }
     if (d->ticks_catchable_delay > 0) {
@@ -1674,7 +1692,7 @@ static void hook_catching_fish(Entity *e, int bx, int by, int bz) {
             return;
         }
         e->motionY = (double)(-0.4f * mh_next_float(R(e), 0.6f, 1.0f));
-        entity_play_sound(e, "entity.bobber.splash", 0.25f, 1.0f + (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.4f);
+        entity_play_sound(e, "entity.bobber.splash", 0.25f, 1.0f + jr_float_diff(R(e)) * 0.4f);
         double dy = e->bb.minY + 0.5;
         int cnt = (int)(1.0f + e->width * 20.0f);
         fx_particles(w, PT_WATER_BUBBLE, e->posX, dy, e->posZ, cnt, (double)e->width, 0.0, (double)e->width, (double)0.2f);
@@ -1785,7 +1803,7 @@ static void hook_tick(Entity *e) {
 }
 
 /* EntityFishHook.handleHookRetraction: returns rod damage */
-int fishing_hook_retract(Entity *e) {
+static int fishing_hook_retract(Entity *e) {
     ProjData *d = PD(e);
     World *w = e->world;
     Entity *owner = hook_owner(e);
@@ -2072,13 +2090,16 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
         RayHit h = world_ray_trace(w, from, to, 1, 0, 0);
         if (h.type == HIT_MISS) return 0;
         Vec3d look = entity_look(player, 1.0f);
-        Entity *list[32];
-        int n = world_entities_in_aabb(w, player, aabb_grow(aabb_expand(player->bb, look.x * 5.0, look.y * 5.0, look.z * 5.0), 1.0, 1.0, 1.0), NULL, NULL, list, 32);
-        for (int i = 0; i < n; i++) {
+        Entity *local[32], **list;
+        int n, inside = 0;
+        list = world_entities_in_aabb_alloc(w, player, aabb_grow(aabb_expand(player->bb, look.x * 5.0, look.y * 5.0, look.z * 5.0), 1.0, 1.0, 1.0), NULL, NULL, local, 32, &n);
+        for (int i = 0; i < n && !inside; i++) {
             if (!entity_can_be_collided_with(list[i])) continue;
             AABB bb = aabb_grow(list[i]->bb, 0.3, 0.3, 0.3);
-            if (from.x > bb.minX && from.x < bb.maxX && from.y > bb.minY && from.y < bb.maxY && from.z > bb.minZ && from.z < bb.maxZ) return 0;
+            inside = from.x > bb.minX && from.x < bb.maxX && from.y > bb.minY && from.y < bb.maxY && from.z > bb.minZ && from.z < bb.maxZ;
         }
+        if (list != local) free(list);
+        if (inside) return 0;
         if (h.type != HIT_BLOCK) return 0;
         int in_water = blk_material(world_get_state(w, h.x, h.y, h.z)) == &MAT_WATER;
         int type = stack->id == I_BOAT_OAK ? 0 : stack->id - I_BOAT_SPRUCE + 1;

@@ -82,7 +82,7 @@ Player *player_create(World *w) {
     p->food.food_level = 20;
     p->food.prev_food_level = 20;
     p->food.saturation = 5.0f;
-    p->auto_jump_enabled = 0;
+    p->auto_jump_enabled = 1;   /* EntityPlayerSP.autoJumpEnabled = true until onUpdateWalkingPlayer reads the option */
     p->e.landMovementFactor = 0.1f;
     p->e.jumpMovementFactor = 0.02f;
     world_add_entity(w, &p->e);
@@ -115,6 +115,9 @@ void player_set_game_type(Player *p, int t) {
 }
 
 ItemStack *player_held(Player *p) { return &p->main[p->current_item]; }
+
+/* EntityPlayerSP.isRowingBoat: the flag updateRidden left (dismountRidingEntity clears it, hence the riding test) */
+int player_is_rowing_boat(const Player *p) { return p->rowing_boat && p->e.riding; }
 
 /* EntityPlayer.getEyeHeight: 0.4 while gliding (or while updateSize has left the 0.6 x 0.6 gliding box) */
 float player_get_eye_height(const Player *p) {
@@ -569,9 +572,9 @@ static void living_base_tick(Player *p) {
                 if (e->air == -20) {
                     e->air = 0;
                     for (int i = 0; i < 8; i++) {
-                        float a = jr_next_float(&e->rand) - jr_next_float(&e->rand);
-                        float b = jr_next_float(&e->rand) - jr_next_float(&e->rand);
-                        float c = jr_next_float(&e->rand) - jr_next_float(&e->rand);
+                        float a = jr_float_diff(&e->rand);
+                        float b = jr_float_diff(&e->rand);
+                        float c = jr_float_diff(&e->rand);
                         world_spawn_particle(w, PT_WATER_BUBBLE, e->posX + a, e->posY + b, e->posZ + c, e->motionX, e->motionY, e->motionZ, 0);
                     }
                     entity_attack(e, DMG_DROWN, 2.0f);
@@ -588,6 +591,101 @@ static void living_base_tick(Player *p) {
     e->prevRenderYawOffset = e->renderYawOffset;
     e->prevRotationYawHead = e->rotationYawHead;
     e->prevCameraPitch = e->cameraPitch;
+}
+
+/* Block.getCollisionBoundingBox(state, world, pos) != NULL_AABB (the state as the world has it) */
+static int aj_collision_box(World *w, int x, int y, int z, AABB *box) {
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    AABB dummy;
+    return b->cls->collision_box(b, s, w, x, y, z, box ? box : &dummy);
+}
+
+/* AxisAlignedBB.intersects(Vec3d, Vec3d): the box spanned by the two points */
+static int aj_intersects(AABB b, const double p[3], const double q[3]) {
+    return b.minX < fmax(p[0], q[0]) && b.maxX > fmin(p[0], q[0]) && b.minY < fmax(p[1], q[1]) &&
+           b.maxY > fmin(p[1], q[1]) && b.minZ < fmax(p[2], q[2]) && b.maxZ > fmin(p[2], q[2]);
+}
+
+/* EntityPlayerSP.updateAutoJump(dx, dz), from EntityPlayerSP.move with how far that move took the player: walking
+ * into a step up of more than half a block (and no more than the jump reaches) sets autoJumpTime, which the next
+ * onLivingUpdate turns into a held jump key */
+void player_update_auto_jump(Player *p, float dx, float dz) {
+    Entity *e = &p->e;
+    World *w = e->world;
+    if (!p->auto_jump_enabled) return;   /* isAutoJumpEnabled */
+    if (p->auto_jump_time > 0 || !e->onGround || e->sneaking || e->riding) return;
+    float vx = p->input.move_strafe, vy = p->input.move_forward;   /* MovementInput.getMoveVector */
+    if (vx == 0.0f && vy == 0.0f) return;
+    double from[3] = {e->posX, e->bb.minY, e->posZ};                           /* vec3d */
+    double to[3] = {e->posX + (double)dx, e->bb.minY, e->posZ + (double)dz};  /* vec3d2 */
+    double mx = (double)dx, my = 0.0, mz = (double)dz;                         /* vec3d3 */
+    float speed = e->landMovementFactor;                                       /* getAIMoveSpeed */
+    float len2 = (float)(mx * mx + my * my + mz * mz);
+    if (len2 <= 0.001f) {   /* standing against the step: the way the input points instead */
+        float a = speed * vx, b = speed * vy;
+        float s = mh_sin(e->rotationYaw * 0.017453292f), c = mh_cos(e->rotationYaw * 0.017453292f);
+        mx = (double)(a * c - b * s);
+        mz = (double)(b * c + a * s);
+        len2 = (float)(mx * mx + my * my + mz * mz);
+        if (len2 <= 0.001f) return;
+    }
+    float inv = (float)mh_fast_inv_sqrt((double)len2);
+    double dir[3] = {mx * (double)inv, my * (double)inv, mz * (double)inv};   /* vec3d4 */
+    /* Entity.getForward: Vec3d.fromPitchYaw(rotationPitch, rotationYaw) */
+    float fc = mh_cos(-e->rotationYaw * 0.017453292f - 3.1415927f), fs = mh_sin(-e->rotationYaw * 0.017453292f - 3.1415927f);
+    float pc = -mh_cos(-e->rotationPitch * 0.017453292f);
+    float dot = (float)((double)(fs * pc) * dir[0] + (double)(fc * pc) * dir[2]);
+    if (dot < -0.15f) return;
+    int bx = floor_i(e->posX), by = floor_i(e->bb.maxY), bz = floor_i(e->posZ);
+    if (aj_collision_box(w, bx, by, bz, NULL)) return;   /* the head is free */
+    by++;
+    if (aj_collision_box(w, bx, by, bz, NULL)) return;   /* and the block above it */
+    float reach_up = 1.2f;
+    int amp = entity_potion_amplifier(e, EFF_JUMP_BOOST);
+    if (amp >= 0) reach_up += (float)(amp + 1) * 0.75f;
+    float ahead = fmaxf(speed * 7.0f, 1.0f / inv);
+    double a[3] = {from[0], from[1], from[2]};                                                       /* vec3d6 */
+    double b[3] = {to[0] + dir[0] * (double)ahead, to[1] + dir[1] * (double)ahead, to[2] + dir[2] * (double)ahead};
+    float wd = e->width, ht = e->height;
+    double top_y = b[1] + (double)ht;
+    AABB area = aabb(fmin(a[0], b[0]) - (double)wd, fmin(a[1], top_y), fmin(a[2], b[2]) - (double)wd,
+                     fmax(a[0], b[0]) + (double)wd, fmax(a[1], top_y), fmax(a[2], b[2]) + (double)wd);
+    a[1] += (double)0.51f;
+    b[1] += (double)0.51f;
+    /* vec3d4.crossProduct(0, 1, 0) scaled by half the width: the two sides of the player's path */
+    double half = (double)(wd * 0.5f);
+    double side[3] = {(dir[1] * 0.0 - dir[2] * 1.0) * half, (dir[2] * 0.0 - dir[0] * 0.0) * half, (dir[0] * 1.0 - dir[1] * 0.0) * half};
+    double l0[3], l1[3], r0[3], r1[3];
+    for (int k = 0; k < 3; k++) { l0[k] = a[k] - side[k]; l1[k] = b[k] - side[k]; r0[k] = a[k] + side[k]; r1[k] = b[k] + side[k]; }
+    BoxList list = {0};
+    world_get_collision_boxes(w, e, area, &list);   /* World.getCollisionBoxes(this, bb): blocks, border, entities */
+    const float JAVA_FLOAT_MIN = 1.40129846e-45f;   /* Float.MIN_VALUE */
+    float top = JAVA_FLOAT_MIN;
+    for (int i = 0; i < list.count; i++) {
+        AABB box = list.boxes[i];
+        if (!aj_intersects(box, l0, l1) && !aj_intersects(box, r0, r1)) continue;
+        top = (float)box.maxY;
+        int cx = floor_i(box.minX + (box.maxX - box.minX) * 0.5), cy = floor_i(box.minY + (box.maxY - box.minY) * 0.5);
+        int cz = floor_i(box.minZ + (box.maxZ - box.minZ) * 0.5);   /* new BlockPos(getCenter()) */
+        for (int n = 1; (float)n < reach_up; n++) {
+            AABB above;
+            if (aj_collision_box(w, cx, cy + n, cz, &above)) {
+                top = (float)above.maxY + (float)(cy + n);
+                if ((double)top - e->bb.minY > (double)reach_up) { free(list.boxes); return; }
+            }
+            if (n > 1) {
+                by++;
+                if (aj_collision_box(w, bx, by, bz, NULL)) { free(list.boxes); return; }
+            }
+        }
+        break;
+    }
+    free(list.boxes);
+    if (top == JAVA_FLOAT_MIN) return;
+    float rise = (float)((double)top - e->bb.minY);
+    if (rise <= 0.5f || rise > reach_up) return;
+    p->auto_jump_time = 1;
 }
 
 static void living_update(Player *p) {
@@ -751,6 +849,8 @@ void player_try_pickup(Player *p, Entity *it) {
     int n = it->item.count, id = it->item.id;
     if (!p->e.world->is_remote && !mods_event_item_pickup(p->e.world, &p->e, it, id, n)) return;   /* EntityItemPickupEvent */
     if (!player_inv_add_stack(p, &it->item)) return;
+    /* [luaevents] FMLCommonHandler.firePlayerItemPickupEvent: what the inventory took, before onItemPickup */
+    if (!p->e.world->is_remote) mods_event_item_picked_up(&p->e, it, id, n - (it->item.count > 0 ? it->item.count : 0));
     entity_on_item_pickup(&p->e, it, n);
     if (it->item.count <= 0) { entity_set_dead(it); it->item.count = n; }
     stat_add_item(p, "stat.pickup.", id, n);   /* stats */
@@ -798,6 +898,13 @@ void player_tick(Player *p) {
      * double tap never arms the timer. */
     int was_forward = p->prev_move_forward >= 0.8f;
     int was_sneaking = p->prev_sneak_input;
+    /* autoJumpTime: the jump updateAutoJump asked for holds the jump key for this tick (bl5) */
+    int auto_jumped = 0;
+    if (p->auto_jump_time > 0) {
+        p->auto_jump_time--;
+        auto_jumped = 1;
+        p->input.jump = 1;
+    }
     AABB bb = e->bb;
     push_out_of_blocks(p, e->posX - (double)e->width * 0.35, bb.minY + 0.5, e->posZ + (double)e->width * 0.35);
     push_out_of_blocks(p, e->posX - (double)e->width * 0.35, bb.minY + 0.5, e->posZ - (double)e->width * 0.35);
@@ -813,7 +920,7 @@ void player_tick(Player *p) {
     if (p->allow_flying) {
         if (p->game_type == 3) {
             p->is_flying = 1;
-        } else if (p->input.jump && !p->prev_jump_input) {
+        } else if (p->input.jump && !p->prev_jump_input && !auto_jumped) {   /* an auto-jump is no double tap */
             if (p->fly_toggle_timer == 0) p->fly_toggle_timer = 7;
             else { p->is_flying = !p->is_flying; p->fly_toggle_timer = 0; }
         }
@@ -875,6 +982,10 @@ void player_tick(Player *p) {
         e->moveForward = p->input.move_forward;
         e->isJumping = p->input.jump;
         entity_player_update_ridden(e);
+        /* EntityPlayerSP.updateRidden: rowingBoat = riding a boat (still, after super.updateRidden) with a movement
+         * key held; EntityBoat.updateInputs is the boat's own (mobs_misc.c boat_control reads the input) */
+        p->rowing_boat = e->riding && entity_is_type(e->riding, "boat") &&
+                         (p->input.left_down || p->input.right_down || p->input.forward_down || p->input.back_down);
     } else {
         living_update(p);
     }
@@ -906,9 +1017,6 @@ void player_tick(Player *p) {
     e->swingProgress = (float)e->swingProgressInt / 6.0f;
     if (p->right_click_delay > 0) p->right_click_delay--;
     player_update_active_hand(p);
-    /* item renderer equip progress */
-    p->prev_equipped_progress = p->equipped_progress;
-    p->equipped_progress = clampf(p->equipped_progress + 0.4f, 0.0f, 1.0f);
     if (e->health <= 0.0f) p->dead = 1;
 }
 
@@ -1066,7 +1174,7 @@ void player_drop_item(Player *p, int full_stack) {
     float a = jr_next_float(&e->rand) * 6.2831855f;
     f = 0.02f * jr_next_float(&e->rand);
     it->motionX += cos((double)a) * (double)f;
-    it->motionY += (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.1f);
+    it->motionY += (double)(jr_float_diff(&e->rand) * 0.1f);
     it->motionZ += sin((double)a) * (double)f;
     /* EntityPlayer.dropItem(boolean) goes through ForgeHooks.onPlayerTossEvent: ItemTossEvent; a cancelled toss has
      * no item (the stack is gone from the hand all the same, as under Forge) */

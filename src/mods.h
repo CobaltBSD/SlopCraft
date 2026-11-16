@@ -330,6 +330,93 @@ enum {
     MOD_EV_MISSING_MAPPINGS,  /* RegistryEvent.MissingMappings (GameData.injectSnapshot, before a world opens): s0 = the
                                * registry, data = the WorldMissing whose entries of that registry a listener answers
                                * (action, a REMAP's target). */
+    /* [luaevents] The rest of what the Forge layer posts to Forge mods, for the Lua mods: each fired at the engine call
+     * site the Forge layer posts its own from (most through a hook mods.c now owns and hands on to the Forge layer:
+     * g_mods_forge_* below), never gated open to the Forge layer, which has its own path. "result" fields are 1 ALLOW,
+     * -1 DENY, 0 DEFAULT. */
+    MOD_EV_PLAYER_TICK,       /* TickEvent.PlayerTickEvent: w, entity = the player, i0 = phase; the client's around the
+                               * client tick (after ClientTickEvent), the server's for each player of a world at the
+                               * end of its tick, start then end, as Events.java posts them. */
+    MOD_EV_RENDER_TICK,       /* TickEvent.RenderTickEvent, client: i0 = phase (start: before the world's entities are
+                               * drawn, end: after the HUD), f0 = partial. */
+    MOD_EV_SERVER_ABOUT_TO_START, /* FMLServerAboutToStartEvent: s0 = the world's name (posted with the two below, where
+                               * the Forge layer posts all three: server_net.c, once the server is up). */
+    MOD_EV_SERVER_STARTING,   /* FMLServerStartingEvent: s0. */
+    MOD_EV_SERVER_STOPPED,    /* FMLServerStoppedEvent, after FMLServerStoppingEvent (MOD_EV_SERVER_STOP). */
+    MOD_EV_ITEM_PICKED_UP,    /* FML PlayerEvent.ItemPickupEvent, server, after the stack went into the inventory:
+                               * entity = the player, other = the item entity, i0 = item id, i1 = how many it took. */
+    MOD_EV_RENDER_LIVING_PRE, /* RenderLivingEvent.Pre, client: entity, d0..d2 = where it is drawn (camera-relative),
+                               * f0 = partial. Cancellable (it is not drawn). */
+    MOD_EV_RENDER_LIVING_POST,   /* RenderLivingEvent.Post: the same. */
+    MOD_EV_RENDER_PLAYER_PRE,    /* RenderPlayerEvent.Pre: the same, for a player. Cancellable. */
+    MOD_EV_RENDER_PLAYER_POST,   /* RenderPlayerEvent.Post. */
+    MOD_EV_RENDER_SPECIALS_PRE,  /* RenderLivingEvent.Specials.Pre (RenderLivingBase.renderName): the same. Cancellable
+                                  * (no name tag). */
+    MOD_EV_RENDER_SPECIALS_POST, /* RenderLivingEvent.Specials.Post. */
+    MOD_EV_RENDER_HAND,       /* RenderHandEvent, client: f0 = partial. Cancellable (no first-person hand). */
+    MOD_EV_RENDER_SPECIFIC_HAND, /* RenderSpecificHandEvent: i0 = hand, f0 = partial, d0 = interpolated pitch, d1 = swing
+                               * progress, d2 = equip progress, stacks[0] = the stack. Cancellable (that hand is not drawn). */
+    MOD_EV_RENDER_OVERLAY_PRE,   /* RenderGameOverlayEvent.Pre, client: i0 = the element (HUD_EL_*, gui.h), f0 = partial,
+                                  * x / y = the scaled width / height. Cancellable (that part of the HUD is not drawn;
+                                  * HUD_EL_ALL: none of it). */
+    MOD_EV_RENDER_OVERLAY_POST,  /* RenderGameOverlayEvent.Post: the same, after the part was drawn. */
+    MOD_EV_FOG_COLORS,        /* EntityViewRenderEvent.FogColors, client: f0 = partial, d0..d2 = red, green, blue (rw). */
+    MOD_EV_FOG_DENSITY,       /* EntityViewRenderEvent.FogDensity: f0 = partial, f1 = the density (rw). Cancellable (the
+                               * fog is EXP fog of that density). */
+    MOD_EV_RENDER_FOG,        /* EntityViewRenderEvent.RenderFogEvent: i0 = the fog mode (-1 sky, 0 terrain), f0 =
+                               * partial, f1 = the far plane, d0 / d1 = the fog's start / end (rw). */
+    MOD_EV_CAMERA_SETUP,      /* EntityViewRenderEvent.CameraSetup (orientCamera): f0 = partial, d0 = yaw, d1 = pitch,
+                               * d2 = roll, all rw. */
+    MOD_EV_FOV_MODIFIER,      /* EntityViewRenderEvent.FOVModifier (getFOVModifier): f0 = partial, f1 = the fov (rw). */
+    MOD_EV_GUI_INIT_PRE,      /* GuiScreenEvent.InitGuiEvent.Pre, client: s0 = the screen, x / y = its width / height. */
+    MOD_EV_GUI_INIT_POST,     /* InitGuiEvent.Post: the same. */
+    MOD_EV_GUI_DRAW_PRE,      /* DrawScreenEvent.Pre: s0, x / y = the mouse, f0 = partial. Cancellable (drawScreen is
+                               * not called). */
+    MOD_EV_GUI_BACKGROUND_DRAWN, /* BackgroundDrawnEvent: the same, after the screen drew. */
+    MOD_EV_GUI_DRAW_POST,     /* DrawScreenEvent.Post: the same. */
+    MOD_EV_GUI_KEY_PRE,       /* KeyboardInputEvent.Pre: s0, i0 = key code (0 for a typed character), i1 = the
+                               * character. Cancellable (the screen does not get it). */
+    MOD_EV_GUI_KEY_POST,      /* KeyboardInputEvent.Post: the same, after the screen had it. */
+    MOD_EV_GUI_MOUSE_PRE,     /* MouseInputEvent.Pre: s0, x / y = the mouse, i0 = button, i1 = 0 press, 1 release, 2
+                               * wheel, i2 = the wheel's notches. Cancellable (the screen does not get it). */
+    MOD_EV_GUI_MOUSE_POST,    /* MouseInputEvent.Post: the same, after the screen had it. */
+    MOD_EV_POPULATE_PRE,      /* PopulateChunkEvent.Pre, server: w, x / z = the chunk, i1 = hasVillageGenerated. */
+    MOD_EV_POPULATE_POST,     /* PopulateChunkEvent.Post: the same. */
+    MOD_EV_POPULATE,          /* PopulateChunkEvent.Populate: w, x / z, i0 = the type (EVP_*), i1; i2 (rw) the result:
+                               * DENY leaves the feature out. */
+    MOD_EV_DECORATE_PRE,      /* DecorateBiomeEvent.Pre: w, x / z = the chunk. */
+    MOD_EV_DECORATE_POST,     /* DecorateBiomeEvent.Post. */
+    MOD_EV_DECORATE,          /* DecorateBiomeEvent.Decorate: w, x / z the chunk, i0 = the type (EVD_*), i1 = 1 with d0..d2
+                               * the placement; i2 (rw) the result. */
+    MOD_EV_ORE_GEN_PRE,       /* OreGenEvent.Pre: w, x / z = the chunk's corner block. */
+    MOD_EV_ORE_GEN_POST,      /* OreGenEvent.Post. */
+    MOD_EV_ORE_GEN,           /* OreGenEvent.GenerateMinable: w, x / z, i0 = the type (EVO_*); i2 (rw) the result. */
+    MOD_EV_REPLACE_BIOME_BLOCKS, /* ChunkGeneratorEvent.ReplaceBiomeBlocks: w, x / z = the chunk, data = the primer
+                               * (Primer *, changed in place); i2 (rw) DENY skips vanilla's surface pass. */
+    MOD_EV_INIT_NOISE_FIELD,  /* ChunkGeneratorEvent.InitNoiseField: w, x/y/z = the field's origin, i0 = its size n, d0..d2
+                               * = its x / y / z sizes, data = the field (double[n], rw); i2 (rw) DENY uses the field
+                               * as the handlers left it instead of computing one. */
+    MOD_EV_SAPLING_GROW_TREE, /* SaplingGrowTreeEvent: w, x/y/z; i2 (rw) DENY grows no tree. */
+    MOD_EV_BIOME_GRASS_COLOR, /* BiomeEvent.GetGrassColor, client (and the chunk mesher's threads): i0 = the biome, i1 =
+                               * the original colour, i2 = the new one (rw). */
+    MOD_EV_BIOME_FOLIAGE_COLOR, /* BiomeEvent.GetFoliageColor: the same. */
+    MOD_EV_BIOME_WATER_COLOR, /* BiomeEvent.GetWaterColor: the same. */
+    MOD_EV_TEXTURE_STITCH_PRE,  /* TextureStitchEvent.Pre, client, as the block atlas is about to be stitched. */
+    MOD_EV_TEXTURE_STITCH_POST, /* TextureStitchEvent.Post: it is stitched. */
+    MOD_EV_MODEL_BAKE,        /* ModelBakeEvent: the models are being baked. */
+    MOD_EV_COLOR_HANDLER_BLOCK, /* ColorHandlerEvent.Block: once, before the first bake - the time to register block
+                               * colours. */
+    MOD_EV_COLOR_HANDLER_ITEM,  /* ColorHandlerEvent.Item: the same, for item colours. */
+    MOD_EV_PLAY_SOUND_SOURCE,   /* PlaySoundSourceEvent, client: s0 = the sound event, i0 = its category, d0..d2 = where:
+                                 * a sound has started on a channel. */
+    MOD_EV_PLAY_STREAMING_SOURCE, /* PlayStreamingSourceEvent: the same for a streamed one (music, a record). */
+    MOD_EV_SCREENSHOT,        /* ScreenshotEvent, client: s0 = the file (replacement, rw: another file), component (rw)
+                               * the chat message. Cancellable (nothing is written; the message is said). */
+    MOD_EV_ENTITY_CONSTRUCTING, /* EntityEvent.EntityConstructing: w, entity, made and not yet in the world. */
+    MOD_EV_GAMERULE_CHANGE,   /* GameRuleChangeEvent, server: w, s0 = the rule, s1 = its value now. */
+    MOD_EV_POTENTIAL_SPAWNS,  /* WorldEvent.PotentialSpawns, server: w, x/y/z, i0 = the creature type (0 monster, 1
+                               * creature, 2 ambient, 3 water), data = the ModSpawnList (rw). Cancellable (nothing
+                               * spawns there). */
     MOD_EV_COUNT
 };
 /* the first of the events above that reach the Forge layer only while it listens for them */
@@ -446,11 +533,9 @@ int  mods_event_chat_ex(const char *sender, const char *message, char **out, cha
 void mods_event_player_leave(const char *name, struct Entity *player);
 void mods_event_player_respawn(const char *name, struct Entity *player, int end_exit);
 void mods_event_dimension_change(const char *name, struct Entity *player, int from, int to);
-/* 0: a mod cancelled it. The hurt event's amount comes back through *amount. */
-int  mods_event_entity_death(struct Entity *e, const char *damage_type, struct Entity *killer);
-int  mods_event_entity_attacked(struct Entity *e, const char *damage_type, struct Entity *source, float amount);
-/* the same three with the damage's immediate source too (the arrow of a shot, where source is the shooter): i1 of
- * the event is its id + 1, 0 without one */
+/* 0: a mod cancelled it. The hurt event's amount comes back through *amount. Death and attack carry the damage's
+ * immediate source too (the arrow of a shot, where source is the shooter): i1 of the event is its id + 1, 0 without
+ * one */
 int  mods_event_entity_death_by(struct Entity *e, const char *damage_type, struct Entity *killer, struct Entity *immediate);
 int  mods_event_entity_hurt_by(struct Entity *e, const char *damage_type, struct Entity *source, struct Entity *immediate,
                                float *amount);
@@ -459,8 +544,8 @@ int  mods_event_entity_attacked_by(struct Entity *e, const char *damage_type, st
 int  mods_event_entity_hurt(struct Entity *e, const char *damage_type, struct Entity *source, float *amount);
 int  mods_event_entity_spawn(struct World *w, struct Entity *e);
 int  mods_event_item_use(struct World *w, struct Entity *player, int item_id, int hand);
-int  mods_event_block_interact(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state, int face);
-/* the same, with what the listeners denied (ModEvent.result) in *deny */
+/* PlayerInteractEvent.RightClickBlock: 0 when a mod cancelled it, and what the listeners denied (ModEvent.result)
+ * in *deny */
 int  mods_event_block_interact_ex(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state, int face, int *deny);
 int  mods_event_attack_entity(struct World *w, struct Entity *player, struct Entity *target);
 int  mods_event_item_pickup(struct World *w, struct Entity *player, struct Entity *item, int item_id, int count);
@@ -573,6 +658,55 @@ void mods_event_potion_brew_post(struct World *w, int x, int y, int z, struct It
 int  mods_event_special_spawn(struct World *w, struct Entity *e, double x, double y, double z, int spawner);
 void mods_event_server(int started, const char *world_name);
 void mods_event_key_input(int code, int down);   /* game.c, in the world with no screen open */
+/* [luaevents] gui_chat.c: ClientCommandHandler.executeCommand for a typed "/..." line (without the slash): 1 when a Lua
+ * mod's client command took it (it ran on the client and is not sent); NULL without mods */
+extern int (*g_mods_client_command_hook)(const char *line);
+/* [luaevents] the call sites of the events past MOD_EV_MISSING_MAPPINGS that have no hook of their own: */
+void mods_event_render_tick(int phase, float partial);                 /* game.c render_frame, start and end */
+void mods_event_item_picked_up(struct Entity *player, struct Entity *item, int item_id, int count);   /* player.c */
+/* game.c's HUD and the player list: 0 when a Pre was cancelled (that part is not drawn); phase 0 Pre, 1 Post */
+int  mods_event_render_overlay(int element, int phase, float partial, int width, int height);
+/* game.c game_screenshot: 0 when cancelled (*message, malloc'd or NULL, is said instead); *file another file
+ * (malloc'd) or NULL, *message the chat line to say instead of vanilla's (malloc'd) or NULL */
+int  mods_event_screenshot(const char *path, char **file, char **message);
+/* game.c: the GuiScreenEvents of an engine screen, by GSE_* (game.h; the Forge layer's hook gets them first, its
+ * answer in taken), and DrawScreenEvent.Pre (mods_event_gui_draw_pre: 0 = cancelled, the screen is not drawn) */
+int  mods_event_gui_screen(const char *screen, int what, int a, int b, int c, float partial, int width, int height, int taken);
+int  mods_event_gui_draw_pre(const char *screen, int mouse_x, int mouse_y, float partial);
+/* render_world.c: EntityViewRenderEvent.CameraSetup (yaw / pitch / roll in and out) and FOVModifier (the fov) */
+extern void  (*g_rw_camera_hook)(float partial, float *yaw, float *pitch, float *roll);
+extern float (*g_rw_fov_hook)(float partial, float fov);
+/* sound.c: a sound has started on a channel (Forge's PlaySoundSourceEvent / PlayStreamingSourceEvent); NULL without
+ * mods */
+extern void (*g_sound_source_hook)(const char *event, int category, double x, double y, double z, int stream);
+/* spawner.c: WorldEvent.PotentialSpawns for the list WorldServer.getSpawnListEntryForTypeAt draws from; NULL without
+ * mods. e[0..n) in (orig[i] = i), out: the list as the listeners left it (orig[i] the index of the entry it was, -1
+ * for one a listener added); the new count, -1 when cancelled (nothing spawns). Names are interned. */
+struct ModSpawnEntry;
+extern int (*g_mods_potential_spawns_hook)(struct World *w, int cat, int x, int y, int z, struct ModSpawnEntry *e, int *orig,
+                                           int n, int max);
+/* the hooks mods.c now owns, whose Forge-layer half forge_ext.c / forge_sim.inc set here instead of on the engine's
+ * pointer: mods.c hands each call on to the Forge layer and then fires the Lua mods' event (render_mobs.c's
+ * RenderLivingEvent, render_entities.c's hand, gen*.c's terrain events, gen_biome.c's colours, commands.c's game
+ * rule, spawner.c's possible creatures) */
+struct ItemStack;
+extern int  (*g_mods_forge_rm_render_event)(struct Entity *e, int player, int phase, double x, double y, double z,
+                                            float partial);
+extern int  (*g_mods_forge_rm_hand)(int hand, float partial, float pitch, float swing, float equip, const struct ItemStack *st);
+/* (the terrain events' and the biome colours' Forge halves are in gen_biome.h, beside the engine's pointers) */
+extern void (*g_mods_forge_gamerule_changed)(struct World *w, const char *name);
+/* mods_draw.c: the fog events' Lua half, after the Forge layer's (FogColors in place; FogDensity: the density a
+ * handler set by cancelling, < 0 none; RenderFogEvent: 1 when a handler moved the start or the end) */
+void  mods_event_fog_colors(float partial, float *r, float *g, float *b);
+float mods_event_fog_density(float partial, float density);
+int   mods_event_render_fog(int mode, float far_dist, float partial, float *start, float *end);
+/* mods_models.c: 0 TextureStitchEvent.Pre, 1 .Post, 2 ModelBakeEvent (the first after ColorHandlerEvent) */
+void  mods_event_models(int what);
+/* mods.c: the engine hooks the events above hang on, set once a mod of either kind is loaded */
+void  mods_install_event_hooks(void);
+/* the Lua mods' own front end to a dimension's sky (mod_lua.c, sc.dimensions.register's sky fields): mods_draw.c asks
+ * every set of sky hooks registered, the Forge layer's and this, each answering for its own dimensions */
+int  mods_sky_hooks_count(void);
 /* world.c, server_net.c and net_client.c reach this through g_mods_world_hook (0 load, 1 save, 2 unload) */
 extern void (*g_mods_world_hook)(struct World *w, int what);
 /* server_chunks.c reaches this through g_mods_chunk_watch_hook (PlayerChunkMapEntry's ChunkWatchEvent) */
@@ -611,6 +745,9 @@ int  mods_worldgen_ore_add(const ModOreDef *def, const char **err);
  * ores above */
 void mods_populate_listener(void (*fn)(struct World *w, int cx, int cz));
 extern void (*g_mods_populate_hook)(struct World *w, int cx, int cz);   /* gen.c calls it; NULL without mods */
+/* [luastruct] work that waits as the Lua ores do (Chunk.mod_ores_pending): fn(w, cx, cz) once chunk (cx, cz) and its
+ * eight neighbours are populated, in the worlds wants(w) says yes for (mod_lua_struct.c: the Lua mods' structures) */
+void mods_settle_listener(int (*wants)(const struct World *w), void (*fn)(struct World *w, int cx, int cz));
 /* world.c calls it when a server chunk has been loaded and the chunks around it populated; NULL without mods */
 extern void (*g_mods_chunk_loaded_hook)(struct World *w, int cx, int cz);
 /* world.c calls it as a chunk loads (ChunkEvent.Load) and unloads (Unload), on both sides; NULL without mods */
@@ -625,10 +762,9 @@ extern void (*g_mods_forge_chunk_data)(struct World *w, int cx, int cz, struct N
  * RegistryEvent.MissingMappings (forge_ext.c sets it), reached through world.c's g_mods_missing_hook */
 struct WorldMissing;
 extern void (*g_mods_forge_missing)(struct WorldMissing *m);
-/* [fgmisc] FML's handshake: the Lua mods' ids and versions (FML's ModList; the handshake asks through net.h's
- * g_fml_hooks, which mods.c sets once a mod is loaded), and the Forge layer's part of it (forge_ext.c sets it: its
- * mods, FMLNetworkHandler.checkModList, NetworkRegistry.isVanillaAccepted) */
-int mods_handshake_list(const char **ids, const char **versions, int max);
+/* [fgmisc] FML's handshake: the Lua mods' ids and versions go into FML's ModList through net.h's g_fml_hooks, which
+ * mods.c sets once a mod is loaded; this is the Forge layer's part of it (forge_ext.c sets it: its mods,
+ * FMLNetworkHandler.checkModList, NetworkRegistry.isVanillaAccepted) */
 struct FmlHooks;
 extern const struct FmlHooks *g_mods_forge_fml;
 /* the channels mods have opened (Forge's NetworkRegistry, sc.net.channel), for FML's REGISTER (mods_net.c) */
@@ -794,6 +930,7 @@ void mods_models_block_state(int block_id, int index, const float *quads, int qu
 void mods_models_block_meta(int block_id, int meta, int index, int dynamic);
 int  mods_models_has_block(int block_id);
 void mods_models_block_by_index(int block_id);   /* [luaent] its models are by the engine's state index, not meta */
+void mods_models_block_positional(int block_id); /* [luasys] its tints are resolved per position (mods_models.c) */
 void mods_models_position(int x, int y, int z, const float *quads, int quad_count, int ao, int particle);
 void mods_models_positions_clear(void);
 void mods_models_item(int item_id, int damage, const float *quads, int quad_count, int gui3d, int particle,
@@ -962,7 +1099,16 @@ void  mods_sky_fog_render(int mode, float far_dist, float partial);
 /* WorldProvider.calculateCelestialAngle of a dimension whose provider keeps the sun still (Twilight Forest's endless
  * dusk): the angle, which world.c then uses for its light and sky; negative = vanilla's day */
 void  mods_dimension_set_celestial(int dim, float angle);
-float mods_dimension_celestial(int dim);
+/* [luaevents] WorldProvider.getMoonPhase of a dimension whose provider decides it: 0..7, -1 = vanilla's */
+void  mods_dimension_set_moon(int dim, int phase);
+/* [luaevents] a world's numbers for the Lua mods' dimensions that asked for none: read as the world opens (before any
+ * of its dimensions is), each such dimension taking the number the world gave it when that is free; written into
+ * level.dat with Forge's DimensionData (UsedIDs) */
+struct Nbt;
+void  mods_dimensions_world_open(const struct Nbt *root);
+/* the dimension a name names ("mod:name"), or the number of one; MOD_DIM_NONE when none */
+#define MOD_DIM_NONE (-0x7FFFFFFF)
+int   mods_dimension_id_of(const char *full);
 
 /* A C listener, for tests and for the Lua trampoline. Returns nothing; cancel through ev->cancelled. */
 typedef void (*ModListener)(void *ctx, ModEvent *ev);
@@ -1208,6 +1354,9 @@ typedef struct ModEntityDef {
     int lua_behaviour;                            /* a Lua type with on_tick / on_interact / on_hurt of its own (the
                                                    * subclass's onLivingUpdate, processInteract, attackEntityFrom) */
     char loot_table[96];                          /* getLootTable: "" = none (a Lua mob's drops are its handlers') */
+    int lua_flags;                                /* [luaevents] which of collidable / pushable / solid a Lua type
+                                                   * gave (1, 2, 4): those are its canBeCollidedWith, canBePushed and
+                                                   * getCollisionBoundingBox over its base's */
 } ModEntityDef;
 
 /* ---- dimensions ----------------------------------------------------------------------------------------------
@@ -1255,6 +1404,9 @@ extern void (*g_mods_chunk_populate_hook)(const char *name, struct World *w, int
  * -1 when it was not answered and the engine's own list stands. spawner.c defines it; NULL without the Forge
  * layer. */
 typedef struct ModSpawnEntry { const char *name; int weight, min, max, placement; } ModSpawnEntry;
+/* [luaevents] a PotentialSpawns event's list (ModEvent.data): e[0..n) as the listeners leave it, orig[i] the index the
+ * entry had in the list as it came (-1: a listener's own), max the room */
+typedef struct ModSpawnList { ModSpawnEntry *e; int *orig; int n, max; } ModSpawnList;
 extern int (*g_mods_possible_creatures_hook)(struct World *w, int what, int cat, int x, int y, int z, ModSpawnEntry *out,
                                              int max, float *chance);
 
@@ -1275,6 +1427,9 @@ typedef struct ModDimensionDef {
     int java;                     /* > 0: a Forge dimension, whose WorldProvider is Java */
     int celestial_fixed;          /* the provider's calculateCelestialAngle is this, whatever the time */
     float celestial;
+    int auto_id;                  /* [luaevents] a Lua dimension that asked for no id: the one it was given is the
+                                   * world's (level.dat Forge.DimensionData), and moves aside for a fixed one */
+    int moon_fixed, moon_phase;   /* [luaevents] WorldProvider.getMoonPhase is moon_phase while moon_fixed */
 } ModDimensionDef;
 
 /* ---- screens -------------------------------------------------------------------------------------------------
@@ -1319,6 +1474,15 @@ void mods_entity_set_flags(const char *mod, const char *name, int collidable, in
 enum { MOD_EOV_ATTACK = 1, MOD_EOV_FALL = 2, MOD_EOV_TRACK = 4 };   /* attackEntityFrom, updateFallState,
                                                                       * add/removeTrackingPlayer */
 void mods_entity_set_overrides(const char *mod, const char *name, int mask);
+/* [luaevents] a Lua type's collidable / pushable / solid, each -1 when not given (its base's then) */
+void mods_entity_set_lua_flags(const char *mod, const char *name, int collidable, int pushable, int solid);
+/* [luaevents] the Forge layer's halves of the hooks mods.c owns for both front ends: entity.h's updateFallState,
+ * server_track.c's add/removeTrackingPlayer */
+extern int  (*g_mods_forge_entity_fall)(struct Entity *e, double dy, int on_ground, float *fall);
+extern void (*g_mods_forge_track_changed)(struct Entity *e, struct Entity *player, int added);
+/* mod_lua.c: a Lua type's on_fall (updateFallState: 1 with *fall the fall distance) and on_tracking */
+int  modlua_entity_fall(const char *mod_id, const char *name, struct Entity *e, double dy, int on_ground, float *fall);
+void modlua_entity_tracking(const char *mod_id, const char *name, struct Entity *e, struct Entity *player, int added);
 /* slopcraft.forge.Sim's flags for a type (SIM_F_*, the part count above bit 16), and the hook forge_sim.inc puts its
  * trampolines in a sim type with */
 enum { SIM_F_SIM = 1, SIM_F_LIVING = 2, SIM_F_MONSTER = 4, SIM_F_ANIMAL = 8, SIM_F_FLYING = 16, SIM_F_BOSS = 32,

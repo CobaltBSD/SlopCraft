@@ -1,9 +1,11 @@
 /* region.c - Anvil region files (RegionFile / RegionFileCache), chunk <-> NBT (AnvilChunkLoader) and the chunk
  * writer thread (ThreadedFileIOBase). Unlike vanilla, files are only opened for writing when a chunk is actually
  * saved, so viewing a world never modifies it. */
+#include "datafix.h"
 #include "mods.h"
 #include "world.h"
 #include "entity.h"
+#include "cpu.h"    /* the SIMD paths of the section conversion */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,9 @@
 #else
 #include <pthread.h>
 #include <unistd.h>
+#endif
+#if SC_X86_SIMD
+#include <immintrin.h>
 #endif
 
 #define SECTOR 4096
@@ -61,11 +66,25 @@ typedef pthread_cond_t Cond;
 static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
 static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
 static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
+/* the timed waits run on the monotonic clock where pthreads can be told so (Linux, the BSDs): a wall clock stepped
+ * back would stretch a short wait into hours */
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+#define COND_CLOCK CLOCK_MONOTONIC
+static void cond_init(Cond *c) {
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, COND_CLOCK);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+}
+#else
+#define COND_CLOCK CLOCK_REALTIME
 static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
+#endif
 static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
 static void cond_wait_ms(Cond *c, Mutex *m, int ms) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(COND_CLOCK, &ts);
     ts.tv_nsec += (long)ms * 1000000L;
     ts.tv_sec += ts.tv_nsec / 1000000000L;
     ts.tv_nsec %= 1000000000L;
@@ -640,18 +659,189 @@ static void nib_set(uint8_t *a, int i, int v) {
     a[i >> 1] = (uint8_t)((a[i >> 1] & ~(15 << sh)) | ((v & 15) << sh));
 }
 
+/* What a section's entry adds to ExtendedBlockStorage's blockRefCount and tickRefCount */
+static void section_entry_refs(uint16_t v, int *blocks, int *ticks) {
+    *blocks = *ticks = 0;
+    int id = v >> 4;
+    if (!id) return;
+    const Block *b = bs_block(block_state_from_legacy(id, v & 15));
+    if (b->material == &MAT_AIR) return;
+    *blocks = 1;
+    *ticks = (b->flags & BF_TICKS_RANDOMLY) != 0;
+}
+
+/* A section's 4096 entries are runs of the same block far more often than not (stone, air, water: over the
+ * halloween save's 21136 sections, one entry in eight differs from the one before it), and every per-entry
+ * question below has the same answer along a run. So each loop asks it where an entry differs from the one before
+ * and adds or writes the answer for the whole run. The SSE2 versions find those places eight entries at a time
+ * (PCMPEQW against the entries shifted by one). Same counts, same blocks: tests/test_saves.c compares every path
+ * with the per-entry loop over every chunk of the test worlds and over random sections. */
+#if SC_X86_SIMD
+static unsigned section_changes8(const uint16_t *v, int i);
+#endif
+
 void section_recalc_refs(ChunkSection *s) {
-    s->block_ref_count = 0;
-    s->tick_ref_count = 0;
-    for (int i = 0; i < 4096; i++) {
-        int id = s->blocks[i] >> 4;
-        if (!id) continue;
-        BState st = block_state_from_legacy(id, s->blocks[i] & 15);
-        const Block *b = bs_block(st);
-        if (b->material == &MAT_AIR) continue;
-        s->block_ref_count++;
-        if (b->flags & BF_TICKS_RANDOMLY) s->tick_ref_count++;
+    int nb = 0, nt = 0, pb = 0, pt = 0, pos = 0;
+#if SC_X86_SIMD
+    if (cpu_features() & CPU_SSE2) {
+        for (int i = 0; i < 4096; i += 8)
+            for (unsigned m = section_changes8(s->blocks, i); m; m &= m - 1) {
+                int p = i + (__builtin_ctz(m) >> 1);
+                nb += (p - pos) * pb;
+                nt += (p - pos) * pt;
+                pos = p;
+                section_entry_refs(s->blocks[p], &pb, &pt);
+            }
+        s->block_ref_count = nb + (4096 - pos) * pb;
+        s->tick_ref_count = nt + (4096 - pos) * pt;
+        return;
     }
+#endif
+    int prev = -1;
+    for (int i = 0; i < 4096; i++) {
+        if (s->blocks[i] != prev) {
+            prev = s->blocks[i];
+            section_entry_refs(s->blocks[i], &pb, &pt);
+        }
+        nb += pb;
+        nt += pt;
+    }
+    (void)pos;
+    s->block_ref_count = nb;
+    s->tick_ref_count = nt;
+}
+
+/* AnvilChunkLoader.readChunkFromNBT's ExtendedBlockStorage.getData().setDataFromNBT: the stored legacy value of a
+ * saved id and metadata. BLOCK_STATE_IDS.getByValue makes unknown id/meta combinations air. */
+static uint16_t section_stored_legacy(int in) {
+    int id = in >> 4, meta = in & 15;
+    BState st = block_state_from_legacy(id, meta);
+    if (st == BS_AIR && id != 0) return 0;
+    int sid;
+    int smeta = block_state_to_legacy(st, &sid);
+    return (uint16_t)((sid << 4) | smeta);
+}
+
+/* The saved (id << 4 | meta) of the 4096 entries, from Blocks and the Add and Data nibble arrays (NULL: absent) */
+static void section_from_arrays_c(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t *out) {
+    for (int k = 0; k < 4096; k++) {
+        int id = blocks[k] | (add ? nib_get(add, k) << 8 : 0);
+        int meta = data ? nib_get(data, k) : 0;
+        out[k] = (uint16_t)(id << 4 | meta);
+    }
+}
+
+/* the reverse, for writeChunkToNBT; data and add are zeroed by the caller. Returns whether any id needs Add. */
+static int section_to_arrays_c(const uint16_t *in, uint8_t *blocks, uint8_t *data, uint8_t *add) {
+    int any_add = 0;
+    for (int k = 0; k < 4096; k++) {
+        int id = in[k] >> 4;
+        blocks[k] = (uint8_t)id;
+        nib_set(data, k, in[k] & 15);
+        if (id > 255) { nib_set(add, k, id >> 8); any_add = 1; }
+    }
+    return any_add;
+}
+
+/* saved values to stored ones, once per run */
+static void section_convert_c(const uint16_t *in, uint16_t *out) {
+    int last_in = -1;
+    uint16_t last_out = 0;
+    for (int k = 0; k < 4096; k++) {
+        if (in[k] != last_in) {
+            last_in = in[k];
+            last_out = section_stored_legacy(in[k]);
+        }
+        out[k] = last_out;
+    }
+}
+
+#if SC_X86_SIMD
+/* One bit (the even bits of a PMOVMSKB mask) per entry i..i+7 that differs from the one before it; entry 0 always
+ * does. */
+static unsigned section_changes8(const uint16_t *v, int i) {
+    __m128i cur = _mm_loadu_si128((const __m128i *)(v + i));
+    __m128i prev = i ? _mm_loadu_si128((const __m128i *)(v + i - 1)) : _mm_slli_si128(cur, 2);
+    unsigned m = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(cur, prev));
+    return (m | (i ? 0u : 1u)) & 0x5555u;
+}
+
+static void section_convert_sse2(const uint16_t *in, uint16_t *out) {
+    uint16_t last_out = 0;
+    for (int i = 0; i < 4096; i += 8) {
+        _mm_storeu_si128((__m128i *)(out + i), _mm_set1_epi16((short)last_out));
+        for (unsigned m = section_changes8(in, i); m; m &= m - 1) {
+            int p = i + (__builtin_ctz(m) >> 1);
+            last_out = section_stored_legacy(in[p]);
+            if (p <= 4096 - 8) _mm_storeu_si128((__m128i *)(out + p), _mm_set1_epi16((short)last_out));   /* what follows overwrites */
+            else for (int q = p; q < 4096; q++) out[q] = last_out;
+        }
+    }
+}
+
+/* Sixteen entries a step: the Data and Add nibbles split and interleaved into entry order, widened beside Blocks */
+static void section_from_arrays_sse2(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t *out) {
+    const __m128i z = _mm_setzero_si128(), m = _mm_set1_epi8(15);
+    for (int k = 0; k < 4096; k += 16) {
+        __m128i b = _mm_loadu_si128((const __m128i *)(blocks + k)), meta = z, hi = z;
+        if (data) {
+            __m128i d = _mm_loadl_epi64((const __m128i *)(data + k / 2));
+            meta = _mm_unpacklo_epi8(_mm_and_si128(d, m), _mm_and_si128(_mm_srli_epi16(d, 4), m));
+        }
+        if (add) {
+            __m128i a = _mm_loadl_epi64((const __m128i *)(add + k / 2));
+            hi = _mm_unpacklo_epi8(_mm_and_si128(a, m), _mm_and_si128(_mm_srli_epi16(a, 4), m));
+        }
+        __m128i v0 = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(_mm_unpacklo_epi8(b, z), 4), _mm_unpacklo_epi8(meta, z)),
+                                  _mm_slli_epi16(_mm_unpacklo_epi8(hi, z), 12));
+        __m128i v1 = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(_mm_unpackhi_epi8(b, z), 4), _mm_unpackhi_epi8(meta, z)),
+                                  _mm_slli_epi16(_mm_unpackhi_epi8(hi, z), 12));
+        _mm_storeu_si128((__m128i *)(out + k), v0);
+        _mm_storeu_si128((__m128i *)(out + k + 8), v1);
+    }
+}
+
+/* 16 bytes, each under 16, to 8: the odd entry of every pair in the high nibble */
+static __m128i nibbles_pack(__m128i x) {
+    x = _mm_or_si128(_mm_and_si128(x, _mm_set1_epi16(0x0F)), _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi16(0xF0)));
+    return _mm_packus_epi16(x, _mm_setzero_si128());
+}
+
+static int section_to_arrays_sse2(const uint16_t *in, uint8_t *blocks, uint8_t *data, uint8_t *add) {
+    const __m128i ff = _mm_set1_epi16(0xFF), f = _mm_set1_epi16(15);
+    __m128i any = _mm_setzero_si128();
+    for (int k = 0; k < 4096; k += 16) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(in + k)), v1 = _mm_loadu_si128((const __m128i *)(in + k + 8));
+        _mm_storeu_si128((__m128i *)(blocks + k), _mm_packus_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), ff),
+                                                                   _mm_and_si128(_mm_srli_epi16(v1, 4), ff)));
+        _mm_storel_epi64((__m128i *)(data + k / 2), nibbles_pack(_mm_packus_epi16(_mm_and_si128(v0, f), _mm_and_si128(v1, f))));
+        __m128i a = _mm_packus_epi16(_mm_srli_epi16(v0, 12), _mm_srli_epi16(v1, 12));
+        any = _mm_or_si128(any, a);
+        _mm_storel_epi64((__m128i *)(add + k / 2), nibbles_pack(a));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF;
+}
+#endif
+
+/* The dispatch, and the hooks tests/test_saves.c compares the paths through */
+void section_from_arrays(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t out[4096]) {
+    uint16_t raw[4096];
+#if SC_X86_SIMD
+    if (cpu_features() & CPU_SSE2) {
+        section_from_arrays_sse2(blocks, add, data, raw);
+        section_convert_sse2(raw, out);
+        return;
+    }
+#endif
+    section_from_arrays_c(blocks, add, data, raw);
+    section_convert_c(raw, out);
+}
+
+int section_to_arrays(const uint16_t in[4096], uint8_t blocks[4096], uint8_t data[2048], uint8_t add[2048]) {
+#if SC_X86_SIMD
+    if (cpu_features() & CPU_SSE2) return section_to_arrays_sse2(in, blocks, data, add);
+#endif
+    return section_to_arrays_c(in, blocks, data, add);
 }
 
 Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz) {
@@ -682,24 +872,8 @@ Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz) {
         sec->y_base = y << 4;
         int have_data = data && data->type == TAG_BYTE_ARRAY && data->count == 2048;
         int have_add = add && add->type == TAG_BYTE_ARRAY && add->count == 2048;
-        int last_in = -1;          /* id << 4 | meta of the block before, and what it became: runs share it */
-        uint16_t last_out = 0;
-        for (int k = 0; k < 4096; k++) {
-            int id = blocks->bytes[k] | (have_add ? nib_get(add->bytes, k) << 8 : 0);
-            int meta = have_data ? nib_get(data->bytes, k) : 0;
-            if ((id << 4 | meta) != last_in) {
-                last_in = id << 4 | meta;
-                /* BLOCK_STATE_IDS.getByValue: unknown id/meta combinations become air */
-                BState st = block_state_from_legacy(id, meta);
-                if (st == BS_AIR && id != 0) last_out = 0;
-                else {
-                    int sid;
-                    int smeta = block_state_to_legacy(st, &sid);
-                    last_out = (uint16_t)((sid << 4) | smeta);
-                }
-            }
-            sec->blocks[k] = last_out;
-        }
+        /* id << 4 | meta of every entry, and what it becomes (section_stored_legacy), once per run */
+        section_from_arrays(blocks->bytes, have_add ? add->bytes : NULL, have_data ? data->bytes : NULL, sec->blocks);
         if (bl && bl->type == TAG_BYTE_ARRAY && bl->count == 2048) memcpy(sec->block_light, bl->bytes, 2048);
         if (w->has_sky_light && sl && sl->type == TAG_BYTE_ARRAY && sl->count == 2048) memcpy(sec->sky_light, sl->bytes, 2048);
         section_recalc_refs(sec);
@@ -757,6 +931,7 @@ int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list);  /* worl
 Nbt *chunk_to_nbt(World *w, const Chunk *c) {
     Nbt *root = nbt_new(TAG_COMPOUND, "");
     nbt_set_int(root, TAG_INT, "DataVersion", 1343);
+    datafix_write_versions(root);   /* Forge's AnvilChunkLoader.saveChunk: the mods' data versions (datafix.h) */
     Nbt *lvl = nbt_add(root, nbt_new(TAG_COMPOUND, "Level"));
     nbt_set_int(lvl, TAG_INT, "xPos", c->cx);
     nbt_set_int(lvl, TAG_INT, "zPos", c->cz);
@@ -778,13 +953,7 @@ Nbt *chunk_to_nbt(World *w, const Chunk *c) {
         Nbt *sn = nbt_new(TAG_COMPOUND, NULL);
         nbt_set_int(sn, TAG_BYTE, "Y", y);
         uint8_t blocks[4096], data[2048] = {0}, add[2048] = {0};
-        int any_add = 0;
-        for (int k = 0; k < 4096; k++) {
-            int id = s->blocks[k] >> 4;
-            blocks[k] = (uint8_t)id;
-            nib_set(data, k, s->blocks[k] & 15);
-            if (id > 255) { nib_set(add, k, id >> 8); any_add = 1; }
-        }
+        int any_add = section_to_arrays(s->blocks, blocks, data, add);
         nbt_add(sn, byte_array("Blocks", blocks, 4096));
         nbt_add(sn, byte_array("Data", data, 2048));
         if (any_add) nbt_add(sn, byte_array("Add", add, 2048));

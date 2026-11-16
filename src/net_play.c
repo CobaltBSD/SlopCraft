@@ -197,12 +197,6 @@ void net_send_client_status(int action) {
     send_pkt(CP_CLIENT_STATUS, &b);
 }
 
-void net_send_resource_pack_status(int status) {
-    Buf b = {0};
-    pw_varint(&b, status);
-    send_pkt(CP_RESOURCE_PACK_STATUS, &b);
-}
-
 void net_send_steer_boat(int left, int right) {
     Buf b = {0};
     pw_bool(&b, left);
@@ -276,22 +270,6 @@ void net_send_pick_item(int slot) {
     Buf d = {0};
     pw_varint(&d, slot);
     net_send_custom_payload("MC|PickItem", d.data, d.len);
-    buf_free(&d);
-}
-
-/* GuiCommandBlock "Done": CPacketCustomPayload "MC|AutoCmd" = TileEntityCommandBlock fillInInfo (x, y, z as ints),
- * command, trackOutput, TileEntityCommandBlock.Mode name, conditional, automatic */
-void net_send_command_block(int x, int y, int z, const char *command, int mode, int track_output, int conditional, int automatic) {
-    Buf d = {0};
-    pw_i32(&d, x);
-    pw_i32(&d, y);
-    pw_i32(&d, z);
-    pw_string(&d, command ? command : "");
-    pw_bool(&d, track_output);
-    pw_string(&d, mode == 0 ? "SEQUENCE" : mode == 1 ? "AUTO" : "REDSTONE");
-    pw_bool(&d, conditional);
-    pw_bool(&d, automatic);
-    net_send_custom_payload("MC|AutoCmd", d.data, d.len);
     buf_free(&d);
 }
 

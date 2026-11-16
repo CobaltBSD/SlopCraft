@@ -89,8 +89,10 @@ typedef struct SvTracker {
 } SvTracker;
 #define SV_MAX_ANNOUNCED 32
 
-#define SV_MAX_TRACKERS SV_MAX_WORLDS
-static SvTracker *g_trackers[SV_MAX_TRACKERS];
+/* one per world the server holds (server.h SV_MAX_WORLDS), grown with the world slots */
+static SvTracker **g_trackers;
+static int g_tracker_cap;
+#define SV_MAX_TRACKERS g_tracker_cap
 
 static SvTracker *tracker_of(World *w) {
     for (int i = 0; i < SV_MAX_TRACKERS; i++) if (g_trackers[i] && g_trackers[i]->w == w) return g_trackers[i];
@@ -119,6 +121,14 @@ static void mb_string(MetaSet *m, int i, const char *s) { Buf *b = meta_add(m, i
 static void mb_bool(MetaSet *m, int i, int v) { Buf *b = meta_add(m, i, SER_BOOL); if (b) pw_bool(b, v); }
 static void mb_item(MetaSet *m, int i, const ItemStack *s) { Buf *b = meta_add(m, i, SER_ITEM); if (b) pw_slot(b, s); }
 static void mb_facing(MetaSet *m, int i, int v) { Buf *b = meta_add(m, i, SER_FACING); if (b) pw_varint(b, v); }
+/* DataSerializers.COMPOUND_TAG: writeCompoundTag; a free shoulder is an empty NBTTagCompound (0A 00 00 00) */
+static void mb_nbt(MetaSet *m, int i, const Nbt *c) {
+    Buf *b = meta_add(m, i, SER_NBT);
+    if (!b) return;
+    if (c) { pw_nbt(b, c); return; }
+    static const uint8_t EMPTY[4] = {10, 0, 0, 0};
+    pw_bytes(b, EMPTY, sizeof EMPTY);
+}
 
 static void mb_rotations(MetaSet *m, int i, float x, float y, float z) {
     Buf *b = meta_add(m, i, SER_ROTATIONS);
@@ -311,8 +321,10 @@ static void meta_living(MetaSet *m, const Entity *e) {
         const ServerPlayer *sp = sv_player_of(e);
         mb_float(m, 11, lv->absorption_amount);
         mb_varint(m, 12, e->player ? e->player->score : 0);
-        mb_byte(m, 13, sp ? sp->settings.skin_parts : 0x7F);
+        mb_byte(m, 13, sp ? sp->settings.skin_parts : 0);   /* PLAYER_MODEL_FLAG registers (byte)0 */
         mb_byte(m, 14, sp ? (sp->settings.main_hand ? 1 : 0) : 1);
+        mb_nbt(m, 15, lv->shoulder[0]);
+        mb_nbt(m, 16, lv->shoulder[1]);
         return;
     }
     const char *n = short_name(e);
@@ -444,6 +456,10 @@ static int track_params(const Entity *e, int *range, int *freq, int *velocity) {
     *velocity = 0;
     if (e->kind == ENT_PLAYER) { *range = 512; *freq = 2; return 1; }
     if (!e->type || (e->type->flags & ETF_UNKNOWN)) return 0;
+    /* [luaevents] EntityRegistry.tryTrackingEntity, first: a mod type's registered numbers (a Lua mob's tracking =
+     * {...} too); the hook answers 0 for a type that has none */
+    if (e->type->legacy_id >= 300 && !(e->type->flags & ETF_JAVA) && g_mods_entity_tracking_hook &&
+        g_mods_entity_tracking_hook(e->type, range, freq, velocity)) return 1;
     if (e->type->flags & ETF_JAVA) {
         /* EntityRegistry.registerModEntity's numbers (EntityTracker.track's Forge branch) */
         if (g_mods_entity_tracking_hook && g_mods_entity_tracking_hook(e->type, range, freq, velocity)) return 1;
@@ -827,11 +843,6 @@ static int write_properties_list(Buf *b, Entity *e, const int *attrs, int n) {
     return written;
 }
 
-void sv_write_properties(Buf *b, Entity *e) {
-    if (!e) return;
-    write_properties_list(b, e, WATCHED_ATTRS, WATCHED_ATTR_COUNT);
-}
-
 void sv_write_equipment(Buf *b, Entity *e, int slot) {
     pw_varint(b, e->id);
     pw_varint(b, slot);
@@ -955,7 +966,15 @@ static int is_visible_to(SvTracker *t, SvTrackEntry *en, ServerPlayer *sp) {
     double dx = sp->p->e.posX - (double)en->enc_x / 4096.0;
     double dz = sp->p->e.posZ - (double)en->enc_z / 4096.0;
     int n = en->range < t->max_range ? en->range : t->max_range;
-    return dx >= -n && dx <= n && dz >= -n && dz <= n;
+    if (!(dx >= -n && dx <= n && dz >= -n && dz <= n)) return 0;
+    /* trackedEntity.isSpectatedByPlayer(playerMP): EntityPlayerMP's override - a spectator sees a player only while
+     * that player is not looking through another entity, and nobody else sees a spectator */
+    const ServerPlayer *tp = en->e->kind == ENT_PLAYER ? sv_player_of(en->e) : NULL;
+    if (tp && tp->p) {
+        if (sp->p->game_type == 3) return tp->spectating == NULL;
+        if (tp->p->game_type == 3) return 0;
+    }
+    return 1;
 }
 
 static void update_player_entity(SvTracker *t, SvTrackEntry *en, ServerPlayer *sp) {
@@ -1283,6 +1302,11 @@ void sv_track_entity_added(World *w, Entity *e) {
 
 void sv_track_init(World *w) {
     if (!w || tracker_of(w)) return;
+    if (g_tracker_cap < SV_MAX_WORLDS) {
+        g_trackers = xrealloc(g_trackers, sizeof *g_trackers * (size_t)SV_MAX_WORLDS);
+        memset(g_trackers + g_tracker_cap, 0, sizeof *g_trackers * (size_t)(SV_MAX_WORLDS - g_tracker_cap));
+        g_tracker_cap = SV_MAX_WORLDS;
+    }
     for (int i = 0; i < SV_MAX_TRACKERS; i++)
         if (!g_trackers[i]) {
             SvTracker *t = xcalloc(1, sizeof *t);
@@ -1360,6 +1384,22 @@ void sv_track_player_removed(ServerPlayer *sp, World *w) {
     sp->entity_remove_queue = NULL;
     sp->remove_queue_count = sp->remove_queue_cap = 0;
     sp->tracked_self = 0;
+}
+
+/* EntityPlayerMP.updatePotionMetadata (potion.c calls it whenever potionsNeedUpdate is handled on the server): a
+ * spectator gets resetPotionEffectMetadata and setInvisible(true) instead of what its effects say; then
+ * EntityTracker.updateVisibility */
+void sv_player_potion_metadata(Entity *player) {
+    ServerPlayer *sp = sv_player_of(player);
+    if (!sp || !sp->p) return;
+    Living *lv = entity_living(player);
+    if (sp->p->game_type == 3) {
+        if (lv) { lv->potion_color = 0; lv->potion_ambient = 0; }
+        player->invisible = 1;
+    } else if (lv && lv->effect_count == 0) {
+        player->invisible = 0;              /* EntityLivingBase.updatePotionMetadata: no effects, setInvisible(false) */
+    }
+    sv_track_update_visibility(sp);
 }
 
 void sv_track_update_visibility(ServerPlayer *sp) {

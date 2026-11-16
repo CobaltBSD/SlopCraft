@@ -28,6 +28,8 @@
 #include "../src/net.h"
 #include "../src/options.h"
 #include "../src/advancements.h"
+#include "../src/textures.h"
+#include "../src/platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -883,6 +885,101 @@ static void test_toasts(void) {
     CHECK("GuiToast.clear", !toasts_tutorial_visible(id) && toasts_queued_count() == 0, "");
 }
 
+
+/* ------------------------------------------------------------------ client sweep: text fields, key bindings, textures */
+/* GuiTextField.writeText / setMaxStringLength count String.length() (UTF-16 units), not UTF-8 bytes. A chat field
+ * (256) holding 200 Cyrillic letters (400 bytes) took the old tab completer's byte count past the limit and its
+ * "room" went negative (a huge memmove). */
+static void test_textfield_utf16(void) {
+    static TextField t;
+    textfield_init(&t, 0, 0, 100, 20, 256);
+    char buf[1200] = "";
+    for (int i = 0; i < 200; i++) strcat(buf, "\xD0\xB6");   /* U+0436 */
+    textfield_set(&t, buf);
+    CHECK("setText: 200 two-byte letters fit in 256 units", strlen(t.text) == 400 && text_u16_units(t.text, 400) == 200,
+          "%d bytes %d units", (int)strlen(t.text), text_u16_units(t.text, (int)strlen(t.text)));
+    char add[300] = "";
+    for (int i = 0; i < 64; i++) strcat(add, "\xD1\x8F");   /* 64 more letters: only 56 fit */
+    textfield_write(&t, add);
+    int units = text_u16_units(t.text, (int)strlen(t.text));
+    CHECK("writeText stops at the 256th unit", units == 256 && strlen(t.text) == 512, "%d units %d bytes", units, (int)strlen(t.text));
+    textfield_write(&t, "x");
+    CHECK("writeText at the limit adds nothing", text_u16_units(t.text, (int)strlen(t.text)) == 256, "");
+    /* a supplementary character is two units and is not split */
+    textfield_init(&t, 0, 0, 100, 20, 3);
+    textfield_write(&t, "ab\xF0\x9F\x98\x80");
+    CHECK("writeText never splits a surrogate pair", !strcmp(t.text, "ab"), "'%s'", t.text);
+    textfield_write(&t, "\xC2\xA7" "c");   /* the section sign is filtered (ChatAllowedCharacters) */
+    CHECK("writeText filters the section sign", !strcmp(t.text, "abc"), "'%s'", t.text);
+    char cut[8];
+    utf8_copy(cut, sizeof cut, "abcde\xD0\xB6");   /* 7 bytes into 8: whole */
+    CHECK("utf8_copy keeps a sequence that fits", !strcmp(cut, "abcde\xD0\xB6"), "'%s'", cut);
+    utf8_copy(cut, 7, "abcde\xD0\xB6");             /* 6 bytes of room: the letter would be cut, so it goes */
+    CHECK("utf8_copy never ends inside a sequence", !strcmp(cut, "abcde"), "'%s'", cut);
+}
+
+/* KeyBinding.HASH: vanilla's IntHashMap keeps one binding per key code, the last resetKeyBindingArrayAndHash put
+ * (KEYBIND_ARRAY's HashMap order, from java.util.HashMap on the 33 descriptions: key.playerlist, key.swapHands,
+ * key.sneak, key.hotbar.8, key.hotbar.7, ... key.inventory, key.jump, key.drop); Forge's KeyBindingMap gives the
+ * press to the first active one and the state to all */
+static void test_key_conflicts(void) {
+    Options o;
+    options_defaults(&o);
+    int saved_forge = g_keys_forge, saved_gui = g_keys_in_gui;
+    g_keys_forge = 0;
+    g_keys_in_gui = 0;
+    for (int i = 0; i < o.key_count; i++) o.keys[i].code = KEY_F12;   /* every binding on one key */
+    CHECK("vanilla: the last of KEYBIND_ARRAY's order (key.drop) gets it", keys_press_target(&o, KEY_F12) == KB_DROP,
+          "%d", keys_press_target(&o, KEY_F12));
+    g_keys_forge = 1;
+    CHECK("Forge: the first active (key.playerlist) gets it", keys_press_target(&o, KEY_F12) == KB_PLAYERLIST,
+          "%d", keys_press_target(&o, KEY_F12));
+    g_keys_in_gui = 1;   /* playerlist and swapHands are IN_GAME: with a screen open sneak is IN_GAME too, hotbar.8 not */
+    CHECK("Forge in a GUI: the first UNIVERSAL one (key.hotbar.8)", keys_press_target(&o, KEY_F12) == KB_HOTBAR_8,
+          "%d", keys_press_target(&o, KEY_F12));
+    g_keys_in_gui = 0;
+    options_defaults(&o);
+    o.keys[KB_HOTBAR_7].code = KEY_Q;   /* Q: drop, hotbar.7 */
+    g_keys_forge = 0;
+    keys_set_state(&o, KEY_Q, 1);
+    keys_on_press(&o, KEY_Q);
+    CHECK("vanilla: drop and hotbar.7 on Q - only key.drop is pressed", o.keys[KB_DROP].pressed && o.keys[KB_DROP].press_time == 1 &&
+          !o.keys[KB_HOTBAR_7].pressed && o.keys[KB_HOTBAR_7].press_time == 0, "drop %d/%d hotbar7 %d/%d",
+          o.keys[KB_DROP].pressed, o.keys[KB_DROP].press_time, o.keys[KB_HOTBAR_7].pressed, o.keys[KB_HOTBAR_7].press_time);
+    keys_unpress_all(&o);
+    g_keys_forge = 1;
+    keys_set_state(&o, KEY_Q, 1);
+    keys_on_press(&o, KEY_Q);
+    CHECK("Forge: both held, the press to hotbar.7 (before drop)", o.keys[KB_DROP].pressed && o.keys[KB_HOTBAR_7].pressed &&
+          o.keys[KB_HOTBAR_7].press_time == 1 && o.keys[KB_DROP].press_time == 0, "drop %d/%d hotbar7 %d/%d",
+          o.keys[KB_DROP].pressed, o.keys[KB_DROP].press_time, o.keys[KB_HOTBAR_7].pressed, o.keys[KB_HOTBAR_7].press_time);
+    options_defaults(&o);
+    g_keys_forge = 0;
+    keys_on_press(&o, KEY_W);
+    CHECK("an unshared key still reaches its binding", o.keys[KB_FORWARD].press_time == 1, "");
+    g_keys_forge = saved_forge;
+    g_keys_in_gui = saved_gui;
+}
+
+/* TextureManager.loadTexture: a missing texture is MISSING_TEXTURE stored under its location, one entry per location;
+ * a path of any length is kept whole (mods_draw.c builds them up to 320 bytes) */
+static void test_texture_cache(void) {
+    const Texture *a = tex_get("textures/sc_test/missing_one.png"), *a2 = tex_get("textures/sc_test/missing_one.png");
+    const Texture *b = tex_get("textures/sc_test/missing_two.png");
+    CHECK("a missing texture is cached under its location", a == a2 && a != b && a->w == 16 && a->h == 16, "%p %p %p", (void *)a, (void *)a2, (void *)b);
+    char longp[300];
+    snprintf(longp, sizeof longp, "dynamic/%0200d_long_name", 7);
+    uint8_t px[2 * 2 * 4] = {0};
+    tex_set_pixels(longp, px, 2, 2);
+    const Texture *l = tex_get(longp);
+    CHECK("a 200+ byte path is found again", l && l->w == 2 && l->h == 2, "w %d", l ? l->w : -1);
+    tex_set_pixels(longp, px, 2, 2);
+    CHECK("and set again in place", tex_get(longp) == l, "");
+    uint32_t c = (uint32_t)tex_anaglyph_color(0x80FF8040u);
+    CHECK("TextureUtil.anaglyphColor", c == (0x80000000u | (255u * 30 + 128 * 59 + 64 * 11) / 100 << 16 |
+                                             (255u * 30 + 128 * 70) / 100 << 8 | (255u * 30 + 64 * 70) / 100), "%08X", c);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -916,6 +1013,9 @@ int main(int argc, char **argv) {
         test_tutorial();
         test_toasts();
         test_world_type(dir);
+        test_textfield_utf16();
+        test_key_conflicts();
+        test_texture_cache();
     }
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

@@ -60,7 +60,7 @@ const char *mods_models_sprite_name(int i) { return i >= 0 && i < g_sprite_count
 
 /* model.c's sprite loader asks here first: the pixels a mod gave for a sprite of this name (frames stacked
  * vertically), or 0 to load it from its png as usual */
-int mods_models_sprite_pixels(const char *name, int *w, int *h, int *frames, int *frametime, const uint8_t **rgba) {
+static int mods_models_sprite_pixels(const char *name, int *w, int *h, int *frames, int *frametime, const uint8_t **rgba) {
     for (int i = 0; i < g_sprite_count; i++) {
         if (strcmp(g_sprites[i].name, name) || !g_sprites[i].rgba) continue;
         *w = g_sprites[i].w; *h = g_sprites[i].h; *frames = g_sprites[i].frames; *frametime = g_sprites[i].frametime;
@@ -79,6 +79,8 @@ typedef struct ModBlockModels {
     uint16_t dynamic;          /* a bit per metadata value whose model is resolved per position */
     uint8_t by_index;          /* [luaent] the models are the engine's state indices' (a Lua block's, whose actual
                                 * states are past its metadata): the state a position has picks its model */
+    uint16_t positional;       /* [luasys] a bit per metadata value whose colour handler reads the world: resolved per
+                                * position for its tints (mods_models_block_positional) */
 } ModBlockModels;
 
 static ModBlockModels *g_blocks[4096];
@@ -149,6 +151,17 @@ void mods_models_block_by_index(int block_id) {
 
 int mods_models_has_block(int block_id) { return block_id > 0 && block_id < 4096 && g_blocks[block_id] != NULL; }
 
+/* [luasys] a block whose colour handler reads the world (a Lua mod's IBlockColor at a position): every metadata value
+ * is resolved per position on the client for its tints; a block with no models here keeps the model its blockstate
+ * gives it (mods_models_for answers "not mine" for it) */
+static int mods_block_color(BState s, World *w, int x, int y, int z, int tint);
+extern int (*g_mods_block_color_hook)(BState s, World *w, int x, int y, int z, int tint);
+void mods_models_block_positional(int block_id) {
+    ModBlockModels *b = block_models(block_id, 1);
+    if (b) b->positional = 0xFFFF;
+    g_mods_block_color_hook = mods_block_color;   /* its tints are read per position even with none at bake time */
+}
+
 /* per position, for the dynamic blocks of the world being drawn: an open-addressed table under one lock, since the
  * mesher threads read it while the game thread fills it */
 typedef struct PosEntry { int x, y, z, used; BakedModel *m; int has_tint; int32_t tint[4]; } PosEntry;
@@ -205,8 +218,11 @@ static void bury(BakedModel *m) {
     g_graveyard[g_graveyard_count++] = m;
 }
 
+extern void (*g_chunks_world_released_hook)(void);   /* render_chunks.c */
+
 void mods_models_position(int x, int y, int z, const float *quads, int quad_count, int ao, int particle) {
     BakedModel *m = new_model(quads, quad_count, ao, 0, particle);
+    g_chunks_world_released_hook = mods_models_positions_clear;   /* the positions belong to the world being drawn */
     if (!g_pos_lock) g_pos_lock = net_mutex_new();
     net_mutex_lock(g_pos_lock);
     PosEntry *e = pos_find(x, y, z, 1);
@@ -217,6 +233,7 @@ void mods_models_position(int x, int y, int z, const float *quads, int quad_coun
 
 /* a colour handler's answers at a position (a painted cable reads its tile entity): tints 0..3, -1 = none */
 void mods_models_position_tints(int x, int y, int z, const int32_t *tints) {
+    g_chunks_world_released_hook = mods_models_positions_clear;
     if (!g_pos_lock) g_pos_lock = net_mutex_new();
     net_mutex_lock(g_pos_lock);
     PosEntry *e = pos_find(x, y, z, 1);
@@ -230,6 +247,7 @@ void mods_models_position_tints(int x, int y, int z, const int32_t *tints) {
  * so the state's own is drawn (mods_models_for) */
 void mods_models_position_tints_only(int n, const int *xyz, const int32_t *tints) {
     if (n <= 0) return;
+    g_chunks_world_released_hook = mods_models_positions_clear;
     if (!g_pos_lock) g_pos_lock = net_mutex_new();
     net_mutex_lock(g_pos_lock);
     for (int i = 0; i < n; i++) {
@@ -255,7 +273,7 @@ void mods_models_positions_clear(void) {
 }
 
 /* model.c: the model a mod gives a block state, at a position (NULL when the block's models are not a mod's) */
-const BakedModel *mods_models_for(uint32_t s, int x, int y, int z, int *handled) {
+static const BakedModel *mods_models_for(uint32_t s, int x, int y, int z, int *handled) {
     int id = BS_ID(s), lid, meta;
     ModBlockModels *b = block_models(id, 0);
     *handled = 0;
@@ -270,6 +288,7 @@ const BakedModel *mods_models_for(uint32_t s, int x, int y, int z, int *handled)
         net_mutex_unlock(g_pos_lock);
         if (m) return m;
     }
+    if (!b->count && b->positional) { *handled = 0; return NULL; }   /* [luasys] only its tints are a mod's */
     int idx = b->by_index ? BS_INDEX(s) : b->meta_index[meta];
     return idx >= 0 && idx < b->count ? b->models[idx] : NULL;
 }
@@ -308,7 +327,7 @@ void mods_models_item_builtin(int item_id, int damage) {
 }
 
 /* model.c: a mod's model for an item; an exact damage value first, then the item's damage 0 */
-const BakedModel *mods_models_item_for(int item_id, int damage) {
+static const BakedModel *mods_models_item_for(int item_id, int damage) {
     const BakedModel *any = NULL;
     for (int i = 0; i < g_item_count; i++) {
         if (g_items[i].item != item_id) continue;
@@ -413,14 +432,17 @@ void mods_models_hooks(const ModModelHooks *h) {
 }
 
 void mods_models_before_atlas(void) {
+    mods_event_models(0);   /* [luaevents] the Lua mods' TextureStitchEvent.Pre / .Post, ModelBakeEvent */
     for (int i = 0; i < g_mods_model_hook_count; i++) if (g_mods_model_hooks[i].sprites) g_mods_model_hooks[i].sprites(g_mods_model_hooks[i].ctx);
 }
 
 void mods_models_after_atlas(void) {
+    mods_event_models(1);   /* [luaevents] the Lua mods' TextureStitchEvent.Pre / .Post, ModelBakeEvent */
     for (int i = 0; i < g_mods_model_hook_count; i++) if (g_mods_model_hooks[i].atlas) g_mods_model_hooks[i].atlas(g_mods_model_hooks[i].ctx);
 }
 
 void mods_models_bake(void) {
+    mods_event_models(2);   /* [luaevents] the Lua mods' TextureStitchEvent.Pre / .Post, ModelBakeEvent */
     for (int i = 0; i < g_mods_model_hook_count; i++) if (g_mods_model_hooks[i].bake) g_mods_model_hooks[i].bake(g_mods_model_hooks[i].ctx);
 }
 
@@ -460,7 +482,7 @@ void mods_models_touch(World *w, int x, int y, int z) {
                 if (py < 0 || py > 255) continue;
                 uint32_t st = world_get_state(w, px, py, pz);
                 ModBlockModels *b = block_models(BS_ID(st), 0);
-                if (!b || !(b->dynamic >> (block_state_to_legacy(st, &lid) & 15) & 1)) continue;
+                if (!b || !((b->dynamic | b->positional) >> (block_state_to_legacy(st, &lid) & 15) & 1)) continue;
                 pos_list_add(&l, px, py, pz);
             }
     resolve_list(w, &l);
@@ -477,7 +499,7 @@ void mods_models_chunk(World *w, Chunk *c) {
         if (!s || !s->block_ref_count) continue;
         for (int i = 0; i < 4096; i++) {
             int id = s->blocks[i] >> 4;
-            if (!id || id >= 4096 || !g_blocks[id] || !(g_blocks[id]->dynamic >> (s->blocks[i] & 15) & 1)) continue;
+            if (!id || id >= 4096 || !g_blocks[id] || !((g_blocks[id]->dynamic | g_blocks[id]->positional) >> (s->blocks[i] & 15) & 1)) continue;
             pos_list_add(&l, c->cx * 16 + (i & 15), sy * 16 + (i >> 8), c->cz * 16 + ((i >> 4) & 15));
         }
     }

@@ -17,6 +17,7 @@
 #include "assets.h"
 #include "util.h"
 #include "ultrafps.h"   /* UltraFPS: atlas resolution, atlas limit, animated textures */
+#include "textures.h"   /* tex_upload_pixels: TextureUtil.copyToBufferPos (3D anaglyph) */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2164,8 +2165,29 @@ int models_gl_max_texture_size(void) {
 
 static float g_gamma[256];
 
+/* blendColors' Math.pow(v, 0.45454545454545453), remembered for the exact double it was asked: pow is a function,
+ * so a hit is the very value the call would return, bit for bit, whatever the C library's pow does in its last
+ * place. The arguments are means of four entries of the 256-entry gamma table, and a texture's flat areas ask the
+ * same ones over and over: over every block and item texture this halves the pow calls and takes the mipmaps from
+ * 56 to 34 Mcycles (the manual, ch. 16; the level bytes compared equal). Only models_upload_atlas, on the main
+ * thread, uses it. A slot holding ~0 (a NaN no mean can be) is empty. */
+#define GAMMA_MEMO 4096
+static struct { uint64_t key; double val; } g_gamma_memo[GAMMA_MEMO];
+
+static double gamma_out(double v) {
+    uint64_t k;
+    memcpy(&k, &v, 8);
+    unsigned slot = (unsigned)(((k ^ (k >> 31)) * 0x9E3779B97F4A7C15ull) >> 52);
+    if (g_gamma_memo[slot].key == k) return g_gamma_memo[slot].val;
+    double r = pow(v, 0.45454545454545453);
+    g_gamma_memo[slot].key = k;
+    g_gamma_memo[slot].val = r;
+    return r;
+}
+
 static void gamma_init(void) {
     for (int n = 0; n < 256; n++) g_gamma[n] = (float)pow((double)((float)n / 255.0f), 2.2);
+    for (int i = 0; i < GAMMA_MEMO; i++) g_gamma_memo[i].key = ~0ull;
 }
 
 /* TextureUtil.blendColors on RGBA byte pixels */
@@ -2180,17 +2202,17 @@ static void blend_colors(const uint8_t *p[4], int transparent, uint8_t *out) {
             fb += g_gamma[p[i][2]];
         }
         fa /= 4.0f; fr /= 4.0f; fg /= 4.0f; fb /= 4.0f;
-        int a = (int)(pow((double)fa, 0.45454545454545453) * 255.0);
-        int r = (int)(pow((double)fr, 0.45454545454545453) * 255.0);
-        int g = (int)(pow((double)fg, 0.45454545454545453) * 255.0);
-        int b = (int)(pow((double)fb, 0.45454545454545453) * 255.0);
+        int a = (int)(gamma_out((double)fa) * 255.0);
+        int r = (int)(gamma_out((double)fr) * 255.0);
+        int g = (int)(gamma_out((double)fg) * 255.0);
+        int b = (int)(gamma_out((double)fb) * 255.0);
         if (a < 96) a = 0;
         out[0] = (uint8_t)r; out[1] = (uint8_t)g; out[2] = (uint8_t)b; out[3] = (uint8_t)a;
         return;
     }
     for (int c = 0; c < 4; c++) {
         float f = g_gamma[p[0][c]], f2 = g_gamma[p[1][c]], f3 = g_gamma[p[2][c]], f4 = g_gamma[p[3][c]];
-        float f5 = (float)pow((double)(f + f2 + f3 + f4) * 0.25, 0.45454545454545453);
+        float f5 = (float)gamma_out((double)(f + f2 + f3 + f4) * 0.25);
         out[c] = (uint8_t)(int)((double)f5 * 255.0);
     }
 }
@@ -2221,6 +2243,11 @@ static uint8_t **generate_mips(const uint8_t *lvl0, int w, int h, int levels) {
     return out;
 }
 
+uint8_t **models_generate_mips(const uint8_t *lvl0, int w, int h, int levels) {
+    gamma_init();
+    return generate_mips(lvl0, w, h, levels);
+}
+
 /* Vanilla's TextureUtil.uploadTextureSub hands the driver GL_BGRA with GL_UNSIGNED_INT_8_8_8_8_REV, where this
  * uploads GL_RGBA bytes. Uploading vanilla's way (with the swizzle our RGBA pixel data then needs, which vanilla
  * does not, since its pixels are already ARGB ints) was built and measured here: on this AMD driver it made no
@@ -2234,7 +2261,7 @@ static void upload_frame_levels(const Sprite *s, uint8_t **levels, int nlev) {
         int w = s->w >> l, h = s->h >> l;
         if (w <= 0 || h <= 0) break;
         GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l - g_tex_skip, s->x >> l, s->y >> l, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
-                              levels[l]);
+                              tex_upload_pixels(levels[l], (size_t)w * (size_t)h));   /* anaglyph colours */
     }
 }
 
@@ -2325,7 +2352,8 @@ void models_upload_atlas(int mipmap_levels) {
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     for (int l = 0; l <= gl_levels; l++)   /* (skip is 0 outside UltraFPS: GL level l is the CPU's level l) */
         GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, A->width >> (l + skip), A->height >> (l + skip), 0, GL_RGBA,
-                           GL_UNSIGNED_BYTE, lv[l + skip]);
+                           GL_UNSIGNED_BYTE, tex_upload_pixels(lv[l + skip], (size_t)(A->width >> (l + skip)) *
+                                                                                (size_t)(A->height >> (l + skip))));
     /* OpenGL 1.1 has no GL_TEXTURE_MAX_LEVEL: a mipmapped texture is incomplete (and texturing silently
      * disabled) unless every level down to 1x1 exists. Fill the tail with box-filtered levels; on GL >= 1.2
      * MAX_LEVEL keeps sampling within vanilla's levels. */
@@ -2344,7 +2372,8 @@ void models_upload_atlas(int mipmap_levels) {
                                   prev[((size_t)sy1 * pw + sx) * 4 + c] + prev[((size_t)sy1 * pw + sx1) * 4 + c];
                         next[((size_t)y * nw + x) * 4 + c] = (uint8_t)(sum / 4);
                     }
-            GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, nw, nh, 0, GL_RGBA, GL_UNSIGNED_BYTE, next);
+            GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, nw, nh, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                               tex_upload_pixels(next, (size_t)nw * (size_t)nh));
             free(prev);
             prev = next;
             pw = nw; ph = nh;

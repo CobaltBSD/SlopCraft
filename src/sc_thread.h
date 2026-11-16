@@ -33,6 +33,7 @@ typedef CRITICAL_SECTION ScMutex;
 typedef CONDITION_VARIABLE ScCond;
 typedef HANDLE ScThread;
 static inline void sc_mutex_init(ScMutex *m) { InitializeCriticalSection(m); }
+static inline void sc_rmutex_init(ScMutex *m) { InitializeCriticalSection(m); }   /* a critical section is recursive */
 static inline void sc_mutex_free(ScMutex *m) { DeleteCriticalSection(m); }
 static inline void sc_mutex_lock(ScMutex *m) { EnterCriticalSection(m); }
 static inline void sc_mutex_unlock(ScMutex *m) { LeaveCriticalSection(m); }
@@ -46,6 +47,13 @@ typedef pthread_mutex_t ScMutex;
 typedef pthread_cond_t ScCond;
 typedef pthread_t ScThread;
 static inline void sc_mutex_init(ScMutex *m) { pthread_mutex_init(m, NULL); }
+static inline void sc_rmutex_init(ScMutex *m) {      /* the same thread may take it again */
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &a);
+    pthread_mutexattr_destroy(&a);
+}
 static inline void sc_mutex_free(ScMutex *m) { pthread_mutex_destroy(m); }
 static inline void sc_mutex_lock(ScMutex *m) { pthread_mutex_lock(m); }
 static inline void sc_mutex_unlock(ScMutex *m) { pthread_mutex_unlock(m); }

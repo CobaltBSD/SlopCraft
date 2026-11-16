@@ -15,6 +15,7 @@
 #  include <sys/ioctl.h>
 #  include <sys/select.h>
 #  include <sys/time.h>
+#  include <poll.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <arpa/inet.h>
@@ -81,7 +82,23 @@ static void set_err(char *err, size_t n, const char *msg) {
     if (err && n) snprintf(err, n, "%s", msg);
 }
 
-/* wait until writable (connect finished) */
+/* wait until readable, or writable (connect finished). POSIX: poll(2), because select's fd_set is a bitmap of
+ * FD_SETSIZE (1024) bits and FD_SET of a descriptor past it writes outside the set - which a server with no fixed
+ * connection cap (server_net.c conn_add) reaches. Windows' fd_set is an array of handles, which has no such limit
+ * on the value, so it keeps select. */
+#ifndef _WIN32
+static int wait_fd(RawSock s, int write, int timeout_ms) {
+    struct pollfd p;
+    p.fd = s;
+    p.events = write ? POLLOUT : POLLIN;
+    p.revents = 0;
+    int r = poll(&p, 1, timeout_ms < 0 ? -1 : timeout_ms);
+    if (r < 0) return errno == EINTR ? 0 : -1;   /* a signal (the server's SIGINT) is not a broken socket */
+    if (r == 0) return 0;
+    if (p.revents & POLLNVAL) return -1;
+    return 1;                                    /* ready, or an error / hang-up the next call reports */
+}
+#else
 static int wait_fd(RawSock s, int write, int timeout_ms) {
     fd_set rs, ws, es;
     FD_ZERO(&rs); FD_ZERO(&ws); FD_ZERO(&es);
@@ -93,11 +110,10 @@ static int wait_fd(RawSock s, int write, int timeout_ms) {
     int r = select((int)s + 1, &rs, &ws, &es, timeout_ms < 0 ? NULL : &tv);
     if (r < 0) return -1;
     if (r == 0) return 0;
-#ifdef _WIN32
     if (FD_ISSET(s, &es)) return -1;
-#endif
     return 1;
 }
+#endif
 
 NetSocket net_sock_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen) {
     if (!net_sock_init()) { set_err(err, errlen, "Winsock initialisation failed"); return NET_INVALID_SOCKET; }
@@ -205,6 +221,24 @@ int net_sock_recv(NetSocket s, uint8_t *p, size_t n) {
 }
 
 int net_sock_wait_readable(NetSocket s, int timeout_ms) { return wait_fd(RAW(s), 0, timeout_ms); }
+
+/* [simperf] readable or writable, whichever comes first (a reader thread with output the socket could not take) */
+int net_sock_wait_readwrite(NetSocket s, int timeout_ms) {
+    RawSock r = RAW(s);
+    fd_set rs, ws, es;
+    FD_ZERO(&rs); FD_ZERO(&ws); FD_ZERO(&es);
+    FD_SET(r, &rs); FD_SET(r, &ws); FD_SET(r, &es);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int n = select((int)r + 1, &rs, &ws, &es, timeout_ms < 0 ? NULL : &tv);
+    if (n < 0) return -1;
+    if (n == 0) return 0;
+#ifdef _WIN32
+    if (FD_ISSET(r, &es)) return -1;
+#endif
+    return 1;
+}
 
 int net_sock_pending(NetSocket s) {
 #ifdef _WIN32

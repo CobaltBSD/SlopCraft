@@ -27,6 +27,7 @@
 #include "gui.h"
 #include "util.h"
 #include "mods.h"   /* [luaent] the Lua mods */
+#include "sandbox.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -211,10 +212,21 @@ int main(int argc, char **argv) {
 
     char err[512] = "";
     /* --world and --port override level-name and server-port for this run; the file keeps what it said */
-    if (server_start_dedicated(g, g->game_dir, world_arg, port_arg, err, sizeof err) != 0) {
+    int started = server_start_dedicated(g, g->game_dir, world_arg, port_arg, err, sizeof err);
+    if (started == -2) return 0;       /* eula.txt not accepted: MinecraftServer.main just returns */
+    if (started != 0) {
         sv_warn("Failed to start the server: %s", err);
         return 1;
     }
+    /* OpenBSD: restrict the process now that the world is open and the game port, RCON and query are bound (a no-op
+     * elsewhere; the promises and the system paths are in src/sandbox.c). What the server still touches is the
+     * install root's resources/ and assets/ (read), and the server directory - server.properties, the JSON lists,
+     * usercache.json, mods/, crash-reports/ - and the world, which --universe can put outside it (read, write,
+     * create). */
+    sandbox_unveil(g->root, "r");
+    sandbox_unveil_dir(g->game_dir);
+    sandbox_unveil_dir(g_server.world_dir);
+    sandbox_lock_server();
     install_signal_handlers();
     NetThread *console = net_thread_start(console_thread, NULL);
 

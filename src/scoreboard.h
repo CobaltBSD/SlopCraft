@@ -94,7 +94,6 @@ int  sb_leave_teams(const char *entry);                      /* removePlayerFrom
 void sb_leave_team(const char *entry, SbTeam *t);            /* removePlayerFromTeam */
 SbTeam *sb_team_of(const char *entry);                       /* getPlayersTeam */
 int  sb_team_members(const SbTeam *t, const char **out, int max);   /* membership HashSet order */
-void sb_team_format(const SbTeam *t, const char *name, char *out, size_t n);   /* formatPlayerName */
 
 /* ServerScoreboard's broadcast points, for a server that mirrors this scoreboard to remote clients (SPacket*):
  *   objective(o, mode)       SPacketScoreboardObjective: 0 create (addObjective, when it first gets a display slot),
@@ -137,7 +136,6 @@ void sb_java_order(const char *const *keys, int n, const char **out);
 /* ---- entities (server side) ---- */
 const char *sb_entity_entry(const Entity *e, char *buf, size_t n);  /* players by name, others by UUID string */
 SbTeam *sb_entity_team(Entity *e);                           /* Entity.getTeam (EntityTameable: the owner's) */
-int  sb_entity_on_team(Entity *e, const SbTeam *t);          /* isOnScoreboardTeam */
 int  sb_entity_same_team(Entity *e, Entity *other);          /* Entity.isOnSameTeam (scoreboard part) */
 int  sb_can_attack_player(Entity *attacker, Entity *target); /* EntityPlayer.canAttackPlayer */
 int  sb_collision_ok(Entity *self, Entity *other);           /* EntitySelectors.getTeamCollisionPredicate(self) */

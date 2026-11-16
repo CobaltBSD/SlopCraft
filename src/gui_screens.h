@@ -95,7 +95,6 @@ typedef struct TabCompleter {
 void tabcomp_key(TabCompleter *tc, TextField *t, int key);   /* keyTyped prologue: resetRequested, complete / resetDidComplete */
 void tabcomp_poll(TabCompleter *tc, TextField *t);           /* ITabCompleter.setCompletions from SPacketTabComplete */
 /* GuiNewChat scroll offset used by the HUD chat drawing (scrollChat / resetScroll) */
-int  chat_scroll_offset(void);
 void chat_scroll(int lines);
 void chat_reset_scroll(void);
 int  gui_screen_is_chat(const Screen *s);          /* GuiChat or its subclass GuiSleepMP (GuiNewChat.getChatOpen) */

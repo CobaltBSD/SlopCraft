@@ -55,8 +55,10 @@ typedef struct SvChunkMap {
     unsigned removals;              /* entries freed so far: an entry held across a yield is still there if unchanged */
 } SvChunkMap;
 
-#define SV_MAX_MAPS SV_MAX_WORLDS     /* one per world the server can hold, the mods' dimensions included */
-static SvChunkMap *g_maps[SV_MAX_MAPS];
+/* one per world the server holds, the mods' dimensions included: as many as there are worlds (server.h) */
+static SvChunkMap **g_maps;
+static int g_map_cap;
+#define SV_MAX_MAPS g_map_cap
 
 static SvChunkMap *map_of(World *w) {
     for (int i = 0; i < SV_MAX_MAPS; i++) if (g_maps[i] && g_maps[i]->w == w) return g_maps[i];
@@ -266,12 +268,6 @@ void sv_send_command_block_update(ServerPlayer *sp, World *w, int x, int y, int 
     sv_pkt(sp, SP_UPDATE_TILE_ENTITY, &b);
 }
 
-void sv_send_tile_entity(ServerPlayer *sp, World *w, int x, int y, int z) {
-    Buf b = {0};
-    if (sv_tile_update_packet(&b, w, x, y, z)) sv_pkt(sp, SP_UPDATE_TILE_ENTITY, &b);
-    else buf_free(&b);
-}
-
 /* ------------------------------------------------------------------ PlayerChunkMapEntry */
 /* mods.c: ChunkWatchEvent.Watch after a chunk went out to a player, UnWatch after it was unloaded there (a mod sends
  * its tile entities' own data then - IndustrialCraft's cables, their connections and colours); NULL without it */
@@ -409,6 +405,11 @@ static void sv_chunk_unloaded(World *w, int cx, int cz) {
 /* ------------------------------------------------------------------ the map */
 void sv_chunkmap_init(World *w, int view) {
     if (map_of(w)) return;
+    if (g_map_cap < SV_MAX_WORLDS) {   /* the server's thread only: the maps follow the world slots */
+        g_maps = xrealloc(g_maps, sizeof *g_maps * (size_t)SV_MAX_WORLDS);
+        memset(g_maps + g_map_cap, 0, sizeof *g_maps * (size_t)(SV_MAX_WORLDS - g_map_cap));
+        g_map_cap = SV_MAX_WORLDS;
+    }
     for (int i = 0; i < SV_MAX_MAPS; i++) {
         if (g_maps[i]) continue;
         SvChunkMap *m = xcalloc(1, sizeof *m);
@@ -431,21 +432,6 @@ void sv_chunkmap_free(World *w) {
         free(m->hash); free(m->entries); free(m->without); free(m->pending); free(m->dirty); free(m->unlit); free(m->players);
         free(m);
         g_maps[i] = NULL;
-        return;
-    }
-}
-
-/* the host changed dimension: the old World is about to be freed, so drop every entry without touching it */
-void sv_chunkmap_rebind(World *old_w, World *new_w) {
-    for (int i = 0; i < SV_MAX_MAPS; i++) {
-        SvChunkMap *m = g_maps[i];
-        if (!m || m->w != old_w) continue;
-        for (int k = 0; k < m->entry_count; k++) { free(m->entries[k]->players); free(m->entries[k]); }
-        free(m->hash);
-        m->hash = NULL;
-        m->hash_cap = m->hash_count = 0;
-        m->entry_count = m->without_count = m->pending_count = m->dirty_count = m->player_count = 0;
-        m->w = new_w;
         return;
     }
 }

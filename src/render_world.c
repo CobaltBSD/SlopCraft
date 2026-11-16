@@ -356,6 +356,11 @@ const uint8_t *rw_update_lightmap(World *w, Player *p, float partial) {
         lightmap_rgb[i * 3] = (uint8_t)(int)(r * 255.0f);
         lightmap_rgb[i * 3 + 1] = (uint8_t)(int)(g * 255.0f);
         lightmap_rgb[i * 3 + 2] = (uint8_t)(int)(b * 255.0f);
+        if (g_options.anaglyph) {   /* DynamicTexture.updateDynamicTexture -> TextureUtil.copyToBufferPos */
+            uint32_t c = (uint32_t)tex_anaglyph_color(0xFF000000u | (uint32_t)lightmap_rgb[i * 3] << 16 |
+                                                      (uint32_t)lightmap_rgb[i * 3 + 1] << 8 | lightmap_rgb[i * 3 + 2]);
+            lightmap_rgb[i * 3] = (uint8_t)(c >> 16); lightmap_rgb[i * 3 + 1] = (uint8_t)(c >> 8); lightmap_rgb[i * 3 + 2] = (uint8_t)c;
+        }
     }
     lightmap_needed = 0;
     return lightmap_rgb;
@@ -426,6 +431,23 @@ Vec3d rw_sky_color_body(World *w, Entity *e, float partial) {
         b = b * (1.0f - f2) + 1.0f * f2;
     }
     return v3d(r, g, b);
+}
+
+/* ------------------------------------------------------------------ 3D anaglyph
+ * EntityRenderer.renderWorld draws the world twice with "3D Anaglyph" on: pass 0 (cyan: green and blue written) and
+ * pass 1 (red), each with its eye offset in the projection and the view; 2 is the one pass without it. The pass
+ * number goes to setupCameraTransform, renderSky, renderClouds and renderHand, which turn the colours they draw
+ * grey-red / cyan (the same mix as TextureUtil.anaglyphColor) in passes 0 and 1. */
+static int rw_pass = 2;
+void rw_set_anaglyph_pass(int pass) { rw_pass = pass; }
+int  rw_anaglyph_pass(void) { return rw_pass; }
+
+/* the colour mix of RenderGlobal.renderSky / renderClouds and EntityRenderer.updateFogColor */
+static void anaglyph_rgb(float *r, float *g, float *b) {
+    float nr = (*r * 30.0f + *g * 59.0f + *b * 11.0f) / 100.0f;
+    float ng = (*r * 30.0f + *g * 70.0f) / 100.0f;
+    float nb = (*r * 30.0f + *b * 70.0f) / 100.0f;
+    *r = nr; *g = ng; *b = nb;
 }
 
 static int sunrise_colors(float angle, float out[4]) {
@@ -548,6 +570,7 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
     }
     if (entity_potion_amplifier(e, EFF_NIGHT_VISION) >= 0)
         apply_night_vision(&fog_r, &fog_g, &fog_b, night_vision_brightness(e, partial));
+    if (g_options.anaglyph) anaglyph_rgb(&fog_r, &fog_g, &fog_b);   /* both passes' clear and fog colour */
     mods_sky_fog_colors(partial, &fog_r, &fog_g, &fog_b);   /* Forge's EntityViewRenderEvent.FogColors */
     glClearColor(fog_r, fog_g, fog_b, 0.0f);
 }
@@ -617,6 +640,9 @@ void rw_setup_fog(World *w, Player *p, int mode, float partial) {
 }
 
 /* ------------------------------------------------------------------ camera */
+/* [luaevents] the mods' EntityViewRenderEvent.CameraSetup and FOVModifier (mods.h; mods.c sets them, NULL without mods) */
+void  (*g_rw_camera_hook)(float partial, float *yaw, float *pitch, float *roll);
+float (*g_rw_fov_hook)(float partial, float fov);
 static float fov_modifier_hand = 1.0f, fov_modifier_hand_prev = 1.0f;
 
 /* AbstractClientPlayer.getFovModifier */
@@ -663,6 +689,7 @@ float rw_fov(World *w, Player *p, float partial, int use_setting) {
         fov /= (1.0f - 500.0f / (t + 500.0f)) * 2.0f + 1.0f;
     }
     if (material_at_eyes(w, v, partial) == &MAT_WATER) fov = fov * 60.0f / 70.0f;
+    if (g_rw_fov_hook) fov = g_rw_fov_hook(partial, fov);   /* [luaevents] ForgeHooksClient.getFOVModifier */
     return fov;
 }
 
@@ -751,6 +778,7 @@ void rw_setup_camera(World *w, Player *p, float partial, int width, int height) 
     float far_dist = (float)(g_options.render_distance * 16);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
+    if (g_options.anaglyph) glTranslatef((float)(-(rw_pass * 2 - 1)) * 0.07f, 0.0f, 0.0f);   /* the eye's offset */
     {
         float fov = rw_fov(w, p, partial, 1);
         float aspect = (float)width / (float)(height > 0 ? height : 1);
@@ -760,6 +788,7 @@ void rw_setup_camera(World *w, Player *p, float partial, int width, int height) 
     }
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
+    if (g_options.anaglyph) glTranslatef((float)(rw_pass * 2 - 1) * 0.1f, 0.0f, 0.0f);
     rw_hurt_camera(p, partial);
     if (g_options.bob_view) rw_apply_bobbing(p, partial);   /* applyBobbing runs in every camera mode */
     /* nether portal / nausea warp (the local player's): a squash along a rotating (0,1,1) axis, faster (20 vs 7
@@ -816,8 +845,13 @@ void rw_setup_camera(World *w, Player *p, float partial, int width, int height) 
         glTranslatef(0.0f, 0.0f, 0.05f);
     }
     if (!sleeping) {
-        glRotatef(pitch, 1.0f, 0.0f, 0.0f);
-        glRotatef(yaw + 180.0f, 0.0f, 1.0f, 0.0f);
+        /* [luaevents] Forge's orientCamera posts EntityViewRenderEvent.CameraSetup with the yaw (+180), the pitch and
+         * a roll of 0, and turns by what the handlers left: roll, then pitch, then yaw */
+        float cyaw = yaw + 180.0f, cpitch = pitch, croll = 0.0f;
+        if (g_rw_camera_hook) g_rw_camera_hook(partial, &cyaw, &cpitch, &croll);
+        if (croll != 0.0f) glRotatef(croll, 0.0f, 0.0f, 1.0f);
+        glRotatef(cpitch, 1.0f, 0.0f, 0.0f);
+        glRotatef(cyaw, 0.0f, 1.0f, 0.0f);
     }
     glTranslatef(0.0f, -eye, 0.0f);
     update_render_info();
@@ -978,6 +1012,7 @@ void rw_render_sky(World *w, Player *p, float partial) {
     glDisable(GL_TEXTURE_2D);
     Vec3d sky = rw_sky_color(w, rw_view_entity(p), partial);
     float r = (float)sky.x, g = (float)sky.y, b = (float)sky.z;
+    if (rw_pass != 2) anaglyph_rgb(&r, &g, &b);
     glColor3f(r, g, b);
     glDepthMask(GL_FALSE);
     glEnable(GL_FOG);
@@ -989,6 +1024,7 @@ void rw_render_sky(World *w, Player *p, float partial) {
     float angle = world_get_celestial_angle(w, partial);
     float sr[4];
     if (sunrise_colors(angle, sr)) {
+        if (rw_pass != 2) anaglyph_rgb(&sr[0], &sr[1], &sr[2]);
         glShadeModel(GL_SMOOTH);
         glPushMatrix();
         glRotatef(90.0f, 1.0f, 0.0f, 0.0f);
@@ -1155,8 +1191,6 @@ static void build_cloud_list(float f18, float f19, float r, float g, float b, in
     cloud_list_valid = 1;
 }
 
-void rw_clouds_invalidate(void) { cloud_list_valid = 0; }
-
 static void render_clouds_fancy(World *w, double cx, double cy, double cz, float partial) {
     double d4 = (float)cloud_ticks + partial;
     double d5 = (cx + d4 * (double)0.03f) / 12.0;
@@ -1170,6 +1204,7 @@ static void render_clouds_fancy(World *w, double cx, double cy, double cz, float
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     Vec3d col = cloud_colour(w, partial);
     float r = (float)col.x, g = (float)col.y, b = (float)col.z;
+    if (rw_pass != 2) anaglyph_rgb(&r, &g, &b);
     const float k = 0.00390625f;
     float f18 = (float)floor_i(d5) * k, f19 = (float)floor_i(d6) * k;
     float f20 = (float)(d5 - (double)floor_i(d5)), f21 = (float)(d6 - (double)floor_i(d6));
@@ -1244,6 +1279,11 @@ static void render_clouds_geometry(World *w, double cx, double cy, double cz, fl
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     Vec3d col = cloud_colour(w, partial);
+    if (rw_pass != 2) {
+        float r = (float)col.x, g = (float)col.y, b = (float)col.z;
+        anaglyph_rgb(&r, &g, &b);
+        col = v3d(r, g, b);
+    }
     double t = (float)cloud_ticks + partial;
     double dx = cx + t * (double)0.03f, dz = cz;
     int nx = floor_i(dx / 2048.0), nz = floor_i(dz / 2048.0);

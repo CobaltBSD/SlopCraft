@@ -24,11 +24,24 @@ int entity_is_over_water(Entity *e) {
     return entity_material_acceleration(e->world, b, &MAT_WATER, e);
 }
 
+/* entity_is_type(o, tok) for each '|'-separated name of list (the first 255 characters; empty names are skipped).
+ * [simperf] read in place: copying the list and strtok'ing it was most of an avoid-entity task's filter (a wolf asks
+ * it of every entity near it, every tick), and strtok's hidden state is shared with the other thread's world. */
 static int name_is_one_of(Entity *o, const char *list) {
-    char buf[256];
-    snprintf(buf, sizeof buf, "%s", list);
-    for (char *tok = strtok(buf, "|"); tok; tok = strtok(NULL, "|"))
-        if (entity_is_type(o, tok)) return 1;
+    if (!o) return 0;
+    const char *n = entity_type_name(o);
+    if (!strncmp(n, "minecraft:", 10)) n += 10;   /* entity_is_type compares without the namespace */
+    size_t nl = strlen(n), total = strlen(list);
+    if (total > 255) total = 255;
+    for (size_t at = 0; at < total;) {
+        const char *p = list + at;
+        size_t len = 0;
+        while (at + len < total && p[len] != '|') len++;
+        at += len + 1;
+        if (!len) continue;
+        if (len >= 10 && !strncmp(p, "minecraft:", 10)) { p += 10; len -= 10; }
+        if (len == nl && !memcmp(p, n, len)) return 1;
+    }
     return 0;
 }
 
@@ -459,6 +472,7 @@ static void mate_update(Entity *e, AITask *t) {
         if (made && child != made) entity_free(made);
         if (!go) {
             if (spawned && child) entity_set_dead(child);
+            else if (made && child == made) entity_free(made);   /* never put in the world: nobody else frees it */
             ageable_set_growing_age(e, 6000);
             ageable_set_growing_age(mate, 6000);
             e->lv->in_love = 0;

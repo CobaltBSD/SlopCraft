@@ -23,6 +23,7 @@
 #include "render_tile.h"
 #include "game.h"
 #include "platform.h"
+#include "render_shader.h"   /* gl_caps: the entry points below only where the GL says it has them */
 
 #include <math.h>
 #include <stdint.h>
@@ -195,19 +196,23 @@ static struct {
 static void glx_procs(void) {
     if (GLX.looked) return;
     GLX.looked = 1;
-    GLX.blend_color = (BlendColorFn)(uintptr_t)plat_gl_proc("glBlendColor");
-    GLX.blend_equation = (BlendEquationFn)(uintptr_t)plat_gl_proc("glBlendEquation");
-    GLX.active_texture = (UnitFn)(uintptr_t)plat_gl_proc("glActiveTexture");
-    if (!GLX.active_texture) GLX.active_texture = (UnitFn)(uintptr_t)plat_gl_proc("glActiveTextureARB");
-    GLX.client_active_texture = (UnitFn)(uintptr_t)plat_gl_proc("glClientActiveTexture");
-    if (!GLX.client_active_texture) GLX.client_active_texture = (UnitFn)(uintptr_t)plat_gl_proc("glClientActiveTextureARB");
-    GLX.multi_tex_coord = (MultiTexCoordFn)(uintptr_t)plat_gl_proc("glMultiTexCoord2f");
-    if (!GLX.multi_tex_coord) GLX.multi_tex_coord = (MultiTexCoordFn)(uintptr_t)plat_gl_proc("glMultiTexCoord2fARB");
-    GLX.bind_framebuffer = (BindFramebufferFn)(uintptr_t)plat_gl_proc("glBindFramebuffer");
-    if (!GLX.bind_framebuffer) GLX.bind_framebuffer = (BindFramebufferFn)(uintptr_t)plat_gl_proc("glBindFramebufferEXT");
-    GLX.blit = plat_gl_proc("glBlitFramebuffer") != NULL || plat_gl_proc("glBlitFramebufferEXT") != NULL;
-    GLX.blend_func_separate = (BlendFuncSeparateFn)(uintptr_t)plat_gl_proc("glBlendFuncSeparate");
-    if (!GLX.blend_func_separate) GLX.blend_func_separate = (BlendFuncSeparateFn)(uintptr_t)plat_gl_proc("glBlendFuncSeparateEXT");
+    /* a non-NULL pointer is no proof (GLX's glXGetProcAddressARB answers any name): the version or the extension */
+    const GlCaps *c = gl_caps();
+    int v = c->version;
+    int core_fb = v >= 30 || gl_has_extension("GL_ARB_framebuffer_object"), ext_fb = gl_has_extension("GL_EXT_framebuffer_object");
+    GLX.blend_color = (BlendColorFn)(uintptr_t)gl_proc_checked(v >= 14, "glBlendColor", c->blend_color, "glBlendColorEXT");
+    GLX.blend_equation = (BlendEquationFn)(uintptr_t)gl_proc_checked(v >= 14, "glBlendEquation", c->blend_equation,
+                                                                     "glBlendEquationEXT");
+    GLX.active_texture = (UnitFn)(uintptr_t)gl_proc_checked(v >= 13, "glActiveTexture", c->multitexture, "glActiveTextureARB");
+    GLX.client_active_texture = (UnitFn)(uintptr_t)gl_proc_checked(v >= 13, "glClientActiveTexture", c->multitexture,
+                                                                   "glClientActiveTextureARB");
+    GLX.multi_tex_coord = (MultiTexCoordFn)(uintptr_t)gl_proc_checked(v >= 13, "glMultiTexCoord2f", c->multitexture,
+                                                                      "glMultiTexCoord2fARB");
+    GLX.bind_framebuffer = (BindFramebufferFn)(uintptr_t)gl_proc_checked(core_fb, "glBindFramebuffer", ext_fb,
+                                                                         "glBindFramebufferEXT");
+    GLX.blit = c->blit_framebuffer;
+    GLX.blend_func_separate = (BlendFuncSeparateFn)(uintptr_t)gl_proc_checked(v >= 14, "glBlendFuncSeparate",
+                                                                              c->blend_func_separate, "glBlendFuncSeparateEXT");
 }
 
 #define SC_TEXTURE0 0x84C0
@@ -802,23 +807,33 @@ void mods_draw_pass(int pass, float partial, int width, int height) {
 
 /* ---- a mod dimension's sky ---------------------------------------------------------------------------------- */
 
-static ModSkyHooks g_sky;
-static int g_sky_set;
+/* [luaevents] Up to four front ends answer for the dimensions they own - the Forge layer for its WorldProviders, the
+ * Lua API for sc.dimensions.register's sky fields (mod_lua.c) - each frame hook saying 0 for a dimension that is not
+ * its own; the fog events go to every one in turn, the Forge layer's first, then to the Lua mods' bus. */
+#define MAX_SKY_HOOKS 4
+static ModSkyHooks g_sky[MAX_SKY_HOOKS];
+static int g_sky_count;
 
-void mods_sky_hooks(const ModSkyHooks *h) { g_sky = *h; g_sky_set = 1; }
+void mods_sky_hooks(const ModSkyHooks *h) { if (g_sky_count < MAX_SKY_HOOKS) g_sky[g_sky_count++] = *h; }
+int mods_sky_hooks_count(void) { return g_sky_count; }
 
 /* asked once per frame and dimension: the frame's partial tick and the game's frame counter tell the frames apart */
+static int g_sky_owner = -1;    /* the front end whose answer the last frame is */
 const ModSkyFrame *mods_sky_frame(int dim, float partial) {
     static ModSkyFrame f;
     static int have = -1, key_dim, key_frame, key_fps;
     static float key_partial;
-    const ModDimensionDef *d;
-    if (!g_sky_set || !g_sky.frame || !(d = mods_dimension_by_id(dim)) || d->java <= 0) return NULL;
+    if (!g_sky_count || !mods_dimension_by_id(dim)) return NULL;
     if (have >= 0 && key_dim == dim && key_partial == partial && key_frame == g_game.frame_counter && key_fps == g_game.fps)
         return have ? &f : NULL;
     key_dim = dim; key_partial = partial; key_frame = g_game.frame_counter; key_fps = g_game.fps;
-    memset(&f, 0, sizeof f);
-    have = g_sky.frame(g_sky.ctx, dim, partial, &f) ? 1 : 0;
+    have = 0;
+    g_sky_owner = -1;
+    for (int i = 0; i < g_sky_count && !have; i++) {
+        if (!g_sky[i].frame) continue;
+        memset(&f, 0, sizeof f);
+        if (g_sky[i].frame(g_sky[i].ctx, dim, partial, &f)) { have = 1; g_sky_owner = i; }
+    }
     return have ? &f : NULL;
 }
 
@@ -827,35 +842,50 @@ const ModSkyFrame *mods_sky_frame(int dim, float partial) {
 int mods_sky_render(int dim, int what, float partial) {
     static ModDrawList l;
     const ModSkyFrame *f = mods_sky_frame(dim, partial);
-    if (!f || !(f->flags & what) || !g_sky.render) return 0;
+    if (!f || !(f->flags & what) || g_sky_owner < 0 || !g_sky[g_sky_owner].render) return 0;
     mods_draw_clear(&l);
-    if (!g_sky.render(g_sky.ctx, what, partial, &l)) return 0;
+    if (!g_sky[g_sky_owner].render(g_sky[g_sky_owner].ctx, what, partial, &l)) return 0;
     mods_draw_replay(&l);
     return 1;
 }
 
 /* EntityViewRenderEvent.FogColors, at the end of EntityRenderer.updateFogColor */
 void mods_sky_fog_colors(float partial, float *r, float *g, float *b) {
-    float c[3] = {*r, *g, *b};
-    if (!g_sky_set || !g_sky.fog_colors) return;
-    if (g_sky.fog_colors(g_sky.ctx, partial, c)) { *r = c[0]; *g = c[1]; *b = c[2]; }
+    for (int i = 0; i < g_sky_count; i++) {
+        float c[3] = {*r, *g, *b};
+        if (g_sky[i].fog_colors && g_sky[i].fog_colors(g_sky[i].ctx, partial, c)) { *r = c[0]; *g = c[1]; *b = c[2]; }
+    }
+    if (mods_active()) mods_event_fog_colors(partial, r, g, b);   /* [luaevents] the Lua mods' */
 }
 
 /* ForgeHooksClient.getFogDensity, first thing in EntityRenderer.setupFog: < 0 when no handler set one */
 float mods_sky_fog_density(float partial) {
-    if (!g_sky_set || !g_sky.fog_density) return -1.0f;
-    return g_sky.fog_density(g_sky.ctx, partial);
+    float d = -1.0f;
+    for (int i = 0; i < g_sky_count && d < 0.0f; i++) if (g_sky[i].fog_density) d = g_sky[i].fog_density(g_sky[i].ctx, partial);
+    return mods_active() ? mods_event_fog_density(partial, d) : d;
 }
 
 /* ForgeHooksClient.onFogRender, after setupFog set its linear fog: what a handler set with GlStateManager.setFog*
  * replaces it */
 void mods_sky_fog_render(int mode, float far_dist, float partial) {
-    float o[5];
-    if (!g_sky_set || !g_sky.fog_render || !g_sky.fog_render(g_sky.ctx, mode, far_dist, partial, o)) return;
-    if (o[0] > 0.0f) glFogi(GL_FOG_MODE, (GLint)o[0]);
-    if (o[1] >= 0.0f) glFogf(GL_FOG_START, o[1]);
-    if (o[2] >= 0.0f) glFogf(GL_FOG_END, o[2]);
-    if (o[3] >= 0.0f) glFogf(GL_FOG_DENSITY, o[3]);
-    /* GL_FOG_DISTANCE_MODE_NV (a handler that asked GLContext for NV_fog_distance: only offered when the context has it) */
-    if (o[4] > 0.0f) glFogi(0x855A, (GLint)o[4]);
+    for (int i = 0; i < g_sky_count; i++) {
+        float o[5];
+        if (!g_sky[i].fog_render || !g_sky[i].fog_render(g_sky[i].ctx, mode, far_dist, partial, o)) continue;
+        if (o[0] > 0.0f) glFogi(GL_FOG_MODE, (GLint)o[0]);
+        if (o[1] >= 0.0f) glFogf(GL_FOG_START, o[1]);
+        if (o[2] >= 0.0f) glFogf(GL_FOG_END, o[2]);
+        if (o[3] >= 0.0f) glFogf(GL_FOG_DENSITY, o[3]);
+        /* GL_FOG_DISTANCE_MODE_NV (a handler that asked GLContext for NV_fog_distance: only offered when the context has it) */
+        if (o[4] > 0.0f) glFogi(0x855A, (GLint)o[4]);
+    }
+    /* [luaevents] the Lua mods' RenderFogEvent: the linear fog's start and end as they stand, which a handler may move */
+    if (mods_active() && mods_listened(MOD_EV_RENDER_FOG)) {
+        GLfloat st = 0.0f, en = 0.0f;
+        glGetFloatv(GL_FOG_START, &st);
+        glGetFloatv(GL_FOG_END, &en);
+        if (mods_event_render_fog(mode, far_dist, partial, &st, &en)) {
+            glFogf(GL_FOG_START, st);
+            glFogf(GL_FOG_END, en);
+        }
+    }
 }

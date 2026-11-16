@@ -183,9 +183,10 @@ static Nbt *take_blocks(World *w, const int start[3], const int size[3], int tak
         }
     Nbt *ents = nbt_list("entities", TAG_COMPOUND);
     if (take_entities) {
-        Entity *list[256];
+        Entity *local[256], **list;
         AABB box = aabb(lo[0], lo[1], lo[2], hi[0] + 1, hi[1] + 1, hi[2] + 1);
-        int ne = world_entities_in_aabb(w, NULL, box, not_player, NULL, list, 256);
+        int ne;
+        list = world_entities_in_aabb_alloc(w, NULL, box, not_player, NULL, local, 256, &ne);
         for (int i = 0; i < ne; i++) {
             Entity *e = list[i];
             double px = e->posX - lo[0], py = e->posY - lo[1], pz = e->posZ - lo[2];
@@ -203,6 +204,7 @@ static Nbt *take_blocks(World *w, const int start[3], const int size[3], int tak
             nbt_add(c, data);
             nbt_add(ents, c);
         }
+        if (list != local) free(list);
     }
     Nbt *palette = nbt_list("palette", TAG_COMPOUND);
     for (int i = 0; i < npal; i++) nbt_add(palette, write_block_state(pal[i]));

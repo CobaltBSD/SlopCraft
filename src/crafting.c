@@ -28,7 +28,7 @@ typedef struct { short id, data; } IngOpt;
 /* count 0 = Ingredient.EMPTY; ore: the ore dictionary name a mod's "ore:x" ingredient was made from, so an item
  * registered under it later (another front end's, after the recipes were built) is accepted too, as Forge's
  * OreIngredient reads the live list */
-typedef struct { int count; IngOpt *opts; char *ore; } Ingredient;
+typedef struct { int count; IngOpt *opts; char *ore; Nbt *nbt; } Ingredient;   /* nbt: IngredientNBT's tag [luaevents] */
 
 typedef struct {
     int shaped;
@@ -37,10 +37,14 @@ typedef struct {
     Ingredient *ing;
     ItemStack result;
     char *name;
+    int no_mirror;            /* [luaevents] forge:ore_shaped's "mirrored": false */
+    int removed;              /* [luaevents] IForgeRegistryModifiable.remove: in its place still (no id moves), never matched */
 } Recipe;
 
 static Recipe *g_recipes;
 static int g_recipe_count, g_recipe_cap, g_loaded;
+static void apply_removals(void);          /* [luaevents] below */
+Nbt *commands_parse_snbt(const char *text, char *err, int errlen);   /* commands.c: JsonToNBT */
 static void resolve_all_pending(void);   /* a mod's recipes, after vanilla's (below) */
 
 /* ShapedRecipes.deserializeItem; returns 0 on failure */
@@ -78,7 +82,7 @@ static int parse_ingredient(const JVal *v, Ingredient *out) {
 }
 
 static void free_recipe(Recipe *r) {
-    for (int i = 0; i < r->n; i++) { free(r->ing[i].opts); free(r->ing[i].ore); }
+    for (int i = 0; i < r->n; i++) { free(r->ing[i].opts); free(r->ing[i].ore); nbt_free(r->ing[i].nbt); }
     free(r->ing);
     free(r->name);
     memset(r, 0, sizeof *r);
@@ -190,15 +194,25 @@ int crafting_init(void) {
     }
     log_info("loaded %d crafting recipes", g_recipe_count);
     resolve_all_pending();            /* a mod's, after vanilla's */
+    /* [luaevents] CraftingHelper.loadRecipes: each Lua mod's assets/<modid>/recipes, in load order, after what the mods
+     * registered in code (Forge loads them at FMLInitialization, after the registry events) - then the removals */
+    if (g_crafting_json_hook) g_crafting_json_hook();
+    apply_removals();
     return g_recipe_count;
 }
 
 /* ------------------------------------------------------------------ matching */
 static int ing_apply(const Ingredient *in, const ItemStack *s) {
-    if (in->count == 0) return stack_empty(s);
+    if (in->count == 0) return !in->ore && stack_empty(s);   /* an OreIngredient with no item yet matches nothing */
     if (stack_empty(s)) return 0;
     for (int i = 0; i < in->count; i++) {
         if (in->opts[i].id != s->id) continue;
+        if (in->nbt) {   /* [luaevents] IngredientNBT: the item, its damage and its tag */
+            ItemStack t = stack_make(in->opts[i].id, 1, in->opts[i].data);
+            t.tag = in->nbt;
+            if (in->opts[i].data == s->damage && stack_tags_equal(&t, s)) return 1;
+            continue;
+        }
         if (in->opts[i].data == WILDCARD || in->opts[i].data == s->damage) return 1;
     }
     return 0;
@@ -310,7 +324,7 @@ static int resolve_ingredient(const char *spec, Ingredient *out) {
 }
 
 /* index: where it went in g_recipes once resolved, -1 before that or when it was dropped */
-typedef struct { int shaped, w, h, n, count; char *result; char **cells; int index; } PendingRecipe;
+typedef struct { int shaped, w, h, n, count; char *result; char **cells; int index; Nbt *nbt; } PendingRecipe;
 static PendingRecipe *g_pending;
 static int g_pending_count, g_pending_cap;
 
@@ -336,6 +350,7 @@ static void resolve_pending(PendingRecipe *p) {
     }
     p->index = g_recipe_count;
     r.result = stack_make(id, p->count, data == WILDCARD ? 0 : data);
+    if (p->nbt) r.result.tag = nbt_clone(p->nbt);   /* [luaevents] an output with its own NBT */
     {
         /* Forge names a recipe "<mod>:<name>"; the result's name is that, numbered when it has more than one */
         char nm[200];
@@ -368,6 +383,7 @@ static int add_pending(int shaped, int w, int h, int n, const char *result, int 
     p.count = count;
     p.index = -1;
     p.result = xstrdup(result);
+    p.nbt = NULL;
     p.cells = xcalloc((size_t)n, sizeof(char *));
     for (int i = 0; i < n; i++) p.cells[i] = xstrdup(cells[i] ? cells[i] : "");
     if (g_pending_count == g_pending_cap) {
@@ -389,6 +405,392 @@ int crafting_add_shapeless(const char *result, int count, const char *const *ing
     return add_pending(0, n, 1, n, result, count, ingredients, err);
 }
 
+/* [luaevents] the NBT of the output of the recipe crafting_add_shaped / _shapeless last added (taken over) */
+void crafting_last_result_nbt(Nbt *tag) {
+    if (!g_pending_count) { nbt_free(tag); return; }
+    PendingRecipe *p = &g_pending[g_pending_count - 1];
+    nbt_free(p->nbt);
+    p->nbt = tag;
+    if (p->index >= 0 && p->index < g_recipe_count) {   /* already resolved (the table was built) */
+        nbt_free(g_recipes[p->index].result.tag);
+        g_recipes[p->index].result.tag = nbt_clone(tag);
+    }
+}
+
+/* ---- [luaevents] removals (IForgeRegistryModifiable.remove): by the recipe's name or by what it makes */
+typedef struct { char *spec; int by_output; } Removal;
+static Removal *g_removals;
+static int g_removal_count, g_removal_cap;
+
+static int removal_hits(const Removal *rm, int i) {
+    char nm[200];
+    if (g_recipes[i].removed) return 0;
+    if (rm->by_output) {
+        short id, data;
+        if (!resolve_item(rm->spec, &id, &data)) return 0;
+        return g_recipes[i].result.id == id && (data == WILDCARD || g_recipes[i].result.damage == data);
+    }
+    return crafting_recipe_registry_name(i, nm, sizeof nm) && !strcmp(nm, rm->spec);
+}
+
+static int apply_removal(const Removal *rm) {
+    int n = 0;
+    for (int i = 0; i < g_recipe_count; i++) if (removal_hits(rm, i)) { g_recipes[i].removed = 1; n++; }
+    return n;
+}
+
+static void apply_removals(void) {
+    int n = 0;
+    for (int i = 0; i < g_removal_count; i++) n += apply_removal(&g_removals[i]);
+    if (g_removal_count) log_info("mods: %d crafting recipe(s) removed by mods", n);
+}
+
+int crafting_remove(const char *spec, int by_output) {
+    if (!spec || !spec[0]) return 0;
+    if (g_removal_count == g_removal_cap) {
+        g_removal_cap = g_removal_cap ? g_removal_cap * 2 : 16;
+        g_removals = xrealloc(g_removals, sizeof *g_removals * (size_t)g_removal_cap);
+    }
+    Removal *rm = &g_removals[g_removal_count++];
+    char full[200];
+    if (!by_output && !strchr(spec, ':')) snprintf(full, sizeof full, "minecraft:%s", spec);
+    else snprintf(full, sizeof full, "%s", spec);
+    rm->spec = xstrdup(full);
+    rm->by_output = by_output;
+    return g_loaded ? apply_removal(rm) : -1;
+}
+
+/* ---- [luaevents] the Lua mods' own IRecipe classes (sc.recipes.custom) */
+typedef struct { int handle; char *name; } CustomRecipe;
+static CustomRecipe *g_custom;
+static int g_custom_count, g_custom_cap;
+int (*g_crafting_custom_hook)(int handle, const ItemStack *grid, int w, int h, ItemStack *out, ItemStack *remaining);
+
+int crafting_add_custom(const char *name, int handle) {
+    if (g_custom_count == g_custom_cap) {
+        g_custom_cap = g_custom_cap ? g_custom_cap * 2 : 8;
+        g_custom = xrealloc(g_custom, sizeof *g_custom * (size_t)g_custom_cap);
+    }
+    g_custom[g_custom_count].handle = handle;
+    g_custom[g_custom_count].name = xstrdup(name ? name : "");
+    return g_custom_count++;
+}
+
+/* ---- [luaevents] a mod's JSON recipes, as Forge's CraftingHelper reads them */
+void (*g_crafting_json_hook)(void);
+int (*g_crafting_condition_hook)(const char *modid, const char *type, const char *json);
+int (*g_crafting_factory_hook)(const char *modid, const char *type, const char *name, const char *json);
+int (*g_crafting_mod_loaded_hook)(const char *modid);
+
+typedef struct { char *name; Ingredient ing; } JsonConstant;
+static JsonConstant *g_consts;
+static int g_const_count, g_const_cap;
+static char g_json_mod[64];
+
+/* JsonContext.appendModId: a name without a namespace is the mod's */
+static void ctx_name(const char *in, char *out, size_t n) {
+    if (strchr(in, ':')) snprintf(out, n, "%s", in);
+    else snprintf(out, n, "%s:%s", g_json_mod, in);
+}
+
+static char *json_text(const JVal *v);
+
+static int json_condition(const JVal *c, const char **err) {
+    char type[160];
+    if (!c || c->type != J_OBJ) { *err = "a condition is a JSON object"; return -1; }
+    ctx_name(json_str(c, "type", ""), type, sizeof type);
+    if (!strcmp(type, "forge:mod_loaded")) {
+        const char *id = json_str(c, "modid", "");
+        return g_crafting_mod_loaded_hook ? g_crafting_mod_loaded_hook(id) : 0;
+    }
+    if (!strcmp(type, "minecraft:item_exists")) {
+        char nm[160];
+        ctx_name(json_str(c, "item", ""), nm, sizeof nm);
+        const Item *it = item_by_name(nm);
+        return it && it->id > 0;
+    }
+    if (!strcmp(type, "forge:not")) {
+        int r = json_condition(json_get(c, "value"), err);
+        return r < 0 ? -1 : !r;
+    }
+    if (!strcmp(type, "forge:or") || !strcmp(type, "forge:and")) {
+        const JVal *vs = json_get(c, "values");
+        int and_ = !strcmp(type, "forge:and"), r = and_;
+        if (!vs || vs->type != J_ARR) { *err = "and / or conditions need a values array"; return -1; }
+        for (int i = 0; i < vs->count; i++) {
+            int k = json_condition(vs->items[i], err);
+            if (k < 0) return -1;
+            r = and_ ? r && k : r || k;
+        }
+        return r;
+    }
+    if (!strcmp(type, "forge:false")) return 0;
+    /* a condition factory of a Lua mod's own (sc.recipes.condition), in place of _factories.json's classes */
+    if (g_crafting_condition_hook) {
+        char *t = json_text(c);
+        int r = g_crafting_condition_hook(g_json_mod, type, t);
+        free(t);
+        if (r >= 0) return r;
+    }
+    *err = "unknown condition type";
+    return -1;
+}
+
+static int json_conditions_pass(const JVal *root, const char **err) {
+    const JVal *cs = json_get(root, "conditions");
+    if (!cs) return 1;
+    if (cs->type != J_ARR) { *err = "conditions must be an array"; return -1; }
+    for (int i = 0; i < cs->count; i++) {
+        int r = json_condition(cs->items[i], err);
+        if (r <= 0) return r;
+    }
+    return 1;
+}
+
+/* CraftingHelper.getItemStackBasic / getItemStack (with nbt) */
+static int json_stack(const JVal *o, int basic, ItemStack *out, const char **err) {
+    char nm[160];
+    if (!o || o->type != J_OBJ) { *err = "an item is a JSON object"; return 0; }
+    ctx_name(json_str(o, "item", ""), nm, sizeof nm);
+    const Item *it = item_by_name(nm);
+    if (!it || it->id == 0) { *err = "unknown item"; return 0; }
+    if (it->cls->has_subtypes(it) && !json_get(o, "data")) { *err = "missing data for an item with subtypes"; return 0; }
+    *out = stack_make(it->id, basic ? 1 : (int)json_num(o, "count", 1), (int)json_num(o, "data", 0));
+    const JVal *nbt = basic ? NULL : json_get(o, "nbt");
+    if (nbt) {
+        char perr[256];
+        char *snbt = nbt->type == J_STR ? xstrdup(nbt->str) : json_text(nbt);
+        Nbt *tag = commands_parse_snbt(snbt, perr, sizeof perr);
+        free(snbt);
+        if (!tag) { *err = "invalid NBT"; return 0; }
+        out->tag = tag;
+    }
+    return 1;
+}
+
+static int json_ingredient(const JVal *v, Ingredient *out, const char **err);
+
+static int ing_merge(Ingredient *into, const Ingredient *from) {
+    into->opts = xrealloc(into->opts, sizeof *into->opts * (size_t)(into->count + from->count));
+    memcpy(into->opts + into->count, from->opts, sizeof *from->opts * (size_t)from->count);
+    into->count += from->count;
+    return 1;
+}
+
+/* CraftingHelper.getIngredient: an item (or "#constant"), item_nbt, ore_dict, empty, or an array of them */
+static int json_ingredient(const JVal *v, Ingredient *out, const char **err) {
+    memset(out, 0, sizeof *out);
+    if (!v) { *err = "missing ingredient"; return 0; }
+    if (v->type == J_ARR) {
+        if (!v->count) { *err = "an ingredient array cannot be empty"; return 0; }
+        for (int i = 0; i < v->count; i++) {
+            Ingredient one;
+            if (!json_ingredient(v->items[i], &one, err)) { free(out->opts); free(out->ore); nbt_free(out->nbt); memset(out, 0, sizeof *out); return 0; }
+            ing_merge(out, &one);
+            free(one.opts);
+            if (one.ore && !out->ore) out->ore = one.ore; else free(one.ore);
+            nbt_free(one.nbt);   /* a CompoundIngredient of NBT ingredients matches their items (simplified) */
+        }
+        return 1;
+    }
+    if (v->type != J_OBJ) { *err = "an ingredient is an object or an array of them"; return 0; }
+    char type[160];
+    ctx_name(json_str(v, "type", "minecraft:item"), type, sizeof type);
+    if (!strcmp(type, "minecraft:item")) {
+        const char *item = json_str(v, "item", "");
+        if (item[0] == '#') {
+            for (int i = 0; i < g_const_count; i++) {
+                if (strcmp(g_consts[i].name, item + 1)) continue;
+                *out = g_consts[i].ing;
+                out->opts = xmalloc(sizeof *out->opts * (size_t)(out->count ? out->count : 1));
+                memcpy(out->opts, g_consts[i].ing.opts, sizeof *out->opts * (size_t)out->count);
+                out->ore = g_consts[i].ing.ore ? xstrdup(g_consts[i].ing.ore) : NULL;
+                out->nbt = g_consts[i].ing.nbt ? nbt_clone(g_consts[i].ing.nbt) : NULL;
+                return 1;
+            }
+            *err = "ingredient referenced an invalid constant";
+            return 0;
+        }
+        ItemStack st;
+        if (!json_stack(v, 1, &st, err)) return 0;
+        out->opts = xcalloc(1, sizeof *out->opts);
+        out->opts[0].id = (short)st.id;
+        out->opts[0].data = (short)st.damage;
+        out->count = 1;
+        return 1;
+    }
+    if (!strcmp(type, "minecraft:item_nbt")) {
+        ItemStack st;
+        if (!json_stack(v, 0, &st, err)) return 0;
+        out->opts = xcalloc(1, sizeof *out->opts);
+        out->opts[0].id = (short)st.id;
+        out->opts[0].data = (short)st.damage;
+        out->count = 1;
+        out->nbt = st.tag ? st.tag : nbt_new(TAG_COMPOUND, "tag");
+        return 1;
+    }
+    if (!strcmp(type, "minecraft:empty")) return 1;
+    if (!strcmp(type, "forge:ore_dict")) {
+        char spec[200];
+        snprintf(spec, sizeof spec, "ore:%s", json_str(v, "ore", ""));
+        if (!resolve_ingredient(spec, out)) {     /* an ore name with no item yet: an empty OreIngredient */
+            out->opts = NULL; out->count = 0;
+            out->ore = xstrdup(spec + 4);
+            out->count = 0;
+        }
+        return 1;
+    }
+    *err = "unknown ingredient type";
+    return 0;
+}
+
+int crafting_json_constants(const char *modid, const char *text, const char **err) {
+    for (int i = 0; i < g_const_count; i++) { free(g_consts[i].name); free(g_consts[i].ing.opts); free(g_consts[i].ing.ore); nbt_free(g_consts[i].ing.nbt); }
+    g_const_count = 0;
+    snprintf(g_json_mod, sizeof g_json_mod, "%s", modid);
+    if (!text) return 1;
+    JVal *root = json_parse(text);
+    if (!root || root->type != J_ARR) { json_free(root); *err = "_constants.json is not an array"; return 0; }
+    for (int i = 0; i < root->count; i++) {
+        const JVal *c = root->items[i];
+        int pass = json_conditions_pass(c, err);
+        if (pass < 0) { json_free(root); return 0; }
+        if (!pass) continue;
+        Ingredient ing;
+        if (!json_ingredient(json_get(c, "ingredient"), &ing, err)) { json_free(root); return 0; }
+        if (g_const_count == g_const_cap) {
+            g_const_cap = g_const_cap ? g_const_cap * 2 : 16;
+            g_consts = xrealloc(g_consts, sizeof *g_consts * (size_t)g_const_cap);
+        }
+        g_consts[g_const_count].name = xstrdup(json_str(c, "name", ""));
+        g_consts[g_const_count++].ing = ing;
+    }
+    json_free(root);
+    return 1;
+}
+
+static void push_recipe(Recipe *r) {
+    if (g_recipe_count == g_recipe_cap) {
+        g_recipe_cap = g_recipe_cap ? g_recipe_cap * 2 : 256;
+        g_recipes = xrealloc(g_recipes, sizeof(Recipe) * (size_t)g_recipe_cap);
+    }
+    g_recipes[g_recipe_count++] = *r;
+}
+
+/* one recipe file of a mod's (name: its path under recipes/ without .json); 1 added, 0 skipped by its conditions,
+ * -1 with *err for a bad one (CraftingHelper.loadRecipes logs "Parsing error loading recipe" and goes on) */
+int crafting_add_json(const char *modid, const char *name, const char *text, const char **err) {
+    snprintf(g_json_mod, sizeof g_json_mod, "%s", modid);
+    JVal *root = json_parse(text);
+    if (!root || root->type != J_OBJ) { json_free(root); *err = "not a JSON object"; return -1; }
+    int pass = json_conditions_pass(root, err);
+    if (pass <= 0) { json_free(root); return pass; }
+    char type[160];
+    ctx_name(json_str(root, "type", ""), type, sizeof type);
+    Recipe r;
+    memset(&r, 0, sizeof r);
+    int ok = 1, shaped = !strcmp(type, "minecraft:crafting_shaped") || !strcmp(type, "forge:ore_shaped");
+    if (shaped) {
+        const JVal *pat = json_get(root, "pattern"), *key = json_get(root, "key");
+        if (!pat || pat->type != J_ARR || pat->count < 1 || pat->count > 3 || !key || key->type != J_OBJ) { *err = "a shaped recipe needs a pattern of 1 to 3 rows and a key"; ok = 0; }
+        int w = ok && pat->items[0]->type == J_STR ? (int)strlen(pat->items[0]->str) : 0;
+        for (int i = 0; ok && i < pat->count; i++)
+            if (pat->items[i]->type != J_STR || (int)strlen(pat->items[i]->str) != w || w < 1 || w > 3) { *err = "pattern rows must be 1 to 3 characters, all as wide"; ok = 0; }
+        if (ok) {
+            /* ShapedOreRecipe / ShapedRecipes keep the pattern as written (no shrinking: CraftingHelper's factory) */
+            r.shaped = 1; r.w = w; r.h = pat->count; r.n = r.w * r.h;
+            r.ing = xcalloc((size_t)r.n, sizeof(Ingredient));
+            for (int y = 0; ok && y < r.h; y++)
+                for (int x = 0; ok && x < r.w; x++) {
+                    char k[2] = {pat->items[y]->str[x], 0};
+                    if (k[0] == ' ') continue;
+                    if (!json_get(key, k)) { *err = "the pattern uses a symbol the key does not define"; ok = 0; break; }
+                    if (!json_ingredient(json_get(key, k), &r.ing[x + y * r.w], err)) ok = 0;
+                }
+            if (!strcmp(type, "forge:ore_shaped") && json_get(root, "mirrored") && !json_bool(root, "mirrored", 1)) r.no_mirror = 1;
+        }
+    } else if (!strcmp(type, "minecraft:crafting_shapeless") || !strcmp(type, "forge:ore_shapeless")) {
+        const JVal *ings = json_get(root, "ingredients");
+        if (!ings || ings->type != J_ARR || ings->count < 1 || ings->count > 9) { *err = "a shapeless recipe takes 1 to 9 ingredients"; ok = 0; }
+        else {
+            r.n = ings->count;
+            r.ing = xcalloc((size_t)r.n, sizeof(Ingredient));
+            for (int i = 0; ok && i < r.n; i++) if (!json_ingredient(ings->items[i], &r.ing[i], err)) ok = 0;
+        }
+    } else {
+        /* a recipe factory of a Lua mod's own (sc.recipes.factory): it registers what it makes of the JSON */
+        int done = -1;
+        if (g_crafting_factory_hook) {
+            char full[200];
+            snprintf(full, sizeof full, "%s:%s", modid, name);
+            char *t = json_text(root);
+            done = g_crafting_factory_hook(modid, type, full, t);
+            free(t);
+        }
+        json_free(root);
+        if (done < 0) { *err = "unknown recipe type"; return -1; }
+        return done ? 1 : -1;
+    }
+    if (ok && !json_stack(json_get(root, "result"), 0, &r.result, err)) ok = 0;
+    json_free(root);
+    if (!ok) { free_recipe(&r); return -1; }
+    char full[200];
+    snprintf(full, sizeof full, "%s:%s", modid, name);
+    r.name = xstrdup(full);
+    push_recipe(&r);
+    return 1;
+}
+
+/* JVal back to JSON text (a condition's or a recipe's object, for a Lua factory) */
+static void jt_put(char **b, size_t *n, size_t *cap, const char *s, size_t l) {
+    if (*n + l + 1 > *cap) { *cap = (*n + l + 1) * 2; *b = xrealloc(*b, *cap); }
+    memcpy(*b + *n, s, l);
+    *n += l;
+    (*b)[*n] = 0;
+}
+static void jt_str(char **b, size_t *n, size_t *cap, const char *s) {
+    jt_put(b, n, cap, "\"", 1);
+    for (; *s; s++) {
+        char e[8];
+        if (*s == '"' || *s == '\\') { e[0] = '\\'; e[1] = *s; jt_put(b, n, cap, e, 2); }
+        else if ((unsigned char)*s < 0x20) { snprintf(e, sizeof e, "\\u%04x", (unsigned char)*s); jt_put(b, n, cap, e, 6); }
+        else jt_put(b, n, cap, s, 1);
+    }
+    jt_put(b, n, cap, "\"", 1);
+}
+static void jt_val(char **b, size_t *n, size_t *cap, const JVal *v) {
+    char num[64];
+    if (!v) { jt_put(b, n, cap, "null", 4); return; }
+    switch (v->type) {
+    case J_OBJ:
+        jt_put(b, n, cap, "{", 1);
+        for (int i = 0; i < v->count; i++) {
+            if (i) jt_put(b, n, cap, ",", 1);
+            jt_str(b, n, cap, v->keys[i]);
+            jt_put(b, n, cap, ":", 1);
+            jt_val(b, n, cap, v->items[i]);
+        }
+        jt_put(b, n, cap, "}", 1);
+        break;
+    case J_ARR:
+        jt_put(b, n, cap, "[", 1);
+        for (int i = 0; i < v->count; i++) { if (i) jt_put(b, n, cap, ",", 1); jt_val(b, n, cap, v->items[i]); }
+        jt_put(b, n, cap, "]", 1);
+        break;
+    case J_STR: jt_str(b, n, cap, v->str); break;
+    case J_NUM: snprintf(num, sizeof num, "%.17g", v->num); jt_put(b, n, cap, num, strlen(num)); break;
+    case J_BOOL: jt_put(b, n, cap, v->boolean ? "true" : "false", v->boolean ? 4 : 5); break;
+    default: jt_put(b, n, cap, "null", 4); break;
+    }
+}
+static char *json_text(const JVal *v) {
+    char *b = NULL;
+    size_t n = 0, cap = 0;
+    jt_put(&b, &n, &cap, "", 0);
+    jt_val(&b, &n, &cap, v);
+    return b;
+}
+
 int crafting_mod_recipe_at(int i, int *shaped, int *w, int *h, int *n, const char **result, int *count,
                            const char *const **cells) {
     if (i < 0 || i >= g_pending_count) return 0;
@@ -406,7 +808,7 @@ int crafting_mod_recipe_match(int i, const ItemStack *grid, int w, int h, ItemSt
     if (out) *out = stack_make(0, 0, 0);
     if (i < 0 || i >= g_pending_count || w < 1 || h < 1 || w > 3 || h > 3) return 0;
     int k = g_pending[i].index;
-    if (k < 0 || k >= g_recipe_count || !recipe_matches(&g_recipes[k], grid, w, h)) return 0;
+    if (k < 0 || k >= g_recipe_count || g_recipes[k].removed || !recipe_matches(&g_recipes[k], grid, w, h)) return 0;
     if (out) *out = stack_copy(&g_recipes[k].result);
     return 1;
 }
@@ -471,6 +873,7 @@ void crafting_mods_clear(void) {
         for (int k = 0; k < g_pending[i].n; k++) free(g_pending[i].cells[k]);
         free(g_pending[i].cells);
         free(g_pending[i].result);
+        nbt_free(g_pending[i].nbt);
     }
     free(g_pending);
     g_pending = NULL;
@@ -479,6 +882,15 @@ void crafting_mods_clear(void) {
     free(g_msmelt);
     g_msmelt = NULL;
     g_msmelt_count = g_msmelt_cap = 0;
+    /* [luaevents] */
+    for (int i = 0; i < g_removal_count; i++) free(g_removals[i].spec);
+    free(g_removals);
+    g_removals = NULL;
+    g_removal_count = g_removal_cap = 0;
+    for (int i = 0; i < g_custom_count; i++) free(g_custom[i].name);
+    free(g_custom);
+    g_custom = NULL;
+    g_custom_count = g_custom_cap = 0;
 }
 
 static const ItemStack *grid_at(const ItemStack *grid, int w, int h, int col, int row) {
@@ -505,7 +917,7 @@ static int recipe_matches(const Recipe *r, const ItemStack *grid, int w, int h) 
     if (r->shaped) {
         for (int i = 0; i <= 3 - r->w; i++)
             for (int j = 0; j <= 3 - r->h; j++)
-                if (shaped_check(r, grid, w, h, i, j, 1) || shaped_check(r, grid, w, h, i, j, 0)) return 1;
+                if ((!r->no_mirror && shaped_check(r, grid, w, h, i, j, 1)) || shaped_check(r, grid, w, h, i, j, 0)) return 1;
         return 0;
     }
     int used[9] = {0};
@@ -938,6 +1350,7 @@ static int sp_shulker_coloring(const ItemStack *grid, int n, ItemStack *out) {
 #define SPECIAL_RECIPE_INDEX 1000001
 #define BANNER_DUP_RECIPE_INDEX 1000002
 #define MOD_RECIPE_INDEX 1000003          /* a front end's recipe (CraftingModHooks.craft) */
+#define CUSTOM_RECIPE_INDEX 2000000       /* [luaevents] + k: the k-th Lua custom recipe (sc.recipes.custom) */
 
 const CraftingModHooks *g_crafting_mod_hooks;
 
@@ -966,9 +1379,17 @@ int crafting_find(const ItemStack *grid, int w, int h, ItemStack *out) {
         return sp;
     }
     for (int i = 0; i < g_recipe_count; i++) {
-        if (!recipe_matches(&g_recipes[i], grid, w, h)) continue;
+        if (g_recipes[i].removed || !recipe_matches(&g_recipes[i], grid, w, h)) continue;
         if (out) *out = stack_copy(&g_recipes[i].result);
         return i;
+    }
+    /* [luaevents] the Lua mods' own IRecipe classes (sc.recipes.custom), in the order they were registered */
+    for (int k = 0; g_crafting_custom_hook && k < g_custom_count; k++) {
+        ItemStack r = stack_make(0, 0, 0);
+        if (!g_crafting_custom_hook(g_custom[k].handle, grid, w, h, &r, NULL)) continue;
+        if (out) *out = r;
+        else stack_free(&r);
+        return CUSTOM_RECIPE_INDEX + k;
     }
     if (g_crafting_mod_hooks && g_crafting_mod_hooks->craft) {
         ItemStack r = stack_make(0, 0, 0);
@@ -999,6 +1420,19 @@ void crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *remainin
         for (int i = 0; i < n; i++) remaining[i] = stack_make(0, 0, 0);
         if (g_crafting_mod_hooks->craft(grid, w, h, &r, remaining)) { stack_free(&r); return; }
         found = -1;
+    }
+    if (found >= CUSTOM_RECIPE_INDEX && found - CUSTOM_RECIPE_INDEX < g_custom_count) {
+        /* [luaevents] IRecipe.getRemainingItems of a Lua recipe: its remaining(grid), or vanilla's default (the
+         * container items) when it has none */
+        ItemStack r = stack_make(0, 0, 0);
+        for (int i = 0; i < n; i++) remaining[i] = stack_make(0, 0, 0);
+        if (g_crafting_custom_hook(g_custom[found - CUSTOM_RECIPE_INDEX].handle, grid, w, h, &r, remaining) == 2) {
+            stack_free(&r);
+            return;
+        }
+        stack_free(&r);
+        for (int i = 0; i < n; i++) stack_free(&remaining[i]);
+        found = 0;   /* ForgeHooks.defaultRecipeGetRemainingItems: below */
     }
     if (found < 0) {
         for (int i = 0; i < n; i++) remaining[i] = stack_empty(&grid[i]) ? stack_make(0, 0, 0) : stack_copy(&grid[i]);
@@ -1170,8 +1604,91 @@ void tile_items_load(const Nbt *tile, ItemStack *slots, int count) {
     }
 }
 
+/* [simperf] tile_items_save below rebuilds the whole Items list, which a hopper's inventory does at the end of every
+ * look at it (inv_close) - idle hoppers in front of a full chest did it every tick for nothing. These say whether the
+ * list there already is, node for node, exactly what the rebuild would make (the same tags in the same order with the
+ * same names, types and values); then the rebuild is skipped and only its other effect, the chunk marked modified,
+ * remains. Anything else - another order, a legacy tag, a missing list, an unknown item, the mod layer's ForgeCaps -
+ * takes the rebuild as before. */
+extern struct Nbt *(*g_stack_share_tag_hook)(const ItemStack *s);   /* item.c */
+
+static int nbt_str_same(const char *a, const char *b) { return a == b || (a && b && !strcmp(a, b)); }
+
+/* b is a node nbt_clone(a) would make (the name aside, which the caller checks) */
+static int nbt_clone_same(const Nbt *a, const Nbt *b) {
+    if (a->type != b->type || a->count != b->count || a->list_type != b->list_type) return 0;
+    if (memcmp(&a->v, &b->v, sizeof a->v) || !nbt_str_same(a->str, b->str)) return 0;
+    if (!a->bytes != !b->bytes || !a->ints != !b->ints || !a->longs != !b->longs) return 0;
+    if (a->bytes && memcmp(a->bytes, b->bytes, (size_t)a->count)) return 0;
+    if (a->ints && memcmp(a->ints, b->ints, sizeof(int32_t) * (size_t)a->count)) return 0;
+    if (a->longs && memcmp(a->longs, b->longs, sizeof(int64_t) * (size_t)a->count)) return 0;
+    int kids = a->children && a->count > 0;
+    if (kids != (b->children && b->count > 0)) return 0;
+    for (int i = 0; kids && i < a->count; i++)
+        if (!nbt_str_same(a->children[i]->name, b->children[i]->name) || !nbt_clone_same(a->children[i], b->children[i]))
+            return 0;
+    return 1;
+}
+
+/* a plain node as nbt_new + nbt_set_* make it */
+static int nbt_plain(const Nbt *n, TagType type, const char *name) {
+    return n->type == type && nbt_str_same(n->name, name) && !n->bytes && !n->ints && !n->longs && !n->children &&
+           n->count == 0 && n->list_type == 0 && (type == TAG_STRING ? n->str != NULL : n->str == NULL);
+}
+
+/* e is what tile_items_save makes of slot n: Slot, then stack_to_nbt's id, Count, Damage and tag */
+static int item_entry_same(const Nbt *e, const ItemStack *s, int n) {
+    int has_tag = s->tag != NULL;
+    if (e->type != TAG_COMPOUND || e->name || e->count != 4 + has_tag || !e->children || e->str || e->bytes || e->ints ||
+        e->longs || e->list_type != 0 || e->v.i != 0)
+        return 0;
+    const Nbt *c0 = e->children[0], *c1 = e->children[1], *c2 = e->children[2], *c3 = e->children[3];
+    if (!nbt_plain(c0, TAG_BYTE, "Slot") || c0->v.i != (int8_t)n) return 0;
+    const Item *it = item_by_id(s->id);
+    const char *reg = it ? it->name : "air";
+    if (!nbt_plain(c1, TAG_STRING, "id") || c1->v.i != 0) return 0;
+    if (strlen(reg) < 140) {   /* stack_to_nbt's snprintf without its cost: "minecraft:" + a bare name, or the name */
+        if (strchr(reg, ':') ? strcmp(c1->str, reg) != 0 : strncmp(c1->str, "minecraft:", 10) || strcmp(c1->str + 10, reg))
+            return 0;
+    } else {
+        char buf[160];
+        snprintf(buf, sizeof buf, strchr(reg, ':') ? "%s" : "minecraft:%s", reg);
+        if (strcmp(c1->str, buf)) return 0;
+    }
+    if (!nbt_plain(c2, TAG_BYTE, "Count") || c2->v.i != (int8_t)s->count) return 0;
+    if (!nbt_plain(c3, TAG_SHORT, "Damage") || c3->v.i != (int16_t)s->damage) return 0;
+    if (has_tag) {
+        const Nbt *t = e->children[4];
+        if (g_stack_share_tag_hook && nbt_get(s->tag, "ForgeCaps")) return 0;   /* stack_to_nbt moves it out */
+        if (s->tag->type != TAG_COMPOUND || !nbt_str_same(t->name, "tag") || !nbt_clone_same(s->tag, t)) return 0;
+    }
+    return 1;
+}
+
+static int tile_items_same(const Nbt *tile, const ItemStack *slots, int count) {
+    const Nbt *list = tile ? nbt_get(tile, "Items") : NULL;
+    if (!list || list->type != TAG_LIST || list->list_type != TAG_COMPOUND || list->str || list->bytes || list->ints ||
+        list->longs || list->v.i != 0)
+        return 0;
+    int k = 0;
+    for (int i = 0; i < count; i++) {
+        if (stack_empty(&slots[i])) continue;
+        if (k >= list->count || !list->children || !item_entry_same(list->children[k], &slots[i], i)) return 0;
+        k++;
+    }
+    return k == list->count && (k > 0 || !list->children);
+}
+
 void tile_items_save(World *w, Nbt *tile, const ItemStack *slots, int count) {
     if (!tile) return;
+    if (tile_items_same(tile, slots, count)) {   /* [simperf] the rebuild would change nothing (see above) */
+        if (w) {
+            int x = (int)nbt_int(tile, "x", 0), z = (int)nbt_int(tile, "z", 0);
+            Chunk *ch = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+            if (ch) ch->is_modified = 1;
+        }
+        return;
+    }
     Nbt *list = nbt_new(TAG_LIST, "Items");
     list->list_type = TAG_COMPOUND;
     for (int i = 0; i < count; i++) {
@@ -1196,7 +1713,7 @@ void tile_items_save(World *w, Nbt *tile, const ItemStack *slots, int count) {
 
 /* ------------------------------------------------------------------ furnace ticking */
 typedef struct { World *w; int x, y, z, value, used; } BurnCache;
-static BurnCache g_burn_cache[512];
+static __thread BurnCache g_burn_cache[512];   /* per thread: the client and the integrated server run this at once */
 
 static BurnCache *burn_cache(World *w, int x, int y, int z, int create) {
     unsigned h = ((unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)z * 83492791u) % 512u;
@@ -1376,7 +1893,7 @@ int crafting_result_allowed(const ItemStack *grid, int w, int h, World *world, s
 
 int crafting_recipe_result(int index, ItemStack *out) {
     crafting_init();
-    if (index < 0 || index >= g_recipe_count) { if (out) *out = stack_make(0, 0, 0); return 0; }
+    if (index < 0 || index >= g_recipe_count || g_recipes[index].removed) { if (out) *out = stack_make(0, 0, 0); return 0; }
     if (out) *out = stack_copy(&g_recipes[index].result);
     return 1;
 }

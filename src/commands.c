@@ -815,6 +815,12 @@ int (*g_mods_command_hook)(const char *name, const char *sender, Entity *who, Wo
 static void mod_command_reply(void *ctx, const char *text) { say_raw((Sender *)ctx, text); }
 /* the Lua mod that registered a command of this name, or NULL (mod_lua.c) */
 const char *(*g_mods_command_owner_hook)(const char *name);
+/* [luaevents] the Lua mods' commands in tab completion (ICommand.getTabCompletions, CommandHandler's command names):
+ * names: those (and their aliases) the sender may use that start with prefix; complete: the candidates the named
+ * command offers for its last argument. Each writes up to max into out and returns how many; NULL without mods. */
+int (*g_mods_command_names_hook)(const char *sender, Entity *who, World *w, int perm, const char *prefix, char out[][64], int max);
+int (*g_mods_command_complete_hook)(const char *name, const char *sender, Entity *who, World *w, int perm, int argc,
+                                    char **argv, char out[][64], int max);
 /* nonzero when a Forge mod registered a command (or alias) of this name (the Forge layer) */
 int (*g_mods_command_known_hook)(const char *name);
 static const Cmd *cmd_find(const char *name);
@@ -3843,7 +3849,7 @@ static Entity *drop_from_player(Player *p, ItemStack st, int no_delay) {
     it->motionY = -ps * f + 0.1f;
     float f2 = jr_next_float(r) * 6.2831855f, f3 = 0.02f * jr_next_float(r);
     it->motionX += cos(f2) * f3;
-    it->motionY += (jr_next_float(r) - jr_next_float(r)) * 0.1f;
+    it->motionY += jr_float_diff(r) * 0.1f;
     it->motionZ += sin(f2) * f3;
     it->pickupDelay = no_delay == 1 ? 0 : no_delay == 2 ? 32767 : 40;
     /* Forge's makeFakeItem: age = getEntityLifespan - 1 (vanilla's 5999 for every item but a mod's own) [fgmisc] */
@@ -3869,7 +3875,7 @@ static void c_give(X *x, int argc, char **argv) {
     int added = !stack_empty(&st) && player_add_item(p, &st);
     if (added) {
         JRandom *r = &p->e.rand;                      /* entityPlayerMP.getRNG() */
-        float pitch = ((jr_next_float(r) - jr_next_float(r)) * 0.7f + 1.0f) * 2.0f;
+        float pitch = (jr_float_diff(r) * 0.7f + 1.0f) * 2.0f;
         world_play_sound(p->e.world, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.item.pickup", SC_PLAYERS, 0.2f, pitch);
     }
     if (!added || !stack_empty(&st)) {
@@ -3950,11 +3956,15 @@ static void c_kill(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandLocate ---- */
+/* [luastruct] a Lua mod's own structure (mod_lua_struct.c): its getNearestStructurePos, -2 for a name not its */
+int (*g_cmd_locate_hook)(World *w, const char *name, int x, int z, int *ox, int *oz);
+
 static void c_locate(X *x, int argc, char **argv) {
     if (argc != 1) xusage(x, "commands.locate.usage");
     World *w = x->s->w;
     int ox, oz;
-    int r = w->generator ? structs_find_nearest(w->generator, w, argv[0], x->s->bx, x->s->bz, &ox, &oz) : 0;
+    int r = g_cmd_locate_hook ? g_cmd_locate_hook(w, argv[0], x->s->bx, x->s->bz, &ox, &oz) : -2;
+    if (r == -2) r = w->generator ? structs_find_nearest(w->generator, w, argv[0], x->s->bx, x->s->bz, &ox, &oz) : 0;
     if (r < 0) xinternal(x);     /* the generator's lookup threw (a stronghold / fortress generator without a world) */
     if (!r) xfail(x, "commands.locate.failure", 1, argv[0]);
     say_tr(x->s, "", "commands.locate.success", 3, argv[0], S_int(ox), S_int(oz));
@@ -6801,11 +6811,22 @@ static int tab_complete_as(Sender *sp, const char *line, int has_target_block, c
         int n = command_keys(names, owner);
         for (int i = 0; i < n; i++)
             if (starts_ci(c.last, names[i]) && cmd_allowed(&s, owner[i])) { char b[64]; snprintf(b, sizeof b, "%s%s", has_target_block ? "" : "/", names[i]); comp_put(&c, b); }
+        if (g_mods_command_names_hook) {   /* [luaevents] the Lua mods' commands, after vanilla's */
+            char (*mn)[64] = xmalloc(sizeof *mn * 64);
+            int k = g_mods_command_names_hook(sender_name(&s), s.entity, s.w, s.perm, c.last, mn, 64);
+            for (int i = 0; i < k; i++) { char b[80]; snprintf(b, sizeof b, "%s%s", has_target_block ? "" : "/", mn[i]); comp_put(&c, b); }
+            free(mn);
+        }
     } else {
         const Cmd *cmd = cmd_find(argv[0]);
         if (cmd && cmd_allowed(&s, cmd)) {
             if (cmd->tab_ext) cmd->tab_ext(&c, argc - 1, argv + 1);
             else if (cmd->tab) cmd->tab(&c, argc - 1, argv + 1);
+        } else if (!cmd && g_mods_command_complete_hook) {   /* [luaevents] a Lua mod's command's own completions */
+            char (*mn)[64] = xmalloc(sizeof *mn * 64);
+            int k = g_mods_command_complete_hook(argv[0], sender_name(&s), s.entity, s.w, s.perm, argc - 1, argv + 1, mn, 64);
+            for (int i = 0; i < k; i++) if (starts_ci(c.last, mn[i])) comp_put(&c, mn[i]);
+            free(mn);
         }
     }
     free(argv);

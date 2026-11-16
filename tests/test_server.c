@@ -372,6 +372,7 @@ typedef struct FakeClient {
     float credits_value;          /* 1 with the poem, 0 when the player has seen them */
     int effects;
     int last_effect_type;
+    int watch_2001;               /* SPacketEffect 2001 at the watched block (watch_bx/by/bz) */
     int animations;
     int crit_anims, crit_anim_eid, crit_anim_id;   /* SPacketAnimation 4 / 5 */
     int use_beds, use_bed_eid, use_bed_pos[3];     /* SPacketUseBed */
@@ -709,10 +710,15 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->game_states++;
         if (fc->last_game_state_reason == 4) { fc->credits++; fc->credits_value = fc->last_game_state_value; }
         break;
-    case SP_EFFECT:
+    case SP_EFFECT: {
         fc->last_effect_type = pr_i32(r);
+        int ex, ey, ez;
+        pr_position(r, &ex, &ey, &ez);
+        if (fc->last_effect_type == 2001 && fc->watch_block && ex == fc->watch_bx && ey == fc->watch_by && ez == fc->watch_bz)
+            fc->watch_2001++;
         fc->effects++;
         break;
+    }
     case SP_ANIMATION: {
         fc->animations++;
         int eid = pr_varint(r), anim = pr_u8(r);
@@ -1307,6 +1313,15 @@ static void test_play(int local) {
     CHECK(fc.chunk_count > before, "moving streamed new chunks");
     CHECK(fc.unloaded > 0, "moving unloaded the chunks left behind");
 
+    /* the superflat world spawns slimes, and one that wanders over kills the Tester the inventory, crafting and
+     * advancement checks below need alive (it did, once): no monster spawns until the bow section turns it back on,
+     * and none is left from before */
+    commands_execute_console_in(g_server.g, w, "gamerule doMobSpawning false");
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *m = world_entity_at(w, i);
+        if (m->type && m->type->category == CAT_MONSTER) m->isDead = 1;
+    }
+
     /* chat */
     Buf ch = {0};
     pw_string(&ch, "hello server");
@@ -1357,6 +1372,7 @@ static void test_play(int local) {
     CHECK(!world_is_air(w, bx, by, bz), "there is a block to break");
     fc.watch_block = 1; fc.watch_bx = bx; fc.watch_by = by; fc.watch_bz = bz;
     fc.block_changes = 0;
+    fc.watch_2001 = 0;
     Buf dig = {0};
     pw_varint(&dig, DIG_START);
     pw_position(&dig, bx, by, bz);
@@ -1368,7 +1384,9 @@ static void test_play(int local) {
     /* PlayerInteractionManager.tryHarvestBlock: world.playEvent(player, 2001, ...) - the break sound and particles
      * reach every player within 64 blocks EXCEPT the one who broke it, whose client already played them itself
      * (sending it back is how every block came to break with its sound twice) */
-    CHECK(fc.effects == 0 || fc.last_effect_type != 2001, "no SPacketEffect 2001 to the player who broke the block");
+    /* (counted at the dug position: a 2001 from anything else breaking a block in range - the superflat world's
+     * mobs, a falling block - is not this one) */
+    CHECK(fc.watch_2001 == 0, "no SPacketEffect 2001 to the player who broke the block");
     CHECK(fc.last_block_x == bx && fc.last_block_y == by && fc.last_block_z == bz, "block change at the dug position");
     CHECK(fc.last_block_state == 0, "block change says air");
 
@@ -2956,8 +2974,18 @@ static void test_play(int local) {
          * about one run in forty. The camera is what is under test here, not EntityAIWander. */
         if (target && entity_living(target)) entity_living(target)->no_ai = 1;
         if (target) {
+            /* EntityPlayerMP.isSpectatedByPlayer: once it is a spectator, the other players stop tracking it
+             * (setGameType -> markPotionsDirty -> updatePotionMetadata -> EntityTracker.updateVisibility) */
+            ServerPlayer *other = NULL;
+            for (int i = 0; i < g_server.player_count; i++)
+                if (g_server.players[i] != sp && g_server.players[i]->p && g_server.players[i]->p->e.world == w) other = g_server.players[i];
+            int other_tracked = other && sv_track_is_tracking(other, &sp->p->e);
             sv_player_set_game_type(sp, 3);              /* spectator */
             fc_pump(&fc, 2);
+            if (other_tracked)
+                CHECK(!sv_track_is_tracking(other, &sp->p->e), "a spectator is no longer tracked by a non-spectator");
+            else
+                fprintf(stderr, "  (no other player tracked the spectator: the visibility check was skipped)\n");
             fc.camera_packets = 0;
             int extra_cameras = g_extra_cameras;
             Buf atk = {0};
@@ -3529,6 +3557,15 @@ static void test_play(int local) {
         }
         fc_pump(&fc, 25);
         pe->rotationPitch = -90.0f;               /* straight up: nothing in the test world to hit */
+        /* ...and nobody beside the shooter. EntityArrow.findEntityOnPath grows every other entity's box by 0.3, so the
+         * three cows bred above (summoned 1.5 blocks away, then free to wander) stand in the arrow's path from its
+         * first tick once one leans against the player: it takes the hit and the arrow is gone - an arrow used, none
+         * flying, as in vanilla. No mob within 4 blocks of the shooter, then. */
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *o = world_entity_at(w, i);
+            double dx = o->posX - pe->posX, dz = o->posZ - pe->posZ;
+            if (o != pe && o->kind != ENT_PLAYER && o->lv && dx * dx + dz * dz < 16.0) o->isDead = 1;
+        }
         {
             Buf d = {0};
             pw_varint(&d, DIG_RELEASE_USE_ITEM);
@@ -3536,10 +3573,23 @@ static void test_play(int local) {
             pw_u8(&d, 0);
             fc_send(&fc, CP_PLAYER_DIGGING, &d);
         }
+        /* the release is handled once the arrow is used: then two ticks of flight (the shooter's arrow, alive) */
+        for (int waited = 0; sp_p->main[(sp_p->current_item + 1) % 9].count == 16 && waited < 400; waited++) fc_pump(&fc, 1);
         fc_pump(&fc, 2);
         int arrows_new = 0;
-        for (int i = 0; i < world_entity_count(w); i++)
-            if (world_entity_at(w, i)->kind == ENT_ARROW && world_entity_at(w, i)->id > last_id_before) arrows_new++;
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *a = world_entity_at(w, i);
+            if (a->kind == ENT_ARROW && a->id > last_id_before && !a->isDead && projectile_thrower(a) == pe) arrows_new++;
+        }
+        if (arrows_new != 1) {
+            /* (diagnostics for an intermittent failure: every arrow in the world, old ones included) */
+            for (int i = 0; i < world_entity_count(w); i++) {
+                Entity *a = world_entity_at(w, i);
+                if (a->kind == ENT_ARROW)
+                    fprintf(stderr, "  arrow id %d (newest before %d) dead %d at %.2f %.2f %.2f\n", a->id, last_id_before,
+                            a->isDead, a->posX, a->posY, a->posZ);
+            }
+        }
         CHECK(arrows_new == 1, "releasing the bow shot an arrow on the server");
         CHECK(sp_p->main[(sp_p->current_item + 1) % 9].count == 15, "and used one arrow");
 
@@ -4225,6 +4275,434 @@ static void test_timeouts(void) {
     g_test_game.world = NULL;
 }
 
+
+/* ================================================================== NettyPacketDecoder (server_net.c sv_decode_packet)
+ * Every serverbound packet a vanilla 1.12.2 client sends, written as its writePacketData writes it: each must decode
+ * with nothing left over, one byte more is the decoder's "larger than I expected" IOException, one byte less is what
+ * the ByteBuf read past the end threw, and an enum index out of range is readEnumValue's
+ * ArrayIndexOutOfBoundsException. */
+static int vanilla_cpacket(int id, Buf *b) {
+    switch (id) {
+    case CP_CONFIRM_TELEPORT: pw_varint(b, 7); return 1;
+    case CP_TAB_COMPLETE: pw_string(b, "/gamem"); pw_bool(b, 0); pw_bool(b, 1); pw_position(b, 1, 64, -3); return 1;
+    case CP_CHAT: pw_string(b, "hello"); return 1;
+    case CP_CLIENT_STATUS: pw_varint(b, 1); return 1;
+    case CP_CLIENT_SETTINGS:
+        pw_string(b, "en_us"); pw_u8(b, 12); pw_varint(b, 0); pw_bool(b, 1); pw_u8(b, 0x7F); pw_varint(b, 1);
+        return 1;
+    case CP_CONFIRM_TRANSACTION: pw_u8(b, 1); pw_i16(b, 5); pw_u8(b, 1); return 1;
+    case CP_ENCHANT_ITEM: pw_u8(b, 2); pw_u8(b, 1); return 1;
+    case CP_CLICK_WINDOW: {
+        ItemStack st = {0};
+        st.id = 1; st.count = 3;
+        pw_u8(b, 0); pw_i16(b, 36); pw_u8(b, 0); pw_i16(b, 4); pw_varint(b, 0); pw_slot(b, &st);
+        return 1;
+    }
+    case CP_CLOSE_WINDOW: pw_u8(b, 0); return 1;
+    case CP_CUSTOM_PAYLOAD: pw_string(b, "MC|Brand"); pw_string(b, "vanilla"); return 1;
+    case CP_USE_ENTITY: pw_varint(b, 42); pw_varint(b, 2); pw_f32(b, 0.5f); pw_f32(b, 1.0f); pw_f32(b, 0.25f); pw_varint(b, 1); return 1;
+    case CP_KEEP_ALIVE: pw_i64(b, 123456789LL); return 1;
+    case CP_PLAYER: pw_u8(b, 1); return 1;
+    case CP_PLAYER_POSITION: pw_f64(b, 1.5); pw_f64(b, 64.0); pw_f64(b, -2.5); pw_u8(b, 1); return 1;
+    case CP_PLAYER_POSITION_ROTATION:
+        pw_f64(b, 1.5); pw_f64(b, 64.0); pw_f64(b, -2.5); pw_f32(b, 90.0f); pw_f32(b, 10.0f); pw_u8(b, 0);
+        return 1;
+    case CP_PLAYER_ROTATION: pw_f32(b, 90.0f); pw_f32(b, 10.0f); pw_u8(b, 1); return 1;
+    case CP_VEHICLE_MOVE: pw_f64(b, 1.0); pw_f64(b, 2.0); pw_f64(b, 3.0); pw_f32(b, 4.0f); pw_f32(b, 5.0f); return 1;
+    case CP_STEER_BOAT: pw_bool(b, 1); pw_bool(b, 0); return 1;
+    case CP_PLACE_RECIPE: pw_u8(b, 1); pw_varint(b, 12); pw_bool(b, 1); return 1;
+    case CP_PLAYER_ABILITIES: pw_u8(b, 2 | 4); pw_f32(b, 0.05f); pw_f32(b, 0.1f); return 1;
+    case CP_PLAYER_DIGGING: pw_varint(b, 0); pw_position(b, 3, 60, 3); pw_u8(b, 1); return 1;
+    case CP_ENTITY_ACTION: pw_varint(b, 42); pw_varint(b, 5); pw_varint(b, 77); return 1;
+    case CP_INPUT: pw_f32(b, 0.98f); pw_f32(b, 0.0f); pw_u8(b, 1); return 1;
+    case CP_RECIPE_INFO: pw_varint(b, 1); pw_bool(b, 1); pw_bool(b, 0); return 1;
+    case CP_RESOURCE_PACK_STATUS: pw_varint(b, 3); return 1;
+    case CP_SEEN_ADVANCEMENTS: pw_varint(b, 0); pw_string(b, "minecraft:story/root"); return 1;
+    case CP_HELD_ITEM_CHANGE: pw_i16(b, 4); return 1;
+    case CP_CREATIVE_INVENTORY_ACTION: {
+        ItemStack st = {0};
+        st.id = 276; st.count = 1;
+        st.tag = nbt_new(TAG_COMPOUND, "");
+        nbt_set_int(st.tag, TAG_INT, "RepairCost", 1);
+        pw_i16(b, 36); pw_slot(b, &st);
+        nbt_free(st.tag);
+        return 1;
+    }
+    case CP_UPDATE_SIGN:
+        pw_position(b, 1, 2, 3);
+        pw_string(b, "one"); pw_string(b, ""); pw_string(b, "three"); pw_string(b, "");
+        return 1;
+    case CP_ANIMATION: pw_varint(b, 0); return 1;
+    case CP_SPECTATE: { uint8_t u[16] = {1, 2, 3}; pw_uuid(b, u); return 1; }
+    case CP_TRY_USE_ITEM_ON_BLOCK:
+        pw_position(b, 3, 60, 3); pw_varint(b, 1); pw_varint(b, 0); pw_f32(b, 0.5f); pw_f32(b, 1.0f); pw_f32(b, 0.5f);
+        return 1;
+    case CP_TRY_USE_ITEM: pw_varint(b, 1); return 1;
+    default: return 0;
+    }
+}
+
+static int decodes(int state, int id, const Buf *b, char *why, size_t n) {
+    PRead r;
+    pr_init(&r, b->data, b->len);
+    return sv_decode_packet(state, -1, id, &r, why, n) == 0;
+}
+
+static void test_decoder(void) {
+    static const char *const NAMES[CP_COUNT] = {
+        "CPacketConfirmTeleport", "CPacketTabComplete", "CPacketChatMessage", "CPacketClientStatus", "CPacketClientSettings",
+        "CPacketConfirmTransaction", "CPacketEnchantItem", "CPacketClickWindow", "CPacketCloseWindow", "CPacketCustomPayload",
+        "CPacketUseEntity", "CPacketKeepAlive", "CPacketPlayer", "Position", "PositionRotation", "Rotation",
+        "CPacketVehicleMove", "CPacketSteerBoat", "CPacketPlaceRecipe", "CPacketPlayerAbilities", "CPacketPlayerDigging",
+        "CPacketEntityAction", "CPacketInput", "CPacketRecipeInfo", "CPacketResourcePackStatus", "CPacketSeenAdvancements",
+        "CPacketHeldItemChange", "CPacketCreativeInventoryAction", "CPacketUpdateSign", "CPacketAnimation", "CPacketSpectate",
+        "CPacketPlayerTryUseItemOnBlock", "CPacketPlayerTryUseItem"
+    };
+    char why[512], want[512], label[160];
+    int all_exact = 1, all_extra = 1, all_short = 1;
+    for (int id = 0; id < CP_COUNT; id++) {
+        Buf b = {0};
+        CHECK(vanilla_cpacket(id, &b), "decoder: the test writes every serverbound play packet");
+        snprintf(label, sizeof label, "decoder: %s as a vanilla client writes it decodes whole", NAMES[id]);
+        if (!decodes(SVC_PLAY, id, &b, why, sizeof why)) { CHECK(0, label); fprintf(stderr, "  %s\n", why); all_exact = 0; }
+        /* one byte more */
+        if (id != CP_CUSTOM_PAYLOAD) {   /* its data is whatever follows the channel: never anything left */
+            Buf more = {0};
+            pw_bytes(&more, b.data, b.len);
+            pw_u8(&more, 0);
+            snprintf(want, sizeof want, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: "
+                     "Packet 0/%d (%s) was larger than I expected, found 1 bytes extra whilst reading packet %d", id, NAMES[id], id);
+            int refused = !decodes(SVC_PLAY, id, &more, why, sizeof why);
+            if (!refused || strcmp(why, want)) {
+                snprintf(label, sizeof label, "decoder: %s with a byte extra is refused with vanilla's message", NAMES[id]);
+                CHECK(0, label);
+                fprintf(stderr, "  got:  %s\n  want: %s\n", refused ? why : "(accepted)", want);
+                all_extra = 0;
+            }
+            buf_free(&more);
+        }
+        /* one byte less: every packet reads its last byte, so it runs short (an empty CPacketPlayerTryUseItem too) */
+        if (b.len > 0 && id != CP_CUSTOM_PAYLOAD) {
+            Buf less = {0};
+            pw_bytes(&less, b.data, b.len - 1);
+            int refused = !decodes(SVC_PLAY, id, &less, why, sizeof why);
+            if (!refused || strncmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: ", 61)) {
+                snprintf(label, sizeof label, "decoder: %s a byte short is refused", NAMES[id]);
+                CHECK(0, label);
+                fprintf(stderr, "  got: %s\n", refused ? why : "(accepted)");
+                all_short = 0;
+            }
+            buf_free(&less);
+        }
+        buf_free(&b);
+    }
+    CHECK(all_exact, "decoder: all 33 serverbound play packets decode whole");
+    CHECK(all_extra, "decoder: each with a byte extra is \"larger than I expected\"");
+    CHECK(all_short, "decoder: each a byte short is refused");
+
+    /* the variants with a field of their own */
+    struct { int id; const char *what; } variants[] = {{CP_USE_ENTITY, "ATTACK"}, {CP_USE_ENTITY, "INTERACT"},
+        {CP_RECIPE_INFO, "SHOWN"}, {CP_SEEN_ADVANCEMENTS, "CLOSED_SCREEN"}, {CP_TAB_COMPLETE, "no position"}};
+    for (int i = 0; i < 5; i++) {
+        Buf b = {0};
+        switch (i) {
+        case 0: pw_varint(&b, 9); pw_varint(&b, 1); break;
+        case 1: pw_varint(&b, 9); pw_varint(&b, 0); pw_varint(&b, 0); break;
+        case 2: pw_varint(&b, 0); pw_i32(&b, 17); break;
+        case 3: pw_varint(&b, 1); break;
+        case 4: pw_string(&b, "/"); pw_bool(&b, 1); pw_bool(&b, 0); break;
+        }
+        snprintf(label, sizeof label, "decoder: %s %s decodes whole", NAMES[variants[i].id], variants[i].what);
+        CHECK(decodes(SVC_PLAY, variants[i].id, &b, why, sizeof why), label);
+        buf_free(&b);
+    }
+
+    /* the exact messages */
+    Buf b = {0};
+    pw_u8(&b, 2); pw_f32(&b, 0.05f); pw_bytes(&b, (const uint8_t *)"\0\0\0", 3);   /* walkSpeed a byte short */
+    CHECK(!decodes(SVC_PLAY, CP_PLAYER_ABILITIES, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.IndexOutOfBoundsException: "
+                       "readerIndex(6) + length(4) exceeds writerIndex(9): PooledUnsafeDirectByteBuf(ridx: 6, widx: 9, cap: 9)"),
+          "decoder: CPacketPlayerAbilities without its last byte: AbstractByteBuf's IndexOutOfBoundsException");
+    b.len = 0;
+    pw_varint(&b, 2);                                     /* EnumHand has two values */
+    CHECK(!decodes(SVC_PLAY, CP_TRY_USE_ITEM, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.ArrayIndexOutOfBoundsException: 2"),
+          "decoder: readEnumValue out of range is Java 8's ArrayIndexOutOfBoundsException");
+    b.len = 0;
+    pw_varint(&b, -1);
+    CHECK(!decodes(SVC_PLAY, CP_ANIMATION, &b, why, sizeof why) && strstr(why, "ArrayIndexOutOfBoundsException: -1"),
+          "decoder: and a negative index too");
+    b.len = 0;
+    pw_varint(&b, 42); pw_varint(&b, 9); pw_varint(&b, 0);   /* nine actions, 0..8 */
+    CHECK(!decodes(SVC_PLAY, CP_ENTITY_ACTION, &b, why, sizeof why) && strstr(why, "ArrayIndexOutOfBoundsException: 9"),
+          "decoder: CPacketEntityAction action 9");
+    b.len = 0;
+    pw_string(&b, "MC|Brand");
+    for (int i = 0; i < 32768; i++) pw_u8(&b, 'x');
+    CHECK(!decodes(SVC_PLAY, CP_CUSTOM_PAYLOAD, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Payload may not be larger than 32767 bytes"),
+          "decoder: a custom payload of 32768 bytes");
+    b.len = 0;
+    pw_string(&b, "MC|Brand");
+    for (int i = 0; i < 32767; i++) pw_u8(&b, 'x');
+    CHECK(decodes(SVC_PLAY, CP_CUSTOM_PAYLOAD, &b, why, sizeof why), "decoder: and one of 32767 is fine");
+    b.len = 0;
+    char longchat[300];
+    memset(longchat, 'a', 257);
+    longchat[257] = 0;
+    pw_string(&b, longchat);
+    CHECK(!decodes(SVC_PLAY, CP_CHAT, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: The received string length is longer than maximum allowed (257 > 256)"),
+          "decoder: a chat message of 257 chars is readString(256)'s DecoderException");
+    b.len = 0;
+    pw_varint(&b, 1);
+    CHECK(!decodes(SVC_PLAY, CP_COUNT, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Bad packet id 33"),
+          "decoder: id 33 is a bad packet id");
+
+    /* the other states: C00Handshake (-1), CPacketPing (1), CPacketLoginStart / CPacketEncryptionResponse (2) */
+    b.len = 0;
+    pw_varint(&b, 340); pw_string(&b, "localhost"); pw_i16(&b, 25565); pw_varint(&b, 1);
+    CHECK(decodes(SVC_HANDSHAKE, 0, &b, why, sizeof why), "decoder: C00Handshake decodes whole");
+    pw_u8(&b, 0);
+    CHECK(!decodes(SVC_HANDSHAKE, 0, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet -1/0 (C00Handshake) "
+                       "was larger than I expected, found 1 bytes extra whilst reading packet 0"), "decoder: C00Handshake with a byte extra");
+    b.len = 0;
+    CHECK(decodes(SVC_STATUS, 0, &b, why, sizeof why), "decoder: CPacketServerQuery is empty");
+    pw_i64(&b, 99);
+    CHECK(!decodes(SVC_STATUS, 0, &b, why, sizeof why) && strstr(why, "Packet 1/0 (CPacketServerQuery) was larger than I expected, found 8 bytes"),
+          "decoder: CPacketServerQuery with a long in it");
+    CHECK(decodes(SVC_STATUS, 1, &b, why, sizeof why), "decoder: CPacketPing decodes whole");
+    b.len = 0;
+    pw_string(&b, "Steve");
+    CHECK(decodes(SVC_LOGIN, 0, &b, why, sizeof why), "decoder: CPacketLoginStart decodes whole");
+    pw_u8(&b, 0);
+    CHECK(!decodes(SVC_LOGIN, 0, &b, why, sizeof why) && strstr(why, "Packet 2/0 (CPacketLoginStart) was larger than I expected, found 1 bytes"),
+          "decoder: CPacketLoginStart with a byte extra");
+    b.len = 0;
+    pw_string(&b, " \t ");
+    CHECK(!decodes(SVC_LOGIN, 0, &b, why, sizeof why) &&
+          !strcmp(why, "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.IllegalArgumentException: Name and ID cannot both be blank"),
+          "decoder: a blank name is GameProfile's IllegalArgumentException");
+    b.len = 0;
+    pw_bytearray(&b, (const uint8_t *)"0123456789abcdef", 16);
+    pw_bytearray(&b, (const uint8_t *)"0123", 4);
+    CHECK(decodes(SVC_LOGIN, 1, &b, why, sizeof why), "decoder: CPacketEncryptionResponse decodes whole");
+    buf_free(&b);
+}
+
+/* ================================================================== LegacyPingHandler and the connection list */
+static char g_dl_log[64][400];
+static int g_dl_logs;
+static void dl_log_hook(const char *line) { snprintf(g_dl_log[g_dl_logs++ % 64], sizeof g_dl_log[0], "%s", line); }
+static int dl_logged(const char *what) {
+    for (int i = 0; i < 64 && i < g_dl_logs; i++) if (strstr(g_dl_log[i], what)) return 1;
+    return 0;
+}
+
+/* everything the server sends a raw socket until it closes it (or two seconds go by) */
+static size_t raw_read_all(NetSocket s, uint8_t *out, size_t cap, int *closed) {
+    size_t n = 0;
+    *closed = 0;
+    double end = net_time() + 2.0;
+    while (net_time() < end) {
+        server_network_tick();
+        int r = net_sock_recv(s, out + n, cap - n);
+        if (r < 0) { *closed = 1; break; }
+        if (r > 0) n += (size_t)r;
+        else net_sleep_ms(5);
+    }
+    return n;
+}
+
+/* the kick packet LegacyPingHandler writes: 0xFF, the char count, UTF-16BE */
+static void legacy_expect(Buf *b, const char *ascii_with_nuls, size_t chars) {
+    pw_u8(b, 0xFF);
+    pw_i16(b, (int)chars);
+    for (size_t i = 0; i < chars; i++) {
+        unsigned char c = (unsigned char)ascii_with_nuls[i];
+        pw_i16(b, c == 0xA7 ? 0xA7 : c);
+    }
+}
+
+static void legacy_one(const uint8_t *msg, size_t len, const Buf *want, const char *what) {
+    char err[256];
+    NetSocket s = net_sock_connect("127.0.0.1", g_server.port, 2000, err, sizeof err);
+    CHECK(s != NET_INVALID_SOCKET, what);
+    if (s == NET_INVALID_SOCKET) return;
+    net_sock_set_blocking(s, 0);
+    net_sock_send(s, msg, len);
+    static uint8_t got[4096];
+    int closed = 0;
+    size_t n = raw_read_all(s, got, sizeof got, &closed);
+    char label[200];
+    snprintf(label, sizeof label, "legacy ping: %s is answered with the kick packet", what);
+    CHECK(n == want->len && !memcmp(got, want->data, n), label);
+    if (n != want->len || memcmp(got, want->data, n)) fprintf(stderr, "  got %d bytes, want %d\n", (int)n, (int)want->len);
+    snprintf(label, sizeof label, "legacy ping: %s - and the connection is closed", what);
+    CHECK(closed, label);
+    net_sock_close(s);
+}
+
+static void test_legacy_and_conns(void) {
+    const char *dir = "build/tmp/legacytest";
+    WorldSettings ws = {0};
+    ws.seed = 7;
+    ws.game_type = 1;
+    ws.generator = "flat";
+    ws.generator_options = "";
+    dir_delete_tree(dir);
+    memset(&g_test_game, 0, sizeof g_test_game);
+    snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
+    char err[256];
+    CHECK(server_start_split(&g_test_game, dir, "legacytest", &ws, err, sizeof err) == 0, "legacy: server");
+    if (!server_is_running()) return;
+    World *w = sv_world(0);
+    w->read_only = 1;
+    sv_chunkmap_set_view(w, 3);
+    CHECK(server_publish_split(0, err, sizeof err) == 0, "legacy: listening");
+    snprintf(g_server.motd, sizeof g_server.motd, "Legacy MOTD");
+    g_server.max_players = 20;
+    g_dl_logs = 0;
+    g_sv_log_hook = dl_log_hook;
+    tick_server(1);                                       /* the network thread's copy of the server's fields */
+
+    /* the three forms, with the replies byte for byte */
+    {
+        Buf want = {0};
+        static const char OLD[] = "Legacy MOTD\xA7" "0\xA7" "20";
+        legacy_expect(&want, OLD, sizeof OLD - 1);
+        static const uint8_t FE[] = {0xFE};
+        legacy_one(FE, 1, &want, "FE (<1.3)");
+        want.len = 0;
+        static const char NEW[] = "\xA7" "1\0" "127\0" "1.12.2\0" "Legacy MOTD\0" "0\0" "20";
+        legacy_expect(&want, NEW, sizeof NEW - 1);
+        static const uint8_t FE01[] = {0xFE, 0x01};
+        legacy_one(FE01, 2, &want, "FE 01 (1.4-1.5)");
+        /* 1.6: FE 01 FA, "MC|PingHost" as a short-prefixed UTF-16BE string, the length of the rest, protocol 78, the
+         * host (also UTF-16BE) and the port as an int */
+        Buf p16 = {0};
+        pw_u8(&p16, 0xFE); pw_u8(&p16, 0x01); pw_u8(&p16, 0xFA);
+        const char *tag = "MC|PingHost", *host = "localhost";
+        pw_i16(&p16, (int)strlen(tag));
+        for (const char *c = tag; *c; c++) pw_i16(&p16, *c);
+        pw_i16(&p16, 7 + 2 * (int)strlen(host));
+        pw_u8(&p16, 78);
+        pw_i16(&p16, (int)strlen(host));
+        for (const char *c = host; *c; c++) pw_i16(&p16, *c);
+        pw_i32(&p16, 25565);
+        CHECK(sv_legacy_ping_kind(p16.data, p16.len) == 2, "legacy ping: the 1.6 form is recognised");
+        legacy_one(p16.data, p16.len, &want, "FE 01 FA MC|PingHost (1.6)");
+        /* each of LegacyPingHandler's checks */
+        p16.data[3 + 2 + 22 + 2] = 72;                    /* a protocol below 73 */
+        CHECK(sv_legacy_ping_kind(p16.data, p16.len) == -1, "legacy ping: protocol 72 is not a 1.6 ping");
+        p16.data[3 + 2 + 22 + 2] = 78;
+        pw_u8(&p16, 0);
+        CHECK(sv_legacy_ping_kind(p16.data, p16.len) == -1, "legacy ping: nothing may follow the port");
+        p16.len--;
+        p16.data[p16.len - 4] = 0x80;                     /* readInt() <= 65535: a negative port passes */
+        CHECK(sv_legacy_ping_kind(p16.data, p16.len) == 2, "legacy ping: a negative port is <= 65535");
+        p16.data[p16.len - 4] = 0x00; p16.data[p16.len - 3] = 0x01;
+        CHECK(sv_legacy_ping_kind(p16.data, p16.len) == -1, "legacy ping: port 65536+ is refused");
+        p16.data[5] = 'm';
+        CHECK(sv_legacy_ping_kind(p16.data, p16.len) == -1, "legacy ping: the channel must be MC|PingHost");
+        CHECK(sv_legacy_ping_kind(p16.data, 10) == -1, "legacy ping: a short read (an exception) goes on to the decoder");
+        static const uint8_t FE02[] = {0xFE, 0x02};
+        CHECK(sv_legacy_ping_kind(FE02, 2) == -1, "legacy ping: FE 02 is not one");
+        buf_free(&p16);
+        buf_free(&want);
+        Buf r0 = {0};
+        sv_legacy_ping_reply(0, "\xC3\xA9t\xC3\xA9", 3, 9, &r0);   /* a MOTD outside ASCII: chars, not bytes */
+        static const uint8_t R0[] = {0xFF, 0, 7, 0, 0xE9, 0, 't', 0, 0xE9, 0, 0xA7, 0, '3', 0, 0xA7, 0, '9'};
+        CHECK(r0.len == sizeof R0 && !memcmp(r0.data, R0, sizeof R0), "legacy ping: the MOTD goes out as UTF-16 chars");
+        buf_free(&r0);
+    }
+    /* not a legacy ping: the bytes go on to the frame decoder and the connection stays (FE 02 is a frame of 382 bytes
+     * still to come), and a modern status request on another connection is answered as always */
+    {
+        NetSocket s = net_sock_connect("127.0.0.1", g_server.port, 2000, err, sizeof err);
+        int base = g_server.conn_count;
+        static const uint8_t FE02[] = {0xFE, 0x02};
+        net_sock_set_blocking(s, 0);
+        net_sock_send(s, FE02, 2);
+        uint8_t got[64];
+        int closed = 0;
+        size_t n = raw_read_all(s, got, sizeof got, &closed);
+        CHECK(n == 0 && !closed, "legacy ping: FE 02 is passed on to the decoder, which waits for the frame");
+        CHECK(g_server.conn_count == base + 1, "legacy ping: that connection is still in the list");
+        net_sock_close(s);
+        for (int i = 0; i < 200 && g_server.conn_count > base; i++) { tick_server(1); net_sleep_ms(5); }
+    }
+    CHECK(!dl_logged("Ping:"), "legacy ping: LOGGER.debug prints nothing at vanilla's log level");
+
+    /* the connection list grows: 300 silent sockets (more than the 256 the list used to hold) are all accepted and
+     * a player still gets in while they are held open */
+    {
+        enum { N = 300 };
+        static NetSocket held[N];
+        int base = g_server.conn_count, opened = 0;
+        for (int i = 0; i < N; i++) {
+            held[i] = net_sock_connect("127.0.0.1", g_server.port, 2000, err, sizeof err);
+            if (held[i] != NET_INVALID_SOCKET) opened++;
+            if (i % 32 == 31) server_network_tick();     /* the listen backlog is not unbounded */
+        }
+        for (int i = 0; i < 600 && g_server.conn_count < base + opened; i++) { server_network_tick(); net_sleep_ms(5); }
+        CHECK(opened == N, "conns: 300 sockets connected");
+        CHECK(g_server.conn_count == base + opened, "conns: the server accepted every one of them");
+        CHECK(g_server.conn_cap >= g_server.conn_count, "conns: the list grew to hold them");
+        static FakeClient joiner;
+        CHECK(fc_join_socket(&joiner, "Joiner"), "conns: a player joins past 300 idle connections");
+        CHECK(sv_player_by_name("Joiner") != NULL, "conns: and is in the player list");
+
+        /* CPacketPlayerAbilities read whole (flags, flySpeed, walkSpeed) keeps a vanilla client connected; one byte
+         * more is the decoder's IOException, and onDisconnect logs it */
+        Buf ab = {0};
+        pw_u8(&ab, 0); pw_f32(&ab, 0.05f); pw_f32(&ab, 0.1f);
+        fc_send(&joiner, CP_PLAYER_ABILITIES, &ab);
+        for (int i = 0; i < 10; i++) { fc_pump(&joiner, 1); net_sleep_ms(5); }
+        CHECK(sv_player_by_name("Joiner") != NULL, "decoder: a whole CPacketPlayerAbilities keeps the player");
+        ab.len = 0;
+        pw_u8(&ab, 0); pw_f32(&ab, 0.05f); pw_f32(&ab, 0.1f); pw_u8(&ab, 0);
+        g_dl_logs = 0;
+        fc_send(&joiner, CP_PLAYER_ABILITIES, &ab);
+        buf_free(&ab);
+        for (int i = 0; i < 200 && sv_player_by_name("Joiner"); i++) { fc_pump(&joiner, 1); net_sleep_ms(5); }
+        CHECK(sv_player_by_name("Joiner") == NULL, "decoder: one byte more and the player is dropped");
+        CHECK(dl_logged("Joiner lost connection: Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: "
+                        "Packet 0/19 (CPacketPlayerAbilities) was larger than I expected, found 1 bytes extra whilst reading packet 19"),
+              "decoder: <name> lost connection: Internal Exception: ... larger than I expected ...");
+        net_conn_close(&joiner.conn);
+        for (int i = 0; i < N; i++) if (held[i] != NET_INVALID_SOCKET) net_sock_close(held[i]);
+        for (int i = 0; i < 600 && g_server.conn_count > base; i++) { tick_server(1); net_sleep_ms(5); }
+        CHECK(g_server.conn_count == base, "conns: all of them gone again once closed");
+    }
+
+    /* a blank login name: the decoder's exception, logged by the login handler with the bare address */
+    {
+        g_dl_logs = 0;
+        NetSocket s = raw_login_handshake();
+        Buf frame = {0}, st = {0};
+        pw_string(&st, "   ");
+        net_frame_packet(&frame, -1, 0x00, st.data, st.len);
+        net_sock_send(s, frame.data, frame.len);
+        buf_free(&frame);
+        buf_free(&st);
+        for (int i = 0; i < 400 && !dl_logged("lost connection"); i++) { tick_server(1); net_sleep_ms(5); }
+        int found = 0;
+        for (int i = 0; i < 64 && i < g_dl_logs; i++)
+            found |= shape_match(g_dl_log[i], "/127.0.0.1:% lost connection: Internal Exception: io.netty.handler.codec.DecoderException: "
+                                              "java.lang.IllegalArgumentException: Name and ID cannot both be blank");
+        CHECK(found, "decoder: /<address> lost connection: ... Name and ID cannot both be blank");
+        net_sock_close(s);
+    }
+
+    g_sv_log_hook = NULL;
+    tick_server(4);
+    server_stop();
+    g_test_game.world = NULL;
+}
 /* ================================================================== server.properties (server_props.c) */
 #define PROPS_DIR "build/tmp/srvcfg"
 
@@ -4373,16 +4851,23 @@ static void test_props(void) {
           "in every value");
     free(text);
 
-    /* eula.txt: created already accepted, and a false one still stops the server */
+    /* eula.txt (ServerEula): a missing file is created with eula=false and the server does not start; eula=true in
+     * any case lets it; anything else does not */
     rmfile(PROPS_DIR, "eula.txt");
-    CHECK(sv_eula_check(PROPS_DIR) == 1, "eula.txt is created accepted");
+    CHECK(sv_eula_check(PROPS_DIR) == 0, "a missing eula.txt is not accepted");
     char epath[512];
     snprintf(epath, sizeof epath, "%s/eula.txt", PROPS_DIR);
     text = slurp(epath);
-    CHECK(text && strstr(text, "eula=true") != NULL, "eula.txt says eula=true");
+    CHECK(text && strncmp(text, "#By changing the setting below to TRUE you are indicating your agreement to our EULA "
+                                "(https://account.mojang.com/documents/minecraft_eula).", 139) == 0,
+          "it is created with vanilla's comment");
+    CHECK(text && strstr(text, "\neula=false") != NULL, "and eula=false");
     free(text);
-    CHECK(file_write(epath, (const uint8_t *)"eula=false\n", 11), "wrote eula=false");
     CHECK(sv_eula_check(PROPS_DIR) == 0, "eula=false is honoured");
+    CHECK(file_write(epath, (const uint8_t *)"eula=TRUE\n", 10), "wrote eula=TRUE");
+    CHECK(sv_eula_check(PROPS_DIR) == 1, "Boolean.parseBoolean: TRUE in any case is accepted");
+    CHECK(file_write(epath, (const uint8_t *)"eula=yes\n", 9), "wrote eula=yes");
+    CHECK(sv_eula_check(PROPS_DIR) == 0, "anything else is not");
 }
 
 /* ================================================================== ops / whitelist / bans (vanilla's JSON) */
@@ -4640,6 +5125,7 @@ static void test_console(void) {
     dir_create_all(PROPS_DIR);
     dir_create_all("build/tmp/srvconsole");
     memset(&g_server, 0, sizeof g_server);
+    sv_worlds_bind();   /* the world slots are storage outside the struct (server.h SV_MAX_WORLDS) */
     snprintf(g_server.data_dir, sizeof g_server.data_dir, "%s", PROPS_DIR);
     g_server.dedicated = 1;
     g_server.max_players = 8;
@@ -4728,6 +5214,7 @@ static void test_console(void) {
     world_free_entities(w);
     world_close(w);
     memset(&g_server, 0, sizeof g_server);
+    sv_worlds_bind();
 }
 
 /* ---- RCON (server_rcon.c) against the dedicated server's console world ---- */
@@ -5093,6 +5580,8 @@ int main(void) {
     test_console();
     test_world_border();
     test_end_exit();
+    test_decoder();
+    test_legacy_and_conns();
     test_timeouts();
     test_chm_order();
     printf("test_server: %s\n", fails ? "FAILURES" : "all checks passed");

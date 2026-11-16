@@ -29,4 +29,9 @@ void sandbox_unveil_parent(const char *file);
  * set of the no-window build.  Never returns if unveil(NULL, NULL) or pledge(2) fails. */
 void sandbox_lock(int headless);
 
+/* The same for the dedicated server (server_main.c), with its own system paths and promises (src/sandbox.c
+ * PLEDGE_SERVER): call it once the world is open and the port, RCON and query are bound, after unveiling the
+ * install root "r" and the server directory and the world directory with sandbox_unveil_dir. */
+void sandbox_lock_server(void);
+
 #endif

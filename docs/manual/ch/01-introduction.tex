@@ -16,11 +16,15 @@ rendering, the GUI, the command system, and the 1.12.2 network protocol includin
 \section{What it is not}
 
 \begin{itemize}[nosep]
-  \item It is not a mod loader, a launcher, or a server. It is a client.
+  \item It is not a launcher. It is the game: the client, with the integrated server single player runs on, and ---
+        built separately with \texttt{make server} --- a dedicated server (Chapter~\ref{ch:network}). It loads mods
+        through its own LuaJIT API (Chapter~\ref{ch:modding}) and, optionally, Forge 1.12.2 mods through a Java
+        compatibility layer (Chapter~\ref{ch:forge}).
   \item It does not authenticate with Mojang. Multiplayer works against servers in offline mode; a server in online
         mode will reject the login.
-  \item It does not download anything at runtime, including player skins. Every player is drawn with the default
-        skin.
+  \item It does not talk to Mojang's or Microsoft's servers at all, so player skins are not downloaded: a skin the
+        vanilla launcher has already cached is shown, and any other player is drawn with the default skin of their
+        UUID. The only download is a resource pack a server asks for.
   \item Realms is not implemented.
 \end{itemize}
 
@@ -32,10 +36,11 @@ sndio. There is also a Win32 front end (WGL and \texttt{waveOut}) used for devel
 
 The renderer's baseline is \textbf{OpenGL 1.1} fixed function. That is a deliberate constraint: it keeps the client
 running on plain software rasterisers, including the Windows ``GDI Generic'' implementation used on the development
-machine. The chunk renderer asks a driver for three things by name at run time --- vertex buffer objects,
-multitexture and \texttt{glMultiDrawArrays} --- and draws the same picture without any of them; nothing else in the
-client uses anything above 1.1. Several visual differences from the Java client follow from the baseline, and each
-one is marked as a deviation where it appears.
+machine. Everything vanilla uses above 1.1 is asked of the driver by name at run time and used when it is there, as
+vanilla's \java{OpenGlHelper} decides: vertex buffer objects, multitexture, \texttt{glMultiDrawArrays}, and
+framebuffer objects with GLSL for vanilla's own post-processing shaders (\src{src/render\_shader.c}). Behind each is
+an OpenGL~1.1 path that draws as close a picture as it can without it; the differences that remain on such a driver
+are marked as deviations where they appear (Chapter~\ref{ch:rendering}).
 
 \section{How behaviour was ported}
 
@@ -47,13 +52,12 @@ departs from the Java, the departure is recorded in \src{docs/parity} and appear
 Three kinds of departure recur, and it is worth naming them once:
 
 \begin{enumerate}[nosep]
-  \item \textbf{Renderer limits.} OpenGL 1.1 has no shaders and no framebuffer objects, and a driver that offers
-        nothing beyond it has no vertex buffer objects and no second texture unit either. Effects that vanilla
-        implements with them are either done differently on the CPU or omitted.
-  \item \textbf{Client-only scope.} Vanilla's single-player runs a full integrated server. Here the same logic runs
-        in-process without the server/client split, so anything that exists only to serialise state between the two
-        halves has no counterpart.
-  \item \textbf{Online services.} Skins, Realms and authentication are not implemented. (A server's resource
+  \item \textbf{Renderer fallbacks.} A driver that offers nothing beyond OpenGL~1.1 has no shaders, no framebuffer
+        objects, no vertex buffer objects and no second texture unit. Effects that vanilla implements with them are
+        then done differently on the CPU or omitted; with a driver that has them, vanilla's path is taken.
+  \item \textbf{Performance and quality of life.} Work moved onto other threads, batched or cached, with the same
+        results in the same order (Chapter~\ref{ch:performance}).
+  \item \textbf{Online services.} Skin downloads, Realms and authentication are not implemented. (A server's resource
         pack is downloaded, over http or https, from wherever the server says.)
 \end{enumerate}
 

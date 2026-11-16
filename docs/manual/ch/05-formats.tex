@@ -58,6 +58,12 @@ icon the \emph{Default} entry shows in the resource pack screen. A \texttt{resou
 clause existed has no \texttt{pack.png}; \src{assets.c} warns about this at startup, and the fix is to run
 \flag{--import-jar} again.
 
+Resource packs stack over the default resources as \java{ResourcePackRepository} stacks them: the zip files and
+folders in \texttt{<gamedir>/resourcepacks} that hold a \texttt{pack.mcmeta} are listed by the resource pack
+screen, and the selected ones are searched top pack first, the default resources last. A \texttt{pack\_format}~2
+pack goes through \java{LegacyV2Adapter}, which finds its old-style language file names. A pack a server sends sits
+above all of them and never appears in the screen (\S\ref{sec:net-resourcepacks}).
+
 \src{zip.c} is not among the modules of \S\ref{sec:syslibs}, although a zip read from a resource pack is
 attacker-chosen data and the argument would otherwise apply. It is eighty lines: it finds the end-of-central-directory
 record, walks the central directory, and for each entry either copies a stored one or hands the deflate stream to

@@ -501,10 +501,13 @@ static void fight_find_alive_crystals(DFight *f) {
     f->ticks_since_crystals_scanned = 0;
     f->alive_crystals = 0;
     for (int i = 0; i < n; i++) {
-        Entity *list[256];
+        Entity *local[256], **list;
         AABB box = aabb(sp[i].x - sp[i].radius, 0.0, sp[i].z - sp[i].radius,
                         sp[i].x + sp[i].radius, 256.0, sp[i].z + sp[i].radius);
-        f->alive_crystals += world_entities_in_aabb(f->w, NULL, box, is_crystal_filter, NULL, list, 256);
+        int c;
+        list = world_entities_in_aabb_alloc(f->w, NULL, box, is_crystal_filter, NULL, local, 256, &c);
+        if (list != local) free(list);
+        f->alive_crystals += c;
     }
 }
 
@@ -512,14 +515,16 @@ static void fight_reset_spike_crystals(DFight *f) {
     EndSpike sp[10];
     int n = end_spikes_for_world(f->w, sp);
     for (int i = 0; i < n; i++) {
-        Entity *list[256];
+        Entity *local[256], **list;
         AABB box = aabb(sp[i].x - sp[i].radius, 0.0, sp[i].z - sp[i].radius,
                         sp[i].x + sp[i].radius, 256.0, sp[i].z + sp[i].radius);
-        int c = world_entities_in_aabb(f->w, NULL, box, is_crystal_filter, NULL, list, 256);
+        int c;
+        list = world_entities_in_aabb_alloc(f->w, NULL, box, is_crystal_filter, NULL, local, 256, &c);
         for (int j = 0; j < c; j++) {
             list[j]->invulnerable = 0;
             entity_set_int(list[j], "end_crystal.has_beam", 0);
         }
+        if (list != local) free(list);
     }
 }
 
@@ -1431,8 +1436,9 @@ static void collide_with_entities(Entity *e, AABB box) {
     DragonData *d = DRD(e);
     AABB body = part_bb(&d->parts[DPART_BODY]);
     double cx = (body.minX + body.maxX) / 2.0, cz = (body.minZ + body.maxZ) / 2.0;
-    Entity *list[256];
-    int n = world_entities_in_aabb(e->world, e, box, is_living_filter, NULL, list, 256);
+    Entity *local[256], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(e->world, e, box, is_living_filter, NULL, local, 256, &n);
     for (int i = 0; i < n; i++) {
         Entity *o = list[i];
         double d3 = o->posX - cx, d4 = o->posZ - cz;
@@ -1447,16 +1453,19 @@ static void collide_with_entities(Entity *e, AABB box) {
         entity_attack_from(o, &s, 5.0f);
         combat_apply_thorns(o, e);   /* applyEnchantments: the victim's Thorns hits the dragon (its body part) */
     }
+    if (list != local) free(list);
 }
 
 static void attack_entities_in_list(Entity *e, AABB box) {
-    Entity *list[256];
-    int n = world_entities_in_aabb(e->world, e, box, is_living_filter, NULL, list, 256);
+    Entity *local[256], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(e->world, e, box, is_living_filter, NULL, local, 256, &n);
     for (int i = 0; i < n; i++) {
         DamageSource s = ds_mob(e);
         entity_attack_from(list[i], &s, 10.0f);
         combat_apply_thorns(list[i], e);   /* applyEnchantments */
     }
+    if (list != local) free(list);
 }
 
 static int destroy_blocks_in_aabb(Entity *e, AABB box) {

@@ -58,6 +58,14 @@ typedef struct Chunk {
      * changing anything (NULL when there is none). */
     uint32_t load_id, light_count;
     uint64_t *light_retry_key;
+    /* [simperf] tile_entities_nbt's bookkeeping: te_gen counts the changes to the list (every writer calls
+     * tile_list_changed or bumps it), te_index is tileentity.c's position index of it (one malloc block, freed with
+     * the chunk), te_scanned is te_gen + 1 once tile_tick.c's tickable list has taken in the list as it stands
+     * (te_scan_children / te_scan_count: the list's children array and count then, checked as well) */
+    uint32_t te_gen, te_scanned;
+    void *te_index;
+    void *te_scan_children;
+    int te_scan_count;
 } Chunk;
 
 typedef struct ScheduledTick {
@@ -227,9 +235,6 @@ typedef struct WorldRegidsHooks {
 extern const WorldRegidsHooks *g_world_regids_hooks;
 /* a player's compound (playerdata, level.dat's Player) from the world's numbers to the engine's, or back */
 void world_regids_player_translate(World *w, struct Nbt *player, int to_world);
-/* the block names a world's saved map (level.dat FML/Registries) has that are not registered now, one per line in out
- * ("    mod:name"); returns how many (world.c) */
-int world_missing_blocks(const char *dir, char *out, size_t n);
 /* [fgmisc] FML's missing mappings (GameData.injectSnapshot, world.c): the registries and entries a world's saved map
  * names that the game does not have now. world_missing_read fills m from <dir>/level.dat (unknown registries, missing
  * blocks not marked dummied, missing items; each DEFAULT); g_mods_missing_hook (mods.c, for the Forge layer's
@@ -269,7 +274,9 @@ void world_add_mod_list_hook(void (*fn)(struct Nbt *list));   /* loads level.dat
 /* WorldProvider.hasSkyLight / isSurfaceWorld / getFogColor (0xRRGGBB, -1 = the renderer's own) by dimension number;
  * a mod dimension answers through the hook, which mods.c installs (world.c) */
 enum { WORLD_DIM_HAS_SKY, WORLD_DIM_SURFACE, WORLD_DIM_FOG, WORLD_DIM_CELESTIAL /* angle * 1e6, -1 = vanilla's day */,
-       WORLD_DIM_RESPAWN };
+       WORLD_DIM_RESPAWN, WORLD_DIM_MOON /* [luaevents] WorldProvider.getMoonPhase: 0..7, -1 = vanilla's */ };
+/* [luaevents] level.dat as it is written (block_ids_write): the mods' own part of it (mods.c: Forge's DimensionData) */
+extern void (*g_world_fml_write_hook)(struct Nbt *root);
 extern int (*g_world_mod_dimension_hook)(int dimension, int what);   /* -1 = not a mod dimension */
 int world_dimension_has_sky(int dimension);
 int world_dimension_is_surface(int dimension);
@@ -307,6 +314,9 @@ Chunk *world_get_chunk_if_loaded(World *w, int cx, int cz);
 void   world_force_chunk(World *w, int cx, int cz, int on);
 int    world_chunk_forced(const World *w, int cx, int cz);
 int    world_is_chunk_loaded(World *w, int cx, int cz);
+/* [simperf] the loaded chunk or NULL, as world_is_chunk_loaded finds it: unlike world_get_chunk_if_loaded it leaves
+ * Chunk.unload_queued alone (bookkeeping that vanilla does without touching a chunk uses it) */
+Chunk *world_chunk_peek(World *w, int cx, int cz);
 int    world_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 void   world_unload_chunk(World *w, int cx, int cz);
 /* Unloading chunks as ChunkProviderServer does (world.c), for a world that is not a client's. queue_unload is
@@ -347,7 +357,6 @@ void   world_request_chunks_budget(World *w, int cx, int cz, int radius, int max
 /* region IO (region.c) */
 Nbt   *region_read_chunk(const char *region_dir, int cx, int cz);
 int    region_chunk_exists(const char *region_dir, int cx, int cz);   /* saved or queued, without reading it */
-int    world_chunk_on_disk(World *w, int cx, int cz);                 /* the same for a World's own region files */
 void   world_prefetch_chunk(World *w, int cx, int cz);                /* gen_prefetch or gen_prefetch_read, as fits */
 /* whether chunk (cx, cz) of w is being generated on this thread right now (it is not in the world yet) */
 int    world_chunk_generating(World *w, int cx, int cz);
@@ -360,6 +369,12 @@ int    region_pending_saves(void);
 void   region_submit_job(void (*fn)(void *arg), void *arg);   /* runs on the chunk writer thread, in queue order */
 Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz);
 Nbt   *chunk_to_nbt(World *w, const Chunk *c);
+/* a saved section's Blocks / Add / Data (add, data NULL when absent) to its stored legacy values, and back (data and
+ * add zeroed by the caller; returns whether any id needs Add): chunk_from_nbt's and chunk_to_nbt's, which take a
+ * SIMD path where the CPU has one (cpu.h) */
+void   section_from_arrays(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t out[4096]);
+int    section_to_arrays(const uint16_t in[4096], uint8_t blocks[4096], uint8_t data[2048], uint8_t add[2048]);
+void   section_recalc_refs(ChunkSection *s);   /* blockRefCount and tickRefCount from the blocks */
 
 /* block access */
 BState world_get_state(World *w, int x, int y, int z);            /* stored state (no actual-state) */
@@ -387,9 +402,8 @@ void   world_check_light(World *w, int x, int y, int z);
 void   world_chunk_set_skylight_updated(World *w, Chunk *c);
 /* Chunk.enqueueRelightChecks: one step (8 columns) of the relight sweep queued by queued_light_checks */
 void   world_chunk_enqueue_relight_checks(World *w, Chunk *c);
-/* WorldServer.playerCheckLight: World.checkLight at a random spot within 5 blocks of the player (uses w->rand) */
-void   world_player_check_light(World *w, double px, double py, double pz);
-/* the same at a given player's position without the player draw (the server makes it over its own list) */
+/* WorldServer.playerCheckLight: World.checkLight at a random spot within 5 blocks of a player (uses w->rand), at the
+ * given player's position - the draw of the player is the server's, over its own list (server_net.c) */
 void   world_check_light_near(World *w, double px, double py, double pz);
 /* WorldServer.updateBlocks over a chunk list (PlayerChunkMap.getChunkIterator's order): per chunk the relight
  * step, Chunk.onTick, the thunder roll, the ice and snow column and the random ticks; a debug world only ticks.
@@ -405,6 +419,7 @@ void   world_chunk_render_ref(Chunk *c, int delta);
 typedef struct WorldChunkView { int cx0, cz0; Chunk *c[9]; } WorldChunkView;
 void   world_chunk_view_begin(void *view);
 void   world_chunk_view_end(void);
+int    world_chunk_view_active(void);   /* [simperf] this thread is a mesh build's (writes no chunk bookkeeping) */
 /* A mesh build's block and light cache: a 20^3 window (the section and two blocks around it, as far as face culling,
  * ambient occlusion and fluid heights reach). While installed on the calling thread, world_get_state and
  * world_get_light_for answer positions inside the window from it - the states copied in by _begin, the light read
@@ -421,6 +436,9 @@ typedef struct WorldSectionCache {
 void   world_section_cache_begin(World *w, WorldSectionCache *c, int x0, int y0, int z0);
 void   world_section_cache_end(void);
 int    world_pending_free_count(void);           /* unloaded chunks still waiting for a quiet moment to be freed */
+/* Frees p with free_fn once no chunk mesh build can be reading it (with the unloaded chunks, world_free_unreferenced_
+ * chunks); at once for a World the batcher is not meshing. For a chunk part the game thread replaces in place. */
+void   world_retire(World *w, void *p, void (*free_fn)(void *));
 /* SC_STREAMLOG: how many chunks world_get_chunk has generated and how many it has read off disk since the last
  * call, and the wall seconds each cost. Reading them resets the counters. Purely an instrument; no caller in the
  * game depends on it. */

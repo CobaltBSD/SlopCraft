@@ -91,8 +91,9 @@ saving values.
 Render Scale      & 25--100\,\% (100) & the world is drawn into that fraction of the window and stretched over it,
                                         bilinear; the GUI stays sharp. The fill-rate control. \\
 Frame Cap         & Video Settings, 15--240\,fps (Video Settings) & a fixed rate instead of the Max Framerate slider's
-                                        steps of ten; 24, 25, 30, 72, 144 and 165 included. \\
-Unfocused Cap     & Off, 1--60\,fps (10) & the frame rate while the window has no focus. \\
+                                        steps of ten: 15, 20, 24, 30, 40, 45, 50, 60, 72, 75, 90, 100, 120, 144,
+                                        165, 200 or 240. \\
+Unfocused Cap     & Off, 1, 5, 10, 15, 30 or 60\,fps (10) & the frame rate while the window has no focus. \\
 Chunk Updates     & Auto, 1--32 (Auto) & finished meshes swapped in per frame; Auto is vanilla's time budget. A
                                         fixed count evens out frame times while terrain streams. \\
 Chunk Builders    & Auto, 1--8 (Auto) & mesh threads; Auto is cores $-$ 1. Fewer leave cores to the game and the

@@ -421,7 +421,7 @@ static int workbench_activated(const Block *b, World *w, int x, int y, int z, BS
 static const BlockClass WORKBENCH = {.java_name = "BlockWorkbench", .on_activated = workbench_activated};
 
 /* ================================================================== BlockFurnace */
-static int furnace_keep_inventory;
+static __thread int furnace_keep_inventory;   /* per thread: the client and the integrated server run this at once */
 
 static void furnace_added(const Block *b, World *w, int x, int y, int z, BState s) {
     UNUSED(b);

@@ -12,6 +12,7 @@
 #include "render.h"
 #include "render_gl.h"
 #include "blocks_internal.h"
+#include "textures.h"   /* TextureUtil.anaglyphColor */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -252,9 +253,12 @@ typedef struct BlockCtx {
     int full_cube;
 } BlockCtx;
 
+int g_anaglyph_enable;   /* EntityRenderer.anaglyphEnable (set each frame from the option) */
+
 static void quad_tint(BlockCtx *c, const BakedQuad *q, float *tr, float *tg, float *tb) {
     if (!c->tint_cached || c->tint_index_cached != q->tint_index) {
         c->tint_color = block_color_multiplier(c->s, c->w, c->x, c->y, c->z, q->tint_index);
+        if (g_anaglyph_enable) c->tint_color = tex_anaglyph_color((uint32_t)c->tint_color);   /* BlockModelRenderer */
         c->tint_index_cached = q->tint_index;
         c->tint_cached = 1;
     }
@@ -626,6 +630,7 @@ void blockrender_model_immediate(BState s, World *w, int x, int y, int z, int li
             float tr = 1.0f, tg = 1.0f, tb = 1.0f;
             if (q->tint_index >= 0 && !override_sprite) {
                 int n = block_color_multiplier(actual, w, x, y, z, q->tint_index);
+                if (g_anaglyph_enable) n = tex_anaglyph_color((uint32_t)n);
                 tr = (float)(n >> 16 & 0xFF) / 255.0f; tg = (float)(n >> 8 & 0xFF) / 255.0f; tb = (float)(n & 0xFF) / 255.0f;
             }
             int r = (int)((float)base * tr) * lm[0] / 255;
@@ -659,7 +664,11 @@ void blockrender_item_model_rgb(const BakedModel *m, int item_id, int damage, co
         const BakedQuad *q = &m->quads[i];
         int c = 0xFFFFFF;
         if (q->tint_index >= 0) {
-            if (q->tint_index != last_tint) { color = render_item_tint_lookup(item_id, damage, q->tint_index); last_tint = q->tint_index; }
+            if (q->tint_index != last_tint) {
+                color = render_item_tint_lookup(item_id, damage, q->tint_index);
+                if (g_anaglyph_enable) color = tex_anaglyph_color((uint32_t)color);   /* RenderItem.renderQuads */
+                last_tint = q->tint_index;
+            }
             c = color;
         }
         rb_color4ub((GLubyte)(int)((float)(c >> 16 & 0xFF) * lr), (GLubyte)(int)((float)(c >> 8 & 0xFF) * lg),

@@ -131,6 +131,15 @@ static void read_payload(NR *r, Nbt *t, int depth) {
         t->list_type = (TagType)r8(r);
         int32_t n = (int32_t)r32(r);
         if (n < 0 || n > 16 * 1024 * 1024) { r->err = 1; break; }
+        /* Every element takes at least its type's smallest payload, so a count the bytes left cannot hold is a
+         * truncated or malformed list: refused before the child array is allocated (a 13-byte file saying 16M
+         * compounds would otherwise cost 128 MB first). A list of TAG_End with elements, or of an unknown type,
+         * fails on its first element anyway, so it is refused here too. Nothing a whole file holds changes. */
+        if (n > 0) {
+            static const unsigned char MIN_PAYLOAD[13] = {0, 1, 2, 4, 8, 4, 8, 4, 2, 5, 1, 4, 4};
+            size_t min = t->list_type < 13 ? MIN_PAYLOAD[t->list_type] : 0;
+            if (r->err || min == 0 || (size_t)n > (r->len - r->pos) / min) { r->err = 1; break; }
+        }
         t->children = xcalloc((size_t)n, sizeof(Nbt *));
         for (int i = 0; i < n && !r->err; i++) {
             Nbt *c = xcalloc(1, sizeof *c);

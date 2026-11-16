@@ -140,6 +140,9 @@ typedef struct NetForgeGuiHooks {
     /* the client Container's own rules for its slot (vanilla's client predicts a click with them): op 0
      * Slot.isItemValid(st), 1 getSlotStackLimit, 2 canTakeStack(player) */
     int  (*slot_rule)(int handle, int index, int op, const ItemStack *st);
+    /* [luagui] the client Container's transferStackInSlot for the shift-click's prediction (1 and *ret, a copy, when
+     * it ran; 0: the default rule) - a Lua container's (mod_lua_gui.c), NULL in the Forge layer's set */
+    int  (*transfer)(int handle, Container *c, int index, ItemStack *ret);
 } NetForgeGuiHooks;
 extern NetForgeGuiHooks g_net_forge_gui_hooks;
 /* slots: n triples (code, x, y), code as g_net.window_layout */
@@ -147,6 +150,11 @@ Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, i
 /* r4: the crafting table screen over a ContainerWorkbench the client made itself (no server window): net_gui.c */
 Screen *net_gui_local_window(Game *g, int window_id, const char *type, const char *title);
 Screen *net_gui_forge_screen(Game *g, int handle);
+/* [luagui] the same two with the screen's own hooks (each screen keeps its set; the two above use
+ * g_net_forge_gui_hooks): the Lua API's container screens and screens (mod_lua_gui.c) */
+Screen *net_gui_forge_container_hooks(Game *g, int window_id, int handle, int xsize, int ysize, const int *slots, int n,
+                                      const NetForgeGuiHooks *hooks);
+Screen *net_gui_forge_screen_hooks(Game *g, int handle, const NetForgeGuiHooks *hooks);
 /* vanilla's GuiContainer class for a container screen the engine shows (GuiInventory, GuiChest, GuiFurnace ...),
  * with geom = {guiLeft, guiTop, xSize, ySize}; NULL for any other screen, a Forge mod's own included */
 const char *net_gui_vanilla_container(const Screen *s, int geom[4]);
@@ -217,7 +225,6 @@ int  recipe_book_button_hit(int x, int y, int mx, int my);
 int  recipe_book_list_count(void);                           /* RecipeLists over all tabs */
 int  recipe_book_list_size(int list);                        /* recipes in one RecipeList */
 int  recipe_book_list_of(int recipe);                        /* the RecipeList holding a recipe index, -1 none */
-int  recipe_book_overlay_open(RecipeBook *rb, int *x, int *y, int *n);   /* 1 while GuiRecipeOverlay is visible */
 
 /* ---- misc ---- */
 void gui_draw_item_with_text(const ItemStack *st, int x, int y, const char *text);

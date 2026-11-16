@@ -28,6 +28,10 @@ enum {
 /* The feature set, after the SC_SIMD cap. Cheap after the first call; the first call is made from the main thread
  * at start-up (cpu_log) so that worker threads only ever read the cached value. */
 unsigned cpu_features(void);
+/* Tests only: the feature set becomes what the CPU has, masked by `mask` (in place of SC_SIMD's cap), so that one
+ * process can run every path and compare each with the portable one. Never called while other threads are in
+ * SIMD code. */
+void cpu_force_mask(unsigned mask);
 /* Writes "SSE2 SSSE3 SSE4.1 ..." (what the CPU has, before the cap) and the path cap into out. */
 void cpu_describe(char *out, int n);
 /* Logs the CPU's name, its features and the SIMD level in use. */

@@ -46,6 +46,11 @@ static void reply(void *ctx, const char *text) { (void)ctx; snprintf(g_reply, si
 #include "../src/stats.h"
 #include "../src/world.h"   /* [luaent] a server world for getActualState */
 #include "../src/net.h"     /* [luaent] g_stack_share_tag_hook */
+#include "../src/gen_biome.h"   /* [luaevents] the terrain events' hooks */
+#include "../src/gui.h"         /* [luaevents] HUD_EL_* */
+#include "../src/game.h"        /* [luaevents] GSE_* */
+#include "../src/render_mobs.h" /* [luaevents] RenderLivingEvent's hooks */
+#include "../src/entity_internal.h"   /* [luaevents] EntityVT */
 static void tile_stub_load(void *c, struct World *w, int x, int y, int z, const struct Nbt *t) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)t; }
 static void tile_stub_unload(void *c, struct World *w, int x, int y, int z, int r) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)r; }
 static struct Nbt *tile_stub_save(void *c, struct World *w, int x, int y, int z) { (void)c; (void)w; (void)x; (void)y; (void)z; return NULL; }
@@ -85,6 +90,105 @@ static void write_mod(const char *id, const char *manifest, const char *lua) {
 }
 
 /* ------------------------------------------------------------------ the mods this test loads */
+
+/* [luaevents] "luaev": the sandbox's per-mod views of what every mod shares, the read-back of event tables a handler
+ * filled with nonsense (each of these used to end the process from outside any protected call), the events the Forge
+ * layer posted on paths of its own, commands' aliases / completion / client side / checkPermission, the mods' JSON
+ * recipes, removal, custom recipes and NBT outputs, a mob's tracking and flags, a dimension's provider fields. What a
+ * handler saw is reported back through the probe: gui_key_pre with key 99 is cancelled when ORDER is as expected. */
+static const char *LUAEV_LUA =
+    "ORDER = ''\n"
+    "local on_ = sc.on\n"
+    "local function on(name, fn, opt) on_(name, function(e) if ARMED then return fn(e) end end, opt or {priority = 'lowest'}) end\n"
+    "if pcall(function() sc.on = nil end) then error('sc.on could be overwritten') end\n"
+    "if pcall(function() string.format = nil end) then error('string.format could be overwritten') end\n"
+    "if pcall(function() sc.world.get_block = nil end) then error('sc.world could be overwritten') end\n"
+    "if pcall(function() table.insert = nil end) then error('table.insert could be overwritten') end\n"
+    "rawset(sc, 'luaev_mark', 1)\n"
+    "_G.LUAEV_G = 1\n"
+    "if LUAEV_G ~= 1 then error('_G is not the mod\\'s own globals') end\n"
+    "if getfenv(0).MODID ~= 'luaev' then error('getfenv(0) is not the mod\\'s environment') end\n"
+    "if loadstring('return MODID')() ~= 'luaev' then error('a loadstring chunk ran outside the mod\\'s environment') end\n"
+    "if pcall(setfenv, 0, {}) then error('setfenv(0) was allowed') end\n"
+    "if getmetatable('') ~= false then error('the strings\\' metatable is reachable') end\n"
+    "if ('%d'):format(7) ~= '7' then error('string methods broke') end\n"
+    "if sc.coremod_mark ~= 'core' then error('a coremod could not replace sc.*: ' .. tostring(sc.coremod_mark)) end\n"
+    /* read-back: nonsense where numbers and stacks go, and a metatable whose __index raises */
+    "on('living_fall', function(e) e.distance = {}; e.multiplier = 'x'\n"
+    "  setmetatable(e, {__index = function() error('boom') end}) end)\n"
+    "on('living_drops', function(e) e.drops = { {item = 'minecraft:stone', count = {}}, {item = {}, count = 2}, 'junk',\n"
+    "  setmetatable({}, {__index = function() error('boom') end}) } end)\n"
+    "on('entity_hurt', function(e) e.amount = {} end)\n"
+    "on('use_item_finish', function(e) e.result = {item = 'minecraft:apple', count = 'many', damage = {}} end)\n"
+    "on('anvil_update', function(e) e.output = {item = 'minecraft:apple', count = {}}; e.cost = 1e300 end)\n"
+    "on('potion_brew_pre', function(e) e.stacks = { {count = {}}, 5 } end)\n"
+    /* the new events */
+    "on('server_about_to_start', function(e) ORDER = ORDER .. 'A' end)\n"
+    "on('server_starting', function(e) ORDER = ORDER .. 'S' end)\n"
+    "on('server_start', function(e) ORDER = ORDER .. 'T' end)\n"
+    "on('server_stop', function(e) ORDER = ORDER .. 'P' end)\n"
+    "on('server_stopped', function(e) ORDER = ORDER .. 'Q' end)\n"
+    "on('render_tick', function(e) ORDER = ORDER .. (e.phase == 'start' and 'r' or 'R') end)\n"
+    "on('texture_stitch_pre', function(e) ORDER = ORDER .. 't' end)\n"
+    "on('color_handler_block', function(e) ORDER = ORDER .. 'c' end)\n"
+    "on('model_bake', function(e) ORDER = ORDER .. 'b' end)\n"
+    "on('play_sound_source', function(e) if e.sound == 'ui.button.click' then ORDER = ORDER .. 's' end end)\n"
+    "on('render_overlay_pre', function(e) if e.element == 'helmet' then e.cancelled = true end end)\n"
+    "on('render_living_pre', function(e) e.cancelled = true end)\n"
+    "on('render_specials_pre', function(e) e.cancelled = true end)\n"
+    "on('render_hand', function(e) e.cancelled = true end)\n"
+    "on('fog_colors', function(e) e.red = 0.25 end)\n"
+    "on('fog_density', function(e) e.density = 0.5; e.cancelled = true end)\n"
+    "on('render_fog', function(e) e['end'] = e['end'] / 2 end)\n"
+    "on('camera_setup', function(e) e.roll = 10; e.yaw = e.yaw + 1 end)\n"
+    "on('fov_modifier', function(e) e.fov = 30 end)\n"
+    "on('gui_draw_pre', function(e) if e.screen == 'inventory' then e.cancelled = true end end)\n"
+    "on('gui_init_post', function(e) if e.width == 320 then ORDER = ORDER .. 'i' end end)\n"
+    "on('gui_mouse_pre', function(e) if e.button == 1 and e.action == 'press' then e.cancelled = true end end)\n"
+    "on_('gui_key_pre', function(e)\n"
+    "  if e.key == 97 then ARMED = not ARMED; return end\n"
+    "  if e.key == 99 then e.cancelled = (ORDER == e.screen); return end\n"
+    "  if e.key == 98 then ORDER = ''; return end\n"
+    "  if not ARMED then return end\n"
+    "  if e.key == 30 then e.cancelled = true end end)\n"
+    "on('populate', function(e) if e.kind == 'lake' then e.result = 'deny' end end)\n"
+    "on('decorate', function(e) if e.kind == 'tree' then e.result = 'deny' end end)\n"
+    "on('ore_gen', function(e) if e.kind == 'diamond' then e.result = 'deny' end end)\n"
+    "on('sapling_grow_tree', function(e) e.result = 'deny' end)\n"
+    "on('biome_grass_color', function(e) if e.biome == 1 then e.color = 0xFF0000 end end)\n"
+    "on('init_noise_field', function(e) e.field[1] = 42; e.result = 'deny' end)\n"
+    "on('potential_spawns', function(e)\n"
+    "  local keep = {}\n"
+    "  for _, s in ipairs(e.list) do if s.type ~= 'minecraft:zombie' then keep[#keep + 1] = s end end\n"
+    "  keep[#keep + 1] = {type = 'minecraft:cow', weight = 7, min = 1, max = 2}\n"
+    "  e.list = keep end)\n"
+    "on('screenshot', function(e) e.file = 'other.png' end)\n"
+    "on('entity_constructing', function(e) if e.entity.type == 'minecraft:pig' then ORDER = ORDER .. 'e' end end)\n"
+    /* commands */
+    "sc.commands.register { name = 'luaevcmd', aliases = {'lec', 'tp'}, run = function(ctx) LAST_ALIAS = ctx.alias; return true end,\n"
+    "  complete = function(ctx) return {'alpha', 'beta', 'albatross'} end }\n"
+    "sc.commands.register { name = 'luaevclient', client = true, run = function(ctx) ORDER = ORDER .. 'C' .. ctx.args[1] end }\n"
+    "sc.commands.register { name = 'luaevsecret', check_permission = function(ctx) return false end, run = function() end }\n"
+    /* recipes */
+    "sc.recipes.remove('minecraft:stick')\n"
+    "sc.recipes.shapeless { result = 'minecraft:paper', ingredients = {'minecraft:dirt', 'minecraft:gravel'},\n"
+    "  nbt = { display = { Name = 'Note' } } }\n"
+    "sc.recipes.custom { name = 'bricks',\n"
+    "  matches = function(g) local n = 0\n"
+    "    for i = 1, g.width * g.height do\n"
+    "      if g[i].item == 'minecraft:clay_ball' then n = n + 1 elseif g[i].count > 0 then return false end end\n"
+    "    return n == 3 end,\n"
+    "  result = function(g) return {item = 'minecraft:brick', count = 5} end,\n"
+    "  remaining = function(g) local r = {} for i = 1, g.width * g.height do r[i] = {item = 'minecraft:bowl', count = 1} end return r end }\n"
+    "sc.recipes.condition('says', function(json) return json.value == 'yes' end)\n"
+    "sc.recipes.factory('pair', function(json, name) sc.recipes.shapeless { result = json.out, ingredients = json.inputs } end)\n"
+    /* a mob's EntityRegistry tracking and its flags; a dimension's provider */
+    "sc.entities.register { name = 'tracked', base = 'pig', tracking = {range = 99, frequency = 7, velocity = true},\n"
+    "  collidable = false, on_fall = function(e, f) return 0 end }\n"
+    "LUAEV_DIM = sc.dimensions.register { name = 'skyland', generator = 'flat', moon_phase = 3, celestial_angle = 0.25,\n"
+    "  sky_color = function(f) return 1, 0, 0 end, sky_renderer = function(d) end }\n"
+    "if sc.dimensions.id('skyland') ~= LUAEV_DIM then error('sc.dimensions.id') end\n";
+
 
 /* "alpha" registers a block and an item, and checks the sandbox from inside Lua: an error here fails the mod, and
  * the test then sees it in the failed list rather than the loaded one. */
@@ -199,6 +303,7 @@ static const char *THROWER_LUA =
 /* "epsilon" is the parity API: a block with properties and behaviour, a tile entity type, a key binding, a
  * channel, a chunk generator, a capability and a model - and a coremod (core.lua) that rewrites its init.lua. */
 static const char *EPSILON_CORE =
+    "sc.coremod_mark = 'core'\n"   /* [luaevents] a coremod may replace sc.* for every mod (ch. 19) */
     "sc.core.transform(function(modid, file, src)\n"
     "  if modid ~= 'epsilon' then return src end\n"
     "  return (src:gsub('PATCHED = false', 'PATCHED = true'))\n"
@@ -388,6 +493,22 @@ static void build_tree(void) {
     write_file(DIR_ROOT "/mods/epsilon/core.lua", EPSILON_CORE);
     write_mod("zeta", "{\"id\":\"zeta\",\"version\":\"1\"}", ZETA_LUA);
     write_mod("rfour", "{\"id\":\"rfour\",\"version\":\"1\"}", RFOUR_LUA);
+    /* [luaevents] with JSON recipes in its assets (assets/<modid>/recipes: a Lua mod's own namespace) */
+    write_mod("luaev", "{\"id\":\"luaev\",\"version\":\"1\"}", LUAEV_LUA);
+    dir_create_all(DIR_ROOT "/mods/luaev/assets/recipes/sub");
+    write_file(DIR_ROOT "/mods/luaev/assets/recipes/_constants.json",
+               "[{\"name\": \"GRAVELLY\", \"ingredient\": [{\"item\": \"minecraft:gravel\"}, {\"item\": \"minecraft:sand\", \"data\": 0}]}]");
+    write_file(DIR_ROOT "/mods/luaev/assets/recipes/flint_shaped.json",
+               "{\"type\": \"forge:ore_shaped\", \"conditions\": [{\"type\": \"forge:mod_loaded\", \"modid\": \"alpha\"}],"
+               " \"pattern\": [\"GG\", \"G \"], \"key\": {\"G\": {\"item\": \"#GRAVELLY\"}},"
+               " \"result\": {\"item\": \"minecraft:flint\", \"count\": 3, \"nbt\": \"{display:{Name:\\\"Shard\\\"}}\"}}");
+    write_file(DIR_ROOT "/mods/luaev/assets/recipes/never.json",
+               "{\"type\": \"minecraft:crafting_shapeless\", \"conditions\": [{\"type\": \"forge:mod_loaded\", \"modid\": \"nosuchmod\"}],"
+               " \"ingredients\": [{\"item\": \"minecraft:dirt\"}], \"result\": {\"item\": \"minecraft:diamond\"}}");
+    write_file(DIR_ROOT "/mods/luaev/assets/recipes/sub/own.json",
+               "{\"type\": \"luaev:pair\", \"conditions\": [{\"type\": \"says\", \"value\": \"yes\"}],"
+               " \"out\": \"minecraft:slime_ball\", \"inputs\": [\"minecraft:clay_ball\", \"minecraft:dirt\"]}");
+    write_file(DIR_ROOT "/mods/luaev/assets/recipes/bad.json", "{\"type\": \"minecraft:crafting_shaped\", \"pattern\": 5}");
     write_mod("luaent", "{\"id\":\"luaent\",\"version\":\"2.1\",\"acceptable_remote_versions\":\"[2.0,3.0)\"}", LUAENT_LUA);
     write_mod("luaent_bad", "{\"id\":\"luaent_bad\",\"version\":\"1\"}", LUAENT_BAD_LUA);
     /* a required dependency that is not installed */
@@ -442,6 +563,251 @@ static const char *failed_reason(const char *id) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ [luaevents] */
+
+/* the probe: luaev's gui_key_pre handler cancels key 99 when its ORDER is the screen name it is given */
+static int probe_set(const char *expect) { return mods_event_gui_screen(expect, GSE_KEY, 99, 0, 0, 0.0f, 0, 0, 0); }
+
+static void luaevents_checks(void) {
+    mods_event_gui_screen("arm", GSE_KEY, 97, 0, 0, 0.0f, 0, 0, 0);   /* luaev's handlers act from here */
+    /* 1. a handler that filled its event with nonsense: the game goes on, the event keeps its own values where the
+     *    handler's are no values, and the mod is not disabled for it (nothing it did raised: the probe below answers) */
+    Entity *pig = entity_create(NULL, entity_type_by_name("pig"));
+    CHECK(pig != NULL, "no pig");
+    if (pig) {
+        float dist = 3.0f, mult = 1.0f;
+        mods_event_living_fall(pig, &dist, &mult);
+        CHECK(dist == dist && mult == mult, "living_fall: nonsense read back as %f %f", (double)dist, (double)mult);
+        ItemStack *drops = xcalloc(1, sizeof *drops);
+        int n = 1;
+        drops[0] = stack_make(item_by_name("minecraft:dirt")->id, 1, 0);
+        mods_event_living_drops(pig, "generic", NULL, 0, 0, &drops, &n);
+        CHECK(n == 1 && drops[0].id == item_by_name("minecraft:stone")->id && drops[0].count == 1,
+              "living_drops: %d stacks read back (want the one stone, its nonsense count as 1)", n);
+        for (int i = 0; i < n; i++) stack_free(&drops[i]);
+        free(drops);
+        ItemStack it = stack_make(item_by_name("minecraft:apple")->id, 1, 0), res = stack_make(item_by_name("minecraft:bowl")->id, 1, 0);
+        mods_event_use_item_finish(pig, &it, &res);
+        CHECK(res.id == item_by_name("minecraft:apple")->id && res.count == 1,
+              "use_item_finish: a result with a nonsense count read back as %d x %d", res.id, res.count);
+        stack_free(&res);
+        ItemStack out = stack_make(0, 0, 0);
+        int cost = 5, mcost = 0;
+        mods_event_anvil_update(&it, &it, "x", 5, &out, &cost, &mcost);
+        CHECK(cost == 2147483647, "anvil_update: cost 1e300 read back as %d (want a clamped int)", cost);
+        stack_free(&out);
+        ItemStack slots[5];
+        for (int i = 0; i < 5; i++) slots[i] = stack_make(0, 0, 0);
+        mods_event_potion_brew_pre(NULL, 0, 0, 0, slots, 5);
+        for (int i = 0; i < 5; i++) stack_free(&slots[i]);
+        float amount = 4.0f;
+        mods_event_entity_hurt(pig, "generic", NULL, &amount);
+        CHECK(amount == 4.0f, "entity_hurt: amount = {} read back as %f", (double)amount);
+    }
+
+    mods_event_gui_screen("reset", GSE_KEY, 98, 0, 0, 0.0f, 0, 0, 0);   /* the probe's ORDER from here */
+
+    /* 2. the FML server lifecycle in order, the render tick around the frame */
+    mods_event_server(1, "world");
+    mods_event_server(0, "world");
+    mods_event_render_tick(0, 0.5f);
+    mods_event_render_tick(1, 0.5f);
+    CHECK(probe_set("ASTPQrR"), "the lifecycle / render tick events did not come in order (AboutToStart, Starting, "
+          "Started, Stopping, Stopped, render start, end)");
+    mods_event_models(0);
+    mods_event_models(2);
+    CHECK(probe_set("ASTPQrRtcb"), "TextureStitchEvent.Pre / ColorHandlerEvent / ModelBakeEvent");
+
+    /* 3. the HUD, the screens, the fog, the camera */
+    CHECK(mods_event_render_overlay(HUD_EL_HELMET, 0, 0.5f, 320, 240) == 0, "render_overlay_pre(helmet) was not cancelled");
+    CHECK(mods_event_render_overlay(HUD_EL_HOTBAR, 0, 0.5f, 320, 240) == 1, "render_overlay_pre(hotbar) was cancelled");
+    CHECK(mods_event_gui_draw_pre("inventory", 1, 2, 0.5f) == 0, "gui_draw_pre(inventory) was not cancelled");
+    CHECK(mods_event_gui_draw_pre("chat", 1, 2, 0.5f) == 1, "gui_draw_pre(chat) was cancelled");
+    CHECK(mods_event_gui_screen("chat", GSE_KEY, 30, 0, 0, 0.0f, 320, 240, 0) == 1, "gui_key_pre did not take key 30");
+    CHECK(mods_event_gui_screen("chat", GSE_KEY, 31, 0, 0, 0.0f, 320, 240, 0) == 0, "gui_key_pre took key 31");
+    CHECK(mods_event_gui_screen("chat", GSE_MOUSE, 5, 5, 1, 0.0f, 320, 240, 0) == 1, "gui_mouse_pre did not take button 1");
+    mods_event_gui_screen("chat", GSE_OPEN, 0, 0, 0, 0.0f, 320, 240, 0);
+    CHECK(probe_set("ASTPQrRtcbi"), "gui_init_post with the screen's size");
+    {
+        float r = 1, g = 1, b = 1, st = 10, en = 100;
+        mods_event_fog_colors(0.5f, &r, &g, &b);
+        CHECK(r == 0.25f && g == 1.0f, "fog_colors: %f %f", (double)r, (double)g);
+        CHECK(mods_event_fog_density(0.5f, -1.0f) == 0.5f, "fog_density: a cancelled event's density is not used");
+        CHECK(mods_event_render_fog(0, 100.0f, 0.5f, &st, &en) && en == 50.0f, "render_fog: end %f", (double)en);
+        float yaw = 0, pitch = 0, roll = 0;
+        CHECK(g_rw_camera_hook != NULL && g_rw_fov_hook != NULL, "the camera hooks were not installed");
+        if (g_rw_camera_hook) g_rw_camera_hook(0.5f, &yaw, &pitch, &roll);
+        CHECK(yaw == 1.0f && roll == 10.0f, "camera_setup: yaw %f roll %f", (double)yaw, (double)roll);
+        CHECK(g_rw_fov_hook && g_rw_fov_hook(0.5f, 70.0f) == 30.0f, "fov_modifier");
+    }
+    CHECK(g_rm_render_event_hook && g_rm_render_event_hook(NULL, 0, 0, 1, 2, 3, 0.5f) == 1, "render_living_pre was not cancelled");
+    CHECK(g_rm_render_event_hook && g_rm_render_event_hook(NULL, 0, 2, 1, 2, 3, 0.5f) == 1, "render_specials_pre was not cancelled");
+    CHECK(g_rm_render_event_hook && g_rm_render_event_hook(NULL, 1, 1, 1, 2, 3, 0.5f) == 0, "a Post answered cancelled");
+    CHECK(g_rm_hand_hook && g_rm_hand_hook(-1, 0.5f, 0, 0, 0, NULL) == 1, "render_hand was not cancelled");
+
+    /* 4. the terrain events: the mask has them, a DENY is a no */
+    {
+        unsigned m = g_gen_event_mask_hook ? g_gen_event_mask_hook() : 0;
+        CHECK((m & (1u << GEV_POPULATE)) && (m & (1u << GEV_DECORATE)) && (m & (1u << GEV_GRASS_COLOR)),
+              "the terrain event mask %x lacks the Lua mods' events", m);
+        CHECK(g_gen_event_hook(GEV_POPULATE, EVP_LAKE, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == 0, "populate(lake) not denied");
+        CHECK(g_gen_event_hook(GEV_POPULATE, EVP_DUNGEON, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == 1, "populate(dungeon) denied");
+        CHECK(g_gen_event_hook(GEV_DECORATE, EVD_TREE, NULL, NULL, 0, 0, 3, 64, 4, 1, 0, 0) == 0, "decorate(tree) not denied");
+        CHECK(g_gen_event_hook(GEV_ORE, EVO_DIAMOND, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == 0, "ore_gen(diamond) not denied");
+        CHECK(g_gen_event_hook(GEV_ORE, EVO_COAL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == 1, "ore_gen(coal) denied");
+        CHECK(g_gen_event_hook(GEV_SAPLING, 0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == 0, "sapling_grow_tree not denied");
+        CHECK(g_biome_color_hook(GEV_GRASS_COLOR, 1, 0x123456) == 0xFF0000, "biome_grass_color of plains");
+        CHECK(g_biome_color_hook(GEV_GRASS_COLOR, 2, 0x123456) == 0x123456, "biome_grass_color of a desert changed");
+        double field[4] = {0, 0, 0, 0};
+        CHECK(g_gen_init_noise_field_hook(NULL, field, 4, 0, 0, 0, 1, 4, 1) == 1 && field[0] == 42.0,
+              "init_noise_field: denied %f", field[0]);
+    }
+
+    /* 5. PotentialSpawns: a listener's list, its own entries not in the generator's (orig -1) */
+    {
+        ModSpawnEntry e[8];
+        int orig[8];
+        memset(e, 0, sizeof e);
+        e[0].name = "zombie"; e[0].weight = 100; e[0].min = 4; e[0].max = 4; e[0].placement = -1; orig[0] = 0;
+        e[1].name = "skeleton"; e[1].weight = 100; e[1].min = 4; e[1].max = 4; e[1].placement = -1; orig[1] = 1;
+        int n = g_mods_potential_spawns_hook ? g_mods_potential_spawns_hook(NULL, 0, 0, 64, 0, e, orig, 2, 8) : -2;
+        CHECK(n == 2 && strstr(e[0].name, "skeleton") && orig[0] == 1 && strstr(e[1].name, "cow") && orig[1] == -1 &&
+              e[1].weight == 7, "potential_spawns: %d entries (%s %d, %s %d)", n, n > 0 ? e[0].name : "-", n > 0 ? orig[0] : 0,
+              n > 1 ? e[1].name : "-", n > 1 ? orig[1] : 0);
+    }
+
+    /* 6. a screenshot's file; a mob made */
+    {
+        char *file = NULL, *msg = NULL;
+        CHECK(mods_event_screenshot("shot.png", &file, &msg) == 1 && file && !strcmp(file, "other.png"),
+              "screenshot: file %s", file ? file : "(none)");
+        free(file); free(msg);
+        Entity *pig2 = entity_create(NULL, entity_type_by_name("pig"));
+        CHECK(probe_set("ASTPQrRtcbie"), "entity_constructing for a pig");
+        if (pig2) entity_free(pig2);
+    }
+
+    /* 7. commands: an alias, the completions, checkPermission, a client command */
+    {
+        char *args[1] = {"x"};
+        char out[64][64];
+        CHECK(g_mods_command_hook("lec", "tester", NULL, NULL, 4, 1, args, reply, NULL) == 1, "the alias /lec did not run");
+        CHECK(g_mods_command_hook("tp", "tester", NULL, NULL, 4, 1, args, reply, NULL) == -1,
+              "an alias a vanilla command has was taken from it (CommandHandler leaves it to its owner)");
+        int n = g_mods_command_names_hook ? g_mods_command_names_hook("tester", NULL, NULL, 4, "luaev", out, 64) : 0;
+        int cmd = 0, secret = 0;
+        for (int i = 0; i < n; i++) { cmd |= !strcmp(out[i], "luaevcmd"); secret |= !strcmp(out[i], "luaevsecret"); }
+        CHECK(cmd && !secret, "command names: luaevcmd %d, luaevsecret (checkPermission false) %d", cmd, secret);
+        char *a2[1] = {"al"};
+        n = g_mods_command_complete_hook ? g_mods_command_complete_hook("luaevcmd", "tester", NULL, NULL, 4, 1, a2, out, 64) : 0;
+        CHECK(n == 3, "complete gave %d candidates", n);
+        g_reply[0] = 0;
+        CHECK(g_mods_command_hook("luaevsecret", "tester", NULL, NULL, 4, 0, NULL, reply, NULL) == 0 && g_reply[0],
+              "checkPermission false still ran the command");
+        CHECK(g_mods_client_command_hook && g_mods_client_command_hook("luaevclient Z") == 1, "the client command was not taken");
+        CHECK(g_mods_client_command_hook("luaevcmd x") == 0, "a server command was taken as a client one");
+        CHECK(probe_set("ASTPQrRtcbieCZ"), "the client command did not run with its argument");
+    }
+
+    /* 8. recipes: removal, an NBT output, a custom IRecipe, the JSON ones with conditions, constants and a factory */
+    {
+        ItemStack grid[9], res;
+        int planks = item_by_name("minecraft:planks")->id;
+        for (int i = 0; i < 9; i++) grid[i] = stack_make(0, 0, 0);
+        grid[0] = stack_make(planks, 1, 0); grid[3] = stack_make(planks, 1, 0);
+        int k = crafting_find(grid, 3, 3, &res);
+        CHECK(k < 0 || res.id != item_by_name("minecraft:stick")->id, "the removed stick recipe still matches");
+        stack_free(&res);
+        for (int i = 0; i < 9; i++) grid[i] = stack_make(0, 0, 0);
+        grid[0] = stack_make(item_by_name("minecraft:dirt")->id, 1, 0);
+        grid[1] = stack_make(item_by_name("minecraft:gravel")->id, 1, 0);
+        crafting_find(grid, 3, 3, &res);
+        CHECK(res.id == item_by_name("minecraft:paper")->id && res.tag && nbt_get(res.tag, "display"),
+              "the shapeless recipe's NBT output: %d, tag %p", res.id, (void *)res.tag);
+        stack_free(&res);
+        for (int i = 0; i < 9; i++) grid[i] = stack_make(0, 0, 0);
+        for (int i = 0; i < 3; i++) grid[i] = stack_make(item_by_name("minecraft:clay_ball")->id, 1, 0);
+        crafting_find(grid, 3, 3, &res);
+        CHECK(res.id == item_by_name("minecraft:brick")->id && res.count == 5, "the custom recipe: %d x %d", res.id, res.count);
+        stack_free(&res);
+        ItemStack rem[9];
+        crafting_remaining(grid, 3, 3, rem);
+        CHECK(rem[0].id == item_by_name("minecraft:bowl")->id, "the custom recipe's remaining items");
+        for (int i = 0; i < 9; i++) stack_free(&rem[i]);
+        for (int i = 0; i < 9; i++) grid[i] = stack_make(0, 0, 0);
+        grid[0] = stack_make(item_by_name("minecraft:sand")->id, 1, 0);
+        grid[1] = stack_make(item_by_name("minecraft:gravel")->id, 1, 0);
+        grid[3] = stack_make(item_by_name("minecraft:gravel")->id, 1, 0);
+        crafting_find(grid, 3, 3, &res);
+        CHECK(res.id == item_by_name("minecraft:flint")->id && res.count == 3 && res.tag,
+              "the mod's JSON forge:ore_shaped recipe (constants, mod_loaded, nbt): %d x %d", res.id, res.count);
+        stack_free(&res);
+        for (int i = 0; i < 9; i++) grid[i] = stack_make(0, 0, 0);
+        grid[0] = stack_make(item_by_name("minecraft:dirt")->id, 1, 0);
+        crafting_find(grid, 3, 3, &res);
+        CHECK(res.id != item_by_name("minecraft:diamond")->id, "a JSON recipe whose condition failed was loaded");
+        stack_free(&res);
+        grid[1] = stack_make(item_by_name("minecraft:clay_ball")->id, 1, 0);
+        crafting_find(grid, 3, 3, &res);
+        CHECK(res.id == item_by_name("minecraft:slime_ball")->id, "a JSON recipe of the mod's own type (sc.recipes.factory)");
+        stack_free(&res);
+    }
+
+    if (pig) entity_free(pig);
+    mods_event_gui_screen("disarm", GSE_KEY, 97, 0, 0, 0.0f, 0, 0, 0);
+
+    /* 9. a mob's tracking and flags; a dimension's provider and its number in a world */
+    {
+        const EntityType *t = entity_type_by_name("luaev:tracked");
+        int r = 0, f = 0, v = 0;
+        CHECK(t && g_mods_entity_tracking_hook && g_mods_entity_tracking_hook(t, &r, &f, &v) && r == 99 && f == 7 && v == 1,
+              "tracking: %d %d %d", r, f, v);
+        Entity *te = t ? entity_create(NULL, t) : NULL;
+        CHECK(te && t->vt && t->vt->can_be_collided_with && !t->vt->can_be_collided_with(te),
+              "collidable = false: the type's canBeCollidedWith is not false");
+        if (te) entity_free(te);
+        int dim = mods_dimension_id_of("luaev:skyland");
+        CHECK(dim != MOD_DIM_NONE, "no luaev:skyland");
+        CHECK(g_world_mod_dimension_hook(dim, WORLD_DIM_MOON) == 3, "moon_phase 3");
+        CHECK(g_world_mod_dimension_hook(dim, WORLD_DIM_CELESTIAL) == 250000, "celestial_angle 0.25");
+        CHECK(mods_sky_hooks_count() >= 1, "the Lua sky front end was not registered");
+        /* the world says skyland is 40, and the gamma dimension 41 */
+        Nbt *root = nbt_new(TAG_COMPOUND, "");
+        Nbt *forge = nbt_add(root, nbt_new(TAG_COMPOUND, "Forge"));
+        Nbt *dd = nbt_add(forge, nbt_new(TAG_COMPOUND, "DimensionData"));
+        Nbt *list = nbt_add(dd, nbt_new(TAG_LIST, "SlopCraftLuaDimensions"));
+        list->list_type = TAG_COMPOUND;
+        Nbt *e1 = nbt_add(list, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_string(e1, "K", "luaev:skyland"); nbt_set_int(e1, TAG_INT, "V", 40);
+        Nbt *e2 = nbt_add(list, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_string(e2, "K", "gamma:test_flats"); nbt_set_int(e2, TAG_INT, "V", 41);
+        mods_dimensions_world_open(root);
+        CHECK(mods_dimension_id_of("luaev:skyland") == 40, "skyland is %d in the world, not 40", mods_dimension_id_of("luaev:skyland"));
+        CHECK(mods_dimension_id_of("gamma:test_flats") == 41, "test_flats is %d, not 41", mods_dimension_id_of("gamma:test_flats"));
+        nbt_free(root);
+        Nbt *saved = nbt_new(TAG_COMPOUND, "");
+        if (g_world_fml_write_hook) g_world_fml_write_hook(saved);
+        const Nbt *sl = nbt_get(nbt_get(nbt_get(saved, "Forge"), "DimensionData"), "SlopCraftLuaDimensions");
+        int seen = 0;
+        for (int i = 0; sl && i < sl->count; i++)
+            seen |= !strcmp(nbt_string(sl->children[i], "K", ""), "luaev:skyland") && nbt_int(sl->children[i], "V", 0) == 40;
+        CHECK(seen, "level.dat's Forge.DimensionData does not keep luaev:skyland at 40");
+        CHECK(nbt_get(nbt_get(nbt_get(saved, "Forge"), "DimensionData"), "UsedIDs"), "no Forge UsedIDs");
+        nbt_free(saved);
+        /* a Forge mod registering 40 by number takes it, and the Lua dimension that was given it moves aside */
+        ModDimensionDef fd;
+        const char *err = NULL;
+        memset(&fd, 0, sizeof fd);
+        snprintf(fd.mod, sizeof fd.mod, "forgemod");
+        snprintf(fd.name, sizeof fd.name, "forge_dim");
+        fd.id = 40;
+        fd.java = 1;
+        CHECK(mods_queue_dimension(&fd, &err), "a Forge dimension at 40 was refused: %s", err ? err : "");
+        CHECK(mods_dimension_id_of("luaev:skyland") != 40 && mods_dimension_id_of("luaev:skyland") >= 2,
+              "skyland stayed at %d under a Forge registration of it", mods_dimension_id_of("luaev:skyland"));
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
 
@@ -487,7 +853,8 @@ int main(int argc, char **argv) {
           "a block of 32 states with no metadata mapping was not refused: \"%s\"",
           failed_reason("luaent_bad") ? failed_reason("luaent_bad") : "(loaded)");
     CHECK(loaded("rfour"), "rfour did not load: %s", failed_reason("rfour") ? failed_reason("rfour") : "no reason recorded");
-    CHECK(mods_count() == 9, "expected 9 mods loaded, got %d", mods_count());
+    CHECK(loaded("luaev"), "luaev did not load: %s", failed_reason("luaev") ? failed_reason("luaev") : "no reason recorded");
+    CHECK(mods_count() == 10, "expected 10 mods loaded, got %d", mods_count());
     CHECK(load_index("alpha") < load_index("beta"), "beta loaded before the alpha it depends on");
     {
         const char *v = mods_version_at(load_index("alpha"));
@@ -1113,6 +1480,8 @@ int main(int argc, char **argv) {
         CHECK(child == NULL && !spawned, "a child id that names no entity in the world was taken (%p)", (void *)child);
     }
 
+    luaevents_checks();   /* [luaevents] before the Lua registrations go */
+
     /* 7. the bus from C: priority order, and a cancelled event stops at the first listener that did not ask for
      * cancelled events. This clears the Lua registrations, so it comes last. */
     mods_listeners_clear();
@@ -1173,8 +1542,10 @@ int main(int argc, char **argv) {
             CHECK(base->width > 1.39f && base->width < 1.41f, "the base type's own width moved");
         }
         /* the ids handed out start above the three vanilla dimensions */
-        CHECK(mods_dimension_count() == 1, "expected one mod dimension, got %d", mods_dimension_count());
-        dim = mods_dimension_at(0);
+        /* gamma's, and [luaevents] luaev's skyland */
+        CHECK(mods_dimension_count() >= 2, "expected two mod dimensions (and a Forge one), got %d", mods_dimension_count());
+        dim = NULL;
+        for (int i = 0; i < mods_dimension_count(); i++) if (!strcmp(mods_dimension_at(i)->mod, "gamma")) dim = mods_dimension_at(i);
         CHECK(dim != NULL && dim->id >= MOD_DIM_ID_FIRST, "a mod dimension took id %d", dim ? dim->id : -999);
         if (dim) {
             CHECK(mods_dimension_by_id(dim->id) == dim, "a mod dimension is not found by its id");

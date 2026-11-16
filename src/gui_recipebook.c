@@ -1285,12 +1285,6 @@ int recipe_book_list_of(int recipe) {
         for (int i = 0; i < g_lists[k].n; i++) if (g_lists[k].recipes[i] == recipe) return k;
     return -1;
 }
-int recipe_book_overlay_open(RecipeBook *rb, int *x, int *y, int *n) {
-    if (x) *x = rb->ov_x;
-    if (y) *y = rb->ov_y;
-    if (n) *n = rb->ov_n;
-    return rb->ov_visible;
-}
 
 /* NetHandlerPlayClient.handlePlaceGhostRecipe -> GuiRecipeBook.setupGhostRecipe (recipe = crafting recipe index) */
 void recipe_book_server_ghost(int recipe) {

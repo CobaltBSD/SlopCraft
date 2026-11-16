@@ -184,11 +184,6 @@ int ench_is_treasure(int id) {
     const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
     return d ? d->treasure : m ? m->treasure : 0;
 }
-int ench_is_curse(int id) {
-    const EnchDef *d = ench_def(id);
-    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
-    return d ? d->curse : m ? m->curse : 0;
-}
 
 int ench_min_enchantability(int id, int n) {
     if (!ench_def(id)) { const ModEnchDef *m = mods_reg_ench_by_id(id); if (m) return mods_reg_ench_min_ench(m, n); }
@@ -1468,7 +1463,7 @@ void anvil_view_draw_field(TextField *t) {
     if (t->focused && t->cursor_counter / 6 % 2 == 0 && cur >= 0 && cur <= (int)strlen(visible)) {
         snprintf(before, sizeof before, "%.*s", cur, visible);
         int cx = t->x + font_width(before);
-        if (t->cursor < len || len >= t->max_len) gui_draw_rect(cx, t->y - 1, cx + 1, t->y + 1 + FONT_HEIGHT, 0xFFD0D0D0u);
+        if (t->cursor < len || text_u16_units(t->text, len) >= t->max_len) gui_draw_rect(cx, t->y - 1, cx + 1, t->y + 1 + FONT_HEIGHT, 0xFFD0D0D0u);
         else font_draw_shadow("_", (float)cx, (float)t->y, color);
     }
 }

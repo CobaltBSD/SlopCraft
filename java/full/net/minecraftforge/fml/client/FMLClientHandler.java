@@ -21,12 +21,13 @@ public class FMLClientHandler implements net.minecraftforge.fml.common.IFMLSided
     public Minecraft getClient() { return Minecraft.getMinecraft(); }
     public Side getSide() { return Side.CLIENT; }
     public boolean hasError() { return false; }
-    public boolean hasOptifine() { return false; }
     public boolean isLoading() { return false; }
     public boolean isDisplayCloseRequested() { return false; }
     public boolean shouldServerShouldBeKilledQuietly() { return false; }
     public boolean shouldAllowPlayerLogins() { return true; }
     public boolean isDisplayVSyncForced() { return false; }
+    /** Forge's: the client's fixer, the game's one (FMLCommonHandler.getDataFixer) */
+    public net.minecraftforge.common.util.CompoundDataFixer getDataFixer() { return net.minecraftforge.fml.common.FMLCommonHandler.instance().getDataFixer(); }
 
     public void haltGame(String message, Throwable t) {
         slopcraft.forge.Host.log(2, "forge: a mod halted the game: " + message);

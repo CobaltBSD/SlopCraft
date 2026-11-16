@@ -352,33 +352,3 @@ void dimension_tick(Game *g) {
     }
     if (ps->time_until_portal > 0) ps->time_until_portal--;
 }
-
-/* GuiIngame.renderPortal overlay */
-void dimension_render_overlay(Game *g, float partial) {
-    Player *p = g->player;
-    if (!p) return;
-    float t = p->prev_time_in_portal + (p->time_in_portal - p->prev_time_in_portal) * partial;
-    if (t <= 0.0f) return;
-    if (t < 1.0f) { t *= t; t *= t; t = t * 0.8f + 0.2f; }
-    int si = models_find_sprite("blocks/portal");
-    if (si < 0) return;
-    const Sprite *s = models_sprite(si);
-    glDisable(GL_ALPHA_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glColor4f(1.0f, 1.0f, 1.0f, t);
-    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
-    glBegin(GL_QUADS);
-    glTexCoord2f(s->u0, s->v1); glVertex2f(0, (float)g->scaled_height);
-    glTexCoord2f(s->u1, s->v1); glVertex2f((float)g->scaled_width, (float)g->scaled_height);
-    glTexCoord2f(s->u1, s->v0); glVertex2f((float)g->scaled_width, 0);
-    glTexCoord2f(s->u0, s->v0); glVertex2f(0, 0);
-    glEnd();
-    glDepthMask(GL_TRUE);
-    glEnable(GL_DEPTH_TEST);
-    glEnable(GL_ALPHA_TEST);
-    glDisable(GL_BLEND);
-    glColor4f(1, 1, 1, 1);
-}

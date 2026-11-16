@@ -408,14 +408,78 @@ void options_save(const Options *o, const char *path) {
 
 float options_fov_degrees(const Options *o) { return 70.0f + o->fov * 40.0f; }
 
+int g_keys_forge;
+int g_keys_in_gui;
+
+/* GameSettings' fields in declaration order: the order its constructor puts them into KeyBinding.KEYBIND_ARRAY */
+static const unsigned char KEYBIND_CTOR_ORDER[KB_COUNT] = {
+    KB_FORWARD, KB_LEFT, KB_BACK, KB_RIGHT, KB_JUMP, KB_SNEAK, KB_SPRINT, KB_INVENTORY, KB_SWAP_HANDS, KB_DROP, KB_USE,
+    KB_ATTACK, KB_PICK_ITEM, KB_CHAT, KB_PLAYERLIST, KB_COMMAND, KB_SCREENSHOT, KB_TOGGLE_PERSPECTIVE, KB_SMOOTH_CAMERA,
+    KB_FULLSCREEN, KB_SPECTATOR_OUTLINES, KB_ADVANCEMENTS, KB_HOTBAR_1, KB_HOTBAR_2, KB_HOTBAR_3, KB_HOTBAR_4,
+    KB_HOTBAR_5, KB_HOTBAR_6, KB_HOTBAR_7, KB_HOTBAR_8, KB_HOTBAR_9, KB_SAVE_TOOLBAR, KB_LOAD_TOOLBAR,
+};
+
+/* Forge's GameSettings.setForgeKeybindProperties: these are KeyConflictContext.IN_GAME, the rest UNIVERSAL */
+static int key_in_game_context(int i) {
+    switch (i) {
+    case KB_FORWARD: case KB_LEFT: case KB_BACK: case KB_RIGHT: case KB_JUMP: case KB_SNEAK: case KB_SPRINT:
+    case KB_ATTACK: case KB_CHAT: case KB_PLAYERLIST: case KB_COMMAND: case KB_TOGGLE_PERSPECTIVE:
+    case KB_SMOOTH_CAMERA: case KB_SWAP_HANDS: return 1;
+    default: return 0;
+    }
+}
+
+/* KEYBIND_ARRAY.values(): a java.util.HashMap<String, KeyBinding> - by bucket of the description's String.hashCode
+ * (spread h ^ h >>> 16, table grown from 16 at a 0.75 load), and in insertion order within a bucket */
+static int keybind_array_order(const Options *o, int *out) {
+    int n = 0;
+    uint32_t bucket[KB_MAX];
+    for (int i = 0; i < KB_COUNT && i < o->key_count; i++) out[n++] = KEYBIND_CTOR_ORDER[i];
+    for (int i = KB_COUNT; i < o->key_count; i++) out[n++] = i;   /* the mods', as they were made */
+    uint32_t cap = 16;
+    while ((uint32_t)n > cap / 4 * 3) cap *= 2;
+    for (int k = 0; k < n; k++) {
+        uint32_t h = 0;
+        for (const char *s = o->keys[out[k]].name; s && *s; s++) h = h * 31u + (uint8_t)*s;
+        bucket[k] = (h ^ h >> 16) & (cap - 1);
+    }
+    for (int k = 1; k < n; k++) {   /* stable: insertion order within a bucket */
+        int v = out[k];
+        uint32_t b = bucket[k];
+        int j = k - 1;
+        while (j >= 0 && bucket[j] > b) { out[j + 1] = out[j]; bucket[j + 1] = bucket[j]; j--; }
+        out[j + 1] = v;
+        bucket[j + 1] = b;
+    }
+    return n;
+}
+
+int keys_press_target(const Options *o, int code) {
+    if (code == 0) return -1;
+    int order[KB_MAX], n = keybind_array_order(o, order), hit = -1;
+    for (int k = 0; k < n; k++) {
+        int i = order[k];
+        if (o->keys[i].code != code) continue;
+        if (!g_keys_forge) { hit = i; continue; }   /* IntHashMap.addKey: the last one put stays */
+        if (i < KB_COUNT && key_in_game_context(i) && g_keys_in_gui) continue;   /* KeyConflictContext.IN_GAME */
+        return i;                                   /* KeyBindingMap.lookupActive: the first active one */
+    }
+    return hit;
+}
+
 void keys_on_press(Options *o, int code) {
-    if (code == 0) return;
-    for (int i = 0; i < o->key_count; i++) if (o->keys[i].code == code) o->keys[i].press_time++;
+    int i = keys_press_target(o, code);
+    if (i >= 0) o->keys[i].press_time++;
 }
 
 void keys_set_state(Options *o, int code, int down) {
     if (code == 0) return;
-    for (int i = 0; i < o->key_count; i++) if (o->keys[i].code == code) o->keys[i].pressed = down;
+    if (g_keys_forge) {   /* KeyBindingMap.lookupAll: every binding of the key */
+        for (int i = 0; i < o->key_count; i++) if (o->keys[i].code == code) o->keys[i].pressed = down;
+        return;
+    }
+    int i = keys_press_target(o, code);   /* IntHashMap.lookup: the one binding of the key */
+    if (i >= 0) o->keys[i].pressed = down;
 }
 
 int key_is_pressed(Options *o, KeyBindId k) {
@@ -449,6 +513,7 @@ int options_key_add(Options *o, const char *name, const char *category, int defa
     if (clash)
         log_warn("key binding \"%s\" of %s: %s has one of that name already (handle %d); this one is a binding of its own "
                  "(handle %d), and the two share their line in options.txt", name, owner, clash, clash_index, o->key_count);
+    g_keys_forge = 1;   /* a mod's binding: the keys follow Forge's KeyBindingMap from now on */
     m = &g_mod_keys[g_mod_key_count++];
     snprintf(m->name, sizeof m->name, "%s", name);
     snprintf(m->owner, sizeof m->owner, "%s", owner);
@@ -529,5 +594,3 @@ const char *key_display_name(int code) {
     else snprintf(buf, sizeof buf, "%c%c%c", (char)(0xE0 | c >> 12), (char)(0x80 | (c >> 6 & 63)), (char)(0x80 | (c & 63)));
     return buf;
 }
-
-int g_options_particles_minimal(void) { return g_options.particles == 2; }

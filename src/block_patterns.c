@@ -169,9 +169,13 @@ void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z) {
         Entity *e = pattern_entity(w, "snowman", pos[0] + 0.5, pos[1] + 0.05, pos[2] + 0.5, 0.0f);
         if (e) world_add_entity(w, e);
         if (e) adv_on_summoned(e, 5.0);   /* advancements: summoned_entity */
-        for (int i = 0; i < 120; i++)
-            world_spawn_particle(w, PT_SNOW_SHOVEL, pos[0] + jr_next_double(&w->rand), pos[1] + jr_next_double(&w->rand) * 2.5,
-                                 pos[2] + jr_next_double(&w->rand), 0, 0, 0, 0);
+        for (int i = 0; i < 120; i++) {
+            double rv0 = jr_next_double(&w->rand);
+            double rv1 = jr_next_double(&w->rand);
+            double rv2 = jr_next_double(&w->rand);
+            world_spawn_particle(w, PT_SNOW_SHOVEL, pos[0] + rv0, pos[1] + rv1 * 2.5,
+                                 pos[2] + rv2, 0, 0, 0, 0);
+        }
         notify_pattern(&SNOWMAN, w, &m);
         return;
     }
@@ -184,9 +188,13 @@ void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z) {
             world_add_entity(w, e);
             adv_on_summoned(e, 5.0);   /* advancements: summoned_entity */
         }
-        for (int i = 0; i < 120; i++)
-            world_spawn_particle(w, PT_SNOWBALL, pos[0] + jr_next_double(&w->rand), pos[1] + jr_next_double(&w->rand) * 3.9,
-                                 pos[2] + jr_next_double(&w->rand), 0, 0, 0, 0);
+        for (int i = 0; i < 120; i++) {
+            double rv0 = jr_next_double(&w->rand);
+            double rv1 = jr_next_double(&w->rand);
+            double rv2 = jr_next_double(&w->rand);
+            world_spawn_particle(w, PT_SNOWBALL, pos[0] + rv0, pos[1] + rv1 * 3.9,
+                                 pos[2] + rv2, 0, 0, 0, 0);
+        }
         notify_pattern(&GOLEM, w, &m);
     }
 }
@@ -216,8 +224,12 @@ void block_skull_check_wither_spawn(World *w, int x, int y, int z) {
         adv_on_summoned(e, 50.0);   /* advancements: summoned_entity, before spawnEntity */
         world_add_entity(w, e);
     }
-    for (int i = 0; i < 120; i++)
-        world_spawn_particle(w, PT_SNOWBALL, head[0] + jr_next_double(&w->rand), head[1] - 2 + jr_next_double(&w->rand) * 3.9,
-                             head[2] + jr_next_double(&w->rand), 0, 0, 0, 0);
+    for (int i = 0; i < 120; i++) {
+        double rv0 = jr_next_double(&w->rand);
+        double rv1 = jr_next_double(&w->rand);
+        double rv2 = jr_next_double(&w->rand);
+        world_spawn_particle(w, PT_SNOWBALL, head[0] + rv0, head[1] - 2 + rv1 * 3.9,
+                             head[2] + rv2, 0, 0, 0, 0);
+    }
     notify_pattern(&WITHER, w, &m);
 }

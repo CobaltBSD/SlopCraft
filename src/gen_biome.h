@@ -412,6 +412,15 @@ extern void (*g_gen_map_gen_carve_hook)(struct World *w, int type, int cx, int c
  * 3 isInsideStructure, 4 isPositionInStructure, 5 isSwampHut; the result */
 extern int (*g_gen_map_gen_structure_hook)(struct World *w, int type, int op, JRandom *r, int cx, int cz, int x, int y,
                                            int z, int flag, int *ox, int *oy, int *oz);
+/* [luaevents] the pointers above belong to mods.c, which hands each call on to the Forge layer's half (set by
+ * forge_ext.c here) and fires the Lua mods' events after it; the mask is the two front ends' together */
+extern unsigned (*g_mods_forge_gen_mask)(void);
+extern int (*g_mods_forge_gen_event)(int ev, int type, struct World *w, JRandom *r, int cx, int cz, int x, int y, int z,
+                                     int flag, int a0, int a1);
+extern int (*g_mods_forge_replace_biome_blocks)(struct World *w, int cx, int cz, Primer *p);
+extern int (*g_mods_forge_init_noise_field)(struct World *w, double *field, int n, int x, int y, int z, int sx, int sy,
+                                            int sz);
+extern int (*g_mods_forge_biome_color)(int ev, int biome, int original);
 /* forge.cfg fixVanillaCascading (the Nether's second lava pass and the mountains' emeralds move by 8) */
 extern int g_gen_fix_vanilla_cascading;
 
@@ -473,6 +482,10 @@ void structs_free(ChunkGenerator *g);
 void structs_generate(ChunkGenerator *g, struct World *w, int cx, int cz, Primer *p);   /* MapGenStructure.generate for all enabled */
 int structs_generate_structure(ChunkGenerator *g, struct World *w, JRandom *rand, int cx, int cz); /* returns village placed */
 int structs_generate_monument(ChunkGenerator *g, struct World *w, JRandom *rand, int cx, int cz);
+/* [luastruct] a Lua mod's StructureComponent (mod_lua_struct.c): a legacy state as setBlockState mirrors and rotates
+ * it, and BlockChest.correctFacing's metadata for generateChest */
+uint16_t structs_piece_state(uint16_t v, int mirror, int rotation);
+int structs_chest_meta(struct World *w, int x, int y, int z);
 
 /* gen_flat.c / gen_hell.c / gen_end.c */
 void flat_init(ChunkGenerator *g);

@@ -325,9 +325,12 @@ static void spread_tick(const Block *b, World *w, int x, int y, int z, JRandom *
 static void grass_tick(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) { spread_tick(b, w, x, y, z, r, 1); }
 static void mycelium_tick(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) { spread_tick(b, w, x, y, z, r, 0); }
 static void mycelium_display(const Block *b, BState s, World *w, int x, int y, int z, JRandom *r) {
-    if (jr_next_int_n(r, 10) == 0)
-        world_spawn_particle(w, PT_TOWN_AURA, (float)x + jr_next_float(r), (double)((float)y + 1.1f),
-                             (double)((float)z + jr_next_float(r)), 0, 0, 0, 0);
+    if (jr_next_int_n(r, 10) == 0) {
+        float rv0 = jr_next_float(r);
+        float rv1 = jr_next_float(r);
+        world_spawn_particle(w, PT_TOWN_AURA, (float)x + rv0, (double)((float)y + 1.1f),
+                             (double)((float)z + rv1), 0, 0, 0, 0);
+    }
 }
 
 static const BlockClass CLS_GRASS = {
@@ -931,7 +934,7 @@ static void magma_tick(const Block *b, World *w, int x, int y, int z, BState s, 
     int id = BS_ID(world_get_state(w, x, y + 1, z));
     if (id != ID_WATER && id != ID_FLOWING_WATER) return;
     world_set_air(w, x, y + 1, z);
-    float pitch = 2.6f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.8f;
+    float pitch = 2.6f + jr_float_diff(&w->rand) * 0.8f;
     world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, "block.fire.extinguish", SOUND_CAT_BLOCKS, 0.5f, pitch);
     /* ((WorldServer)world).spawnParticle(SMOKE_LARGE, above + (0.5, 0.25, 0.5), 8, 0.5, 0.25, 0.5, 0.0): one packet;
      * each client spreads the eight from its own Random */

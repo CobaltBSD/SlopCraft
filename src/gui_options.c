@@ -257,7 +257,7 @@ static void opt_cycle_n(Game *g, int opt, int n) {
     case OPT_PARTICLES: g_options.particles = (g_options.particles + n) % 3; break;
     case OPT_VIEW_BOBBING: g_options.bob_view = !g_options.bob_view; break;
     case OPT_RENDER_CLOUDS: g_options.render_clouds = (g_options.render_clouds + n) % 3; break;
-    case OPT_ANAGLYPH: g_options.anaglyph = !g_options.anaglyph; break;
+    case OPT_ANAGLYPH: g_options.anaglyph = !g_options.anaglyph; game_refresh_resources(g); break;   /* mc.refreshResources */
     case OPT_FBO_ENABLE: g_options.fbo_enable = !g_options.fbo_enable; break;
     case OPT_SNOOPER_ENABLED: g_options.snooper_enabled = !g_options.snooper_enabled; break;
     case OPT_NARRATOR:
@@ -1281,7 +1281,7 @@ static void skin_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     if (id >= 0 && id < 7) {
         g_options.model_parts[id] = !g_options.model_parts[id];   /* GameSettings.switchModelPartEnabled */
         skin_part_label(id, wd->s.b.label, sizeof wd->s.b.label);
-        gui_save_options(g);
+        if (g->player) net_send_client_settings();               /* ... sendSettingsToServer (no save until Done) */
     } else if (id == 100) {
         opt_cycle(g, OPT_MAIN_HAND);
         opt_label(OPT_MAIN_HAND, wd->s.b.label, sizeof wd->s.b.label);

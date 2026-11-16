@@ -28,6 +28,7 @@
 
 Nbt *tile_get(World *w, int x, int y, int z);
 Nbt *tile_get_or_create(World *w, int x, int y, int z);
+int  tile_comparator_output(World *w, int x, int y, int z);
 
 static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-62s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
@@ -319,6 +320,144 @@ static void test_hoppers_mod_tile(World *w) {
     stack_free(&g_mod_inv[0]);
     stack_free(&g_mod_inv[1]);
     CHECK("mod tile items: no hooks without a provider", !g_mods_tile_item_slots_hook, " ");
+}
+
+/* ------------------------------------------------------------------ World.tickableTileEntities order [simperf]
+ * The tickable list is kept from tick to tick now (tile_tick.c) instead of being rebuilt from every chunk each pass;
+ * what it ticks and in which order must be what World.updateEntities does: the order the tile entities joined the
+ * world (addTileEntity appends), whatever chunk they are in; one made again goes last; one put back by
+ * World.setTileEntity (BlockFurnace.setState) keeps its place; one made during the pass (addedTileEntityList) first
+ * ticks in the next one; one removed during the pass is skipped. A mod's tile (ModTileProvider.tick_one, on wool
+ * here) ticks in the same list as vanilla's, which a hopper's TransferCooldown read from the mod tile shows. */
+enum { TO_MAX = 64 };
+static int g_to_log[TO_MAX][3], g_to_n, g_to_seen_cd[2], g_to_spawn, g_to_remove;
+static int g_to_hx, g_to_hy, g_to_hz;
+static void to_tick_one(void *c, World *w, int x, int y, int z) {
+    (void)c;
+    if (g_to_n < TO_MAX) { g_to_log[g_to_n][0] = x; g_to_log[g_to_n][1] = y; g_to_log[g_to_n][2] = z; g_to_n++; }
+    Nbt *h = tile_get(w, g_to_hx, g_to_hy, g_to_hz);
+    if (x == 64 && z == 64) g_to_seen_cd[0] = h ? (int)nbt_int(h, "TransferCooldown", -9) : -9;
+    if (x == 100 && z == 70) g_to_seen_cd[1] = h ? (int)nbt_int(h, "TransferCooldown", -9) : -9;
+    if (g_to_spawn && x == 80 && z == 112) { g_to_spawn = 0; set_block(w, 66, 100, 66, 35, 0); }   /* made during the pass */
+    if (g_to_remove && x == 64 && z == 64) { g_to_remove = 0; set_block(w, 120, 100, 64, 0, 0); }  /* removed during it */
+}
+static int to_logged(int i, int x, int z) { return i < g_to_n && g_to_log[i][0] == x && g_to_log[i][2] == z; }
+
+static void test_tick_order(World *w) {
+    ModTileProvider p;
+    memset(&p, 0, sizeof p);
+    p.load = mt_load; p.unload = mt_unload; p.save = mt_save; p.tick_one = to_tick_one;
+    int prov = mods_tile_provider(&p);
+    mods_tile_block(35, 0xFFFF, prov);
+    clear_area(w, 60, 99, 60, 124, 101, 124);
+    /* in an order that is neither the chunks' nor the positions': M1, the hopper, M2..M5 */
+    static const int M[5][2] = {{64, 64}, {100, 70}, {120, 64}, {80, 112}, {70, 90}};
+    set_block(w, M[0][0], 100, M[0][1], 35, 0);
+    g_to_hx = 90; g_to_hy = 100; g_to_hz = 100;
+    set_block(w, g_to_hx, g_to_hy, g_to_hz, 154, 0);
+    Nbt *h = tile_get_or_create(w, g_to_hx, g_to_hy, g_to_hz);
+    nbt_set_int(h, TAG_INT, "TransferCooldown", 6);
+    for (int i = 1; i < 5; i++) set_block(w, M[i][0], 100, M[i][1], 35, 0);
+    g_to_n = 0;
+    tick(w, 1);
+    int ok = g_to_n == 5;
+    for (int i = 0; i < 5; i++) ok &= to_logged(i, M[i][0], M[i][1]);
+    CHECK("tick order: the order the tile entities were made in", ok, "n %d first %d,%d", g_to_n, g_to_log[0][0], g_to_log[0][2]);
+    CHECK("tick order: a hopper made between two ticks between them", g_to_seen_cd[0] == 6 && g_to_seen_cd[1] == 5,
+          "before it %d, after it %d", g_to_seen_cd[0], g_to_seen_cd[1]);
+    /* M2 made again (its block replaced) goes last; the hopper made again goes after it */
+    set_block(w, M[1][0], 100, M[1][1], 0, 0);
+    set_block(w, M[1][0], 100, M[1][1], 35, 0);
+    set_block(w, g_to_hx, g_to_hy, g_to_hz, 0, 0);
+    set_block(w, g_to_hx, g_to_hy, g_to_hz, 154, 0);
+    h = tile_get_or_create(w, g_to_hx, g_to_hy, g_to_hz);
+    nbt_set_int(h, TAG_INT, "TransferCooldown", 6);
+    g_to_n = 0;
+    tick(w, 1);
+    ok = g_to_n == 5 && to_logged(0, 64, 64) && to_logged(1, 120, 64) && to_logged(2, 80, 112) && to_logged(3, 70, 90) &&
+         to_logged(4, 100, 70);
+    CHECK("tick order: a tile entity made again goes last", ok, "n %d 5th %d,%d", g_to_n, g_to_log[4][0], g_to_log[4][2]);
+    CHECK("tick order: the hopper made again ticks after every mod tile", g_to_seen_cd[0] == 6 && g_to_seen_cd[1] == 6,
+          "%d %d", g_to_seen_cd[0], g_to_seen_cd[1]);
+    /* M1 taken out and put back (World.setTileEntity of the same object, BlockFurnace.setState) keeps its place */
+    Nbt *keep = nbt_clone(tile_get(w, 64, 100, 64));
+    set_block(w, 64, 100, 64, 0, 0);
+    set_block(w, 64, 100, 64, 35, 0);
+    tile_put_back(w, 64, 100, 64, keep);
+    /* made during the pass (by M4): not this pass; removed during it (M3, by M1): skipped */
+    g_to_spawn = g_to_remove = 1;
+    g_to_n = 0;
+    tick(w, 1);
+    ok = g_to_n == 4 && to_logged(0, 64, 64) && to_logged(1, 80, 112) && to_logged(2, 70, 90) && to_logged(3, 100, 70);
+    CHECK("tick order: put back keeps its place; removed in the pass is skipped; made in it waits", ok, "n %d: %d,%d %d,%d %d,%d %d,%d",
+          g_to_n, g_to_log[0][0], g_to_log[0][2], g_to_log[1][0], g_to_log[1][2], g_to_log[2][0], g_to_log[2][2], g_to_log[3][0],
+          g_to_log[3][2]);
+    g_to_n = 0;
+    tick(w, 1);
+    ok = g_to_n == 5 && to_logged(4, 66, 66);
+    CHECK("tick order: the one made in the pass ticks last in the next", ok, "n %d last %d,%d", g_to_n, g_to_log[g_to_n ? g_to_n - 1 : 0][0],
+          g_to_log[g_to_n ? g_to_n - 1 : 0][2]);
+    clear_area(w, 60, 99, 60, 124, 101, 124);
+    g_to_n = 0;
+    tick(w, 1);
+    CHECK("tick order: nothing left ticks once the blocks are gone", g_to_n == 0, "n %d", g_to_n);
+    mods_tiles_clear();
+}
+
+/* ------------------------------------------------------------------ the Items list a hopper writes back [simperf]
+ * A hopper's inventories are read from the tiles' Items and written back after it looked at them; the write is
+ * skipped when it would change nothing (tile_items_save). A list in another form than TileEntityLockable writes it
+ * (here: slots out of order, Count an int) is still rewritten on the first look, as before; after that, a hopper
+ * idling in front of the full chest leaves the list alone - the same node - and the chunk is still marked modified,
+ * as every rewrite marked it. */
+static void test_hopper_idle_nbt(World *w) {
+    int x = 110, y = 100, z = 20;
+    clear_area(w, x - 1, y - 1, z - 1, x + 1, y + 2, z + 1);
+    set_block(w, x, y, z, 54, 2);
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    Nbt *items = nbt_add(t, nbt_new(TAG_LIST, "Items"));
+    items->list_type = TAG_COMPOUND;
+    for (int s = 26; s >= 0; s--) {   /* full of cobblestone, in reverse slot order, Count a TAG_INT */
+        Nbt *e = nbt_new(TAG_COMPOUND, NULL);
+        nbt_set_int(e, TAG_BYTE, "Slot", s);
+        nbt_set_string(e, "id", "minecraft:cobblestone");
+        nbt_set_int(e, TAG_INT, "Count", 64);
+        nbt_set_int(e, TAG_SHORT, "Damage", 0);
+        nbt_add(items, e);
+    }
+    set_block(w, x, y + 1, z, 154, 0);   /* a hopper on top, facing down into it, with an item to give */
+    ItemStack hs[5] = {{0}};
+    hs[0] = stack_make(4, 3, 0);
+    set_items(w, x, y + 1, z, hs, 5);
+    tick(w, 1);
+    items = nbt_get(tile_get(w, x, y, z), "Items");
+    const Nbt *e0 = items && items->count ? items->children[0] : NULL;
+    CHECK("hopper: a chest's Items in another form is rewritten on the first look", items && items->count == 27 && e0 &&
+          nbt_int(e0, "Slot", -1) == 0 && nbt_get(e0, "Count") && nbt_get(e0, "Count")->type == TAG_BYTE && count_items(w, x, y, z, 27, 4) == 27 * 64,
+          "count %d slot0 %d", items ? items->count : -1, e0 ? (int)nbt_int(e0, "Slot", -1) : -1);
+    size_t n1 = 0, n2 = 0;
+    uint8_t *b1 = nbt_serialize(tile_get(w, x, y, z), &n1);
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    c->is_modified = 0;
+    tick(w, 3);
+    const Nbt *items2 = nbt_get(tile_get(w, x, y, z), "Items");
+    uint8_t *b2 = nbt_serialize(tile_get(w, x, y, z), &n2);
+    CHECK("hopper: idle in front of a full chest, the list is left as it is", items2 == items && n1 == n2 && !memcmp(b1, b2, n1) &&
+          count_items(w, x, y + 1, z, 5, 4) == 3, "same node %d same bytes %d", items2 == items, n1 == n2 && !memcmp(b1, b2, n1));
+    CHECK("hopper: and the chunk is marked modified as each rewrite marked it", c->is_modified == 1, " ");
+    free(b1);
+    free(b2);
+    /* room made in the chest: the next transfer goes in, the comparator reads it */
+    ItemStack cs[27] = {{0}};
+    tile_items_load(tile_get(w, x, y, z), cs, 27);
+    stack_free(&cs[13]);
+    tile_items_save(w, tile_get(w, x, y, z), cs, 27);
+    for (int i = 0; i < 27; i++) stack_free(&cs[i]);
+    tick(w, 8);
+    CHECK("hopper: a free slot takes the next item", count_items(w, x, y, z, 27, 4) == 26 * 64 + 1 && count_items(w, x, y + 1, z, 5, 4) == 2,
+          "chest %d hopper %d", count_items(w, x, y, z, 27, 4), count_items(w, x, y + 1, z, 5, 4));
+    CHECK("hopper: the comparator reads the chest as before", tile_comparator_output(w, x, y, z) == 14, "%d", tile_comparator_output(w, x, y, z));
+    clear_area(w, x - 1, y - 1, z - 1, x + 1, y + 2, z + 1);
 }
 
 /* ------------------------------------------------------------------ beacon / spawner / daylight / gateway */
@@ -795,6 +934,8 @@ int main(int argc, char **argv) {
     test_brewing(w);
     test_hoppers(w);
     test_hoppers_mod_tile(w);
+    test_tick_order(w);
+    test_hopper_idle_nbt(w);
     test_beacon_etc(w, p);
     test_enchanting(w, p);
     test_anvil(w, p);

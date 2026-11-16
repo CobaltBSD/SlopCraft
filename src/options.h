@@ -63,7 +63,7 @@ typedef struct Options {
     int tutorial_step;         /* TutorialSteps ordinal: 0 movement .. 4 craft_planks, 5 none */
     int model_parts[7];        /* EnumPlayerModelParts: cape, jacket, left_sleeve, right_sleeve, left_pants_leg,
                                   right_pants_leg, hat */
-    char last_server[256];
+    char last_server[512];
     /* resourcePacks / incompatibleResourcePacks: pack file names, bottom of the stack first (JSON lists in
      * options.txt) */
     char resource_packs[OPT_MAX_PACKS][256];
@@ -91,9 +91,17 @@ float options_fov_degrees(const Options *o);
 void options_java_float(float f, char *out, int n);
 /* Gson.toJson(List<String>) with Gson's default HTML-safe escaping, e.g. ["a.zip","b=c"] */
 void options_json_list(char (*items)[256], int count, char *out, int n);
-/* KeyBinding.onTick / setKeyBindState */
+/* KeyBinding.onTick / setKeyBindState. Vanilla's KeyBinding.HASH is an IntHashMap: one binding per key code, the
+ * one resetKeyBindingArrayAndHash put last (KEYBIND_ARRAY's java.util.HashMap order), gets the press and the state.
+ * With g_keys_forge set (the Forge layer is up, or a mod registered a binding) Forge's KeyBindingMap rules instead:
+ * the press goes to the first binding of the key in that order whose KeyConflictContext is active (Forge makes 14 of
+ * vanilla's IN_GAME, inactive while a screen is open: g_keys_in_gui), the state to every binding of the key. */
+extern int g_keys_forge;
+extern int g_keys_in_gui;
 void keys_on_press(Options *o, int code);
 void keys_set_state(Options *o, int code, int down);
+/* the index of the binding a press of code goes to (-1 none): the rule above, for the tests */
+int  keys_press_target(const Options *o, int code);
 int  key_is_pressed(Options *o, KeyBindId k);   /* consumes one press */
 int  key_is_down(const Options *o, KeyBindId k);
 void keys_unpress_all(Options *o);

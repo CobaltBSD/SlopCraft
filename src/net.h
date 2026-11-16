@@ -85,7 +85,6 @@ void net_send_steer_boat(int left, int right);
 void net_send_vehicle_move(double x, double y, double z, float yaw, float pitch);
 void net_send_input(float strafe, float forward, int jump, int sneak);   /* CPacketInput (riding) */
 void net_send_spectate(const uint8_t uuid[16]);
-void net_send_resource_pack_status(int status);              /* 0 loaded, 1 declined, 2 failed, 3 accepted */
 void net_send_client_status(int action);                     /* 0 respawn, 1 request stats, 2 open inventory achievement */
 void net_send_seen_advancements(const char *opened_tab);      /* CPacketSeenAdvancements; NULL = CLOSED_SCREEN */
 void net_send_recipe_shown(int recipe_id);                   /* CPacketRecipeInfo SHOWN */
@@ -100,8 +99,7 @@ void net_send_trade_select(int recipe_index);                /* MC|TrSel  (GuiMe
 void net_send_beacon(int primary_effect, int secondary_effect);  /* MC|Beacon (GuiBeacon done button) */
 void net_send_item_name(const char *name);                   /* MC|ItemName (GuiRepair name field) */
 void net_send_pick_item(int slot);                           /* MC|PickItem (container slot pick block) */
-/* MC|AutoCmd: command block (mode 0 sequence, 1 auto, 2 redstone); MC|AdvCmd: command block minecart editing */
-void net_send_command_block(int x, int y, int z, const char *command, int mode, int track_output, int conditional, int automatic);
+/* MC|AdvCmd: command block minecart editing (the command block's MC|AutoCmd is gui_command.c's) */
 void net_send_command_minecart(int entity_id, const char *command, int track_output);
 
 /* CPacketPlayerDigging.Action */
@@ -174,6 +172,7 @@ int       net_sock_pending(NetSocket s);                              /* bytes r
 int       net_sock_peer_string(NetSocket s, char *out, size_t n);
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms);
 int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 readable, 0 timeout, -1 error */
+int       net_sock_wait_readwrite(NetSocket s, int timeout_ms);       /* 1 readable or writable, 0 timeout, -1 error */
 
 typedef struct NetThread NetThread;
 NetThread *net_thread_start(void (*fn)(void *), void *arg);
@@ -338,6 +337,8 @@ typedef struct NetConn {
     int timed_out;           /* the reader's ReadTimeoutHandler fired (error says "Timed out") */
     int id_limit;            /* NettyPacketDecoder: ids from here on are a "Bad packet id" (0: not checked) */
     struct NetWriter *writer;   /* net_conn_start_writer: the thread that frames, compresses and writes the sends */
+    /* net_conn_set_first_read_handler: looked at the connection's first read only (reader thread), then cleared */
+    int (*first_read)(struct NetConn *c, const uint8_t *p, size_t n, Buf *reply);
 } NetConn;
 void net_conn_init(NetConn *c, NetSocket sock);
 void net_conn_close(NetConn *c);                               /* closes socket, frees buffers */
@@ -395,6 +396,15 @@ void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn);
  * waiting to be written, so a send left half-written by a busy main thread still goes out. net_conn_close stops
  * and joins it. 0 ok, -1 when it could not start (the connection then stays as it was). */
 int  net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout);
+/* A handler in front of the frame decoder that sees only the bytes of the connection's first read (one Netty
+ * channelRead), as LegacyPingHandler, the first handler of a server's child pipeline, does. It is called on the
+ * reader thread. Returning 1 with bytes in *reply writes those bytes to the socket as they are (no frame, no
+ * compression) and ends the connection (writeAndFlush(...).addListener(CLOSE)); net_conn_recv then fails with
+ * "Legacy ping". Returning 0 hands the same bytes on to the frame decoder, and the handler is gone either way
+ * (pipeline().remove("legacy_query")). Set it before net_conn_start_reader; a connection without a reader never
+ * calls it. */
+typedef int (*NetFirstReadHandler)(NetConn *c, const uint8_t *p, size_t n, Buf *reply);
+void net_conn_set_first_read_handler(NetConn *c, NetFirstReadHandler fn);
 /* The write side of the same event loop: NettyCompressionEncoder and NettyEncryptingEncoder run on Netty's I/O
  * thread, so the thread that sends a packet only serialises it. net_conn_start_writer gives a socket NetConn with a
  * reader (above) a thread of its own that takes the sent packets in order, frames, compresses and encrypts them and
@@ -740,7 +750,6 @@ void net_sidebar_draw(Game *g);                                  /* GuiIngame.re
 void net_boss_overlay_draw(Game *g);                             /* GuiBossOverlay for SPacketUpdateBossInfo */
 int  net_boss_overlay_flags(void);                                /* OR of the flags of the server's boss bars */
 /* GuiNewChat.getChatComponent: chat line hit testing (mouse in scaled GUI pixels), in single player too. */
-int  net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n);   /* 1 if a tooltip should be shown */
 const NetTextEvent *chat_event_at(Game *g, int mouse_x, int mouse_y);          /* the click / hover span, or NULL */
 const NetTextEvent *chat_event_in(const char *message, int off);               /* r4: a message's span at off, or NULL */
 void chat_add_events(const char *formatted, const NetTextEvent *events, int count);   /* styles of a chat line */

@@ -212,7 +212,7 @@ static float map_angle_from_pitch(float pitch) {
     return -mh_cos(f * PI_F) * 0.5f + 0.5f;
 }
 
-void render_map_first_person(Player *p, float partial, float pitch, float equip, float swing) {
+void render_map_first_person(Player *p, float partial, float pitch, float equip, float swing, const ItemStack *map) {
     (void)partial;
     float f4 = (float)sqrt(swing);
     float f5 = -0.2f * mh_sin(swing * PI_F);
@@ -225,7 +225,7 @@ void render_map_first_person(Player *p, float partial, float pitch, float equip,
     float f8 = mh_sin(f4 * PI_F);
     glRotatef(f8 * 20.0f, 1.0f, 0.0f, 0.0f);
     glScalef(2.0f, 2.0f, 2.0f);
-    render_map_stack(p, player_held(p));
+    render_map_stack(p, map);   /* this.itemStackMainHand */
 }
 
 void render_map_first_person_side(Player *p, float equip, int right_side, float swing, const ItemStack *map) {

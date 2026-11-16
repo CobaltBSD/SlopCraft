@@ -38,29 +38,6 @@ void sv_send_all(int id, const Buf *b) {
     }
 }
 
-void sv_send_all_in_dim(int dim, int id, const Buf *b) {
-    for (int i = 0; i < g_server.player_count; i++) {
-        ServerPlayer *sp = g_server.players[i];
-        if (!sp->p || sp->p->e.dimension != dim) continue;
-        Buf c = {0};
-        pw_bytes(&c, b->data, b->len);
-        sv_pkt(sp, id, &c);
-    }
-}
-
-/* PlayerList.sendToAllNearExcept: the square-distance test vanilla uses, with the same "except" player skipped */
-void sv_send_near(ServerPlayer *except, double x, double y, double z, double range, int dim, int id, const Buf *b) {
-    for (int i = 0; i < g_server.player_count; i++) {
-        ServerPlayer *sp = g_server.players[i];
-        if (sp == except || !sp->p || sp->p->e.dimension != dim) continue;
-        double dx = x - sp->p->e.posX, dy = y - sp->p->e.posY, dz = z - sp->p->e.posZ;
-        if (dx * dx + dy * dy + dz * dz >= range * range) continue;
-        Buf c = {0};
-        pw_bytes(&c, b->data, b->len);
-        sv_pkt(sp, id, &c);
-    }
-}
-
 /* ------------------------------------------------------------------ the join sequence */
 void sv_send_join_game(ServerPlayer *sp) {
     World *w = sp->p->e.world;
@@ -301,13 +278,16 @@ void sv_send_player_list_gamemode(ServerPlayer *to, ServerPlayer *who) {
     sv_pkt(to, SP_PLAYER_LIST_ITEM, &b);
 }
 
-/* MinecraftServer.updateTimeLightAndEntities: one player's latency is broadcast every 600 ticks, round robin */
+/* PlayerList.onTick's SPacketPlayerListItem(UPDATE_LATENCY, playerEntityList): every player's latency in one packet */
 void sv_broadcast_player_list_latency(void) {
     if (g_server.player_count <= 0) return;
-    if (g_server.player_ping_index >= g_server.player_count) g_server.player_ping_index = 0;
-    ServerPlayer *who = g_server.players[g_server.player_ping_index++];
     Buf b = {0};
-    player_list_packet(&b, 2, who);
+    pw_varint(&b, 2);
+    pw_varint(&b, g_server.player_count);
+    for (int i = 0; i < g_server.player_count; i++) {
+        pw_uuid(&b, g_server.players[i]->uuid);
+        pw_varint(&b, g_server.players[i]->ping);
+    }
     sv_send_all(SP_PLAYER_LIST_ITEM, &b);
     buf_free(&b);
 }

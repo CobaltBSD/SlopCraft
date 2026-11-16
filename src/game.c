@@ -54,6 +54,8 @@ void player_wake_up(Player *p);
 void render_entities(World *w, Player *p, float partial, const Frustum *f);
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
 void render_hand(Game *g, float partial);
+void item_renderer_update_equipped(Player *p);   /* render_entities.c: ItemRenderer.updateEquippedItem */
+void item_renderer_reset_equipped(int hand);     /* ItemRenderer.resetEquippedProgress */
 /* mods.h (mods_draw.c): the mods' drawing passes; NULL without the mod layer */
 void (*g_mods_draw_pass_hook)(int pass, float partial, int width, int height);
 void (*g_mods_draw_frame_hook)(int passes, float partial, int width, int height);
@@ -116,7 +118,11 @@ int (*g_forge_screen_event_hook)(Game *g, int what, int a, int b, int c, float p
 int (*g_forge_input_hook)(Game *g, const Event *ev, int op);   /* [fgmisc] LWJGL's input queues (game.h) */
 
 static int screen_event(Game *g, int what, int a, int b, int c, float partial) {
-    return g_forge_screen_event_hook && g->screen ? g_forge_screen_event_hook(g, what, a, b, c, partial) : 0;
+    int taken = g_forge_screen_event_hook && g->screen && what < GSE_MOUSE_POST ? g_forge_screen_event_hook(g, what, a, b, c, partial) : 0;
+    /* [luaevents] the Lua mods' GuiScreenEvents after the Forge layer's (mods.c: a cancelled Pre arrives cancelled) */
+    if (g->screen && mods_active())
+        taken = mods_event_gui_screen(g->screen->cls->name, what, a, b, c, partial, g->screen->width, g->screen->height, taken);
+    return taken;
 }
 
 /* game_display_screen_over: the screen a Forge mod's screen was put up over, kept open; and whether the mod's is
@@ -285,7 +291,7 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
     case 1006: snd = "block.wooden_door.open"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
     case 1007: snd = "block.wooden_trapdoor.open"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
     case 1008: snd = "block.fence_gate.open"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
-    case 1009: snd = "block.fire.extinguish"; vol = 0.5f; pitch = 2.6f + (jr_next_float(r) - jr_next_float(r)) * 0.8f; break;
+    case 1009: snd = "block.fire.extinguish"; vol = 0.5f; pitch = 2.6f + jr_float_diff(r) * 0.8f; break;
     case 1011: snd = "block.iron_door.close"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
     case 1012: snd = "block.wooden_door.close"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
     case 1013: snd = "block.wooden_trapdoor.close"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
@@ -318,18 +324,18 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
     /* The mob-noise group of RenderGlobal.playEvent, all with pitch (nextFloat - nextFloat) * 0.2 + 1. Without
      * these the emitting code ran and the sound was silently dropped: a ghast charging and firing, an enderdragon
      * or wither shooting, a zombie breaking a door, a villager being infected or cured, a bat taking off. */
-    case 1015: snd = "entity.ghast.warn"; cat = SC_HOSTILE; vol = 10.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1016: snd = "entity.ghast.shoot"; cat = SC_HOSTILE; vol = 10.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1017: snd = "entity.enderdragon.shoot"; cat = SC_HOSTILE; vol = 10.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1018: snd = "entity.blaze.shoot"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1019: snd = "entity.zombie.attack_door_wood"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1020: snd = "entity.zombie.attack_iron_door"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1021: snd = "entity.zombie.break_door_wood"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1022: snd = "entity.wither.break_block"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1024: snd = "entity.wither.shoot"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1025: snd = "entity.bat.takeoff"; cat = SC_NEUTRAL; vol = 0.05f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1026: snd = "entity.zombie.infect"; cat = SC_HOSTILE; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
-    case 1027: snd = "entity.zombie_villager.converted"; cat = SC_NEUTRAL; vol = 2.0f; pitch = (jr_next_float(r) - jr_next_float(r)) * 0.2f + 1.0f; break;
+    case 1015: snd = "entity.ghast.warn"; cat = SC_HOSTILE; vol = 10.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1016: snd = "entity.ghast.shoot"; cat = SC_HOSTILE; vol = 10.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1017: snd = "entity.enderdragon.shoot"; cat = SC_HOSTILE; vol = 10.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1018: snd = "entity.blaze.shoot"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1019: snd = "entity.zombie.attack_door_wood"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1020: snd = "entity.zombie.attack_iron_door"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1021: snd = "entity.zombie.break_door_wood"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1022: snd = "entity.wither.break_block"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1024: snd = "entity.wither.shoot"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1025: snd = "entity.bat.takeoff"; cat = SC_NEUTRAL; vol = 0.05f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1026: snd = "entity.zombie.infect"; cat = SC_HOSTILE; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
+    case 1027: snd = "entity.zombie_villager.converted"; cat = SC_NEUTRAL; vol = 2.0f; pitch = jr_float_diff(r) * 0.2f + 1.0f; break;
     case 1033: snd = "block.chorus_flower.grow"; break;
     case 1034: snd = "block.chorus_flower.death"; break;
     case 1035: snd = "block.brewing_stand.brew"; break;
@@ -337,7 +343,7 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
         particles_spawn(w, PT_EXPLOSION_HUGE, x + 0.5, y + 0.5, z + 0.5, 0, 0, 0, 0);
         snd = "block.end_gateway.spawn";
         vol = 10.0f;
-        pitch = (1.0f + (jr_next_float(r) - jr_next_float(r)) * 0.2f) * 0.7f;
+        pitch = (1.0f + jr_float_diff(r) * 0.2f) * 0.7f;
         break;
     case 3001: snd = "entity.enderdragon.growl"; cat = SC_HOSTILE; vol = 64.0f; pitch = 0.8f + jr_next_float(r) * 0.3f; break;
     case 1029: snd = "block.anvil.destroy"; pitch = jr_next_float(r) * 0.1f + 0.9f; break;
@@ -353,8 +359,11 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
             double px2 = px + (double)dx * 0.01 + (jr_next_double(r) - 0.5) * (double)dz * 0.5;
             double py2 = py + (jr_next_double(r) - 0.5) * 0.5;
             double pz2 = pz + (double)dz * 0.01 + (jr_next_double(r) - 0.5) * (double)dx * 0.5;
-            particles_spawn(w, PT_SMOKE_NORMAL, px2, py2, pz2, (double)dx * sp + jr_next_gaussian(r) * 0.01,
-                            -0.03 + jr_next_gaussian(r) * 0.01, (double)dz * sp + jr_next_gaussian(r) * 0.01, 0);
+            double rv0 = jr_next_gaussian(r);
+            double rv1 = jr_next_gaussian(r);
+            double rv2 = jr_next_gaussian(r);
+            particles_spawn(w, PT_SMOKE_NORMAL, px2, py2, pz2, (double)dx * sp + rv0 * 0.01,
+                            -0.03 + rv1 * 0.01, (double)dz * sp + rv2 * 0.01, 0);
         }
         return;
     }
@@ -363,8 +372,12 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
          * then a hundred SPELL (SPELL_INSTANT) particles in the potion's colour, each shaded by 0.75 to 1 and sped
          * up by its own distance, and the break sound - all from the client world's Random */
         double px = x, py = y, pz = z;
-        for (int i = 0; i < 8; i++)
-            particles_spawn(w, PT_ITEM_CRACK, px, py, pz, jr_next_gaussian(r) * 0.15, jr_next_double(r) * 0.2, jr_next_gaussian(r) * 0.15, 438);
+        for (int i = 0; i < 8; i++) {
+            double rv0 = jr_next_gaussian(r);
+            double rv1 = jr_next_double(r);
+            double rv2 = jr_next_gaussian(r);
+            particles_spawn(w, PT_ITEM_CRACK, px, py, pz, rv0 * 0.15, rv1 * 0.2, rv2 * 0.15, 438);
+        }
         float cr = (float)(data >> 16 & 0xFF) / 255.0f, cg = (float)(data >> 8 & 0xFF) / 255.0f, cb = (float)(data & 0xFF) / 255.0f;
         int pt = type == 2007 ? PT_SPELL_INSTANT : PT_SPELL;
         for (int i = 0; i < 100; i++) {
@@ -384,8 +397,12 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
     case 2003: {
         /* an eye of ender shattering: eight eye ITEM_CRACKs, and two rings of portal particles drawn in from 5 blocks */
         double px = x + 0.5, py = y, pz = z + 0.5;
-        for (int i = 0; i < 8; i++)
-            particles_spawn(w, PT_ITEM_CRACK, px, py, pz, jr_next_gaussian(r) * 0.15, jr_next_double(r) * 0.2, jr_next_gaussian(r) * 0.15, 381);
+        for (int i = 0; i < 8; i++) {
+            double rv0 = jr_next_gaussian(r);
+            double rv1 = jr_next_double(r);
+            double rv2 = jr_next_gaussian(r);
+            particles_spawn(w, PT_ITEM_CRACK, px, py, pz, rv0 * 0.15, rv1 * 0.2, rv2 * 0.15, 381);
+        }
         for (double a = 0.0; a < M_PI * 2.0; a += 0.15707963267948966) {
             particles_spawn(w, PT_PORTAL, px + cos(a) * 5.0, py - 0.4, pz + sin(a) * 5.0, cos(a) * -5.0, 0.0, sin(a) * -5.0, 0);
             particles_spawn(w, PT_PORTAL, px + cos(a) * 5.0, py - 0.4, pz + sin(a) * 5.0, cos(a) * -7.0, 0.0, sin(a) * -7.0, 0);
@@ -419,8 +436,11 @@ static void hook_play_event(void *ctx, struct World *w, struct Entity *except, i
         AABB bb = bs_block(gs)->cls->bounding_box(bs_block(gs), gs, w, x, y, z);
         for (int i = 0; i < n; i++) {
             double vx = jr_next_gaussian(r) * 0.02, vy = jr_next_gaussian(r) * 0.02, vz = jr_next_gaussian(r) * 0.02;
-            particles_spawn(w, PT_VILLAGER_HAPPY, (double)x + jr_next_float(r), (double)y + (double)jr_next_float(r) * bb.maxY,
-                            (double)z + jr_next_float(r), vx, vy, vz, 0);
+            float rv0 = jr_next_float(r);
+            float rv1 = jr_next_float(r);
+            float rv2 = jr_next_float(r);
+            particles_spawn(w, PT_VILLAGER_HAPPY, (double)x + rv0, (double)y + (double)rv1 * bb.maxY,
+                            (double)z + rv2, vx, vy, vz, 0);
         }
         return;
     }
@@ -938,6 +958,7 @@ static void update_mouse_over(Game *g, float partial) {
 static void click_mouse(Game *g) {
     Player *p = g->player;
     if (g->left_click_counter > 0) return;
+    if (player_is_rowing_boat(p)) return;   /* Minecraft.clickMouse: no attack, dig or swing while rowing */
     if (g->hit.type == HIT_ENTITY && g->hit.entity) {
         /* PlayerControllerMP.attackEntity: CPacketUseEntity ATTACK, then the local attack */
         if (net_active()) net_send_use_entity(g->hit.entity->id, 1, 0, 0, 0, 0);
@@ -959,10 +980,7 @@ static void right_click_mouse(Game *g) {
     Player *p = g->player;
     if (p->is_hitting) return;
     g->right_click_delay_timer = 4;
-    /* EntityPlayerSP.isRowingBoat: riding a boat with a movement key held (set by updateRidden) */
-    if (p->e.riding && entity_is_type(p->e.riding, "boat") &&
-        (p->input.left_down || p->input.right_down || p->input.forward_down || p->input.back_down))
-        return;
+    if (player_is_rowing_boat(p)) return;   /* EntityPlayerSP.isRowingBoat: the flag the last updateRidden set */
     for (int hand = 0; hand < 2; hand++) {
         ItemStack *st = hand ? &p->offhand : player_held(p);
         if (g->hit.type == HIT_ENTITY && g->hit.entity) {
@@ -982,14 +1000,14 @@ static void right_click_mouse(Game *g) {
             int r = player_use_item_on_block(p, g->hit.x, g->hit.y, g->hit.z, g->hit.face, g->hit.hit, hand);
             if (r) {
                 player_swing_hand(p, hand);
-                if (!stack_empty(st) && (st->count != before || p->is_creative)) p->equipped_progress = 0.0f;
+                if (!stack_empty(st) && (st->count != before || p->is_creative)) item_renderer_reset_equipped(hand);
                 return;
             }
         }
         /* ForgeHooks.onEmptyClick: RightClickEmpty for an empty hand pointing at nothing */
         if (stack_empty(st) && g->hit.type != HIT_ENTITY && g->hit.type != HIT_BLOCK) mods_event_click_empty(&p->e, 1, hand);
         if (stack_empty(st)) continue;
-        if (player_use_item(p, hand)) { p->equipped_progress = 0.0f; return; }
+        if (player_use_item(p, hand)) { item_renderer_reset_equipped(hand); return; }
     }
 }
 
@@ -1291,6 +1309,7 @@ static void run_pending_launch(Game *g) {
 }
 
 static void handle_event(Game *g, const Event *ev) {
+    g_keys_in_gui = g->screen != NULL;   /* Forge's KeyConflictContext.GUI / IN_GAME, for the key bindings */
     switch (ev->type) {
     case EV_CLOSE: g->running = 0; break;
     case EV_RESIZE:
@@ -1361,6 +1380,7 @@ static void handle_event(Game *g, const Event *ev) {
             int mx = ev->x / g->scale_factor, my = ev->y / g->scale_factor;
             if (screen_event(g, GSE_MOUSE, mx, my, ev->key, 0.0f)) break;
             if (g->screen->cls->mouse_down) g->screen->cls->mouse_down(g->screen, g, mx, my, ev->key);
+            screen_event(g, GSE_MOUSE_POST, mx, my, ev->key, 0.0f);   /* [luaevents] MouseInputEvent.Post */
         } else if (g->world) {
             if (!g->in_game_has_focus) { set_ingame_focus(g); break; }
             if (!mods_event_mouse(ev->key, 1, 0, 0, 0)) break;   /* ForgeHooksClient.postMouseEvent: MouseEvent */
@@ -1378,11 +1398,13 @@ static void handle_event(Game *g, const Event *ev) {
         if (!g->screen && g->world) mods_event_key_input(ev->key - 100, 0);
         screen_event(g, GSE_RELEASE, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key, 0.0f);
         if (g->screen && g->screen->cls->mouse_up) g->screen->cls->mouse_up(g->screen, g, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key);
+        screen_event(g, GSE_RELEASE_POST, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key, 0.0f);   /* [luaevents] */
         break;
     case EV_MOUSE_WHEEL:
         if (g->screen) {
             if (screen_event(g, GSE_WHEEL, ev->wheel, 0, 0, 0.0f)) break;
             if (g->screen->cls->wheel) g->screen->cls->wheel(g->screen, g, ev->wheel);
+            screen_event(g, GSE_WHEEL_POST, ev->wheel, 0, 0, 0.0f);   /* [luaevents] */
         } else if (g->world && ev->wheel && !mods_event_mouse(-1, 0, ev->wheel, 0, 0)) {
             /* a MouseEvent listener took the wheel (a mod's own scrolling) */
             break;
@@ -1422,7 +1444,11 @@ static void update_movement_input(Game *g) {
         mi->move_forward = (float)((double)mi->move_forward * 0.3);
     }
     p->sprint_key_down = !g->screen && key_is_down(&g_options, KB_SPRINT);
-    if (player_is_hand_active(p)) { mi->move_strafe *= 0.2f; mi->move_forward *= 0.2f; }
+    if (player_is_hand_active(p) && !p->e.riding) {   /* EntityPlayerSP.onLivingUpdate: using an item slows walking */
+        mi->move_strafe *= 0.2f;
+        mi->move_forward *= 0.2f;
+        p->sprint_toggle_timer = 0;
+    }
     tutorial_handle_movement(mi->forward_down, mi->back_down, mi->left_down, mi->right_down, mi->jump);   /* [gui] */
 }
 
@@ -1555,9 +1581,9 @@ void world_client_update_blocks(Game *g) {
  * values a tick from w->rand would walk the server's random-tick stream away from vanilla's.
  * (The creative barrier-in-hand BARRIER particle is the other half of vanilla's method and is left out.) */
 static void show_block_particles(World *w, int px, int py, int pz, int range, JRandom *r) {
-    int x = px + jr_next_int_n(&g_mood.rand, range) - jr_next_int_n(&g_mood.rand, range);
-    int y = py + jr_next_int_n(&g_mood.rand, range) - jr_next_int_n(&g_mood.rand, range);
-    int z = pz + jr_next_int_n(&g_mood.rand, range) - jr_next_int_n(&g_mood.rand, range);
+    int x = px + jr_int_diff(&g_mood.rand, range);
+    int y = py + jr_int_diff(&g_mood.rand, range);
+    int z = pz + jr_int_diff(&g_mood.rand, range);
     BState s = world_get_state(w, x, y, z);
     const Block *b = bs_block(s);
     b->cls->random_display_tick(b, s, w, x, y, z, r);
@@ -1740,6 +1766,7 @@ static void run_tick_body(Game *g) {
     hud_tick(g);
     prof_end_start("gameRenderer");
     rw_tick(w, p);
+    item_renderer_update_equipped(p);   /* EntityRenderer.updateRenderer: itemRenderer.updateEquippedItem */
     smooth_camera_tick();
     rw_update_fov(p);
     prof_end_start("level");
@@ -1823,16 +1850,12 @@ static void smooth_camera_tick(void) {
 }
 
 /* ------------------------------------------------------------------ rendering */
-static void render_world(Game *g, float partial) {
+/* EntityRenderer.renderWorldPass(pass): 2 normally, 0 and 1 the two eyes of "3D Anaglyph" */
+static void render_world_pass(Game *g, float partial, int pass) {
     World *w = g->world;
     Player *p = g->player;
     Entity *e = rw_view_entity(p);   /* rendering (rnd): Minecraft.renderViewEntity (spectator camera) */
-    /* rendering (rnd): EntityRenderer.renderWorld -> updateLightmap on the first frame after a tick */
-    prof_start("lightTex");       /* the Shift+F3 sections of EntityRenderer.renderWorld / renderWorldPass */
-    if (rw_lightmap_update_needed()) chunks_set_lightmap(rw_update_lightmap(w, p, partial));
-    prof_end();
-    prof_start("center");
-    prof_end_start("clear");
+    prof_end_start("clear");   /* "center", then each pass's sections, closed by render_world */
     glViewport(0, 0, g->display_width, g->display_height);
     glEnable(GL_CULL_FACE);
     rw_update_fog_color(w, p, partial);
@@ -1903,8 +1926,8 @@ static void render_world(Game *g, float partial) {
     static int prof_frames;
     double t0 = plat_time();
     gpt_mark("sky");
-    prof_end_start("updatechunks");
-    {
+    if (pass != 1) {   /* renderWorldPass: updateChunks in pass 0 or 2 only */
+        prof_end_start("updatechunks");
         /* EntityRenderer.updateCameraAndRender: updateChunks gets 1/max(min(debugFPS, limitFramerate), 60)/4 of a
          * second less what the frame has spent already, and runChunkUploads always does at least one upload.
          * Vanilla counts from the start of runGameLoop; here the integrated server ticks on this thread, so the
@@ -2017,6 +2040,28 @@ static void render_world(Game *g, float partial) {
     prof_end_start("hand");
     render_hand(g, partial);
     gpt_mark("hand");
+}
+
+/* EntityRenderer.renderWorld: the lightmap, then one pass, or with "3D Anaglyph" a cyan pass (green and blue written)
+ * and a red one, each from its own eye; the colour mask is left without alpha, as vanilla leaves it */
+static void render_world(Game *g, float partial) {
+    /* rendering (rnd): EntityRenderer.renderWorld -> updateLightmap on the first frame after a tick */
+    prof_start("lightTex");       /* the Shift+F3 sections of EntityRenderer.renderWorld / renderWorldPass */
+    if (rw_lightmap_update_needed()) chunks_set_lightmap(rw_update_lightmap(g->world, g->player, partial));
+    prof_end();
+    prof_start("center");
+    if (g_options.anaglyph) {
+        rw_set_anaglyph_pass(0);   /* anaglyphField = 0 */
+        glColorMask(GL_FALSE, GL_TRUE, GL_TRUE, GL_FALSE);
+        render_world_pass(g, partial, 0);
+        rw_set_anaglyph_pass(1);
+        glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+        render_world_pass(g, partial, 1);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    } else {
+        rw_set_anaglyph_pass(2);
+        render_world_pass(g, partial, 2);
+    }
     prof_end();
 }
 
@@ -2074,8 +2119,18 @@ static void ultra_upscale(int sw, int sh, int w, int h) {
     glViewport(0, 0, w, h);   /* the attribute stack held the world pass's smaller viewport: the rest is full size */
 }
 
+static void render_frame_inner(Game *g, float partial);
+/* Minecraft.runGameLoop: FMLCommonHandler.onRenderTickStart, EntityRenderer.updateCameraAndRender, onRenderTickEnd
+ * ([luaevents]: the Lua mods' RenderTickEvent; the Forge layer posts its own from its drawing passes) */
 static void render_frame(Game *g, float partial) {
+    mods_event_render_tick(0, partial);
+    render_frame_inner(g, partial);
+    mods_event_render_tick(1, partial);
+}
+
+static void render_frame_inner(Game *g, float partial) {
     glViewport(0, 0, g->display_width, g->display_height);
+    g_anaglyph_enable = g_options.anaglyph;   /* EntityRenderer.updateCameraAndRender: anaglyphEnable */
     if (g->world && g->player) {
         prof_start("mouse");         /* the Shift+F3 sections of EntityRenderer.updateCameraAndRender */
         if (g->in_game_has_focus && !g->screen) {
@@ -2152,8 +2207,17 @@ static void render_frame(Game *g, float partial) {
          * exactly how a parity capture gets compared against a frame vanilla never produces. */
         if (!g_options.hide_gui || g->screen) {
             rw_render_item_activation(g->scaled_width, g->scaled_height, partial);
-            hud_draw(g, partial);   /* (the portal swirl is GuiIngame.renderPortal's, drawn once, in there) */   /* GuiIngame.renderGameOverlay, the boss bars and the sidebar included */
-            if (key_is_down(&g_options, KB_PLAYERLIST)) net_tab_overlay_draw(g);
+            /* [luaevents] GuiIngameForge.renderGameOverlay's pre(ALL) / post(ALL) for the Lua mods, the player list
+             * between them as GuiIngameForge draws it (hud_draw asks before each of its own parts) */
+            int sw = g->scaled_width, sh = g->scaled_height;
+            if (mods_event_render_overlay(HUD_EL_ALL, 0, partial, sw, sh)) {
+                hud_draw(g, partial);   /* (the portal swirl is GuiIngame.renderPortal's, drawn once, in there) */   /* GuiIngame.renderGameOverlay, the boss bars and the sidebar included */
+                if (key_is_down(&g_options, KB_PLAYERLIST) && mods_event_render_overlay(HUD_EL_PLAYER_LIST, 0, partial, sw, sh)) {
+                    net_tab_overlay_draw(g);
+                    mods_event_render_overlay(HUD_EL_PLAYER_LIST, 1, partial, sw, sh);
+                }
+                mods_event_render_overlay(HUD_EL_ALL, 1, partial, sw, sh);
+            }
             /* RenderGameOverlayEvent.Post(ALL), sc.render.hud */
             if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_HUD, partial, g->scaled_width, g->scaled_height);
         }
@@ -2169,8 +2233,10 @@ static void render_frame(Game *g, float partial) {
         glClear(GL_DEPTH_BUFFER_BIT);
         /* EntityRenderer.updateCameraAndRender: currentScreen.drawScreen(x, y, Minecraft.getTickLength()) - the frame's
          * length in ticks, not the interpolation fraction the world is drawn at */
-        g->screen->cls->draw(g->screen, g, mx / g->scale_factor, my / g->scale_factor, g->tick_length);
-        screen_event(g, GSE_DRAW, mx / g->scale_factor, my / g->scale_factor, 0, g->tick_length);
+        /* [luaevents] ForgeHooksClient.drawScreen: DrawScreenEvent.Pre, which a Lua handler may cancel */
+        if (!mods_active() || mods_event_gui_draw_pre(g->screen->cls->name, mx / g->scale_factor, my / g->scale_factor, g->tick_length))
+            g->screen->cls->draw(g->screen, g, mx / g->scale_factor, my / g->scale_factor, g->tick_length);
+        if (g->screen) screen_event(g, GSE_DRAW, mx / g->scale_factor, my / g->scale_factor, 0, g->tick_length);
     }
     prof_end_start("toasts");   /* root.toasts, after root.gameRenderer (the game loop ends it) */
     if (g->world && g->player) {
@@ -2201,7 +2267,24 @@ void game_screenshot(Game *g) {
         snprintf(path, sizeof path, "%s/%s", dir, name);
         if (!file_exists(path)) break;
     }
-    if (png_write(path, flip, w, h)) {
+    /* [luaevents] ScreenShotHelper.saveScreenshot's ScreenshotEvent: a handler may cancel it (its message is said
+     * instead), name another file, or give the message said after it was written */
+    char *mod_file = NULL, *mod_msg = NULL;
+    if (!mods_event_screenshot(path, &mod_file, &mod_msg)) {
+        if (mod_msg) game_chat(g, "%s", mod_msg);
+        free(mod_file); free(mod_msg); free(px); free(flip);
+        return;
+    }
+    if (mod_file) {
+        snprintf(path, sizeof path, "%s", mod_file);
+        const char *slash = strrchr(path, '/');
+        snprintf(name, sizeof name, "%s", slash ? slash + 1 : path);
+        free(mod_file);
+    }
+    int written = png_write(path, flip, w, h);
+    if (written && mod_msg) {
+        game_chat(g, "%s", mod_msg);   /* ScreenshotEvent.getResultMessage */
+    } else if (written) {
         /* TextComponentString(file name) underlined with ClickEvent(OPEN_FILE, absolute path) */
         char link[160], msg[512];
         snprintf(link, sizeof link, "\xC2\xA7n%s\xC2\xA7r", name);
@@ -2220,6 +2303,7 @@ void game_screenshot(Game *g) {
     } else {
         game_chat(g, "%s", i18n_fmt("screenshot.failure", "write error"));
     }
+    free(mod_msg);
     free(px);
     free(flip);
 }
@@ -3034,7 +3118,7 @@ int main(int argc, char **argv) {
         else log_info("forge: the Forge layer is off in UltraFPS mode");
     } else {
         forge_bridge_register();
-        forge_boot(g->root, g->game_dir);
+        if (forge_boot(g->root, g->game_dir) > 0) g_keys_forge = 1;   /* KeyBinding.HASH is Forge's KeyBindingMap */
     }
     startup_mark("forge boot");
     resourcepacks_init(g);            /* [gui] ResourcePackRepository: the packs selected in options.txt stack on top */

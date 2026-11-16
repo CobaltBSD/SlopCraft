@@ -813,17 +813,6 @@ uint8_t *assets_load_mcmeta(const char *ns, const char *path, size_t *len) {
     return d;
 }
 
-uint8_t *assets_load_loc(const char *location, size_t *len) {
-    const char *colon = strchr(location, ':');
-    if (!colon) return assets_load("minecraft", location, len);
-    char ns[128];
-    size_t n = (size_t)(colon - location);
-    if (n >= sizeof ns) return NULL;
-    memcpy(ns, location, n);
-    ns[n] = 0;
-    return assets_load(ns, colon + 1, len);
-}
-
 int assets_exists(const char *ns, const char *path) {
     if (!ns || !*ns) ns = "minecraft";
     if (pack_for(ns, path, -1) != NULL || default_exists(ns, path)) return 1;

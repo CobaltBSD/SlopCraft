@@ -248,6 +248,137 @@ static void sim_write(SimRegion *s, int idx, int length) {
 static int32_t be32(const uint8_t *p) { return (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]); }
 
 /* ---------------------------------------------------------------- one region file */
+/* region.c's section conversion (section_from_arrays, section_to_arrays, section_recalc_refs) takes an SSE2 path
+ * where the CPU has one. Every CPU level this machine has (cpu_force_mask) against the per-entry loops it replaced,
+ * written out here: over every section of every chunk test_region reads (section_paths_check) and over random
+ * sections of runs and noise, with and without Add and Data. Any difference fails. */
+#include "cpu.h"
+static const unsigned SIMD_LEVELS[] = {0, CPU_SSE2, ~0u};
+static int simd_sections, simd_bad;
+
+static int ref_nib(const uint8_t *a, int i) { return (a[i >> 1] >> ((i & 1) << 2)) & 15; }
+static void ref_nib_set(uint8_t *a, int i, int v) {
+    int sh = (i & 1) << 2;
+    a[i >> 1] = (uint8_t)((a[i >> 1] & ~(15 << sh)) | ((v & 15) << sh));
+}
+
+static void section_paths_one(const uint8_t *blocks, const uint8_t *add, const uint8_t *data) {
+    uint16_t ref[4096], got[4096];
+    for (int k = 0; k < 4096; k++) {
+        int id = blocks[k] | (add ? ref_nib(add, k) << 8 : 0), meta = data ? ref_nib(data, k) : 0;
+        BState st = block_state_from_legacy(id, meta);
+        if (st == BS_AIR && id != 0) ref[k] = 0;
+        else { int sid, smeta = block_state_to_legacy(st, &sid); ref[k] = (uint16_t)((sid << 4) | smeta); }
+    }
+    int rb = 0, rt = 0;
+    for (int i = 0; i < 4096; i++) {
+        int id = ref[i] >> 4;
+        if (!id) continue;
+        const Block *b = bs_block(block_state_from_legacy(id, ref[i] & 15));
+        if (b->material == &MAT_AIR) continue;
+        rb++;
+        if (b->flags & BF_TICKS_RANDOMLY) rt++;
+    }
+    uint8_t rbl[4096], rda[2048] = {0}, rad[2048] = {0};
+    int rany = 0;
+    for (int k = 0; k < 4096; k++) {
+        int id = ref[k] >> 4;
+        rbl[k] = (uint8_t)id;
+        ref_nib_set(rda, k, ref[k] & 15);
+        if (id > 255) { ref_nib_set(rad, k, id >> 8); rany = 1; }
+    }
+    for (size_t l = 0; l < sizeof SIMD_LEVELS / sizeof SIMD_LEVELS[0]; l++) {
+        cpu_force_mask(SIMD_LEVELS[l]);
+        int bad = 0;
+        section_from_arrays(blocks, add, data, got);
+        bad |= memcmp(got, ref, sizeof ref) != 0;
+        static ChunkSection s;
+        memcpy(s.blocks, ref, sizeof ref);
+        s.block_ref_count = s.tick_ref_count = -1;
+        section_recalc_refs(&s);
+        bad |= s.block_ref_count != rb || s.tick_ref_count != rt;
+        uint8_t bl[4096], da[2048] = {0}, ad[2048] = {0};
+        int any = section_to_arrays(ref, bl, da, ad);
+        bad |= any != rany || memcmp(bl, rbl, 4096) || memcmp(da, rda, 2048) || memcmp(ad, rad, 2048);
+        simd_bad += bad;
+    }
+    cpu_force_mask(~0u);
+    simd_sections++;
+}
+
+/* every section of one chunk's NBT */
+static void section_paths_check(const Nbt *lvl) {
+    const Nbt *secs = lvl ? nbt_get(lvl, "Sections") : NULL;
+    for (int i = 0; secs && secs->type == TAG_LIST && i < secs->count; i++) {
+        Nbt *s = secs->children[i];
+        Nbt *blocks = nbt_get(s, "Blocks"), *data = nbt_get(s, "Data"), *add = nbt_get(s, "Add");
+        if (!blocks || blocks->type != TAG_BYTE_ARRAY || blocks->count != 4096) continue;
+        int hd = data && data->type == TAG_BYTE_ARRAY && data->count == 2048;
+        int ha = add && add->type == TAG_BYTE_ARRAY && add->count == 2048;
+        section_paths_one(blocks->bytes, ha ? add->bytes : NULL, hd ? data->bytes : NULL);
+    }
+}
+
+static void test_section_paths_random(void) {
+    uint32_t q = 777;
+    static uint8_t blocks[4096], data[2048], add[2048];
+    for (int t = 0; t < 600; t++) {
+        int maxrun = 1 + t % 40, kinds = 1 + t % 23;
+        uint8_t ids[23], metas[23], adds[23];
+        for (int k = 0; k < kinds; k++) {
+            q = q * 1103515245u + 12345u; ids[k] = (uint8_t)(q >> 16);
+            q = q * 1103515245u + 12345u; metas[k] = (uint8_t)((q >> 16) & 15);
+            q = q * 1103515245u + 12345u; adds[k] = (uint8_t)((q >> 16) % 7 == 0 ? (q >> 20) & 15 : 0);
+        }
+        for (int i = 0; i < 4096;) {
+            q = q * 1103515245u + 12345u;
+            int k = (int)((q >> 16) % (unsigned)kinds), run = 1 + (int)((q >> 8) % (unsigned)maxrun);
+            for (; run-- && i < 4096; i++) {
+                blocks[i] = ids[k];
+                ref_nib_set(data, i, metas[k]);
+                ref_nib_set(add, i, adds[k]);
+            }
+        }
+        section_paths_one(blocks, t % 3 == 0 ? add : NULL, t % 5 == 4 ? NULL : data);
+    }
+}
+
+/* world.c's generateSkylightMap has an SSE2 path (all columns a layer at a time) for worlds nobody listens to for
+ * light changes. Run on the chunk both ways: the heights, the lowest height, the precipitation heights and every
+ * sky light nibble must agree. The chunk is put back as it was. */
+static int simd_sky_chunks, simd_sky_bad;
+static void sky_paths_check(World *w, Chunk *c) {
+    if (w->on_light_change) return;
+    static uint8_t keep[CHUNK_SECTIONS][2048], first[CHUNK_SECTIONS][2048];
+    int32_t hm[256], hm1[256], pr[256], pr1[256];
+    int hmin = c->height_map_min, hmin1;
+    memcpy(hm, c->height_map, sizeof hm);
+    memcpy(pr, c->precipitation_height, sizeof pr);
+    for (int y = 0; y < CHUNK_SECTIONS; y++) if (c->sections[y]) memcpy(keep[y], c->sections[y]->sky_light, 2048);
+    for (int pass = 0; pass < 2; pass++) {
+        cpu_force_mask(pass ? ~0u : 0);
+        world_generate_sky_light_map(w, c);
+        if (!pass) {
+            memcpy(hm1, c->height_map, sizeof hm1);
+            memcpy(pr1, c->precipitation_height, sizeof pr1);
+            hmin1 = c->height_map_min;
+            for (int y = 0; y < CHUNK_SECTIONS; y++) if (c->sections[y]) memcpy(first[y], c->sections[y]->sky_light, 2048);
+        } else {
+            int bad = memcmp(hm1, c->height_map, sizeof hm1) || memcmp(pr1, c->precipitation_height, sizeof pr1) ||
+                      hmin1 != c->height_map_min;
+            for (int y = 0; y < CHUNK_SECTIONS; y++) if (c->sections[y]) bad |= memcmp(first[y], c->sections[y]->sky_light, 2048) != 0;
+            simd_sky_bad += bad;
+        }
+        /* put the chunk back before the next pass */
+        memcpy(c->height_map, hm, sizeof hm);
+        memcpy(c->precipitation_height, pr, sizeof pr);
+        c->height_map_min = hmin;
+        for (int y = 0; y < CHUNK_SECTIONS; y++) if (c->sections[y]) memcpy(c->sections[y]->sky_light, keep[y], 2048);
+    }
+    cpu_force_mask(~0u);
+    simd_sky_chunks++;
+}
+
 static void test_region(World *w, const char *region_dir, const char *file, const char *scratch, int do_alloc) {
     char path[1400];
     snprintf(path, sizeof path, "%s/%s", region_dir, file);
@@ -308,10 +439,12 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
         }
         const Nbt *lvl = nbt_get(fixed, "Level");
         if (!lvl) { if (fixed != root) nbt_free(fixed); continue; }
+        section_paths_check(lvl);
         w->tick_count = 0;
         Chunk *c = chunk_from_nbt(w, fixed, cx, cz);
         CHECK(c != NULL, "%s chunk %d,%d: chunk_from_nbt failed", path, cx, cz);
         if (!c) { if (fixed != root) nbt_free(fixed); continue; }
+        sky_paths_check(w, c);
         Nbt *back = chunk_to_nbt(w, c);
         R.unknown_blocks += normalise_unknown_blocks(nbt_get(lvl, "Sections"));
         const Nbt *blvl = nbt_get(back, "Level");
@@ -1485,6 +1618,7 @@ int main(int argc, char **argv) {
     test_converter();
     test_block_ids();
     test_missing_mappings();
+    test_section_paths_random();
     DIR *dd = opendir(saves);
     if (!dd) { printf("no saves folder %s\n", saves); return 1; }
     struct dirent *e;
@@ -1515,6 +1649,10 @@ int main(int argc, char **argv) {
     printf("legacy McRegion .mcr files present (kept after conversion, not read by the round trips): %d\n", R.mcr_files);
     CHECK(R.chunks > 0, "no chunks found");
     CHECK(R.chunk_semantic == R.chunks, "chunk round trip differences (see above)");
+    printf("section conversion, SIMD paths against the per-entry loops: %d sections, %d differ\n", simd_sections, simd_bad);
+    CHECK(simd_bad == 0, "a SIMD path of the section conversion differs from the per-entry loop");
+    printf("generateSkylightMap, SSE2 path against the per-column loop: %d chunks, %d differ\n", simd_sky_chunks, simd_sky_bad);
+    CHECK(simd_sky_bad == 0, "the SSE2 generateSkylightMap differs from the per-column loop");
     printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_SAVES FAILED" : "TEST_SAVES PASSED");
     return fails ? 1 : 0;
 }

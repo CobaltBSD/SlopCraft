@@ -526,8 +526,10 @@ void rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, fl
     glEnable(GL_CULL_FACE);
     glPopMatrix();
     /* Render.doRender -> RenderLivingBase.renderName (UltraFPS "Entity Detail": far mobs lose their name tags,
-     * players keep theirs) */
-    if ((!lod_far || e->kind == ENT_PLAYER) && can_render_name_living(r, e)) {
+     * players keep theirs), between Forge's RenderLivingEvent.Specials.Pre - a handler may cancel the name tag - and
+     * .Post ([luaevents]: phases 2 and 3 of the hook, the Lua mods' only) */
+    int specials = !g_rm_render_event_hook || !g_rm_render_event_hook(e, 0, 2, x, y, z, partial);
+    if (specials && (!lod_far || e->kind == ENT_PLAYER) && can_render_name_living(r, e)) {
         double d4 = dist_sq_to_view(e);
         float lim = entity_is_sneaking(e) ? 32.0f : 64.0f;
         if (d4 < (double)(lim * lim)) {
@@ -547,6 +549,7 @@ void rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, fl
             }
         }
     }
+    if (specials && g_rm_render_event_hook) g_rm_render_event_hook(e, 0, 3, x, y, z, partial);   /* Specials.Post */
     if (g_rm_render_event_hook) g_rm_render_event_hook(e, 0, 1, x, y, z, partial);   /* RenderLivingEvent.Post */
 }
 

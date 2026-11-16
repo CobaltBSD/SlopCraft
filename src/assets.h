@@ -19,8 +19,6 @@ void assets_set_game_dir(const char *dir);   /* --gamedir (Minecraft.gameDir) */
  * Looks in the default resources first, then the asset index (sounds, lang files other than en_us, etc.).
  * Returned buffer is malloc'd and NUL-terminated. NULL if missing. */
 uint8_t *assets_load(const char *ns, const char *path, size_t *len);
-/* Accepts "minecraft:textures/blocks/stone.png" or "textures/blocks/stone.png". */
-uint8_t *assets_load_loc(const char *location, size_t *len);
 int assets_exists(const char *ns, const char *path);
 
 /* Decodes a PNG resource to RGBA8. */

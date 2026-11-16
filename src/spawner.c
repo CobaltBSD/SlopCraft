@@ -9,7 +9,9 @@
 
 /* placement: EntitySpawnPlacementRegistry's type when a mod's list gave it (1 in water, 0 on the ground), -1 for the
  * engine's own table (entity_spawn_placement) */
-typedef struct { const char *name; int weight, min, max, placement; } SpawnEntry;
+/* orig: the entry's index in the list it came from (canCreatureTypeSpawnHere's identity, below), -1 for one a
+ * WorldEvent.PotentialSpawns listener added [luaevents] */
+typedef struct { const char *name; int weight, min, max, placement, orig; } SpawnEntry;
 #define SPAWN_LIST_MAX 32
 /* source: which List object this is, for canCreatureTypeSpawnHere's list.contains(entry), which compares
  * Biome.SpawnListEntry objects by identity - every Biome instance (and structure generator) builds its own. A biome
@@ -21,6 +23,7 @@ static void add(SpawnList *l, const char *name, int weight, int min, int max) {
     if (l->n >= SPAWN_LIST_MAX) return;
     l->e[l->n].name = name; l->e[l->n].weight = weight; l->e[l->n].min = min; l->e[l->n].max = max;
     l->e[l->n].placement = -1;
+    l->e[l->n].orig = l->n;   /* (renumbered once the list is whole: possible_creatures) */
     l->n++;
 }
 
@@ -199,9 +202,36 @@ static void biome_spawn_list(int biome, int cat, SpawnList *out) {
 
 /* WorldServer.getPossibleCreatures -> IChunkGenerator.getPossibleCreatures (a mod's, in its world) */
 static void possible_creatures(World *w, int cat, int x, int y, int z, SpawnList *out) {
-    if (mod_spawn_list(w, 0, cat, x, y, z, out, NULL)) return;
-    if (structure_spawn_list(w, cat, x, y, z, out)) return;
-    biome_spawn_list(world_get_biome(w, x, z), cat, out);
+    if (!mod_spawn_list(w, 0, cat, x, y, z, out, NULL) && !structure_spawn_list(w, cat, x, y, z, out))
+        biome_spawn_list(world_get_biome(w, x, z), cat, out);
+    for (int i = 0; i < out->n; i++) out->e[i].orig = i;   /* each entry's place in the list as it stands */
+}
+
+/* [luaevents] WorldServer.getSpawnListEntryForTypeAt: the chunk generator's list through ForgeEventFactory.
+ * getPotentialSpawns (WorldEvent.PotentialSpawns), which a Lua listener may change or cancel (nothing spawns); NULL
+ * without mods. A world of a mod's own generator or biome has had the Forge layer's event in mod_spawn_list. */
+int (*g_mods_potential_spawns_hook)(World *w, int cat, int x, int y, int z, ModSpawnEntry *e, int *orig, int n, int max);
+
+static void potential_spawns(World *w, int cat, int x, int y, int z, SpawnList *out) {
+    possible_creatures(w, cat, x, y, z, out);
+    if (!g_mods_potential_spawns_hook) return;
+    ModSpawnEntry e[SPAWN_LIST_MAX];
+    int orig[SPAWN_LIST_MAX], n;
+    for (int i = 0; i < out->n; i++) {
+        e[i].name = out->e[i].name; e[i].weight = out->e[i].weight; e[i].min = out->e[i].min; e[i].max = out->e[i].max;
+        e[i].placement = out->e[i].placement;
+        orig[i] = i;
+    }
+    n = g_mods_potential_spawns_hook(w, cat, x, y, z, e, orig, out->n, SPAWN_LIST_MAX);
+    if (n < 0) { out->n = 0; return; }
+    SpawnList was = *out;
+    out->n = 0;
+    for (int i = 0; i < n && i < SPAWN_LIST_MAX; i++) {
+        SpawnEntry *d = &out->e[out->n++];
+        d->name = e[i].name; d->weight = e[i].weight; d->min = e[i].min; d->max = e[i].max;
+        d->orig = orig[i] >= 0 && orig[i] < was.n ? was.e[orig[i]].orig : -1;
+        d->placement = orig[i] >= 0 && orig[i] < was.n ? was.e[orig[i]].placement : -1;
+    }
 }
 
 /* getPossibleCreatures for callers outside this file (tests): writes up to max names / weights, returns the count. */
@@ -288,7 +318,7 @@ static int in_list(const SpawnList *l, const SpawnList *from, const SpawnEntry *
         for (int i = 0; i < l->n; i++) if (!strcmp(l->e[i].name, e->name)) return 1;
         return 0;
     }
-    int idx = (int)(e - from->e);
+    int idx = e->orig;    /* the entry as it was in its own list: one a PotentialSpawns listener added is in none */
     return l->source == from->source && idx >= 0 && idx < l->n;
 }
 
@@ -363,15 +393,15 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                 SpawnList list;
                 int l3 = (int)ceil(math_random() * 4.0);
                 for (int i4 = 0; i4 < l3; i4++) {
-                    x += jr_next_int_n(&w->rand, 6) - jr_next_int_n(&w->rand, 6);
-                    y += jr_next_int_n(&w->rand, 1) - jr_next_int_n(&w->rand, 1);
-                    z += jr_next_int_n(&w->rand, 6) - jr_next_int_n(&w->rand, 6);
+                    x += jr_int_diff(&w->rand, 6);
+                    y += jr_int_diff(&w->rand, 1);
+                    z += jr_int_diff(&w->rand, 6);
                     float fx = (float)x + 0.5f, fz = (float)z + 0.5f;   /* float, as vanilla (differs past 2^23) */
                     if (world_is_any_player_within(w, (double)fx, (double)y, (double)fz, 24.0)) continue;
                     double dsx = sx - (double)fx, dsy = sy - (double)y, dsz = sz - (double)fz;
                     if (dsx * dsx + dsy * dsy + dsz * dsz < 576.0) continue;
                     if (!entry) {
-                        possible_creatures(w, cat, x, y, z, &list);
+                        potential_spawns(w, cat, x, y, z, &list);   /* getSpawnListEntryForTypeAt */
                         entry = weighted_pick(&list, &w->rand);
                         if (!entry) break;
                     }
@@ -473,10 +503,10 @@ void entity_world_gen_spawning(World *w, int biome, int cx, int cz, JRandom *ran
                     entity_after_spawn_init_group(e, &group);
                     placed = 1;
                 }
-                j += jr_next_int_n(rand, 5) - jr_next_int_n(rand, 5);
-                for (k += jr_next_int_n(rand, 5) - jr_next_int_n(rand, 5); j < center_x || j >= center_x + dx || k < center_z || k >= center_z + dx;
-                     k = i1 + jr_next_int_n(rand, 5) - jr_next_int_n(rand, 5))
-                    j = l + jr_next_int_n(rand, 5) - jr_next_int_n(rand, 5);
+                j += jr_int_diff(rand, 5);
+                for (k += jr_int_diff(rand, 5); j < center_x || j >= center_x + dx || k < center_z || k >= center_z + dx;
+                     k = i1 + jr_int_diff(rand, 5))
+                    j = l + jr_int_diff(rand, 5);
             }
         }
     }
@@ -675,9 +705,9 @@ void mob_spawner_update(MobSpawnerLogic *s, World *w, int bx, int by, int bz) {
     for (int i = 0; i < s->spawn_count; i++) {
         const Nbt *pos = nbt_get(s->spawn_data, "Pos");
         int pn = pos && pos->type == TAG_LIST && pos->list_type == TAG_DOUBLE ? pos->count : 0;   /* getTagList("Pos", 6) */
-        double x = pn >= 1 ? pos->children[0]->v.d : (double)bx + (jr_next_double(&w->rand) - jr_next_double(&w->rand)) * (double)s->spawn_range + 0.5;
+        double x = pn >= 1 ? pos->children[0]->v.d : (double)bx + jr_double_diff(&w->rand) * (double)s->spawn_range + 0.5;
         double y = pn >= 2 ? pos->children[1]->v.d : (double)(by + jr_next_int_n(&w->rand, 3) - 1);
-        double z = pn >= 3 ? pos->children[2]->v.d : (double)bz + (jr_next_double(&w->rand) - jr_next_double(&w->rand)) * (double)s->spawn_range + 0.5;
+        double z = pn >= 3 ? pos->children[2]->v.d : (double)bz + jr_double_diff(&w->rand) * (double)s->spawn_range + 0.5;
         const char *id = nbt_string(s->spawn_data, "id", NULL);
         const EntityType *type = id ? entity_type_by_name(id) : NULL;
         Entity *e = type ? spawner_read_entity(w, s->spawn_data, x, y, z) : NULL;

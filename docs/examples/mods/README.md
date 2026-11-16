@@ -1,6 +1,6 @@
 # Example mods
 
-Ten worked examples of SlopCraft's two modding interfaces. Six are Lua and live here; the other four are Forge
+Eleven worked examples of SlopCraft's two modding interfaces. Seven are Lua and live here; the other four are Forge
 mods and live under [`java/testmods`](../../../java/testmods), because they have to be compiled.
 
 | Mod | Kind | What it shows |
@@ -10,7 +10,9 @@ mods and live under [`java/testmods`](../../../java/testmods), because they have
 | [`copper_tools`](copper_tools) | Lua | dependencies: it declares `examplemod` as required and `blockguard` as optional, drops another mod's item, and puts its block on one of *vanilla's* creative tabs |
 | [`coppercraft`](coppercraft) | Lua | all four registries at once: items and a block, a mob, a dimension of its own and a screen, tied together by a wand; the rest of the API - recipes over the ore dictionary, smelting, ore in the world, a config file, a `/copper` command, events, the scheduler and a network round trip; and what Forge has beyond its registries - a lamp with block states and behaviour, a beacon tile entity that ticks, saves, syncs and draws, a capability, a key binding (K) over a channel of its own, drawing in the world and on the HUD, the Copper Islands with a chunk generator of their own (`/coppercore islands`), and a coremod (`core.lua`) |
 | [`coppermagic`](coppermagic) | Lua | Forge's registries past blocks and items: a potion with an icon, an attribute modifier and its own effect, three potion types brewed from an awkward potion, an enchantment with its own damage bonus and hit effect, the Copper Grove biome in the overworld's generator and in a dimension of its own (`/grove`), a coppersmith villager with his skin and trades, a sound event with its `sounds.json` and `.ogg` (`/zap`), advancements with Forge's conditions and a trigger of the mod's own, and Forge's `Configuration` over `config/coppermagic/coppermagic.cfg` |
+| [`duskwatch`](duskwatch) | Lua | the events Forge posts on the client, in the terrain generator and in FML's lifecycle, and a dimension's provider: the Dusklands of endless dusk with a sky colour, sunrise glow, fixed sun and moon and a sky renderer of their own; HUD parts held back there (`render_overlay_pre`), fog, camera roll and field of view; lava lakes and trees left out of their terrain; greyer grass; `/duskwatch go` (alias `/dw`, with Tab completion) and a client command `/dusksky`; JSON recipes in `assets/recipes` with `_constants.json`, an ore ingredient, NBT and a `forge:mod_loaded` condition, and a recipe of its own kind |
 | [`copperworks`](copperworks) | Lua | blocks and mobs past the basics: a pipe of its own shape and actual states, a crate with an inventory that hoppers and comparators reach, a battery whose charge is an item stack capability, and a crab with its own model and AI tasks |
+| [`copperflow`](copperflow) | Lua | Forge's systems (manual ch. 19, "Forge's systems"): molten iron, a fluid with its own block and bucket; a smelter whose screen is its own shape - the furnace's background, a flame, an arrow and a tank gauge from the machine's synced data, a button - and whose tank fills a bucket; and a chunk loader that keeps its chunk loaded through ForgeChunkManager's tickets, across restarts |
 | `hellomod` | Forge | that a Forge `.jar` is discovered, constructed and driven through FML's whole lifecycle; it touches no game class, so it runs on either shim |
 | `coppercraft` | Forge | the same things written as a real Forge 1.12.2 mod, working in the game on the full shim (docs/manual ch. 19): its blocks, items, golem, dimension and its own `GuiContainer`, a ticking tile entity with a `TileEntitySpecialRenderer`, a key binding over a `SimpleNetworkWrapper`, `RenderWorldLastEvent` and HUD drawing, and the Copper Islands with its own `IChunkGenerator` and `ITeleporter` (`/copperdim`) |
 | `coretest` | Forge | a coremod: an `IFMLLoadingPlugin` whose `IClassTransformer` rewrites a method with ASM's tree API before its own `@Mod` class loads |
@@ -72,6 +74,10 @@ without the Forge layer, or one that found no Java to run it, says so there rath
 
         [INFO] mods: 1 Lua mod(s) loaded, 0 failed, 1 blocks, 2 items, 1 mobs, 1 dimensions, 1 screens
 
+* `duskwatch` adds the Dusklands (`/duskwatch go`, `/dw home` to come back): a flat world held just past sunset
+  under a full moon, its own band of stars, violet fog and a camera that sways a little; no vignette, air bubbles or
+  boss bars are drawn there, and no lava lake or tree grows in it. Grass everywhere is a shade greyer. Three glass
+  in the crafting grid make Dusk Glass, and with `blockguard` installed obsidian and glowstone dust make two obsidian.
 * `hellomod` does nothing you can see. It logs each FML callback as it arrives and writes the sequence to
   `<gamedir>/config/hellomod-stages.txt`. That is the whole point of it: the Forge layer can load and run a mod,
   but the `net.minecraft` API a real mod calls is not connected to the engine, so a Forge mod's registrations are

@@ -135,7 +135,7 @@ static void t_tick(Entity *e) {
 }
 
 /* the client's copy: the engine interpolates it as it does its base type, then the Java runs its client half */
-void forge_sim_client_tick(Entity *e) { if (is_sim(e)) t_tick(e); }
+static void forge_sim_client_tick(Entity *e) { if (is_sim(e)) t_tick(e); }
 
 static void source_args(const DamageSource *s, int *imm, int *src, int *flags) {
     *imm = s && s->immediate ? s->immediate->id : -1;
@@ -1505,7 +1505,7 @@ void forge_sim_install(JNIEnv *env) {
         }
     }
     m_rule_changed = (*env)->GetStaticMethodID(env, g_sim, "gameRuleChanged", "(ILjava/lang/String;)V");
-    if (m_rule_changed) g_gamerule_changed_hook = rule_changed;
+    if (m_rule_changed) g_mods_forge_gamerule_changed = rule_changed;   /* [luaevents] mods.c owns the engine's */
     else fj_check(env, "Sim.gameRuleChanged");
     m_release = (*env)->GetStaticMethodID(env, g_sim, "release", "(II)V");
     if (m_release) g_mods_player_release_hook = player_release;

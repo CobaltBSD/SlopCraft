@@ -10,7 +10,7 @@
 void (*g_mods_blocks_hook)(void);   /* mods.h: set by mods_init, NULL in a program with no mod loader */
 
 Block *BLOCKS[4096];
-Entity *g_block_collision_entity;
+__thread Entity *g_block_collision_entity;   /* per thread: client and integrated server gather boxes at once */
 int BLOCK_COUNT_MAX;
 static BState *legacy_to_state;   /* 65536 entries: (id << 4 | meta) -> state */
 static StrMap block_names;

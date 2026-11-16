@@ -4650,6 +4650,83 @@ static void test_parity_entities(const char *root) {
     audit_close(w, p);
 }
 
+/* [simperf] world_remove_dead_entities forgets the dead in one pass over the world (entity.c
+ * forget_references_batch) where it used to call entity_forget_references once per dead entity; what that leaves
+ * must be what the one-by-one removal (world_remove_entity_ptr, which still forgets one at a time) leaves: targets
+ * cleared, the leashed let go with their leads dropped in the same order, riders off, nothing else touched. */
+typedef struct { int kind, type, alive, leashed, ridden; double x, y, z; int ta, tr, tl, tg; } RmSnap;
+static int rm_scene(World *w, Entity **dead, int *ndead) {
+    kill_all_non_players(w);
+    Entity *cow = entity_summon(w, "cow", 20.5, 100.0, 4.5), *pig = entity_summon(w, "pig", 22.5, 100.0, 4.5);
+    Entity *sheep = entity_summon(w, "sheep", 24.5, 100.0, 4.5);
+    Entity *za = entity_summon(w, "zombie", 26.5, 100.0, 4.5), *zb = entity_summon(w, "zombie", 28.5, 100.0, 4.5);
+    Entity *wa = entity_summon(w, "wolf", 20.5, 100.0, 7.5), *wb = entity_summon(w, "wolf", 22.5, 100.0, 7.5);
+    Entity *ch = entity_summon(w, "chicken", 24.5, 100.0, 7.5);
+    if (!cow || !pig || !sheep || !za || !zb || !wa || !wb || !ch || !za->lv || !zb->lv) return 0;
+    za->lv->attack_target = cow; za->lv->revenge_target = pig; za->lv->last_attacked = sheep;
+    zb->lv->attack_target = pig; zb->lv->last_attacked = cow; zb->lv->revenge_target = sheep;
+    leash_set_holder(wb, cow, 0);   /* the later wolf to the earlier dead one: the leads drop in forget order */
+    leash_set_holder(wa, pig, 0);
+    entity_start_riding(ch, cow, 1);
+    dead[0] = cow; dead[1] = pig;   /* world_remove_dead_entities forgets in list order */
+    *ndead = 2;
+    return 1;
+}
+static int rm_snap(World *w, RmSnap *s, int max) {
+    int n = 0;
+    for (int i = 0; i < world_entity_count(w) && n < max; i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_PLAYER) continue;
+        RmSnap *r = &s[n++];
+        memset(r, 0, sizeof *r);
+        r->kind = e->kind;
+        r->type = e->type ? (int)(e->type - entity_type_by_name("minecraft:pig")) : 0;
+        r->alive = !e->isDead;
+        r->x = e->posX; r->y = e->posY; r->z = e->posZ;
+        r->ridden = e->passenger_count;
+        if (e->lv) {
+            r->leashed = e->lv->leashed;
+            r->ta = e->lv->attack_target != NULL; r->tr = e->lv->revenge_target != NULL; r->tl = e->lv->last_attacked != NULL;
+            r->tg = e->lv->leash_holder != NULL;
+        }
+        if (e->kind == ENT_ITEM) r->ta = e->item.id;
+    }
+    return n;
+}
+static void test_removal_batch(const char *root) {
+    Player *p;
+    World *w = audit_open(root, &p);
+    if (!w) return;
+    Entity *dead[4];
+    int nd = 0;
+    RmSnap a[64], b[64];
+    int ok = rm_scene(w, dead, &nd);
+    for (int i = 0; i < nd; i++) dead[i]->isDead = 1;
+    world_remove_dead_entities(w);   /* the batch */
+    int na = rm_snap(w, a, 64);
+    int ok2 = rm_scene(w, dead, &nd);
+    for (int i = 0; i < nd; i++) {   /* the dismounting world_remove_dead_entities does first */
+        dead[i]->isDead = 1;
+        if (dead[i]->riding) entity_dismount(dead[i]);
+        entity_remove_passengers(dead[i]);
+    }
+    for (int i = 0; i < nd; i++) world_remove_entity_ptr(w, dead[i]);   /* then one at a time, in the same order */
+    for (int i = 0; i < nd; i++) entity_free(dead[i]);
+    int nb = rm_snap(w, b, 64);
+    int same = ok && ok2 && na == nb && !memcmp(a, b, sizeof a[0] * (size_t)na);
+    /* the list: sheep, the two zombies, the two wolves, the chicken, then the leads; what pointed at the sheep stays */
+    int cleared = na == 8 && !a[1].ta && !a[1].tr && a[1].tl && !a[2].ta && a[2].tr && !a[2].tl, leads = 0;
+    for (int i = 0; i < na; i++) {
+        cleared &= !a[i].tg && !a[i].leashed && !a[i].ridden;
+        leads += a[i].kind == ENT_ITEM && a[i].ta == 420;
+    }
+    CHECK("entity removal: the batch leaves what one-by-one removal leaves", same, "batch %d entities, one by one %d", na, nb);
+    CHECK("entity removal: targets and leashes let go, two leads dropped, the rider off", cleared && leads == 2 && na == 6 + 2,
+          "cleared %d leads %d entities %d", cleared, leads, na);
+    kill_all_non_players(w);
+    audit_close(w, p);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -4688,6 +4765,7 @@ int main(int argc, char **argv) {
     RUN_GROUP("player_actions", test_player_actions(root));
     RUN_GROUP("parity_entities", test_parity_entities(root));
     RUN_GROUP("sweep_mobs", test_sweep_mobs(root));
+    RUN_GROUP("removal_batch", test_removal_batch(root));
 #undef RUN_GROUP
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

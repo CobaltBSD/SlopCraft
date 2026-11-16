@@ -19,6 +19,7 @@ typedef struct {
     ItemStack stack;        /* owned until a handler takes it (then zeroed) */
     int x, y, z;
     int64_t most, least;
+    Nbt *nbt;               /* SER_NBT; owned until a handler takes it (then NULL) */
 } MetaValue;
 
 static int read_value(MetaValue *v, int type, PRead *r) {
@@ -42,7 +43,7 @@ static int read_value(MetaValue *v, int type, PRead *r) {
             for (int k = 0; k < 8; k++) { v->most = (int64_t)(((uint64_t)v->most << 8) | u[k]); v->least = (int64_t)(((uint64_t)v->least << 8) | u[8 + k]); }
         }
         break;
-    case SER_NBT: nbt_free(pr_nbt(r)); break;
+    case SER_NBT: v->nbt = pr_nbt(r); break;
     default: return 0;
     }
     return !r->err;
@@ -320,6 +321,16 @@ static void apply_living(Entity *e, int index, MetaValue *v, int local) {
         /* rendering (rnd): PLAYER_MODEL_FLAG for RenderPlayer.setModelVisibilities, the local player's included (its
          * own client settings, echoed back by the server) */
         if (index == 13 && v->type == SER_BYTE) { e->model_parts = v->i & 0xFF; e->model_parts_set = 1; }
+        if ((index == 15 || index == 16) && v->type == SER_NBT) {
+            /* LEFT_SHOULDER_ENTITY / RIGHT_SHOULDER_ENTITY, the local player's too (LayerEntityOnShoulder draws them;
+             * an empty compound is a free shoulder) */
+            Nbt **slot = &lv->shoulder[index - 15];
+            nbt_free(*slot);
+            *slot = v->nbt && v->nbt->count > 0 ? v->nbt : NULL;
+            if (!*slot) nbt_free(v->nbt);
+            v->nbt = NULL;
+            return;
+        }
         if (local) return;
         if (index == 11 && v->type == SER_FLOAT) lv->absorption_amount = v->f;
         else if (index == 14 && v->type == SER_BYTE) lv->left_handed = v->i == 0;
@@ -435,6 +446,7 @@ void entity_apply_metadata(Entity *e, int index, int type, const uint8_t *data, 
     }
     free(v.s);
     stack_free(&v.stack);
+    nbt_free(v.nbt);
 }
 
 /* ------------------------------------------------------------------ positions */
@@ -630,8 +642,8 @@ static void client_item_tick(Entity *e) {
     if ((moved || e->ticksExisted % 25 == 0) &&
         blk_material(world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ))) == &MAT_LAVA) {
         e->motionY = (double)0.2f;
-        e->motionX = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
-        e->motionZ = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
+        e->motionX = (double)(jr_float_diff(&e->rand) * 0.2f);
+        e->motionZ = (double)(jr_float_diff(&e->rand) * 0.2f);
         (void)jr_next_float(&e->rand);   /* the burn sound's pitch: Entity.playSound is silent on a client */
     }
     float slip = 0.98f;
@@ -991,7 +1003,7 @@ Entity *entity_net_steered_vehicle(Entity *player) {
     return v != player && entity_net_can_passenger_steer(v) ? v : NULL;
 }
 
-static float status_pitch(Entity *e) { return (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f; }
+static float status_pitch(Entity *e) { return jr_float_diff(&e->rand) * 0.2f + 1.0f; }
 
 /* EntityLivingBase.handleStatusUpdate (with EntityPlayer's sounds) for the statuses every living entity shares: 2 / 33
  * / 36 / 37 hurt, 3 death, 29 / 30 shield block / break, 46 teleport (EntityLivingBase: 128 portal particles along

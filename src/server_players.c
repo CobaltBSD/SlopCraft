@@ -486,6 +486,7 @@ void sv_player_update_moving(ServerPlayer *sp) { sv_chunkmap_update_moving(sp); 
 
 void sv_player_set_game_type(ServerPlayer *sp, int gt) {
     player_set_game_type(sp->p, gt);
+    if (entity_living(&sp->p->e)) entity_living(&sp->p->e)->potions_dirty = 1;   /* setGameType: markPotionsDirty */
     for (int i = 0; i < g_server.player_count; i++) sv_send_player_list_gamemode(g_server.players[i], sp);
     sv_send_game_state(sp, 3, (float)gt);
     sv_send_abilities(sp);
@@ -511,6 +512,9 @@ void sv_player_sync(ServerPlayer *sp) {
     int caps = (p->disable_damage ? 1 : 0) | (p->is_flying ? 2 : 0) | (p->allow_flying ? 4 : 0) | (p->is_creative ? 8 : 0);
     if (caps != sp->last_caps) sv_send_abilities(sp);
     if (!sp->last_game_type_known || p->game_type != sp->last_game_type) {
+        /* a mode changed by a path other than sv_player_set_game_type: still EntityPlayerMP.setGameType's
+         * markPotionsDirty, so the spectator metadata and the trackers' visibility follow */
+        if (sp->last_game_type_known && entity_living(&p->e)) entity_living(&p->e)->potions_dirty = 1;
         sp->last_game_type_known = 1;
         sp->last_game_type = p->game_type;
         /* EntityPlayerMP.setGameType: any mode but spectator lets go of the camera */
@@ -545,32 +549,10 @@ static void sv_player_portal_tick(ServerPlayer *sp) {
     if (ps->time_until_portal > 0 && !sp->invulnerable_dimension_change) ps->time_until_portal--;
 }
 
-/* Is this entity a player the server serves over a connection? True for every player of a running server - single
- * player's own included, since it joins over the pipe - and false for the client's EntityPlayerSP and whenever no
- * server runs. The subsystems that used to be the local client's alone (statistics, advancements, the recipe book)
- * ask before they record anything, so that a served player's progress goes to its own ServerProgress tables and,
- * once the server has a thread of its own, the client's are not touched from it. */
-int server_is_served_player(const Entity *e) {
-    if (!g_server.running || !e || e->kind != ENT_PLAYER) return 0;
-    ServerPlayer *sp = sv_player_of(e);
-    return sp && sp->c != NULL;
-}
-
 /* the name of a player the server serves, or NULL for any other entity (maps.c keys its decorations by it) */
 const char *server_player_name(const Entity *e) {
     ServerPlayer *sp = g_server.running ? sv_player_of(e) : NULL;
     return sp && sp->c ? sp->name : NULL;
-}
-
-/* ICommandSender.sendMessage for a player the server serves: one SPacketChat as a system message. Returns 1 when
- * it went out, so a caller that would otherwise write into the local client's chat (combat.c's tamed-pet death
- * message) can tell that it does not have to - and, with a server thread, must not. */
-int server_send_player_message(Entity *player, const char *text) {
-    if (!g_server.running || !player || !text || !text[0]) return 0;
-    ServerPlayer *sp = sv_player_of(player);
-    if (!sp || !sp->c) return 0;
-    sv_send_chat_text(sp, text, CHAT_SYSTEM);
-    return 1;
 }
 
 /* the same with an ITextComponent (JSON), e.g. a tamed pet's CombatTracker message to its owner */
@@ -877,8 +859,11 @@ void sv_player_tick(ServerPlayer *sp) {
 
 void sv_players_tick(void) {
     for (int i = g_server.player_count - 1; i >= 0; i--) sv_player_tick(g_server.players[i]);
-    /* MinecraftServer.updateTimeLightAndEntities: one player's latency every 600 ticks */
-    if (g_server.tick_counter % 600 == 0) sv_broadcast_player_list_latency();
+    /* PlayerList.onTick: everyone's latency once playerPingIndex passes 600 (every 601 ticks) */
+    if (++g_server.player_ping_index > 600) {
+        sv_broadcast_player_list_latency();
+        g_server.player_ping_index = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ respawning and changing dimension

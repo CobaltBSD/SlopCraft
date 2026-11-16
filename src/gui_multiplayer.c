@@ -26,7 +26,7 @@ Screen *(*net_container_screen_factory)(Game *g, int window_id, const char *type
 /* ================================================================== servers.dat */
 typedef struct {
     char name[128];
-    char ip[256];
+    char ip[512];            /* the 128-char address field: up to 384 bytes of UTF-8 */
     char *icon_b64;          /* "icon" tag (base64 PNG without prefix), malloc'd or NULL */
     int accept_textures;     /* -1 prompt (tag absent), 0 disabled, 1 enabled */
 } ServerData;
@@ -855,7 +855,7 @@ typedef struct {
     TextField name, ip;
     int edit_index;          /* -1 add */
     int accept_textures;
-    char init_name[128], init_ip[256];
+    char init_name[128], init_ip[512];
     int inited;
 } AddServerData;
 
@@ -877,7 +877,7 @@ static void add_update(AddServerData *d) {
 static void add_init(Screen *s, Game *g) {
     (void)g;
     AddServerData *d = s->data;
-    char name[256], ip[256];
+    char name[256], ip[512];
     if (d->inited) { snprintf(name, sizeof name, "%s", d->name.text); snprintf(ip, sizeof ip, "%s", d->ip.text); }
     else { snprintf(name, sizeof name, "%s", d->init_name); snprintf(ip, sizeof ip, "%s", d->init_ip); }
     int w = s->width, h = s->height;
@@ -991,7 +991,7 @@ static void direct_update(DirectData *d) {
 static void direct_init(Screen *s, Game *g) {
     (void)g;
     DirectData *d = s->data;
-    char text[256];
+    char text[512];
     snprintf(text, sizeof text, "%s", g_options.last_server);   /* initGui: setText(gameSettings.lastServer) */
     int w = s->width, h = s->height;
     bl_clear(&d->buttons);

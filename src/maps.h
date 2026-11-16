@@ -134,7 +134,7 @@ void book_open(Player *p, int hand, int is_unsigned);      /* EntityPlayerSP.ope
 Screen *screen_book(Player *p, int hand, int is_unsigned);
 
 /* ---- rendering (render_map.c) ---- */
-void render_map_first_person(Player *p, float partial, float pitch, float equip, float swing);
+void render_map_first_person(Player *p, float partial, float pitch, float equip, float swing, const ItemStack *map);
 void render_map_first_person_side(Player *p, float equip, int right_side, float swing, const ItemStack *map);
 void render_map_in_frame(World *w, const ItemStack *map);
 void render_map_draw(MapData *d, int in_frame);            /* MapItemRenderer.renderMap */

@@ -144,6 +144,8 @@ typedef struct SvWindow {
     int forge_handle, forge_slots, forge_own;
     int forge_layout[MAX_SLOTS];
     ItemStack forge_items[MAX_SLOTS];
+    /* [luagui] whose GUI_FORGE window it is: the Forge layer's hooks (g_sv_forge_window_hooks) or a Lua container's */
+    const SvForgeWindowHooks *fh;
     /* [luaent] GUI_MOD_INV: the slots point into the mod layer's own array (entity_items), kept alive by it while the
      * window is open (mod_c->closed lets go) */
     SvModContainer mod_c;
@@ -272,8 +274,11 @@ static void forge_reload(SvWindow *w, int tick) {
     size_t len = 0;
     uint8_t *data;
     Nbt *root;
-    if (w->kind != GUI_FORGE || !g_sv_forge_window_hooks.read) return;
-    data = g_sv_forge_window_hooks.read(w->forge_handle, tick, &len);
+    if (w->kind != GUI_FORGE || !w->fh) return;
+    /* [luagui] a Lua container's own slots come straight from its inventories */
+    if (w->fh->load) { w->fh->load(w->forge_handle, w->forge_items, w->forge_own, tick); return; }
+    if (!w->fh->read) return;
+    data = w->fh->read(w->forge_handle, tick, &len);
     root = data && len ? nbt_parse(data, len) : NULL;
     free(data);
     if (!root) return;
@@ -291,7 +296,9 @@ static void forge_store(SvWindow *w) {
     Nbt *root, *items;
     uint8_t *data;
     size_t len = 0;
-    if (w->kind != GUI_FORGE || !g_sv_forge_window_hooks.write) return;
+    if (w->kind != GUI_FORGE || !w->fh) return;
+    if (w->fh->store) { w->fh->store(w->forge_handle, w->forge_items, w->forge_own); return; }   /* [luagui] */
+    if (!w->fh->write) return;
     root = nbt_new(TAG_COMPOUND, "");
     items = nbt_new(TAG_LIST, "Items");
     items->list_type = TAG_COMPOUND;
@@ -304,27 +311,33 @@ static void forge_store(SvWindow *w) {
     nbt_add(root, items);
     data = nbt_serialize(root, &len);
     nbt_free(root);
-    if (data) g_sv_forge_window_hooks.write(w->forge_handle, data, len);
+    if (data) w->fh->write(w->forge_handle, data, len);
     free(data);
 }
 
 /* Slot.isItemValid / Slot.getSlotStackLimit of the mod's own slots */
 static int forge_valid(Container *c, int i, const ItemStack *st) {
     SvWindow *w = c->owner;
-    if (!g_sv_forge_window_hooks.valid || c->slots[i].inv != INV_TILE) return 1;
-    return g_sv_forge_window_hooks.valid(w->forge_handle, c->slots[i].index, st);
+    if (!w->fh->valid || c->slots[i].inv != INV_TILE) return 1;
+    return w->fh->valid(w->forge_handle, c->slots[i].index, st);
 }
 
 static int forge_can_take(Container *c, int i) {
     SvWindow *w = c->owner;
-    if (!g_sv_forge_window_hooks.can_take || c->slots[i].inv != INV_TILE) return 1;
-    return g_sv_forge_window_hooks.can_take(w->forge_handle, c->slots[i].index);
+    if (!w->fh->can_take || c->slots[i].inv != INV_TILE) return 1;
+    return w->fh->can_take(w->forge_handle, c->slots[i].index);
+}
+
+/* [luagui] Slot.onTake of the mod's own slots (a Lua container's) */
+static void forge_taken(Container *c, int i, ItemStack *taken) {
+    SvWindow *w = c->owner;
+    if (w->fh->taken && c->slots[i].inv == INV_TILE) w->fh->taken(w->forge_handle, c->slots[i].index, taken);
 }
 
 static int forge_limit(Container *c, int i) {
     SvWindow *w = c->owner;
-    if (!g_sv_forge_window_hooks.limit || c->slots[i].inv != INV_TILE) return 64;
-    return g_sv_forge_window_hooks.limit(w->forge_handle, c->slots[i].index);
+    if (!w->fh->limit || c->slots[i].inv != INV_TILE) return 64;
+    return w->fh->limit(w->forge_handle, c->slots[i].index);
 }
 
 /* [luaent] Slot.isItemValidForSlot / getSlotStackLimit over a Lua mod's inventory (IInventory.isItemValidForSlot,
@@ -783,6 +796,8 @@ static ItemStack transfer_forge(Container *c, int n) {
     ItemStack *st = c->slots[n].st;
     int own_first = 1;
     if (stack_empty(st)) return ret;
+    /* [luagui] a Lua container's own transferStackInSlot */
+    if (w->fh->transfer && w->fh->transfer(w->forge_handle, c, n, &ret)) return ret;
     for (int i = 0; i < c->count; i++)
         if ((c->slots[i].inv == INV_TILE) != (i < w->forge_own)) own_first = 0;
     if (own_first) return transfer_tile_then_player(c, n, w->forge_own, 0);
@@ -822,6 +837,7 @@ static void build_container(SvWindow *w, Player *p) {
         c->custom_limit = forge_limit;
         c->custom_can_take = forge_can_take;
         c->transfer = transfer_forge;
+        if (w->fh->taken) c->on_take = forge_taken;
         return;
     case GUI_INVENTORY:
         w->craft.w = w->craft.h = 2;
@@ -1038,7 +1054,7 @@ static int can_interact_with(ServerPlayer *sp, SvWindow *w) {
     World *world = p ? p->e.world : NULL;
     if (!p || !world) return 0;
     if (w->kind == GUI_INVENTORY || w->kind == GUI_ENDER_CHEST) return 1;
-    if (w->kind == GUI_FORGE) return !g_sv_forge_window_hooks.can_interact || g_sv_forge_window_hooks.can_interact(w->forge_handle);
+    if (w->kind == GUI_FORGE) return !w->fh->can_interact || w->fh->can_interact(w->forge_handle);
     /* [luaent] IInventory.isUsableByPlayer: the inventory is still there (its tile entity was not removed) and, for one
      * at a position, the player within 8 blocks of it */
     if (w->kind == GUI_MOD_INV && w->mod_c.alive && !w->mod_c.alive(w->mod_c.inv)) return 0;
@@ -1120,7 +1136,7 @@ static void window_dispose(ServerPlayer *sp, SvWindow *w) {
     /* Container.onContainerClosed of the mod's Container, after its slots have the window's last contents */
     if (w->kind == GUI_FORGE) {
         forge_store(w);
-        if (g_sv_forge_window_hooks.closed) g_sv_forge_window_hooks.closed(w->forge_handle);
+        if (w->fh->closed) w->fh->closed(w->forge_handle);
     }
     /* [luaent] closeInventory; the window no longer holds the mod's inventory, whose slots are not the window's to free */
     if (w->kind == GUI_MOD_INV) {
@@ -1637,9 +1653,9 @@ void sv_window_tick(ServerPlayer *sp) {
 
 /* ================================================================== CPacketClickWindow */
 void sv_window_click(ServerPlayer *sp, PRead *r) {
-    int window = pr_u8(r);
-    int slot = pr_i16(r);
-    int button = pr_u8(r);
+    int window = pr_i8(r);                   /* CPacketClickWindow: readByte, readShort, readByte (signed, as slotClick */
+    int slot = pr_i16(r);                    /* gets them), readShort, readEnumValue(ClickType), readItemStack */
+    int button = pr_i8(r);
     int action = pr_i16(r);
     int mode = pr_varint(r);
     ItemStack claimed = pr_slot(r);
@@ -1659,8 +1675,7 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
     forge_reload(w, 0);
     ItemStack got;
     int own_click = 0;
-    if (w->kind == GUI_FORGE && g_sv_forge_window_hooks.click &&
-        g_sv_forge_window_hooks.click(w->forge_handle, slot, button, mode, &sp->p->cursor, &got)) {
+    if (w->kind == GUI_FORGE && w->fh->click && w->fh->click(w->forge_handle, slot, button, mode, &sp->p->cursor, &got)) {
         /* NetHandlerPlayServer.processClickWindow: openContainer.slotClick - the mod's own, which overrides it */
         forge_reload(w, 0);
         own_click = 1;
@@ -1711,6 +1726,16 @@ void sv_window_confirm(ServerPlayer *sp, int window, int action, int accepted) {
 /* CPacketEnchantItem -> Container.enchantItem, which for ContainerEnchantment is the offer the player clicked */
 void sv_window_enchant(ServerPlayer *sp, int window, int button) {
     SvWindow *w = sp ? sp->window : NULL;
+    /* [luagui] a Lua container's enchantItem: NetHandlerPlayServer.processEnchantItem asks the open container, if it
+     * is the window named, can craft and the player is no spectator, then detectAndSendChanges */
+    if (w && w->kind == GUI_FORGE && w->fh->button && w->window_id == window && sp->p) {
+        if (!w->can_craft || w->spectator || sp->p->game_type == 3) return;
+        forge_reload(w, 0);
+        w->fh->button(w->forge_handle, button);
+        forge_reload(w, 0);                  /* what the button changed */
+        detect_and_send_changes(sp, w, 0);
+        return;
+    }
     if (!w || w->kind != GUI_ENCHANTING_TABLE || w->window_id != window) return;
     if (button < 0 || button > 2 || !sp->p) return;
     if (w->spectator || !can_interact_with(sp, w)) return;
@@ -1850,10 +1875,11 @@ void sv_window_creative(ServerPlayer *sp, int slot, ItemStack st) {
  * contents follow as SPacketWindowItems, as Forge's server sends them. The window id, or -1. */
 /* window_id < 0: FML's openGui, announced with FML's OpenGui message; otherwise a Container the mod opened itself
  * (EntityPlayerMP.getNextWindowId, then its own packet to the client) under the id it already has */
-static int open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id, int x, int y, int z,
-                      const int *layout, int n, int window_id) {
+static int open_forge(ServerPlayer *sp, const SvForgeWindowHooks *hooks, int handle, const char *mod, int gui_id,
+                      int x, int y, int z, const int *layout, int n, int window_id) {
     if (!sp || !sp->p || n <= 0 || n > MAX_SLOTS) return -1;
     SvWindow *w = window_open(sp, GUI_FORGE, "forge:gui", "");
+    w->fh = hooks;
     if (window_id > 0) {
         w->window_id = window_id;
         sp->window_counter = window_id;
@@ -1892,11 +1918,17 @@ static int open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id,
 
 int sv_window_open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id, int x, int y, int z,
                          const int *layout, int n) {
-    return open_forge(sp, handle, mod, gui_id, x, y, z, layout, n, -1);
+    return open_forge(sp, &g_sv_forge_window_hooks, handle, mod, gui_id, x, y, z, layout, n, -1);
+}
+
+int sv_window_open_forge_hooks(ServerPlayer *sp, const SvForgeWindowHooks *hooks, int handle, const char *mod, int gui_id,
+                               int x, int y, int z, const int *layout, int n) {
+    return open_forge(sp, hooks ? hooks : &g_sv_forge_window_hooks, handle, mod, gui_id, x, y, z, layout, n, -1);
 }
 
 int sv_window_attach_forge(ServerPlayer *sp, int handle, int window_id, const int *layout, int n) {
-    return open_forge(sp, handle, "", 0, 0, 0, 0, layout, n, window_id <= 0 ? next_window_id(sp) : window_id);
+    return open_forge(sp, &g_sv_forge_window_hooks, handle, "", 0, 0, 0, 0, layout, n,
+                      window_id <= 0 ? next_window_id(sp) : window_id);
 }
 
 /* EntityPlayerMP.getNextWindowId */

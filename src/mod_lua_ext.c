@@ -292,6 +292,23 @@ const char *modlua_ext_block_def(lua_State *ls, int t, ModBlockDef *d) {
         lua_pop(ls, 1);
     }
     d->tick_rate = (int)tnum(ls, t, "tick_rate", 0);
+    /* [luasys] Block.getRenderLayer, and an IFluidBlock's own (sc.fluids.block, mod_lua_fluid.lua): no collision box,
+     * a ray that looks for liquids stops at a classic fluid's source and at any level of a finite one
+     * (BlockFluidBase.canCollideCheck), and entities ask it how full it is (mods.h g_forge_fluid_hook) */
+    {
+        static const char *const LAYERS[] = {"solid", "cutout_mipped", "cutout", "translucent", NULL};
+        const char *layer = tstr(ls, t, "render_layer", NULL), *fb = tstr(ls, t, "fluid_block", NULL);
+        for (int i = 0; layer && LAYERS[i]; i++) if (!strcmp(layer, LAYERS[i])) d->render_layer = i + 1;
+        if (layer && !d->render_layer) return "render_layer is solid, cutout_mipped, cutout or translucent";
+        if (fb) {
+            int finite = !strcmp(fb, "finite");
+            if (!finite && strcmp(fb, "classic")) return "fluid_block is classic or finite";
+            d->fluid = MOD_FLUID_FORGE;
+            d->has_state_flags = 1;
+            for (int m = 0; m < 16; m++)
+                d->state_flags[m] = (uint8_t)(MSF_VALID | MSF_NO_COLLISION | (finite || m == 0 ? MSF_COLLIDE_LIQUID : 0));
+        }
+    }
     return modlua_ent_block_def(ls, t, d);   /* [luaent] shapes, states past the metadata, comparators */
 }
 
@@ -1335,6 +1352,15 @@ static void push_draw(int pass, float partial, int width, int height) {
     lua_setmetatable(L, -2);
 }
 
+/* [luagui] a screen's layers (mod_lua_gui.c): a HUD-style draw object recording into out, pushed */
+ModDrawList *modlua_draw_begin(ModDrawList *out, float partial, int width, int height) {
+    ModDrawList *prev = g_dl;
+    g_dl = out;
+    push_draw(MOD_PASS_HUD, partial, width, height);
+    return prev;
+}
+void modlua_draw_end(ModDrawList *prev) { g_dl = prev; }
+
 static int pass_wanted(int pass) { return pass == MOD_PASS_TILES ? g_remote_tiles > 0 : g_render_count[pass == MOD_PASS_HUD] > 0; }
 
 /* One pass's callbacks, recorded into out. The caller holds the locks. */
@@ -1382,6 +1408,20 @@ static void record_pass(int pass, float partial, int width, int height, ModDrawL
         lua_pop(L, 2);
     }
     g_dl = NULL;
+}
+
+/* [luaevents] a Lua dimension's sky, cloud or weather renderer (IRenderHandler.render; mod_lua.c): the function on
+ * top of the stack called as mod's code with a world pass's draw object, what it draws recorded into out. The caller
+ * holds the locks. */
+int modlua_draw_into(const char *mod, ModDrawList *out, float partial) {
+    int ok;
+    ModDrawList *saved = g_dl;
+    g_dl = out;
+    if (g_game.player) rw_view_pos(g_game.player, partial, &g_cam[0], &g_cam[1], &g_cam[2]);
+    push_draw(MOD_PASS_WORLD, partial, 0, 0);
+    ok = run_as(mod, g_game.world, 1, 0);
+    g_dl = saved;
+    return ok;
 }
 
 /* THE FRAME'S RECORDINGS. A drawing callback runs on the client's thread with the tick lock (mods.h, THREADING), and
@@ -1559,19 +1599,20 @@ static int l_models_cube(lua_State *ls) {
 static int quads_of(int idx, float *out, int cap, int *particle) {
     int n = 0;
     idx = idx < 0 ? lua_gettop(L) + idx + 1 : idx;
+    /* [luaevents] the reads are raw: the quads are the mod's tables, read outside any protected call */
     if (!lua_istable(L, idx)) return 0;
-    lua_getfield(L, idx, "vertices");
+    (lua_pushliteral(L, "vertices"), lua_rawget(L, idx));
     if (lua_istable(L, -1)) {
         const Sprite *sp;
         const char *name;
         int si, face, cull;
-        lua_getfield(L, idx, "sprite");
+        (lua_pushliteral(L, "sprite"), lua_rawget(L, idx));
         name = lua_tostring(L, -1);
         si = name ? models_find_sprite(name) : -1;
         lua_pop(L, 1);
         sp = si >= 0 ? models_sprite(si) : NULL;
-        lua_getfield(L, idx, "face"); face = face_index(lua_tostring(L, -1)); lua_pop(L, 1);
-        lua_getfield(L, idx, "cull"); cull = face_index(lua_tostring(L, -1)); lua_pop(L, 1);
+        (lua_pushliteral(L, "face"), lua_rawget(L, idx)); face = face_index(lua_tostring(L, -1)); lua_pop(L, 1);
+        (lua_pushliteral(L, "cull"), lua_rawget(L, idx)); cull = face_index(lua_tostring(L, -1)); lua_pop(L, 1);
         if (cap > 0) {
             for (int v = 0; v < 4; v++) {
                 for (int a = 0; a < 3; a++) { lua_rawgeti(L, -1, v * 5 + a + 1); out[v * 3 + a] = (float)lua_tonumber(L, -1); lua_pop(L, 1); }
@@ -1584,8 +1625,8 @@ static int quads_of(int idx, float *out, int cap, int *particle) {
                 out[13 + v * 2] = sp ? sp->v0 + (sp->v1 - sp->v0) * w : w;
             }
             out[20] = (float)(face < 0 ? 1 : face);
-            lua_getfield(L, idx, "tint"); out[21] = lua_isnumber(L, -1) ? (float)lua_tonumber(L, -1) : -1.0f; lua_pop(L, 1);
-            lua_getfield(L, idx, "shade"); out[22] = lua_isnil(L, -1) || lua_toboolean(L, -1) ? 1.0f : 0.0f; lua_pop(L, 1);
+            (lua_pushliteral(L, "tint"), lua_rawget(L, idx)); out[21] = lua_isnumber(L, -1) ? (float)lua_tonumber(L, -1) : -1.0f; lua_pop(L, 1);
+            (lua_pushliteral(L, "shade"), lua_rawget(L, idx)); out[22] = lua_isnil(L, -1) || lua_toboolean(L, -1) ? 1.0f : 0.0f; lua_pop(L, 1);
             out[23] = (float)cull;
             out[24] = (float)si;
             if (*particle < 0) *particle = si;
@@ -2050,6 +2091,7 @@ static int l_worldgen_generator(lua_State *ls) {
 static int g_core_phase;
 
 void modlua_core_phase(int on) { g_core_phase = on; }
+int modlua_core_phase_open(void) { return g_core_phase; }   /* [luaevents] mod_lua.c sandbox_view */
 
 /* sc.core.transform(fn(modid, file, source) -> source): every later mod's Lua passes through it as it loads */
 static int l_core_transform(lua_State *ls) {
@@ -2316,10 +2358,12 @@ void modlua_ext_open(void) {
     mods_listen(MOD_EV_WORLD_LOAD, MOD_PRIO_HIGHEST, 1, cap_world_listener, NULL);
     mods_listen(MOD_EV_WORLD_SAVE, MOD_PRIO_LOWEST, 1, cap_world_listener, NULL);
     mods_listen(MOD_EV_WORLD_UNLOAD, MOD_PRIO_LOWEST, 1, cap_world_listener, NULL);
+    modlua_sys_open();   /* [luasys] the fourth part of the API (mod_lua_sys.c) */
 }
 
 void modlua_ext_lifecycle(const char *phase) {
     modlua_ent_lifecycle(phase);   /* [luaent] */
+    modlua_sys_lifecycle(phase);   /* [luasys] */
     /* by "ready" the registries are frozen and the mods' blocks have their ids ("init" runs before the blocks are
      * registered): the tiles' blocks are known; tile types with a render draw */
     if (!strcmp(phase, "ready")) {
@@ -2334,6 +2378,7 @@ void modlua_ext_lifecycle(const char *phase) {
 }
 
 void modlua_ext_close(void) {
+    modlua_sys_close();   /* [luasys] */
     modlua_ent_close();   /* [luaent] */
     g_tile_count = 0;
     g_tile_provider = -1;

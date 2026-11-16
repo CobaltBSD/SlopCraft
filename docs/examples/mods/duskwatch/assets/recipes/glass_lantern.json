@@ -1,0 +1,10 @@
+{
+    "type": "forge:ore_shaped",
+    "pattern": [ "GSG", "SLS", "GSG" ],
+    "key": {
+        "G": { "type": "forge:ore_dict", "ore": "paneGlass" },
+        "S": { "item": "#SANDY" },
+        "L": { "item": "minecraft:torch" }
+    },
+    "result": { "item": "minecraft:sea_lantern", "count": 1, "nbt": "{display:{Name:\"Duskwatch Lantern\"}}" }
+}

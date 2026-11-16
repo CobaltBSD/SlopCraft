@@ -21,7 +21,7 @@ Entity *world_entity_at(World *w, int i);
 DamageSource ds_explosion(Entity *exploder);   /* combat.c */
 double ench_blast_reduction(Entity *e, double amount);   /* combat.c */
 
-typedef struct { int x, y, z; int32_t hash; int order; } EPos;
+typedef struct { int x, y, z; int32_t hash; int order, bucket; } EPos;
 
 static int32_t blockpos_hash(int x, int y, int z) {
     /* Vec3i.hashCode: (getY() + getZ() * 31) * 31 + getX() */
@@ -30,15 +30,16 @@ static int32_t blockpos_hash(int x, int y, int z) {
 
 static int32_t spread(int32_t h) { return h ^ (int32_t)((uint32_t)h >> 16); }
 
-static int g_cap;
+/* HashSet iteration order: by bucket (spread(hash) & (table size - 1), filled in before the sort), then insertion
+ * order within a bucket. [simperf] the bucket used to come from a file-wide table size, which explosions on the
+ * client's and the server's threads at once could trample; it is the entry's own now. */
 static int epos_cmp(const void *a, const void *b) {
     const EPos *p = a, *q = b;
-    int ba = spread(p->hash) & (g_cap - 1), bb = spread(q->hash) & (g_cap - 1);
-    if (ba != bb) return ba < bb ? -1 : 1;
+    if (p->bucket != q->bucket) return p->bucket < q->bucket ? -1 : 1;
     return p->order - q->order;
 }
 
-float world_block_density(World *w, Vec3d from, AABB bb) {
+static float world_block_density(World *w, Vec3d from, AABB bb) {
     double dx = 1.0 / ((bb.maxX - bb.minX) * 2.0 + 1.0);
     double dy = 1.0 / ((bb.maxY - bb.minY) * 2.0 + 1.0);
     double dz = 1.0 / ((bb.maxZ - bb.minZ) * 2.0 + 1.0);
@@ -93,8 +94,8 @@ static Entity *explosive_placed_by(Entity *exploder) {
 
 /* [entities] the client random of NetHandlerPlayClient's Explosion.doExplosionB(true) (block particles) and the
  * Explosion's own Random for fire (audit: both drew from World.rand, shifting the server's sequence) */
-static JRandom g_client_rand, g_fire_rand;
-static int g_rand_init;
+static __thread JRandom g_client_rand, g_fire_rand;   /* per thread: the client's and the server's explosions */
+static __thread int g_rand_init;
 static void expl_rand_init(void) {
     if (g_rand_init) return;
     /* [blocks] both are Java's new Random(), seeded from the clock (seedUniquifier ^ System.nanoTime) */
@@ -112,6 +113,10 @@ int (*g_explosion_hook)(World *w, int send, double x, double y, double z, float 
 static int explosion_rays(World *w, Entity *exploder, double x, double y, double z, float size, EPos **out) {
     EPos *set = NULL;
     int n = 0, cap = 0;
+    /* [simperf] HashSet.add's "already there?": an open-addressing table of indices into set, keyed by the position
+     * (it was a walk of the whole set at every step of every ray: ~31k steps against ~900 positions per TNT). The set
+     * and its insertion order are what they were. */
+    int *seen = NULL, seen_cap = 0;
     for (int i = 0; i < 16; i++)
         for (int j = 0; j < 16; j++)
             for (int k = 0; k < 16; k++) {
@@ -127,19 +132,38 @@ static int explosion_rays(World *w, Entity *exploder, double x, double y, double
                     if (b->material != &MAT_AIR) f -= (exploder_resistance(w, exploder, bx, by, bz, b) + 0.3f) * 0.3f;
                     if (f > 0.0f && !tnt_cart_spares(w, exploder, bx, by, bz, b)) {   /* canExplosionDestroyBlock */
                         int32_t h = blockpos_hash(bx, by, bz);
+                        if ((n + 1) * 2 > seen_cap) {   /* grow (and start) the table: at most half full */
+                            int ncap = seen_cap ? seen_cap * 2 : 1024;
+                            free(seen);
+                            seen = xmalloc(sizeof *seen * (size_t)ncap);
+                            for (int q = 0; q < ncap; q++) seen[q] = -1;
+                            seen_cap = ncap;
+                            for (int q = 0; q < n; q++) {
+                                uint32_t s = ((uint32_t)set[q].hash * 2654435761u) & (uint32_t)(seen_cap - 1);
+                                while (seen[s] >= 0) s = (s + 1) & (uint32_t)(seen_cap - 1);
+                                seen[s] = q;
+                            }
+                        }
+                        uint32_t s = ((uint32_t)h * 2654435761u) & (uint32_t)(seen_cap - 1);
                         int dup = 0;
-                        for (int q = 0; q < n; q++) if (set[q].hash == h && set[q].x == bx && set[q].y == by && set[q].z == bz) { dup = 1; break; }
+                        for (; seen[s] >= 0; s = (s + 1) & (uint32_t)(seen_cap - 1)) {
+                            const EPos *q = &set[seen[s]];
+                            if (q->hash == h && q->x == bx && q->y == by && q->z == bz) { dup = 1; break; }
+                        }
                         if (!dup) {
                             if (n == cap) { cap = cap ? cap * 2 : 256; set = xrealloc(set, sizeof(EPos) * (size_t)cap); }
                             set[n].x = bx; set[n].y = by; set[n].z = bz; set[n].hash = h; set[n].order = n;
+                            seen[s] = n;
                             n++;
                         }
                     }
                     px += rx * (double)0.3f; py += ry * (double)0.3f; pz += rz * (double)0.3f;
                 }
             }
-    g_cap = 16;
-    while (n > g_cap * 3 / 4) g_cap *= 2;
+    free(seen);
+    int table = 16;   /* HashMap's table after n adds: doubled whenever the size passes 3/4 of it */
+    while (n > table * 3 / 4) table *= 2;
+    for (int i = 0; i < n; i++) set[i].bucket = spread(set[i].hash) & (table - 1);
     if (n > 0) qsort(set, (size_t)n, sizeof(EPos), epos_cmp);
     *out = set;
     return n;
@@ -224,7 +248,7 @@ static void explosion_b(World *w, Entity *exploder, double x, double y, double z
                         int particles, EPos *set, int n, int packet, Entity **kb_players, double *kb, int nkb) {
     Entity *placer = explosive_placed_by(exploder);
     world_play_sound(w, NULL, x, y, z, "entity.generic.explode", SC_BLOCKS, 4.0f,
-                     (1.0f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f) * 0.7f);
+                     (1.0f + jr_float_diff(&w->rand) * 0.2f) * 0.7f);
     /* [entities] the client's Explosion (SPacketExplosion, players within 64 blocks) always damagesTerrain: a big
      * explosion shows EXPLOSION_HUGE even when the server's did not break blocks (then its block list is empty); its
      * block particles use the client's World.rand (audit: LARGE for non-griefing explosions, particles from the server's

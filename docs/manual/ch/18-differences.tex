@@ -1,7 +1,7 @@
 \chapter{Differences from the Java client}
 \label{ch:differences}
 
-The project's rule (\src{docs/DESIGN.md}) is that SlopCraft has the whole of Minecraft 1.12.2's behaviour, with four
+The project's rule (\src{docs/DESIGN.md}) is that SlopCraft has the whole of Minecraft 1.12.2's behaviour, with five
 exceptions and no others:
 
 \begin{enumerate}[nosep]
@@ -11,11 +11,27 @@ exceptions and no others:
   \item the LuaJIT modding API;
   \item deviations that improve performance or quality of life without meaningfully altering world generation,
         gameplay or compatibility --- a player cannot tell, worlds load the same in both games, servers stay fully
-        playable, and nothing tick-dependent moves.
+        playable, and nothing tick-dependent moves;
+  \item the debug screen's Java line: with no Java runtime running, the first line of F3's right column reads
+        ``SlopCraft \textless build\textgreater{} 64bit'' where vanilla names the runtime (with the Forge layer, which
+        runs one, it is vanilla's own).
 \end{enumerate}
 
+\noindent DESIGN.md sets two further rules beside those five, and they are the only other places a difference may
+come from:
+
+\begin{itemize}[nosep]
+  \item \textbf{UltraFPS mode.} With \flag{--ultrafps}, and only then, larger deviations are tolerated for frame rate
+        and memory, provided compatibility and world generation stay identical (Chapter~\ref{ch:ultrafps}). Without
+        the flag none of them applies, and everything in this chapter describes the client in that state.
+  \item \textbf{The Forge layer.} The Forge compatibility layer is held to Forge's behaviour except where it concerns
+        Java-specific functionality that cannot be reconciled with a C engine --- coremods transforming
+        Minecraft's own bytecode, say, when there is no Minecraft bytecode to transform. Those limits are the Forge
+        chapter's to list (Chapter~\ref{ch:forge}).
+\end{itemize}
+
 \noindent This chapter collects, in one place, every way the client is known to behave differently from
-Minecraft~1.12.2, and says which of the four exceptions allows it. A difference that none of them allows is not
+Minecraft~1.12.2, and says which of the five exceptions allows it. A difference that none of them allows is not
 hidden: it is listed at the end of this chapter, and in its own chapter as a deviation box that says so, until it is
 fixed. The chapter is assembled from the parity audit in \src{docs/parity}, where each per-system report classifies
 every vanilla class as ported exactly, simplified or missing; the tables of the per-system chapters carry the detail.
@@ -34,8 +50,11 @@ online mode refuses it with ``Failed to verify username!'' --- every offline-mod
 normally, and the encryption a server or a proxy asks for is done in full (Chapter~\ref{ch:network}). A dedicated
 SlopCraft server writes \texttt{online-mode=false} and refuses to start with \texttt{true} rather than pretend to have
 checked; players are identified by name with the offline UUID, and a profile the cache does not know is the name's
-offline profile rather than one looked up in Mojang's profile repository. Skins and capes are not downloaded, so
-every player has the default skin. Realms does not exist, and the usage snooper sends nothing (its settings screen
+offline profile rather than one looked up in Mojang's profile repository. Skins and capes are not downloaded from
+\texttt{textures.minecraft.net}: one the vanilla launcher has already cached (\texttt{<assets>/skins}) is shown exactly
+as vanilla shows it, after the same signature check (\src{src/skins.c}, Chapter~\ref{ch:rendering}), and a player whose
+skin is not cached keeps the default Steve or Alex skin of their UUID --- which is what vanilla shows until its download
+completes. Realms does not exist, and the usage snooper sends nothing (its settings screen
 shows what it would report).
 \end{deviation}
 
@@ -70,7 +89,7 @@ or a client on the other end receives, or the tick on which anything happens.
   \item Sound: Ogg Vorbis is decoded by Xiph's libvorbisfile instead of JOrbis; the two are not sample-exact with
         each other (Chapter~\ref{ch:sound}).
   \item Servers: an RCON command runs on the server thread between two ticks instead of on its own, mid-tick; the
-        watchdog's crash report has no JVM thread dump; \texttt{eula.txt} is created accepted; the entity metadata
+        watchdog's crash report has no JVM thread dump; the entity metadata
         sent is worked out from the entity's fields rather than kept in a watcher; a resource pack over
         \texttt{https} trusts a JRE's \texttt{cacerts} when one is found and the operating system's roots otherwise
         (Chapter~\ref{ch:network}).

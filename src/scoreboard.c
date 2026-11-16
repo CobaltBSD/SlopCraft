@@ -369,7 +369,7 @@ int sb_slot_number(const char *s) {
     return -1;
 }
 const char *sb_slot_name(int slot) {
-    static char buf[64];
+    static __thread char buf[64];
     if (slot == 0) return "list";
     if (slot == 1) return "sidebar";
     if (slot == 2) return "belowName";
@@ -657,11 +657,6 @@ int sb_team_members(const SbTeam *t, const char **out, int max) {
     free(k);
     return n;
 }
-/* ScorePlayerTeam.formatPlayerName */
-void sb_team_format(const SbTeam *t, const char *name, char *out, size_t n) {
-    if (!t) snprintf(out, n, "%s", name);
-    else snprintf(out, n, "%s%s%s", t->prefix, name, t->suffix);
-}
 
 static void clear_all(void) {
     for (int i = 0; i < S.nobj; i++) { free(S.objs[i]->name); free(S.objs[i]->display); free(S.objs[i]); }
@@ -879,10 +874,6 @@ SbTeam *sb_entity_team(Entity *e) {
     char buf[64];
     return sb_team_of(sb_entity_entry(e, buf, sizeof buf));
 }
-int sb_entity_on_team(Entity *e, const SbTeam *t) {
-    SbTeam *mine = sb_entity_team(e);
-    return mine && t && mine == t;   /* Team.isSameTeam: same object */
-}
 int sb_entity_same_team(Entity *e, Entity *other) {
     if (!e || !other) return 0;
     SbTeam *t = sb_entity_team(e);
@@ -1008,11 +999,14 @@ static void award_kill_score(Entity *killer, Entity *victim) {
 void sb_on_death(Entity *victim, Entity *attacker) {
     if (!victim || !live() || S.nobj == 0) return;
     if (victim->kind == ENT_PLAYER && victim->player) {
-        /* EntityPlayerMP.onDeath: deathCount; the attacker's awardKillScore does nothing for a mob (and the player can
-         * not be credited with its own kill); addStat(DEATHS) comes through stat_add; takeStat(TIME_SINCE_DEATH) */
+        /* EntityPlayerMP.onDeath: deathCount; then getAttackingEntity().awardKillScore(this, scoreValue, source),
+         * whatever the scoreValue - Entity's does nothing to the scoreboard, EntityPlayerMP's counts totalKillCount,
+         * playerKillCount and the team kills (and not a player's own kill); addStat(DEATHS) comes through stat_add;
+         * takeStat(TIME_SINCE_DEATH) */
         char vbuf[64];
         const char *vname = sb_entity_entry(victim, vbuf, sizeof vbuf);
         increment_all(CR_DEATHS, vname);
+        if (attacker && attacker->kind == ENT_PLAYER && attacker->player) award_kill_score(attacker, victim);
         sb_take_stat(vname, "stat.timeSinceDeath");
         return;
     }

@@ -1,0 +1,138 @@
+\subsection{Structures}
+\label{sec:modding-structures}
+
+\begin{verbatim}
+sc.structures.register {
+    name = "Tower",                        -- getStructureName: data/Tower.dat, /locate Tower
+    dimensions = { 0 }, range = 8,         -- MapGenBase.range: how far from a chunk starts are made
+    spacing = { 32, 8, 14357618 },         -- one per 32x32 chunks, 8 apart at least, the salt
+    biomes = { "minecraft:plains", "minecraft:forest" }, biome_radius = 0,
+    start = function(start, ctx)           -- getStructureStart: the components
+        local f = sc.structures.random_facing(ctx.random)
+        local box = sc.structures.component_box(ctx.x * 16, 64, ctx.z * 16, 0, 0, 0, 9, 12, 9, f)
+        local base = start:add { type = "tower_base", box = box, facing = f, data = { floors = 3 } }
+        add_rooms(start, base, ctx.random)  -- buildComponent: the mod's own recursion
+        start:mark_available_height(ctx.random, 10)
+    end,
+    pieces = {                             -- addComponentParts, by the piece's type
+        tower_base = function(piece, view)
+            view:fill(0, 0, 0, 8, 11, 8, "minecraft:stonebrick", "minecraft:air")
+            view:set(4, 11, 4, { "minecraft:stone_slab", { half = "top" } })
+            view:chest(4, 1, 4, "tower:chests/top")
+        end,
+        tower_room = { build = function(piece, view) ... end },
+    },
+}
+sc.structures.replace("ravine", {})        -- InitMapGenEvent: no ravines
+sc.structures.replace("cave", { generate = function(chunk, ctx) chunk:vanilla(); ... end })
+\end{verbatim}
+
+A structure of the mod's own is a \java{MapGenStructure}: \texttt{sc.structures.register} gives it a name (letters,
+digits and \texttt{\_}, none of vanilla's eight), its \texttt{dimensions} (the overworld when none are listed) and the
+three functions a Forge mod overrides. \texttt{can\_spawn(ctx)} is \java{canSpawnStructureAtCoords}; a structure with a
+\texttt{spacing = \{spacing, separation, salt [, averaged]\}} may leave it out, and then a chunk holds a start when the
+spacing grid picks it, as \java{MapGenScatteredFeature} and \java{MapGenVillage} pick theirs (\texttt{averaged} as the
+end city, the monument and the mansion do), and when \texttt{biomes} are all there is within \texttt{biome\_radius} of
+the chunk's centre (\java{BiomeProvider.areBiomesViable}). \texttt{start(start, ctx)} is \java{getStructureStart}: it
+adds the components with \texttt{start:add\{type, box, facing, depth, data\}} --- \texttt{box} is
+\java{StructureBoundingBox}'s \texttt{\{x0, y0, z0, x1, y1, z1\}}, \texttt{facing} the coordBaseMode
+(\texttt{"north"}, \texttt{"south"}, \texttt{"west"}, \texttt{"east"} or none), \texttt{depth} the componentType and
+\texttt{data} the piece's own fields --- and grows them as \java{buildComponent} does, in the mod's own functions;
+\texttt{start:intersecting(box)} is \java{StructureComponent.findIntersecting}, \texttt{start:mark\_available\_height(
+random, offset)} and \texttt{start:set\_random\_height(random, min, max)} are \java{StructureStart}'s, and
+\texttt{start.data} is what \java{writeToNBT} would keep. A start with no piece, or with \texttt{start.sizeable =
+false}, is not \java{isSizeableStructure}: it is remembered and never built. Each piece's \texttt{build(piece, view)}
+--- \texttt{pieces[type]}, a function or \texttt{\{build = fn\}}, else the structure's \texttt{build} --- is
+\java{addComponentParts}; returning \texttt{false} drops the piece from its start, as vanilla's does.
+
+\texttt{ctx} is what vanilla's methods read: \texttt{ctx.x}, \texttt{ctx.z} (the chunk), \texttt{ctx.dimension},
+\texttt{ctx.seed}, \texttt{ctx.random} --- \java{MapGenBase.rand}, seeded for the chunk as
+\java{MapGenStructure.recursiveGenerate} seeds it and with its first \texttt{nextInt()} drawn, so a structure's
+decisions are the same for a seed whoever asks --- and \texttt{ctx:biome(x, z)} (id and registry name, from the
+generator: no chunk is read), \texttt{ctx:biomes\_viable(x, z, radius, biomes)}, \texttt{ctx:spaced(spacing,
+separation, salt [, averaged])}, \texttt{ctx:random\_for(x, z, salt)} (\java{World.setRandomSeed}) and
+\texttt{ctx:sea\_level()}. A Random here has \texttt{:int([n])}, \texttt{:float()}, \texttt{:double()},
+\texttt{:bool()}, \texttt{:long()} and \texttt{:gaussian()}.
+
+\paragraph{When it generates.} A Forge mod with no chunk generator of its own builds its \java{MapGenStructure} from
+an \java{IWorldGenerator}; so does the engine, with the rule the Lua ores keep (\emph{The rest of the API}, above):
+once a chunk and its eight neighbours are populated, the starts within \texttt{range} chunks of it are made
+(\java{generate}) and every start whose box reaches the chunk's blocks \texttt{16x + 8} to \texttt{16x + 23} is built there
+(\java{generateStructure}), with \java{GameRegistry.generateWorld}'s Random for the chunk, the structures in the order
+they were registered. No later populate can then reach the blocks a piece takes, so neither vanilla's generation nor
+a Forge mod's sees a Lua structure, and a world comes out the same whatever order its chunks were generated in. A
+piece is built only inside the chunk's box, a slice per chunk, and is whole once the chunks around it are there; a
+structure should keep within \texttt{range} chunks of its start, as vanilla's do. Making the starts at populate
+rather than as each chunk generates changes nothing a world shows --- \java{canSpawnStructureAtCoords} and
+\java{getStructureStart} are functions of the seed and the chunk --- and keeps the mods' code off the threads that
+generate terrain.
+
+\paragraph{Saved.} The starts are kept in \src{<world>/data/<Name>.dat} as \java{MapGenStructureData} keeps them:
+\texttt{\{data: \{Features: \{"[x,z]": ...\}\}\}}, each start's \java{writeStructureComponentsToNBT} --- \texttt{id},
+\texttt{ChunkX}, \texttt{ChunkZ}, \texttt{BB}, \texttt{Children} (each piece's \texttt{id}, \texttt{BB}, \texttt{O},
+\texttt{GD} and its \texttt{data}) and the start's \texttt{data} --- written with the world and read back the first time
+the structure is used, so a piece changed or dropped stays so. A structure in more than one dimension keeps each
+other dimension's in \src{<Name>\_DIM<n>.dat}.
+
+\paragraph{Finding one.} \texttt{/locate <Name>} answers for the mod's structure: \texttt{nearest(ctx, x, z)} when
+the structure has one (\java{getNearestStructurePos}), else \java{findNearestStructurePosBySpacing} over a hundred
+rings of the spacing grid, else an outward scan over chunks (\texttt{locate\_range} rings, 100 by default) asking
+\texttt{can\_spawn}. \texttt{sc.structures.nearest(name, x, z [, dim])} is the same for the mod;
+\texttt{.is\_inside(name, x, y, z [, dim])} is \java{isInsideStructure} (a piece's box holds the position),
+\texttt{.in\_bounds} is \java{isPositionInStructure} (the start's box), \texttt{.at} gives the start
+(\java{getStructureAt}), \texttt{.starts(name [, dim])} the structure map, \texttt{.list()} the names.
+\texttt{sc.structures.box}, \texttt{.component\_box(x, y, z, ox, oy, oz, sx, sy, sz, facing)}
+(\java{getComponentToAddBoundingBox}), \texttt{.intersects(a, b)}, \texttt{.inside(box, x, y, z)} and
+\texttt{.random\_facing(random)} help with the boxes.
+
+\paragraph{The view.} A piece's \texttt{view} is \java{StructureComponent}'s helpers on the world, in the piece's own
+coordinates: with a facing, from its box's corner and turned as \java{getXWithOffset} turns them, the blocks mirrored
+and rotated as \java{setBlockState} does; without one, the world's coordinates. Only the chunk's box is written;
+\texttt{view.box} is that box, \texttt{view.random} the Random, \texttt{view.x}, \texttt{view.z} the chunk. A block
+is \texttt{"name"}, \texttt{"name@meta"} or \texttt{\{"name", \{property = value\}\}}.
+
+\begin{longtable}{@{}p{0.42\linewidth}p{0.52\linewidth}@{}}
+\toprule
+\textbf{Call} & \textbf{} \\
+\midrule
+\endhead
+\texttt{view:set(x, y, z, block)}, \texttt{:get(x, y, z)} & \java{setBlockState}; \java{getBlockStateFromPos} (name,
+    metadata; air outside the box) \\
+\texttt{view:fill(x0, y0, z0, x1, y1, z1, boundary [, inside [, existing\_only]])} & \java{fillWithBlocks} \\
+\texttt{view:fill\_air(x0, y0, z0, x1, y1, z1)} & \java{fillWithAir} \\
+\texttt{view:random\_fill(chance, x0, \ldots, z1, boundary [, inside [, existing\_only [, sky]]])} &
+    \java{generateMaybeBox} \\
+\texttt{view:random\_place(chance, x, y, z, block)} & \java{randomlyPlaceBlock} \\
+\texttt{view:rare\_fill(x0, \ldots, z1, block [, existing\_only])} & \java{randomlyRareFillWithBlocks} \\
+\texttt{view:clear\_up(x, y, z)}, \texttt{:fill\_down(x, y, z, block)} & \java{clearCurrentPositionBlocksUpwards},
+    \java{replaceAirAndLiquidDownwards} \\
+\texttt{view:chest(x, y, z, loot\_table)} & \java{generateChest}: facing as \java{BlockChest.correctFacing} turns it,
+    the table and \texttt{random:long()} as its seed \\
+\texttt{view:dispenser(x, y, z, facing, loot\_table)}, \texttt{:spawner(x, y, z, entity)} & \java{createDispenser};
+    a mob spawner with \java{setEntityId} \\
+\texttt{view:average\_ground\_level()} & \java{getAverageGroundLevel} over the piece's columns in the box \\
+\texttt{view:liquid()} & \java{isLiquidInStructureBoundingBox} \\
+\texttt{view:inside(x, y, z)}, \texttt{:to\_world(x, y, z)} & the position is in the box; its world coordinates \\
+\texttt{view:offset(dx, dy, dz)} & \java{StructureComponent.offset}: the piece moves, and is saved moved \\
+\bottomrule
+\end{longtable}
+
+\paragraph{Replacing vanilla's.} \texttt{sc.structures.replace(kind, def)} is an \java{InitMapGenEvent} handler that
+sets \java{newGen}, while the mod loads; \texttt{kind} is the event's type --- \texttt{cave}, \texttt{ravine},
+\texttt{nether\_cave}, \texttt{village}, \texttt{mineshaft}, \texttt{stronghold}, \texttt{scattered\_feature},
+\texttt{ocean\_monument}, \texttt{woodland\_mansion}, \texttt{nether\_bridge}, \texttt{end\_city} --- and
+\texttt{def.dimensions} may keep it to some dimensions (Forge's event has none: every generator of the kind). A carver
+gets the chunk's primer: \texttt{generate(chunk, ctx)} is \java{MapGenBase.generate} (\texttt{ctx.random} seeded with
+the world's seed, as it begins), or \texttt{recursive(chunk, ctx)} is \java{recursiveGenerate}, called for every chunk
+within \texttt{range} with \texttt{ctx.random} seeded for it (\texttt{ctx.x}, \texttt{ctx.z} that chunk,
+\texttt{ctx.origin\_x}, \texttt{ctx.origin\_z} the one being generated); \texttt{chunk:set}, \texttt{:get},
+\texttt{:fill}, \texttt{:height} are the chunk generator's, and \texttt{chunk:vanilla()} runs the engine's own carver
+on it (\java{getOriginalGen().generate}). A structure is a table as \texttt{register} takes, named as vanilla's unless it
+says otherwise; it is generated as vanilla's are, as each chunk generates and in populate with the generator's Random
+(what it returns for \texttt{village} is \java{hasVillageGenerated}), and \texttt{/locate}, the ender eye, the
+explorer's maps and the advancements' \texttt{feature} ask it; \texttt{generate(ctx)},
+\texttt{generate\_structure(ctx, random)}, \texttt{is\_inside(x, y, z)}, \texttt{in\_bounds(x, y, z)} and
+\texttt{swamp\_hut(x, y, z)} replace those methods outright. \texttt{\{\}} replaces one with nothing. The hooks the
+engine has for this are the Forge layer's too: each answers for the types it replaced (a Lua mod's first, where both
+did) and passes the rest on. Nothing is installed until a mod registers a structure or a replacement, and a world
+neither reaches generates as it does without mods, draw for draw.

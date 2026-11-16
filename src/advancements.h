@@ -221,8 +221,6 @@ int  adv_player_take_new_recipes(Player *p, char ***names);
 
 void advancements_load(Game *g);       /* <world>/advancements/<uuid>.json; resets progress first */
 void advancements_save(Game *g);       /* no-op for read-only / remote worlds or without a world dir */
-void advancements_tick(Game *g);       /* tick, location (every 20 ticks), inventory hash, enter_block, effects,
-                                        * levitation, dimension changes / nether travel, sleeping, beacons */
 
 /* ---------------------------------------------------------------- CriteriaTriggers (all no-ops on remote worlds) */
 void adv_trigger_inventory_changed(Player *p);

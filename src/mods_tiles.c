@@ -145,6 +145,7 @@ static Nbt *record_at(World *w, int x, int y, int z) {
     nbt_set_int(t, TAG_INT, "y", y);
     nbt_set_int(t, TAG_INT, "z", z);
     nbt_add(c->tile_entities_nbt, t);
+    c->te_gen++;   /* [simperf] tile_list_changed */
     /* World.setTileEntity: the new tile goes last in World.tickableTileEntities (tileentity.c's order keys) */
     if (tile_order_assign) tile_order_assign(w, t, x, y, z);
     return t;
@@ -212,6 +213,7 @@ void mods_tile_chunk(World *w, Chunk *c, int loaded) {
             list->children[k++] = t;
         }
         list->count = k;
+        c->te_gen++;   /* [simperf] tile_list_changed */
         return;
     }
     for (int i = 0; i < list->count; i++) {

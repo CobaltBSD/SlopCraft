@@ -63,9 +63,23 @@ typedef struct {
     uint32_t te_key;            /* the order key of the tile entity these fields belong to (rt_sync) */
 } TileRt;
 
+/* [simperf] one ITickable tile entity of World.tickableTileEntities: its position, what it is and its order key
+ * (tileentity.c), parsed once when it joins the list rather than every tick */
+typedef struct { int x, y, z, kind; uint32_t key; } TickRef;
+typedef struct { TickRef *v; int n, cap; } TickList;
+
 /* One table per World (World.tile_rt): a World is ticked by one thread - the client's by the game thread, the
- * server's by the server thread - and the fields belong to that World's tile entity objects, as vanilla's do. */
-typedef struct TileRtTable { TileRt *tab; int cap, count; } TileRtTable;
+ * server's by the server thread - and the fields belong to that World's tile entity objects, as vanilla's do. The
+ * World's tickable list lives here too (tile_entities_tick). */
+typedef struct TileRtTable {
+    TileRt *tab; int cap, count;
+    TickList ticks;      /* the tickable tile entities of a vanilla kind (a client's: pistons, shulker boxes), key order */
+    TickList others;     /* a server's other tile entities that have a key, while a mod may tick one (TK_MOD) */
+    TickList found;      /* scratch: what a chunk scan found */
+    TickList snap;       /* scratch: this pass */
+    TickList found_others;
+    void *hook_seen;     /* g_mods_tile_record_hook as of the last scan */
+} TileRtTable;
 
 static TileRtTable *rt_table(World *w) {
     if (!w->tile_rt) w->tile_rt = xcalloc(1, sizeof(TileRtTable));
@@ -485,11 +499,13 @@ static int has_inventory(Entity *e, void *ctx) {
  * a block (the box is the block); a dropper with the integer corner of the block in front (the box straddles it). */
 static int inv_at(Inv *inv, World *w, double x, double y, double z) {
     if (inv_open_block(inv, w, floor_i(x), floor_i(y), floor_i(z))) return 1;
-    Entity *list[64];
-    int n = world_entities_in_aabb(w, NULL, aabb(x - 0.5, y - 0.5, z - 0.5, x + 0.5, y + 0.5, z + 0.5), has_inventory,
-                                   NULL, list, 64);
-    if (n <= 0) return 0;
-    Entity *e = list[jr_next_int_n(&w->rand, n)];
+    Entity *local[64];
+    int n;   /* every one: rand.nextInt(list.size()) is bounded by the full count */
+    Entity **list = world_entities_in_aabb_all(w, aabb(x - 0.5, y - 0.5, z - 0.5, x + 0.5, y + 0.5, z + 0.5),
+                                               has_inventory, NULL, local, 64, &n);
+    Entity *e = n > 0 ? list[jr_next_int_n(&w->rand, n)] : NULL;
+    if (list != local) free(list);
+    if (!e) return 0;
     int count = 0;
     ItemStack *items = minecart_inventory(e, &count);
     if (!items || count <= 0) return 0;
@@ -834,20 +850,23 @@ static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
         return ok;
     }
     /* getCaptureItems: AABB(x - 0.5, y, z - 0.5, x + 0.5, y + 1.5, z + 0.5) around the hopper centre */
-    Entity *items[256];
-    int n = world_entities_in_aabb(w, NULL, aabb(x, y + 0.5, z, x + 1.0, y + 2.0, z + 1.0), item_entity_alive, NULL, items, 256);
-    for (int i = 0; i < n; i++) {
+    Entity *local[256], **items;
+    int n, took = 0;
+    items = world_entities_in_aabb_alloc(w, NULL, aabb(x, y + 0.5, z, x + 1.0, y + 2.0, z + 1.0), item_entity_alive, NULL, local, 256, &n);
+    for (int i = 0; i < n && !took; i++) {
         Entity *e = items[i];
         ItemStack rest = put_stack_all_slots(NULL, self, stack_copy(&e->item), -1);
         if (stack_empty(&rest)) {
             stack_free(&rest);
             entity_set_dead(e);
-            return 1;
+            took = 1;
+            continue;
         }
         stack_free(&e->item);
         e->item = rest;
     }
-    return 0;
+    if (items != local) free(items);
+    return took;
 }
 
 /* TileEntityHopper.update + updateHopper */
@@ -1195,7 +1214,8 @@ static void spawner_update(World *w, int x, int y, int z) {
     for (int i = 0; i < count; i++) {
         data = nbt_get(t, "SpawnData");
         const Nbt *pos = data ? nbt_get(data, "Pos") : NULL;
-        int n = pos && pos->type == TAG_LIST ? pos->count : 0;
+        /* getTagList("Pos", 6): a list of anything but doubles reads as empty (an empty list of any type is itself) */
+        int n = pos && pos->type == TAG_LIST && pos->list_type == TAG_DOUBLE ? pos->count : 0;
         double ex, ey, ez, r1, r2;
         if (n >= 1) ex = pos->children[0]->v.d;
         else { r1 = jr_next_double(&w->rand); r2 = jr_next_double(&w->rand); ex = (double)x + (r1 - r2) * (double)spawn_range + 0.5; }
@@ -1210,9 +1230,14 @@ static void spawner_update(World *w, int x, int y, int z) {
             nbt_set_int(t, TAG_SHORT, "Delay", 0);
             return;
         }
-        Entity *near[256];
+        /* getEntitiesWithinAABB(entity.getClass(), ...).size(): every one, however many (MaxNearbyEntities may be
+         * above any fixed cap) */
+        Entity *local[256];
+        int nn;
         AABB box = aabb_grow(aabb(x, y, z, x + 1, y + 1, z + 1), spawn_range, spawn_range, spawn_range);
-        if (world_entities_in_aabb(w, NULL, box, same_entity_class, (void *)e->type, near, 256) >= max_nearby) {
+        Entity **near = world_entities_in_aabb_all(w, box, same_entity_class, (void *)e->type, local, 256, &nn);
+        if (near != local) free(near);
+        if (nn >= max_nearby) {
             spawner_discard(e);
             delay = spawner_reset_timer(w, x, y, z, t, min, max);
             nbt_set_int(t, TAG_SHORT, "Delay", (int16_t)delay);
@@ -1314,6 +1339,23 @@ static void chest_view_set(World *w, Entity *player, int x, int y, int z, int op
     if (open && v->n < 2) { v->pos[v->n][0] = x; v->pos[v->n][1] = y; v->pos[v->n][2] = z; v->n++; }
     if (!v->n) *v = g_views[--g_view_count];
 }
+/* The tile entity at a position went (the block was broken or replaced): no player's openContainer can show it any
+ * more - a chest placed there later is another TileEntity, which the resync does not count them for. The screen's
+ * close comes after the block is gone and finds nothing to close. Only the server keeps views. */
+static void chest_views_drop_at(World *w, int x, int y, int z) {
+    for (int i = 0; i < g_view_count; ) {
+        ChestView *v = &g_views[i];
+        if (v->w == w)
+            for (int k = 0; k < v->n; k++) {
+                if (v->pos[k][0] != x || v->pos[k][1] != y || v->pos[k][2] != z) continue;
+                v->pos[k][0] = v->pos[v->n - 1][0]; v->pos[k][1] = v->pos[v->n - 1][1]; v->pos[k][2] = v->pos[v->n - 1][2];
+                v->n--;
+                break;
+            }
+        if (!v->n) *v = g_views[--g_view_count];
+        else i++;
+    }
+}
 static int chest_viewer(Entity *e, void *ctx) {
     const int *p = ctx;
     if (e->kind != ENT_PLAYER || is_spectator_entity(e)) return 0;   /* EntitySelectors.NOT_SPECTATING */
@@ -1400,12 +1442,15 @@ static void chest_update(World *w, int x, int y, int z) {
     ++rt->ticks_since_sync;
     if (ender) {
         if (rt->ticks_since_sync % 20 * 4 == 0) world_add_block_event(w, x, y, z, block_by_id(id), 1, rt->players_using);
-    } else if (rt->players_using != 0 && (rt->ticks_since_sync + x + y + z) % 200 == 0) {
+    } else if (!w->is_remote && rt->players_using != 0 && (rt->ticks_since_sync + x + y + z) % 200 == 0) {
         int pos[3] = {x, y, z};
         AABB box = aabb((double)((float)x - 5.0f), (double)((float)y - 5.0f), (double)((float)z - 5.0f),
                         (double)((float)(x + 1) + 5.0f), (double)((float)(y + 1) + 5.0f), (double)((float)(z + 1) + 5.0f));
-        Entity *found[64];
-        rt->players_using = world_entities_in_aabb(w, NULL, box, chest_viewer, pos, found, 64);
+        Entity *local[64], **found;
+        int n;   /* the whole count, however many */
+        found = world_entities_in_aabb_alloc(w, NULL, box, chest_viewer, pos, local, 64, &n);
+        if (found != local) free(found);
+        rt->players_using = n;
         rt = rt_get(w, x, y, z);
     }
     /* checkForAdjacentChests: the half with a chest of the same type at -X or -Z stays silent */
@@ -1460,8 +1505,9 @@ static void shulker_move_entities(World *w, int x, int y, int z, float progress)
     if (!is_shulker_id(BS_ID(s))) return;
     Facing f = (Facing)bs_get(s, &PROP_FACING);
     AABB box = shulker_top_box(x, y, z, f, progress);
-    Entity *list[256];
-    int n = world_entities_in_aabb(w, NULL, box, shulker_pushable, NULL, list, 256);
+    Entity *local[256], **list;
+    int n;
+    list = world_entities_in_aabb_alloc(w, NULL, box, shulker_pushable, NULL, local, 256, &n);
     for (int i = 0; i < n; i++) {
         Entity *e = list[i];
         double d = 0.0;
@@ -1474,6 +1520,7 @@ static void shulker_move_entities(World *w, int x, int y, int z, float progress)
         d += 0.01;
         entity_move(e, 3, d * FACE_DX[f], d * FACE_DY[f], d * FACE_DZ[f]);   /* MoverType.SHULKER_BOX (3: a shulker teleports, entity.c) */
     }
+    if (list != local) free(list);
 }
 
 /* TileEntityShulkerBox.update / updateAnimation */
@@ -1538,6 +1585,7 @@ void tile_tick_forget_world(World *w) {
 
 /* A new TileEntity replaces the old one when the block changes: forget the transient fields of the old one. */
 void tile_rt_reset(World *w, int x, int y, int z) {
+    if (!w->is_remote && g_view_count) chest_views_drop_at(w, x, y, z);
     TileRtTable *t = w->tile_rt;
     if (!t || !t->cap) return;
     unsigned h = rt_hash(w, x, y, z) & (unsigned)(t->cap - 1);
@@ -1612,11 +1660,154 @@ static int tick_kind(const char *id) {
     return TK_NONE;   /* pre-1.11 ids were renamed by the data fixer (TileEntityId) when the chunk was read */
 }
 
-typedef struct { int x, y, z, kind; uint32_t key; } TickRef;
+static void tl_push(TickList *l, const TickRef *r) {
+    if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 64; l->v = xrealloc(l->v, sizeof *l->v * (size_t)l->cap); }
+    l->v[l->n++] = *r;
+}
 
+/* whether l (key order) holds the tile entity r: its key, at its position */
+static int tl_has(const TickList *l, const TickRef *r) {
+    int lo = 0, hi = l->n;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (l->v[mid].key < r->key) lo = mid + 1; else hi = mid;
+    }
+    for (int i = lo; i < l->n && l->v[i].key == r->key; i++)
+        if (l->v[i].x == r->x && l->v[i].y == r->y && l->v[i].z == r->z) return 1;
+    return 0;
+}
+
+/* found (in the order the scan met them) into l, both by key: equal keys keep l's first, then found's own order */
 static int tick_ref_cmp(const void *a, const void *b) {
-    uint32_t ka = ((const TickRef *)a)->key, kb = ((const TickRef *)b)->key;
-    return ka < kb ? -1 : ka > kb;
+    const TickRef *p = a, *q = b;
+    if (p->key != q->key) return p->key < q->key ? -1 : 1;
+    return (p->kind >> 8) - (q->kind >> 8);   /* the scan order, kept in the high bits while sorting */
+}
+static void tl_merge(TickList *l, TickList *found) {
+    if (!found->n) return;
+    for (int i = 0; i < found->n; i++) found->v[i].kind |= i << 8;
+    if (found->n > 1) qsort(found->v, (size_t)found->n, sizeof *found->v, tick_ref_cmp);
+    for (int i = 0; i < found->n; i++) found->v[i].kind &= 0xFF;
+    if (!l->n || found->v[0].key >= l->v[l->n - 1].key) {   /* the usual case: tile entities made since */
+        for (int i = 0; i < found->n; i++) tl_push(l, &found->v[i]);
+    } else {
+        int n = l->n + found->n, a = l->n - 1, b = found->n - 1;
+        if (n > l->cap) { l->cap = n * 2; l->v = xrealloc(l->v, sizeof *l->v * (size_t)l->cap); }
+        for (int k = n - 1; k >= 0; k--) {
+            if (b < 0 || (a >= 0 && l->v[a].key > found->v[b].key)) l->v[k] = l->v[a--];
+            else l->v[k] = found->v[b--];
+        }
+        l->n = n;
+    }
+    found->n = 0;
+}
+
+/* [simperf] World.tickableTileEntities kept from tick to tick. It used to be rebuilt every pass from every loaded
+ * chunk's TileEntities (an id lookup and string compares, three position lookups and the order key per compound, then
+ * a sort by key); now a chunk's list is read again only after it changed (Chunk.te_gen, tileentity.c), and what it
+ * holds joins the list in key order. The pass ticks exactly what the rebuild ticked:
+ *  - the same set: every compound of a loaded chunk with a valid order key and a tickable kind. A chunk not changed
+ *    since its last scan holds nothing the list lacks (keys come only with a change: tile_order_assign, a new
+ *    compound, a loaded chunk), and an entry whose compound is gone at the start of the pass is dropped then - it
+ *    can only come back with a change of its chunk, which scans it again;
+ *  - in the same order: by order key, which is World.tickableTileEntities' (addTileEntity appends, a tile entity put
+ *    back keeps its place);
+ *  - a compound without a key gets one in the same order as before: a changed chunk is scanned in the chunk hash's
+ *    order and its list's, as every chunk was;
+ *  - a mod's tile (g_mods_tile_record_hook, which looks at the record and the block at it) is asked every pass, as
+ *    before: the keyed ones through `others`, the ones without a key by scanning their chunk again every pass while
+ *    the hook is set; a change of the hook scans every chunk again.
+ * The checks made while the pass runs (isBlockLoaded, the border, isInvalid through tile_get) are unchanged, and the
+ * bookkeeping before it looks chunks up without touching Chunk.unload_queued (world_chunk_peek), as the rebuild did. */
+static void tick_scan(World *w, TileRtTable *t, int client) {
+    void *hook = client ? NULL : (void *)g_mods_tile_record_hook;
+    int full = hook != t->hook_seen;
+    if (full && !hook) t->others.n = 0;
+    t->hook_seen = hook;
+    for (int i = 0; i < w->chunk_hash_cap; i++) {
+        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
+            Nbt *list = c->tile_entities_nbt;
+            if (!full && c->te_scanned == c->te_gen + 1 && c->te_scan_children == (list ? (void *)list->children : NULL) &&
+                c->te_scan_count == (list ? list->count : 0))
+                continue;
+            int again = 0;
+            for (int k = 0; list && k < list->count; k++) {
+                Nbt *te = list->children[k];
+                const Nbt *idt = te->type == TAG_COMPOUND ? nbt_get(te, "id") : NULL;
+                int kind = idt && idt->type == TAG_STRING ? tick_kind(idt->str) : TK_NONE;
+                if (client && kind != TK_PISTON && kind != TK_SHULKER) continue;
+                if (te->type != TAG_COMPOUND) continue;   /* no key can be kept on it */
+                TickRef r;
+                r.x = (int)nbt_int(te, "x", 0);
+                r.y = (int)nbt_int(te, "y", 0);
+                r.z = (int)nbt_int(te, "z", 0);
+                r.kind = kind;
+                r.key = tile_order_key(te, r.x, r.y, r.z);
+                if (kind == TK_NONE) {
+                    if (!hook) continue;
+                    if (r.key) {
+                        r.kind = TK_MOD;   /* maybe: the hook is asked when the pass starts */
+                        if (!tl_has(&t->others, &r)) tl_push(&t->found_others, &r);
+                        continue;
+                    }
+                    again = 1;   /* the hook may take it on a later pass: look again then */
+                    if (!g_mods_tile_record_hook(w, te)) continue;
+                    tile_order_assign(w, te, r.x, r.y, r.z);
+                    r.key = tile_order_key(te, r.x, r.y, r.z);
+                    r.kind = TK_MOD;
+                    tl_push(&t->found_others, &r);
+                    continue;
+                }
+                /* a compound some path added without World.setTileEntity's bookkeeping joins the list now */
+                if (!r.key) { tile_order_assign(w, te, r.x, r.y, r.z); r.key = tile_order_key(te, r.x, r.y, r.z); }
+                if (!tl_has(&t->ticks, &r)) tl_push(&t->found, &r);
+            }
+            c->te_scanned = again ? c->te_gen : c->te_gen + 1;
+            c->te_scan_children = list ? (void *)list->children : NULL;
+            c->te_scan_count = list ? list->count : 0;
+        }
+    }
+    tl_merge(&t->ticks, &t->found);
+    tl_merge(&t->others, &t->found_others);
+}
+
+/* the compound of c's list at x/y/z that has the order key: tile_peek's (the first there), else - a list holding two
+ * compounds for one position - one further down */
+static Nbt *tick_find(Chunk *c, const TickRef *r) {
+    Nbt *te = tile_peek(c, r->x, r->y, r->z);
+    if (!te || tile_order_key(te, r->x, r->y, r->z) == r->key) return te;
+    Nbt *list = c->tile_entities_nbt;
+    for (int k = 0; k < list->count; k++) {
+        Nbt *o = list->children[k];
+        if (o->type == TAG_COMPOUND && tile_order_key(o, r->x, r->y, r->z) == r->key && nbt_int(o, "x", 0) == r->x &&
+            nbt_int(o, "y", 0) == r->y && nbt_int(o, "z", 0) == r->z)
+            return o;
+    }
+    return NULL;
+}
+
+/* the pass's tile entities, in key order: those whose compound is there now; entries whose compound is gone leave */
+static void tick_snapshot(World *w, TileRtTable *t) {
+    TickList *s = &t->snap;
+    s->n = 0;
+    int a = 0, b = 0, ka = 0, kb = 0;
+    int mods = t->hook_seen != NULL && g_mods_tile_record_hook != NULL;
+    while (a < t->ticks.n || (mods && b < t->others.n)) {
+        int from_others = !(a < t->ticks.n) || (mods && b < t->others.n && t->others.v[b].key < t->ticks.v[a].key);
+        TickRef r = from_others ? t->others.v[b++] : t->ticks.v[a++];
+        Chunk *c = world_chunk_peek(w, r.x >> 4, r.z >> 4);
+        Nbt *te = c ? tick_find(c, &r) : NULL;
+        if (!te) continue;   /* gone (or another tile entity there now) */
+        if (from_others) {
+            t->others.v[kb++] = r;
+            if (!g_mods_tile_record_hook(w, te)) continue;
+        } else {
+            t->ticks.v[ka++] = r;
+        }
+        tl_push(s, &r);
+    }
+    t->ticks.n = ka;
+    if (mods) t->others.n = kb;
 }
 
 /* World.updateEntities, the tile entity half: every ITickable tile entity in World.tickableTileEntities order (the
@@ -1625,36 +1816,11 @@ static int tick_ref_cmp(const void *a, const void *b) {
  * replaced one also lands in) first ticks in the next pass. */
 void tile_entities_tick(World *w) {
     if (!w || w->is_remote || !w->chunk_hash) return;
-    static TickRef *refs;
-    static int cap;
-    int n = 0;
-    for (int i = 0; i < w->chunk_hash_cap; i++) {
-        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
-            Nbt *list = c->tile_entities_nbt;
-            if (!list || list->count == 0) continue;
-            for (int k = 0; k < list->count; k++) {
-                Nbt *te = list->children[k];
-                const Nbt *idt = te->type == TAG_COMPOUND ? nbt_get(te, "id") : NULL;
-                int kind = idt && idt->type == TAG_STRING ? tick_kind(idt->str) : TK_NONE;
-                /* a mod's tile entity ticks in the same list, where its record stands (World.tickableTileEntities
-                 * holds every ITickable, vanilla's and the mods' alike) */
-                if (kind == TK_NONE && g_mods_tile_record_hook && g_mods_tile_record_hook(w, te)) kind = TK_MOD;
-                if (kind == TK_NONE) continue;
-                if (n == cap) { cap = cap ? cap * 2 : 64; refs = xrealloc(refs, sizeof *refs * (size_t)cap); }
-                TickRef *r = &refs[n++];
-                r->x = (int)nbt_int(te, "x", 0);
-                r->y = (int)nbt_int(te, "y", 0);
-                r->z = (int)nbt_int(te, "z", 0);
-                r->kind = kind;
-                r->key = tile_order_key(te, r->x, r->y, r->z);
-                /* a compound some path added without World.setTileEntity's bookkeeping joins the list now */
-                if (!r->key) { tile_order_assign(w, te, r->x, r->y, r->z); r->key = tile_order_key(te, r->x, r->y, r->z); }
-            }
-        }
-    }
-    if (n > 1) qsort(refs, (size_t)n, sizeof *refs, tick_ref_cmp);
-    for (int i = 0; i < n; i++) {
-        const TickRef *r = &refs[i];
+    TileRtTable *t = rt_table(w);
+    tick_scan(w, t, 0);
+    tick_snapshot(w, t);
+    for (int i = 0; i < t->snap.n; i++) {
+        const TickRef *r = &t->snap.v[i];
         if (!world_is_chunk_loaded(w, r->x >> 4, r->z >> 4)) continue;   /* isBlockLoaded: unloaded by an earlier update */
         if (!world_border_allows(w, r->x, r->z)) continue;                     /* worldBorder.contains(pos) */
         if (tile_order_key(tile_get(w, r->x, r->y, r->z), r->x, r->y, r->z) != r->key) continue;   /* isInvalid */
@@ -1684,36 +1850,14 @@ void tile_entities_tick(World *w) {
  * block down (the server's SPacketBlockChange agrees) - and TileEntityShulkerBox, whose lid opens and closes and
  * pushes the entities on it. The client created both itself: SPacketBlockAction runs the block's eventReceived
  * (world_add_block_event), as vanilla's client does. Hoppers, brewing stands, daylight detectors, gateways and the
- * dragon fight do their work behind !world.isRemote. */
+ * dragon fight do their work behind !world.isRemote. The list is kept as the server's is (tick_scan). */
 void tile_entities_tick_client(World *w) {
     if (!w || !w->is_remote || !w->chunk_hash) return;
-    static TickRef *refs;
-    static int cap;
-    int n = 0;
-    for (int i = 0; i < w->chunk_hash_cap; i++) {
-        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
-            Nbt *list = c->tile_entities_nbt;
-            if (!list || list->count == 0) continue;
-            for (int k = 0; k < list->count; k++) {
-                Nbt *te = list->children[k];
-                const Nbt *idt = te->type == TAG_COMPOUND ? nbt_get(te, "id") : NULL;
-                int kind = idt && idt->type == TAG_STRING ? tick_kind(idt->str) : TK_NONE;
-                if (kind != TK_PISTON && kind != TK_SHULKER) continue;
-                if (n == cap) { cap = cap ? cap * 2 : 64; refs = xrealloc(refs, sizeof *refs * (size_t)cap); }
-                TickRef *r = &refs[n++];
-                r->x = (int)nbt_int(te, "x", 0);
-                r->y = (int)nbt_int(te, "y", 0);
-                r->z = (int)nbt_int(te, "z", 0);
-                r->kind = kind;
-                r->key = tile_order_key(te, r->x, r->y, r->z);
-                if (!r->key) { tile_order_assign(w, te, r->x, r->y, r->z); r->key = tile_order_key(te, r->x, r->y, r->z); }
-            }
-        }
-    }
-    /* the client's own World.tickableTileEntities order, as on the server */
-    if (n > 1) qsort(refs, (size_t)n, sizeof *refs, tick_ref_cmp);
-    for (int i = 0; i < n; i++) {
-        const TickRef *r = &refs[i];
+    TileRtTable *t = rt_table(w);
+    tick_scan(w, t, 1);
+    tick_snapshot(w, t);   /* the client's own World.tickableTileEntities order, as on the server */
+    for (int i = 0; i < t->snap.n; i++) {
+        const TickRef *r = &t->snap.v[i];
         if (!world_get_chunk_if_loaded(w, r->x >> 4, r->z >> 4)) continue;
         if (!world_border_allows(w, r->x, r->z)) continue;
         if (tile_order_key(tile_get(w, r->x, r->y, r->z), r->x, r->y, r->z) != r->key) continue;   /* isInvalid */

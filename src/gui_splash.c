@@ -42,6 +42,7 @@
 #include "assets.h"
 #include "forge.h"
 #include "options.h"
+#include "render_shader.h"   /* gl_caps: glActiveTexture only where the GL has multitexture */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -500,8 +501,9 @@ static void redraw(void) {
     glGetFloatv(GL_MODELVIEW_MATRIX, model);
     glGetFloatv(GL_TEXTURE_MATRIX, tex);
     glPushAttrib(GL_ALL_ATTRIB_BITS);
+    void (*active_texture)(GLenum) = (void (*)(GLenum))gl_proc_checked(gl_caps()->version >= 13, "glActiveTexture",
+                                                                       gl_caps()->multitexture, "glActiveTextureARB");
     if (active != GL_TEXTURE0) {
-        void (*active_texture)(GLenum) = (void (*)(GLenum))plat_gl_proc("glActiveTexture");
         if (active_texture) active_texture(GL_TEXTURE0); else active = GL_TEXTURE0;
     }
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
@@ -524,10 +526,7 @@ static void redraw(void) {
     if (S.shots[0]) save_shot(w, h);
     plat_swap_buffers();
     glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
-    if (active != GL_TEXTURE0) {
-        void (*active_texture)(GLenum) = (void (*)(GLenum))plat_gl_proc("glActiveTexture");
-        if (active_texture) active_texture((GLenum)active);
-    }
+    if (active != GL_TEXTURE0 && active_texture) active_texture((GLenum)active);
     glPopAttrib();
     glMatrixMode(GL_TEXTURE);
     glLoadMatrixf(tex);

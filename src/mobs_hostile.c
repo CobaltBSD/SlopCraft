@@ -908,7 +908,6 @@ typedef struct { int state, powered, ignited, last_active, since_ignited, fuse, 
 
 int creeper_state(const Entity *e) { return e && e->data && entity_is_type(e, "creeper") ? CRD(e)->state : -1; }
 void creeper_set_state(Entity *e, int s) { if (e && e->data && entity_is_type(e, "creeper")) CRD(e)->state = s; }
-void creeper_increment_skulls(Entity *c) { if (entity_is_type(c, "creeper")) CRD(c)->dropped_skulls++; }
 
 /* getPowered() && ableToCauseSkullDrop() (droppedSkulls < 1 && doMobLoot), then incrementDroppedSkulls() */
 static int creeper_consume_skull(Entity *src) {
@@ -1392,11 +1391,18 @@ static void enderman_construct(Entity *e) {
 /* EntityEnderman.onLivingUpdate's world.isRemote part: two portal particles a tick from the copy's own Random, which
  * the server's copy never draws */
 static void enderman_client_tick(Entity *e) {
-    for (int i = 0; i < 2; i++)
-        world_spawn_particle(e->world, PT_PORTAL, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
-                             e->posY + jr_next_double(R(e)) * (double)e->height - 0.25,
-                             e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width,
-                             (jr_next_double(R(e)) - 0.5) * 2.0, -jr_next_double(R(e)), (jr_next_double(R(e)) - 0.5) * 2.0, 0);
+    for (int i = 0; i < 2; i++) {
+        double rv0 = jr_next_double(R(e));
+        double rv1 = jr_next_double(R(e));
+        double rv2 = jr_next_double(R(e));
+        double rv3 = jr_next_double(R(e));
+        double rv4 = jr_next_double(R(e));
+        double rv5 = jr_next_double(R(e));
+        world_spawn_particle(e->world, PT_PORTAL, e->posX + (rv0 - 0.5) * (double)e->width,
+                             e->posY + rv1 * (double)e->height - 0.25,
+                             e->posZ + (rv2 - 0.5) * (double)e->width,
+                             (rv3 - 0.5) * 2.0, -rv4, (rv5 - 0.5) * 2.0, 0);
+    }
 }
 
 static void enderman_living_update(Entity *e) {
@@ -1656,11 +1662,18 @@ static void silverfish_tick(Entity *e) {
 
 /* EntityEndermite.onLivingUpdate's world.isRemote branch: two portal particles from the copy's own Random */
 static void endermite_client_tick(Entity *e) {
-    for (int i = 0; i < 2; i++)
-        world_spawn_particle(e->world, PT_PORTAL, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
-                             e->posY + jr_next_double(R(e)) * (double)e->height,
-                             e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width,
-                             (jr_next_double(R(e)) - 0.5) * 2.0, -jr_next_double(R(e)), (jr_next_double(R(e)) - 0.5) * 2.0, 0);
+    for (int i = 0; i < 2; i++) {
+        double rv0 = jr_next_double(R(e));
+        double rv1 = jr_next_double(R(e));
+        double rv2 = jr_next_double(R(e));
+        double rv3 = jr_next_double(R(e));
+        double rv4 = jr_next_double(R(e));
+        double rv5 = jr_next_double(R(e));
+        world_spawn_particle(e->world, PT_PORTAL, e->posX + (rv0 - 0.5) * (double)e->width,
+                             e->posY + rv1 * (double)e->height,
+                             e->posZ + (rv2 - 0.5) * (double)e->width,
+                             (rv3 - 0.5) * 2.0, -rv4, (rv5 - 0.5) * 2.0, 0);
+    }
 }
 
 static void endermite_living_update(Entity *e) {
@@ -1858,8 +1871,10 @@ static void bfire_update(Entity *e, AITask *t) {
                 /* audit: BlockPos((int)posX, (int)posY, (int)posZ) truncates toward zero (was floor) */
                 world_play_event(e->world, NULL, 1018, (int)e->posX, (int)e->posY, (int)e->posZ, 0);
                 Entity *fireball_create(World *w, const char *name, Entity *shooter, double ax, double ay, double az);
-                Entity *fb = fireball_create(e->world, "small_fireball", e, dx + jr_next_gaussian(R(e)) * (double)f, dy,
-                                             dz + jr_next_gaussian(R(e)) * (double)f);
+                double rv0 = jr_next_gaussian(R(e));
+                double rv1 = jr_next_gaussian(R(e));
+                Entity *fb = fireball_create(e->world, "small_fireball", e, dx + rv0 * (double)f, dy,
+                                             dz + rv1 * (double)f);
                 if (fb) {
                     /* audit: a plain posY assignment - the bounding box stays at the blaze's feet until the fireball's
                      * first onUpdate setPosition (was setPosition) */
@@ -1900,12 +1915,19 @@ static void blaze_construct(Entity *e) {
  * (WorldClient.playSound, no packet), and two large smoke particles, all from the copy's own Random - the server's
  * copy draws none of it */
 static void blaze_client_tick(Entity *e) {
-    if (jr_next_int_n(R(e), 24) == 0 && !e->silent)
+    if (jr_next_int_n(R(e), 24) == 0 && !e->silent) {
+        float rv0 = jr_next_float(R(e));
+        float rv1 = jr_next_float(R(e));
         world_play_sound(e->world, NULL, e->posX + 0.5, e->posY + 0.5, e->posZ + 0.5, "entity.blaze.burn", SC_HOSTILE,
-                         1.0f + jr_next_float(R(e)), jr_next_float(R(e)) * 0.7f + 0.3f);
-    for (int i = 0; i < 2; i++)
-        world_spawn_particle(e->world, PT_SMOKE_LARGE, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
-                             e->posY + jr_next_double(R(e)) * (double)e->height, e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width, 0, 0, 0, 0);
+                         1.0f + rv0, rv1 * 0.7f + 0.3f);
+    }
+    for (int i = 0; i < 2; i++) {
+        double rv0 = jr_next_double(R(e));
+        double rv1 = jr_next_double(R(e));
+        double rv2 = jr_next_double(R(e));
+        world_spawn_particle(e->world, PT_SMOKE_LARGE, e->posX + (rv0 - 0.5) * (double)e->width,
+                             e->posY + rv1 * (double)e->height, e->posZ + (rv2 - 0.5) * (double)e->width, 0, 0, 0, 0);
+    }
 }
 
 static void blaze_living_update(Entity *e) {
@@ -2150,7 +2172,7 @@ static void slime_move_helper(Entity *e) {
             if (d->aggressive) d->jump_delay /= 3;
             living_set_jumping(e);
             const char *snd = is_magma(e) ? "entity.magmacube.jump" : (d->size > 1 ? "entity.slime.jump" : "entity.small_slime.jump");
-            entity_play_sound(e, snd, 0.4f * (float)d->size, ((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f) * 0.8f);
+            entity_play_sound(e, snd, 0.4f * (float)d->size, (jr_float_diff(R(e)) * 0.2f + 1.0f) * 0.8f);
         } else {
             e->moveStrafing = 0.0f;
             e->moveForward = 0.0f;
@@ -2232,7 +2254,7 @@ static void slime_squish_after(Entity *e) {
         }
         const char *snd = is_magma(e) ? (n > 1 ? "entity.magmacube.squish" : "entity.small_magmacube.squish")
                                       : (n > 1 ? "entity.slime.squish" : "entity.small_slime.squish");
-        entity_play_sound(e, snd, 0.4f * (float)n, ((jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f) / 0.8f);
+        entity_play_sound(e, snd, 0.4f * (float)n, (jr_float_diff(R(e)) * 0.2f + 1.0f) / 0.8f);
         d->squish_amount = -0.5f;
     } else if (!e->onGround && d->was_on_ground) {
         d->squish_amount = 1.0f;
@@ -2273,7 +2295,7 @@ static void slime_deal_damage(Entity *e, Entity *target) {
         DamageSource s = ds_mob(e);
         float dmg = (float)(is_magma(e) ? n + 2 : n);
         if (entity_attack_from(target, &s, dmg)) {
-            entity_play_sound(e, "entity.slime.attack", 1.0f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
+            entity_play_sound(e, "entity.slime.attack", 1.0f, jr_float_diff(R(e)) * 0.2f + 1.0f);
             if (entity_is_living(target)) combat_apply_thorns(target, e);
         }
     }

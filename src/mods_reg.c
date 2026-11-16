@@ -1320,9 +1320,19 @@ static void rg_build(RgMap *m, int r, const Nbt *root, const char *dir) {
                  dir ? dir : "", moved + missing, RG_NAMES[r] + 10);
 }
 
+/* [luasys] the Lua mods' own registries (sc.registries, mod_lua_sys.c): their numbers in the same FML/Registries */
+static void (*g_custom_build)(const Nbt *root, const char *dir);
+static void (*g_custom_write)(Nbt *regs);
+void mods_reg_custom_hooks(void (*build)(const Nbt *root, const char *dir), void (*write)(Nbt *regs)) {
+    g_custom_build = build;
+    g_custom_write = write;
+}
+
 void *world_regids_build(const Nbt *root, const char *dir) {
     RegIds *ri = xcalloc(1, sizeof *ri);
+    mods_dimensions_world_open(root);   /* [luaevents] the world's numbers for the Lua mods' dimensions (mods.c) */
     for (int r = 0; r < RG_COUNT; r++) rg_build(&ri->m[r], r, root, dir);
+    if (g_custom_build) g_custom_build(root, dir);
     return ri;
 }
 
@@ -1386,6 +1396,7 @@ void world_regids_write(const void *maps, Nbt *regs) {
         blocked->count = 0;
         blocked->ints = NULL;
     }
+    if (g_custom_write) g_custom_write(regs);
 }
 
 /* one number through a map: to the engine an entry missing now is -1 */

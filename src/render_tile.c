@@ -900,7 +900,7 @@ static void enchant_tick(TileState *t) {
         t->spread += 0.1f;
         if (t->spread < 0.5f || jr_next_int_n(&g_ench_rand, 40) == 0) {
             float f2 = t->flip_t;
-            do { t->flip_t += (float)(jr_next_int_n(&g_ench_rand, 4) - jr_next_int_n(&g_ench_rand, 4)); } while (f2 == t->flip_t);
+            do { t->flip_t += (float)jr_int_diff(&g_ench_rand, 4); } while (f2 == t->flip_t);
         }
     } else {
         t->t_rot += 0.02f;

@@ -24,8 +24,8 @@ public class ItemRenderer {
         m.getRenderItem().renderItem(heldStack, entitylivingbaseIn, transform, leftHanded);
     }
 
-    /* ---- [fgmisc] the hand's equip animation is the engine's (player.h equipped_progress) */
-    /** vanilla's: the hand's item drawn as freshly equipped from now (the engine animates the main hand) */
+    /* ---- [fgmisc] the hands' equip animation is the engine's (render_entities.c item_renderer_*) */
+    /** vanilla's: the hand's item drawn as freshly equipped from now */
     public void resetEquippedProgress(net.minecraft.util.EnumHand hand) { slopcraft.forge.Fml.equip(0, hand == net.minecraft.util.EnumHand.OFF_HAND ? 1 : 0); }
     /** vanilla's: one step of the equip animation */
     public void updateEquippedItem() { slopcraft.forge.Fml.equip(1, 0); }

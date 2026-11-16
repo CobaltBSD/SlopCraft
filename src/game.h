@@ -38,6 +38,9 @@ extern int g_forge_screen_event_posted;
  * GSE_KEY_POST (the screen has had key a, char b and is still up: KeyboardInputEvent.Post). NULL without the
  * layer. */
 enum { GSE_OPEN, GSE_DRAW, GSE_MOUSE, GSE_RELEASE, GSE_KEY, GSE_WHEEL, GSE_CLOSE, GSE_KEY_POST };
+/* [luaevents] the Lua mods' MouseInputEvent.Post, after the screen had a press, a release or the wheel (the Forge
+ * layer's hook never sees these: mods_event_gui_screen only) */
+enum { GSE_MOUSE_POST = 16, GSE_RELEASE_POST, GSE_WHEEL_POST };
 extern int (*g_forge_screen_event_hook)(Game *g, int what, int a, int b, int c, float partial);
 /* [fgmisc] LWJGL's Keyboard and Mouse queues, which the Forge layer's stand-ins keep as LWJGL fills them: each frame's
  * window events are queued there first (op 0, Display.update), then taken one at a time as the engine handles each
@@ -168,5 +171,9 @@ void gui_draw_loading_screen(Game *g, const char *title, const char *message, in
 int  game_present_frame(void);   /* r4: game.c - a frame a mod drew outside the frame loop, swapped onto the window */
 /* Minecraft.loadWorld(null)'s empty loading screen, presented at once (game.c): before a world is saved and left */
 void game_draw_leaving_frame(Game *g);
+
+/* defined in game.c and used elsewhere (they had no prototype) */
+void game_find_root(char *out, size_t n, const char *argv0);
+void sound_play_ui(const char *name, float pitch);
 
 #endif

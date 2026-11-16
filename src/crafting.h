@@ -82,6 +82,27 @@ int  oredict_at(int i, const char **ore, const char **item);  /* 0 past the end 
 /* called for every new entry (the Forge layer hands it to Forge's OreDictionary); NULL without one */
 extern void (*g_oredict_added_hook)(const char *ore, const char *item);
 void crafting_mods_clear(void);                               /* mods_shutdown: forget every mod addition */
+/* [luaevents] the rest of Forge's recipe surface for the Lua mods:
+ * - the output of the recipe crafting_add_shaped / _shapeless last added carries this NBT (taken over);
+ * - IForgeRegistryModifiable.remove: a recipe by its registry name ("minecraft:stick"), or every recipe making an item
+ *   (by_output 1, "mod:item[@meta]"); a removed recipe keeps its place (no id moves) and never matches. Before the
+ *   table is built it waits (-1), after it the count removed;
+ * - an IRecipe of a Lua mod's own (sc.recipes.custom): asked after the table, before the Forge layer's, through
+ *   g_crafting_custom_hook (1: it matches, *out its result; 2: and remaining is what getRemainingItems left);
+ * - a mod's JSON recipes as CraftingHelper.loadRecipes reads them: crafting_json_constants (_constants.json of the
+ *   mod, NULL for none) and crafting_add_json for each recipes/<name>.json (1 added, 0 left out by its conditions,
+ *   -1 with *err); g_crafting_json_hook (mods.c) feeds them at the end of crafting_init, and the hooks below answer a
+ *   condition or a recipe type of a Lua mod's own (-1: unknown) and whether a mod is loaded (forge:mod_loaded) */
+void crafting_last_result_nbt(Nbt *tag);
+int  crafting_remove(const char *spec, int by_output);
+int  crafting_add_custom(const char *name, int handle);
+extern int (*g_crafting_custom_hook)(int handle, const ItemStack *grid, int w, int h, ItemStack *out, ItemStack *remaining);
+int  crafting_json_constants(const char *modid, const char *text, const char **err);
+int  crafting_add_json(const char *modid, const char *name, const char *text, const char **err);
+extern void (*g_crafting_json_hook)(void);
+extern int (*g_crafting_condition_hook)(const char *modid, const char *type, const char *json);
+extern int (*g_crafting_factory_hook)(const char *modid, const char *type, const char *name, const char *json);
+extern int (*g_crafting_mod_loaded_hook)(const char *modid);
 
 /* A front end's own recipe book (Forge's recipe registry and FurnaceRecipes: slopcraft.forge.Recipes), asked after
  * the engine's. craft: 1 and a fresh *out when a recipe matches the grid, and - when remaining is given - the w*h
@@ -110,5 +131,8 @@ void tile_items_save(World *w, Nbt *tile, const ItemStack *slots, int count);
  * open, on block break (dropping contents), and when a hopper/comparator reads the inventory. */
 void loot_fill_slots(const char *table, JRandom *rand, float luck, ItemStack *slots, int count);
 int  loot_fill_tile(World *w, Nbt *tile, int slot_count, float luck);
+
+/* defined in crafting.c and used elsewhere (they had no prototype) */
+int crafting_recipe_exists(const char *name);
 
 #endif

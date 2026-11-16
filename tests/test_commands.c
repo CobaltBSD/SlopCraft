@@ -757,6 +757,28 @@ static void test_scoreboard(void) {
     p->dead = 0;
     p->e.health = 20.0f;
 
+    /* EntityPlayerMP.onDeath -> getAttackingEntity().awardKillScore: a player killed by a player counts the killer's
+     * totalKillCount and playerKillCount, teamkill.<victim's colour> for the killer, killedByTeam.<killer's colour>
+     * for the victim, and the victim's deathCount */
+    run("scoreboard objectives add pk playerKillCount");
+    run("scoreboard players set Player kills 0");
+    run("scoreboard players set Player tk 0");
+    Player *victim = player_create(w);
+    victim->e.custom_name = xstrdup("Victim");
+    entity_set_position(&victim->e, 2.5, 4, 2.5);
+    run("scoreboard teams join red Victim");
+    DamageSource pds = ds_player(&p->e);
+    entity_attack_from(&victim->e, &pds, 1000.0f);
+    CHECK("PvP: the killer's totalKillCount and playerKillCount", score_of("Player", "kills") == 1 && score_of("Player", "pk") == 1,
+          "kills %d pk %d", score_of("Player", "kills"), score_of("Player", "pk"));
+    CHECK("PvP: teamkill.red for the killer, killedByTeam.red and deathCount for the victim",
+          score_of("Player", "tk") == 1 && score_of("Victim", "kbt") == 1 && score_of("Victim", "deaths") == 1,
+          "tk %d kbt %d deaths %d", score_of("Player", "tk"), score_of("Victim", "kbt"), score_of("Victim", "deaths"));
+    run("scoreboard teams leave Victim");
+    run("scoreboard players reset Victim");
+    run("scoreboard objectives remove pk");
+    /* not freed: the killer's combat state (last attacked entity) still points at it, as a dead player's would */
+
     /* CommandResultStats: /stats updates an existing score */
     run("scoreboard objectives add q dummy");
     run("stats entity Player set QueryResult Player q");

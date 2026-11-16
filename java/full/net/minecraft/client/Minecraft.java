@@ -444,6 +444,9 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
         slopcraft.forge.Fml.launchWorld(folderName, worldName == null ? folderName : worldName, s);
     }
 
+    /** getDataFixer: Minecraft's own is the game's one, which Forge's FMLClientHandler hands out */
+    public net.minecraft.util.datafix.DataFixer getDataFixer() { return net.minecraftforge.fml.common.FMLCommonHandler.instance().getDataFixer(); }
+
     /** getSaveLoader: vanilla's AnvilSaveConverter over saves/ - the world list, a world's level.dat, deleting and
      *  renaming a world - the folder the engine's own world list reads */
     private net.minecraft.world.storage.ISaveFormat sc_saveLoader;

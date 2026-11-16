@@ -10,16 +10,30 @@ typedef struct GlCaps {
     int blend_square;       /* GL_SRC_COLOR as a source factor: OpenGL 1.4 or NV_blend_square */
     int framebuffer;        /* OpenGlHelper.framebufferSupported */
     int shaders;            /* OpenGlHelper.shadersSupported (framebuffers and GLSL) */
+    /* Each from the version or the extension string, never from a non-NULL entry point alone: GLX's
+     * glXGetProcAddressARB hands out a stub for any name, so a function pointer proves nothing there. */
+    int multitexture;       /* OpenGL 1.3 or ARB_multitexture (glActiveTexture[ARB], glClientActiveTexture[ARB]) */
+    int multi_draw;         /* OpenGL 1.4 or EXT_multi_draw_arrays (glMultiDrawArrays[EXT]) */
+    int vbo;                /* OpenGL 1.5 or ARB_vertex_buffer_object (vbo_arb: only the ARB-suffixed names) */
+    int vbo_arb;
+    int copy_buffer;        /* OpenGL 3.1 or ARB_copy_buffer (glCopyBufferSubData) */
+    int glsl120;            /* OpenGL 2.1: the core GLSL entry points and #version 120 */
+    int blend_equation;     /* OpenGL 1.4 or EXT_blend_minmax (glBlendEquation[EXT]) */
+    int blend_func_separate;/* OpenGL 1.4 or EXT_blend_func_separate */
+    int blend_color;        /* OpenGL 1.4 or EXT_blend_color (glBlendColor[EXT]) */
+    int blit_framebuffer;   /* OpenGL 3.0, ARB_framebuffer_object or EXT_framebuffer_blit */
+    int timer_query;        /* OpenGL 3.3 or ARB_timer_query */
 } GlCaps;
 
 const GlCaps *gl_caps(void);
 int  gl_has_extension(const char *name);
+/* plat_gl_proc(core) when the GL has the feature in its core (has_core), else plat_gl_proc(ext) when has_ext (ext may
+ * be NULL), else NULL: an entry point only where the version or the extension string says it exists */
+void *gl_proc_checked(int has_core, const char *core, int has_ext, const char *ext);
 /* OpenGlHelper.shadersSupported with the framebuffers usable (isFramebufferEnabled: the fboEnable option) */
 int  sg_supported(void);
 /* GlStateManager.tryBlendFuncSeparate (glBlendFunc when the driver has no separate blending) */
 void gl_blend_func_separate(int src_rgb, int dst_rgb, int src_a, int dst_a);
-/* OpenGlHelper.setActiveTexture (unit 0 = GL_TEXTURE0); a no-op without multitexture */
-void gl_active_texture(int unit);
 
 typedef struct ShaderGroup ShaderGroup;
 

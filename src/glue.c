@@ -13,7 +13,7 @@ Entity *world_entity_at(World *w, int i);
 static Player *as_player(Entity *e) { return e && e->kind == ENT_PLAYER ? e->player : NULL; }
 
 ItemStack *player_held_item(Entity *e, int hand) {
-    static ItemStack none;
+    static __thread ItemStack none;
     Player *p = as_player(e);
     if (!p) { memset(&none, 0, sizeof none); return &none; }
     return hand ? &p->offhand : &p->main[p->current_item];

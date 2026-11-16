@@ -72,13 +72,15 @@ static void leash_recreate(Entity *e) {
     int64_t most = 0, least = 0;
     if (lv->leashed && t) {
         if (nbt_get_uuid(t, "UUID", &most, &least)) {
-            Entity *list[64];
-            int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 10.0, 10.0, 10.0), any_living, NULL, list, 64);
+            Entity *local[64], **list;
+            int n;
+            list = world_entities_in_aabb_alloc(e->world, e, aabb_grow(e->bb, 10.0, 10.0, 10.0), any_living, NULL, local, 64, &n);
             for (int i = 0; i < n; i++) {
                 if (list[i]->uuid_most != most || list[i]->uuid_least != least) continue;
                 leash_set_holder(e, list[i], 1);
                 break;
             }
+            if (list != local) free(list);
         } else if (nbt_has(t, "X") && nbt_has(t, "Y") && nbt_has(t, "Z")) {
             int x = (int)nbt_int(t, "X", 0), y = (int)nbt_int(t, "Y", 0), z = (int)nbt_int(t, "Z", 0);
             Entity *k = leash_knot_at(e->world, x, y, z);
@@ -185,9 +187,10 @@ int leash_process_interact(Entity *target, Entity *player, int hand) {
 int leash_attach_to_fence(Entity *player, World *w, int x, int y, int z) {
     Entity *knot = leash_knot_at(w, x, y, z);
     int any = 0;
-    Entity *list[64];
+    Entity *local[64], **list;
     AABB box = aabb(x - 7.0, y - 7.0, z - 7.0, x + 7.0, y + 7.0, z + 7.0);
-    int n = world_entities_in_aabb(w, NULL, box, any_living, NULL, list, 64);
+    int n;
+    list = world_entities_in_aabb_alloc(w, NULL, box, any_living, NULL, local, 64, &n);
     for (int i = 0; i < n; i++) {
         Entity *m = list[i];
         if (!m->lv || !m->lv->is_mob) continue;
@@ -197,15 +200,17 @@ int leash_attach_to_fence(Entity *player, World *w, int x, int y, int z) {
         leash_set_holder(m, knot, 1);
         any = 1;
     }
+    if (list != local) free(list);
     return any;
 }
 
 /* EntityLeashKnot.processInitialInteract */
 int leash_knot_interact(Entity *knot, Entity *player) {
     int any = 0;
-    Entity *list[64];
+    Entity *local[64], **list;
     AABB box = aabb(knot->posX - 7.0, knot->posY - 7.0, knot->posZ - 7.0, knot->posX + 7.0, knot->posY + 7.0, knot->posZ + 7.0);
-    int n = world_entities_in_aabb(knot->world, NULL, box, any_living, NULL, list, 64);
+    int n;
+    list = world_entities_in_aabb_alloc(knot->world, NULL, box, any_living, NULL, local, 64, &n);
     for (int i = 0; i < n; i++) {
         Entity *m = list[i];
         if (!m->lv || !m->lv->is_mob) continue;
@@ -224,5 +229,6 @@ int leash_knot_interact(Entity *knot, Entity *player) {
             }
         }
     }
+    if (list != local) free(list);
     return 1;
 }

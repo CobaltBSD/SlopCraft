@@ -90,10 +90,13 @@ static int dir_has_entries(const char *path) {
 }
 
 /* ================================================================== shared helpers */
+/* GameSettings.saveOptions: options.txt, then sendSettingsToServer - CPacketClientSettings while there is a player
+ * (single player too: the integrated server reads it from the pipe) */
 void gui_save_options(Game *g) {
     char path[1300];
     snprintf(path, sizeof path, "%s/options.txt", g->game_dir);
     options_save(&g_options, path);
+    if (g->player) net_send_client_settings();
 }
 
 void gui_draw_string(const char *s, int x, int y, uint32_t color) { font_draw_shadow(s, (float)x, (float)y, color); }

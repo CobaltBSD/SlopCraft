@@ -24,6 +24,4 @@ float sound_type_volume(SoundTypeId t) { return get(t)->volume; }
 float sound_type_pitch(SoundTypeId t) { return get(t)->pitch; }
 const char *sound_type_break(SoundTypeId t) { return get(t)->brk; }
 const char *sound_type_step(SoundTypeId t) { return get(t)->step; }
-const char *sound_type_place(SoundTypeId t) { return get(t)->place; }
 const char *sound_type_hit(SoundTypeId t) { return get(t)->hit; }
-const char *sound_type_fall(SoundTypeId t) { return get(t)->fall; }

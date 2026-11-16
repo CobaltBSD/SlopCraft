@@ -75,7 +75,6 @@ typedef struct Slider {
     int dragging;
 } Slider;
 void slider_draw(Slider *s, int mx, int my);
-int  slider_press(Slider *s, int mx, int my);                             /* starts drag; returns 1 if changed */
 void slider_drag(Slider *s, int mx);
 
 #define TEXTFIELD_MAX 32500      /* GuiCommandBlock's setMaxStringLength(32500), the longest field vanilla uses */
@@ -93,6 +92,8 @@ void textfield_click(TextField *t, int mx, int my, int button);
 void textfield_tick(TextField *t);
 void textfield_set(TextField *t, const char *s);
 void textfield_write(TextField *t, const char *s);   /* writeText: at the cursor, replacing the selection */
+int  text_u16_units(const char *s, int bytes);       /* String.length() (UTF-16 units) of the first `bytes` bytes */
+void utf8_copy(char *dst, size_t n, const char *src); /* snprintf "%s" cut at a code point, never mid-sequence */
 
 /* ---- potion effects shown by the HUD and by the inventory screen (Potion / PotionEffect) ---- */
 typedef struct GuiEffect { int potion, duration, amplifier, ambient, particles; } GuiEffect;
@@ -234,6 +235,13 @@ int screen_is_startup_screen(const Screen *s);
 
 /* ---- HUD (GuiIngame) ---- */
 void hud_draw(Game *g, float partial);
+/* [luaevents] RenderGameOverlayEvent.ElementType, by ordinal: the parts of the HUD a Lua mod's render_overlay_pre may
+ * keep from being drawn (mods_event_render_overlay; hud_draw asks before each part) */
+enum { HUD_EL_ALL, HUD_EL_HELMET, HUD_EL_PORTAL, HUD_EL_CROSSHAIRS, HUD_EL_BOSSHEALTH, HUD_EL_BOSSINFO, HUD_EL_ARMOR,
+       HUD_EL_HEALTH, HUD_EL_FOOD, HUD_EL_AIR, HUD_EL_HOTBAR, HUD_EL_EXPERIENCE, HUD_EL_TEXT, HUD_EL_HEALTHMOUNT,
+       HUD_EL_JUMPBAR, HUD_EL_CHAT, HUD_EL_PLAYER_LIST, HUD_EL_DEBUG, HUD_EL_POTION_ICONS, HUD_EL_SUBTITLES,
+       HUD_EL_FPS_GRAPH, HUD_EL_VIGNETTE, HUD_EL_COUNT };
+extern int (*g_hud_overlay_hook)(int element, int phase, float partial, int width, int height);   /* 0: Pre cancelled */
 void hud_tick(Game *g);
 /* F3 extras: Minecraft.frameTimer.addFrame (call once per game loop iteration, feeds the Alt+F3 lagometer), the
  * Shift+F3 profiler pie (Minecraft.displayDebugInfo, call after the frame is drawn and before the swap; it also
@@ -261,5 +269,10 @@ void hud_display_title(const char *title, const char *subtitle, int fade_in, int
 void hud_set_default_title_times(void);   /* GuiIngame.setDefaultTitlesTimes */
 /* GuiIngame.setOverlayMessage / setRecordPlayingMessage (animate_color = the rainbow "Now playing" tint) */
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color);
+
+/* defined in gui.c and used elsewhere (they had no prototype) */
+void chat_scroll(int lines);
+void chat_reset_scroll(void);
+int gui_ingame_update_counter(void);
 
 #endif

@@ -6,7 +6,7 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_render_chunks.c src/render_util.c \
  *     src/render_colors.c src/render_block.c src/render_chunks.c src/world.c src/region.c src/block.c src/mathx.c \
  *     src/util.c src/compress.c src/zip.c src/png.c src/json.c src/nbt.c src/blocks_liquids.c src/datafix.c \
- *     src/ultrafps.c \
+ *     src/ultrafps.c src/render_gl.c src/render_terrain_glsl.c \
  *     -Itools/deps/include -o build/test_render_chunks.exe -lopengl32 -lgdi32 -luser32 \
  *     -Ltools/deps/lib -lpng -lz && ./build/test_render_chunks.exe
  */
@@ -28,6 +28,7 @@ struct ChunkGenerator;
 struct Nbt;
 void gen_prefetch(struct ChunkGenerator *g, int cx, int cz) { (void)g; (void)cx; (void)cz; }
 void gen_prefetch_read(struct ChunkGenerator *g, const char *region_dir, int cx, int cz) { (void)g; (void)region_dir; (void)cx; (void)cz; }
+void gen_prefetch_round(struct ChunkGenerator *g) { (void)g; }
 struct Nbt *gen_pool_take_read(struct ChunkGenerator *g, int cx, int cz, int *found) { (void)g; (void)cx; (void)cz; *found = 0; return 0; }
 struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
 void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
@@ -38,6 +39,15 @@ void (*gw_immediate_tick_fn)(World *w, int x, int y, int z, int block_id, JRando
 struct Nbt *tile_get(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; return 0; }
 void tile_order_chunk_loaded(World *w, struct Chunk *c) { (void)w; (void)c; }
 void tile_spawners_chunk_read(World *w, struct Chunk *c) { (void)w; (void)c; }
+/* entity.c's Math.random (blocks_liquids.c draws from it; entity.c is not linked) */
+double java_math_random(void) { return 0.5; }
+/* render_shader.c's capability flags: no GL here, so every optional path is off */
+#include "../src/render_shader.h"
+const GlCaps *gl_caps(void) { static GlCaps none; return &none; }
+void *gl_proc_checked(int has_core, const char *core, int has_ext, const char *ext) {
+    (void)has_core; (void)core; (void)has_ext; (void)ext;
+    return 0;
+}
 #include "../src/gen.h"
 #include "../src/assets.h"
 #include "../src/item.h"
@@ -45,6 +55,10 @@ void tile_spawners_chunk_read(World *w, struct Chunk *c) { (void)w; (void)c; }
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+/* item.c is not linked: world.c's level.dat and missing-mapping code asks it about items, which no test here has */
+const Item *item_by_id(int id) { (void)id; return NULL; }
+const Item *item_by_name(const char *name) { (void)name; return NULL; }
+void item_alias_add(const char *from, const char *to) { (void)from; (void)to; }
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)

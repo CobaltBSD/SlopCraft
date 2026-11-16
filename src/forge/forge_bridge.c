@@ -43,6 +43,7 @@
 #include "../platform.h"
 #include "../net.h"
 #include "../gen_biome.h"
+#include "../render_shader.h"   /* gl_caps / gl_proc_checked */
 #include <jvmti.h>
 #include <math.h>
 #include <stdio.h>
@@ -1694,8 +1695,9 @@ void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
             static int looked;
             if (!looked) {
                 looked = 1;
-                sep = (SepFn)(uintptr_t)plat_gl_proc("glBlendFuncSeparate");
-                if (!sep) sep = (SepFn)(uintptr_t)plat_gl_proc("glBlendFuncSeparateEXT");
+                /* by the version or the extension string: GLX answers any name with a stub */
+                sep = (SepFn)(uintptr_t)gl_proc_checked(gl_caps()->version >= 14, "glBlendFuncSeparate",
+                                                        gl_caps()->blend_func_separate, "glBlendFuncSeparateEXT");
             }
             if (sep) sep((GLenum)op[i + 1], (GLenum)op[i + 2], (GLenum)op[i + 3], (GLenum)op[i + 4]);
             else glBlendFunc((GLenum)op[i + 1], (GLenum)op[i + 2]);
@@ -2451,10 +2453,11 @@ int forge_bridge_install(JNIEnv *env) {
     else fj_check(env, "Bridge.entityInteract");
     m_entity_damaged = (*env)->GetStaticMethodID(env, g_bridge, "entityDamaged", "(IIIZLjava/lang/String;IIIF)Z");
     m_entity_fall = (*env)->GetStaticMethodID(env, g_bridge, "entityFall", "(IIIZDZ)F");
-    if (m_entity_damaged && m_entity_fall) { g_forge_entity_attack_from_hook = entity_attack_from_java; g_mods_entity_fall_hook = entity_fall_java; }
+    /* [luaevents] the fall and tracking hooks are mods.c's (for both front ends): these are the Forge halves */
+    if (m_entity_damaged && m_entity_fall) { g_forge_entity_attack_from_hook = entity_attack_from_java; g_mods_forge_entity_fall = entity_fall_java; }
     else fj_check(env, "Bridge.entityDamaged");
     m_entity_tracked = (*env)->GetStaticMethodID(env, g_bridge, "entityTracked", "(IIIIZ)V");
-    if (m_entity_tracked) g_sv_track_changed_hook = entity_tracked;
+    if (m_entity_tracked) g_mods_forge_track_changed = entity_tracked;
     else fj_check(env, "Bridge.entityTracked");
     m_bonemeal = (*env)->GetStaticMethodID(env, g_bridge, "bonemeal", "(IZIIIII)I");
     if (m_bonemeal) g_forge_bonemeal_hook = bonemeal_event;

@@ -10,6 +10,7 @@
 #include "../mods_reg.h"   /* luareg: the Lua mods' potions, enchantments, biomes, ... for Registrar */
 #include "../net.h"
 #include "../options.h"
+#include "../render_shader.h"   /* gl_caps / gl_proc_checked */
 #include "../block.h"
 #include "../game.h"
 #include "../world.h"
@@ -34,6 +35,7 @@
 #include "../crafting.h"
 #include "../commands.h"
 #include "../tile_tick.h"
+#include "../datafix.h"   /* CompoundDataFixer: the mods' fixes and walkers (slopcraft.forge.DataFixers) */
 
 #include "../sound.h"
 #include "../maps.h"
@@ -3722,6 +3724,8 @@ static void install_models(JNIEnv *env) {
 
 static jclass g_draw_cls;
 static jmethodID m_draw_pass;
+static jmethodID m_draw_hud_mask;   /* Draw.hudCancelledMask: the HUD elements whose Pre a handler cancelled */
+extern unsigned g_forge_hud_cancel_mask;   /* mods.c */
 
 /* render_tile.c g_mods_item_builtin_hook: a Forge item's TileEntityItemStackRenderer, recorded and replayed at the
  * matrix the engine set up for the item */
@@ -3824,6 +3828,12 @@ static void draw_pass(void *ctx, int pass, float partial, int width, int height,
         forge_gl_settle();
     }
     (*env)->DeleteLocalRef(env, res);
+    if (pass == MOD_PASS_HUD && m_draw_hud_mask) {
+        /* GuiIngameForge's "if (pre(type)) return;": what the handlers cancelled this frame is left out of the next
+         * frame's HUD (the pass runs after the engine's HUD, which it records its mods' drawing over) */
+        jint mask = (*env)->CallStaticIntMethod(env, g_draw_cls, m_draw_hud_mask);
+        if (!fj_check(env, "Draw.hudCancelledMask")) g_forge_hud_cancel_mask = (unsigned)mask;
+    }
 }
 
 void rw_view_pos(Player *p, float partial, double *x, double *y, double *z);   /* render_world.c */
@@ -3895,18 +3905,20 @@ static GLfloat g_raw_proj[16], g_raw_tex[16];
 static void gl_procs(void) {
     if (g_gl_procs_done) return;
     g_gl_procs_done = 1;
-    p_bind_fb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindFramebuffer");
-    if (!p_bind_fb) p_bind_fb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindFramebufferEXT");
+    /* each by the version or the extension string: GLX's glXGetProcAddressARB answers any name with a stub */
+    const GlCaps *c = gl_caps();
+    int v = c->version;
+    int core_fb = v >= 30 || gl_has_extension("GL_ARB_framebuffer_object"), ext_fb = gl_has_extension("GL_EXT_framebuffer_object");
+    p_bind_fb = (ScGlBind)(uintptr_t)gl_proc_checked(core_fb, "glBindFramebuffer", ext_fb, "glBindFramebufferEXT");
     /* separate read and draw framebuffers: GL 3.0 / ARB_framebuffer_object, or EXT_framebuffer_blit */
-    g_fb_split = p_bind_fb && (plat_gl_proc("glBlitFramebuffer") || plat_gl_proc("glBlitFramebufferEXT"));
-    p_bind_rb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindRenderbuffer");
-    if (!p_bind_rb) p_bind_rb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindRenderbufferEXT");
-    p_bind_buf = (ScGlBind)(uintptr_t)plat_gl_proc("glBindBuffer");
-    if (!p_bind_buf) p_bind_buf = (ScGlBind)(uintptr_t)plat_gl_proc("glBindBufferARB");
-    p_use_prog = (ScGlUse)(uintptr_t)plat_gl_proc("glUseProgram");
-    p_bind_vao = (ScGlUse)(uintptr_t)plat_gl_proc("glBindVertexArray");
-    p_active_tex = (ScGlUse)(uintptr_t)plat_gl_proc("glActiveTexture");
-    if (!p_active_tex) p_active_tex = (ScGlUse)(uintptr_t)plat_gl_proc("glActiveTextureARB");
+    g_fb_split = p_bind_fb && c->blit_framebuffer;
+    p_bind_rb = (ScGlBind)(uintptr_t)gl_proc_checked(core_fb, "glBindRenderbuffer", ext_fb, "glBindRenderbufferEXT");
+    p_bind_buf = (ScGlBind)(uintptr_t)gl_proc_checked(v >= 15, "glBindBuffer", c->vbo_arb, "glBindBufferARB");
+    p_use_prog = (ScGlUse)(uintptr_t)gl_proc_checked(v >= 20, "glUseProgram", gl_has_extension("GL_ARB_shader_objects"),
+                                                     "glUseProgramObjectARB");
+    p_bind_vao = (ScGlUse)(uintptr_t)gl_proc_checked(v >= 30 || gl_has_extension("GL_ARB_vertex_array_object"),
+                                                     "glBindVertexArray", 0, NULL);
+    p_active_tex = (ScGlUse)(uintptr_t)gl_proc_checked(v >= 13, "glActiveTexture", c->multitexture, "glActiveTextureARB");
 }
 
 static int gl_client_thread(void) { return !g_server.thread || !net_thread_is_current(g_server.thread); }
@@ -4546,9 +4558,10 @@ static void install_render_hooks(JNIEnv *env) {
     h.frame = rh_frame;
     mods_draw_hooks(&h);
     g_mods_draw_raw_hook = raw_hook;
-    g_rm_render_event_hook = rh_event;
+    g_mods_forge_rm_render_event = rh_event;   /* [luaevents] mods.c owns the engine's pointer and calls this */
     g_rm_layers_hook = rh_layers;
-    g_rm_hand_hook = rh_hand;
+    g_mods_forge_rm_hand = rh_hand;
+    mods_install_event_hooks();
 }
 
 static void install_draw(JNIEnv *env) {
@@ -4556,6 +4569,8 @@ static void install_draw(JNIEnv *env) {
     if (!register_on(env, "slopcraft/forge/client/Draw", g_draw_natives, (int)(sizeof g_draw_natives / sizeof g_draw_natives[0]), &g_draw_cls)) return;
     m_draw_pass = (*env)->GetStaticMethodID(env, g_draw_cls, "pass", "(IFII)[Ljava/lang/Object;");
     if (!m_draw_pass) { fj_check(env, "Draw.pass"); g_draw_cls = NULL; return; }
+    m_draw_hud_mask = (*env)->GetStaticMethodID(env, g_draw_cls, "hudCancelledMask", "()I");
+    if (!m_draw_hud_mask) fj_check(env, "Draw.hudCancelledMask");
     memset(&h, 0, sizeof h);
     h.pass = draw_pass;
     mods_draw_hooks(&h);
@@ -4600,6 +4615,10 @@ static int sky_frame(void *ctx, int dim, float partial, ModSkyFrame *out) {
     jfloat v[18];
     (void)ctx;
     if (!env || !g_sky_cls) return 0;
+    /* [luaevents] only a Forge WorldProvider's dimension: mods_draw.c asks every front end, and a Lua mod's is the Lua
+     * API's to answer */
+    const ModDimensionDef *d = mods_dimension_by_id(dim);
+    if (!d || d->java <= 0) return 0;
     mods_lock_forge();
     jfloatArray a = (jfloatArray)(*env)->CallStaticObjectMethod(env, g_sky_cls, m_sky_frame, dim, partial);
     mods_unlock();
@@ -5338,14 +5357,16 @@ static void install_terrain_events(JNIEnv *env) {
     TEV(m_tev_color, "biomeColor", "(III)I");
 #undef TEV
     g_tev_color_lock = net_mutex_new();
-    g_gen_event_mask_hook = tev_mask;
-    g_gen_event_hook = tev_fire;
-    g_gen_replace_biome_blocks_hook = tev_replace_biome_blocks;
-    g_gen_init_noise_field_hook = tev_init_noise_field;
+    /* [luaevents] the Forge halves of hooks mods.c owns (it posts the Lua mods' events after these) */
+    g_mods_forge_gen_mask = tev_mask;
+    g_mods_forge_gen_event = tev_fire;
+    g_mods_forge_replace_biome_blocks = tev_replace_biome_blocks;
+    g_mods_forge_init_noise_field = tev_init_noise_field;
     g_gen_map_gens_hook = tev_map_gens;
     g_gen_map_gen_carve_hook = tev_carve;
     g_gen_map_gen_structure_hook = tev_structure;
-    g_biome_color_hook = tev_biome_color;
+    g_mods_forge_biome_color = tev_biome_color;
+    mods_install_event_hooks();
 }
 
 static jboolean JNICALL n_gen_register(JNIEnv *env, jclass c, jstring name) {
@@ -5518,6 +5539,105 @@ static void install_blocks(JNIEnv *env) {
 /* [fgmisc] FML's plumbing: ChunkDataEvent, missing mappings, the handshake, ... (fml_install) */
 #include "forge_fml.inc"
 
+/* ------------------------------------------------------------------ CompoundDataFixer (slopcraft.forge.DataFixers)
+ * Forge's one data fixer: a mod's init(modid, version) gives it a data version in the engine's fixer too
+ * (datafix_mod_init), which writes it into ForgeDataVersion and, loading data older than it, calls df_fix with the
+ * compound of each type the data holds; DataFixers.fix runs the mod's ModFixs of the type newer than the data's
+ * version, as CompoundDataFixer.process does. A mod's walker (registerWalker) is one engine walker per type
+ * (datafix_mod_walker) that hands the compound to DataFixers.walk; a walker's IDataFixerData.process comes back here
+ * (DataFixers.nNested) and carries the engine's fixer into the nested compound (datafix_process_nested). The compound
+ * crosses as NBT and comes back into the same node (cd_take_children), so it stays the engine's caller's. */
+static jclass g_df_cls;
+static jmethodID m_df_wants, m_df_fix, m_df_walk;
+
+/* a compound back from Java into node, in place; NULL (nothing changed, or the Java side failed) leaves it be */
+static void df_take(JNIEnv *env, Nbt *node, jbyteArray r) {
+    Nbt *back = r ? fj_nbt_from_java(env, r) : NULL;
+    if (r) (*env)->DeleteLocalRef(env, r);
+    if (back && back->type == TAG_COMPOUND) cd_take_children(node, back);
+    else nbt_free(back);
+}
+
+/* datafix.h DfModFixFn: the mod's fixes of the type newer than ver; the compound only crosses when there is one */
+static Nbt *df_fix(void *ctx, const char *mod, DfType type, Nbt *tag, int ver) {
+    JNIEnv *env = fj_get_env();
+    jbyteArray r = NULL;
+    (void)ctx;
+    if (!env || !g_df_cls || !tag || tag->type != TAG_COMPOUND) return tag;
+    jstring m = fj_str(env, mod);
+    mods_lock_forge();
+    jboolean want = (*env)->CallStaticBooleanMethod(env, g_df_cls, m_df_wants, m, (jint)type, (jint)ver);
+    if (fj_check(env, "DataFixers.wants")) want = JNI_FALSE;
+    if (want) {
+        jbyteArray a = fj_nbt_to_java(env, tag);
+        r = (jbyteArray)(*env)->CallStaticObjectMethod(env, g_df_cls, m_df_fix, m, (jint)type, (jint)ver, a);
+        if (a) (*env)->DeleteLocalRef(env, a);
+        if (fj_check(env, "DataFixers.fix")) r = NULL;
+    }
+    mods_unlock();
+    if (m) (*env)->DeleteLocalRef(env, m);
+    df_take(env, tag, r);
+    return tag;
+}
+
+/* datafix.h DfModWalkFn: the mods' walkers of the type over the compound */
+static void df_walk(void *ctx, DfType type, Nbt *tag) {
+    JNIEnv *env = fj_get_env();
+    (void)ctx;
+    if (!env || !g_df_cls || !m_df_walk || !tag || tag->type != TAG_COMPOUND) return;
+    jbyteArray a = fj_nbt_to_java(env, tag);
+    mods_lock_forge();
+    jbyteArray r = (jbyteArray)(*env)->CallStaticObjectMethod(env, g_df_cls, m_df_walk, (jint)type, a);
+    if (fj_check(env, "DataFixers.walk")) r = NULL;
+    mods_unlock();
+    if (a) (*env)->DeleteLocalRef(env, a);
+    df_take(env, tag, r);
+}
+
+/* DataFixers.nInit: CompoundDataFixer.init for the engine; null, or why it refused (a Lua mod has the id) */
+static jstring JNICALL n_df_init(JNIEnv *env, jclass c, jstring mod, jint version) {
+    char m[96];
+    const char *err = NULL;
+    (void)c;
+    if (!fj_cstr(env, mod, m, sizeof m)) return fj_str(env, "no mod id");
+    if (datafix_mod_init(m, version, df_fix, NULL, &err)) return NULL;
+    return fj_str(env, err ? err : "refused");
+}
+
+/* DataFixers.nWalker: the first walker a mod registers for a type makes the engine call DataFixers.walk for it */
+static void JNICALL n_df_walker(JNIEnv *env, jclass c, jint type) {
+    static uint8_t on[DF_TYPE_COUNT];
+    (void)env; (void)c;
+    if (type < 0 || type >= DF_TYPE_COUNT || on[type]) return;
+    on[type] = 1;
+    datafix_mod_walker((DfType)type, df_walk, NULL);
+}
+
+/* DataFixers.nNested: IDataFixerData.process from a walker - the compound through the fixer at the data's versions */
+static jbyteArray JNICALL n_df_nested(JNIEnv *env, jclass c, jint type, jbyteArray nbt) {
+    (void)c;
+    if (type < 0 || type >= DF_TYPE_COUNT) return NULL;
+    Nbt *n = fj_nbt_from_java(env, nbt);
+    jbyteArray r = n && n->type == TAG_COMPOUND && datafix_process_nested((DfType)type, n) ? fj_nbt_to_java(env, n) : NULL;
+    nbt_free(n);
+    return r;
+}
+
+static const JNINativeMethod g_df_natives[] = {
+    NM("nInit", "(Ljava/lang/String;I)Ljava/lang/String;", n_df_init),
+    NM("nWalker", "(I)V", n_df_walker),
+    NM("nNested", "(I[B)[B", n_df_nested),
+};
+
+static void install_datafixers(JNIEnv *env) {
+    if (!register_on(env, "slopcraft/forge/DataFixers", g_df_natives, (int)(sizeof g_df_natives / sizeof g_df_natives[0]), &g_df_cls))
+        return;
+    m_df_wants = (*env)->GetStaticMethodID(env, g_df_cls, "wants", "(Ljava/lang/String;II)Z");
+    m_df_fix = m_df_wants ? (*env)->GetStaticMethodID(env, g_df_cls, "fix", "(Ljava/lang/String;II[B)[B") : NULL;
+    m_df_walk = m_df_fix ? (*env)->GetStaticMethodID(env, g_df_cls, "walk", "(I[B)[B") : NULL;
+    if (!m_df_walk) { fj_check(env, "DataFixers"); g_df_cls = NULL; }
+}
+
 /* ------------------------------------------------------------------ install */
 
 void forge_ext_install(JNIEnv *env) {
@@ -5556,4 +5676,5 @@ void forge_ext_install(JNIEnv *env) {
         fj_check(env, "Villagers.trades");
     }
     fml_install(env);   /* [fgmisc] */
+    install_datafixers(env);
 }

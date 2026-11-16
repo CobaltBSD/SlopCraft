@@ -138,6 +138,9 @@ static int view_pos(double *x, double *y, double *z) {
 static void prand_init(void) { if (!prand_ready) { jr_seed(&prand, 42); prand_ready = 1; } }
 static double rnd(void) { prand_init(); return jr_next_double(&prand); }
 static float rndf(void) { prand_init(); return jr_next_float(&prand); }
+/* rand.nextDouble() - rand.nextDouble() (and the float form), the left one drawn first as Java does */
+static double rnd_diff(void) { double a = rnd(); return a - rnd(); }
+static float rndf_diff(void) { float a = rndf(); return a - rndf(); }
 
 /* ------------------------------------------------------------------ construction */
 
@@ -602,9 +605,9 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
         p->mx = p->mx * (double)0.01f + vx;
         p->my = p->my * (double)0.01f + vy;
         p->mz = p->mz * (double)0.01f + vz;
-        p->x += (double)((rndf() - rndf()) * 0.05f);
-        p->y += (double)((rndf() - rndf()) * 0.05f);
-        p->z += (double)((rndf() - rndf()) * 0.05f);
+        p->x += (double)(rndf_diff() * 0.05f);
+        p->y += (double)(rndf_diff() * 0.05f);
+        p->z += (double)(rndf_diff() * 0.05f);
         p->px = p->x; p->py = p->y; p->pz = p->z;
         p->o_size = p->scale;
         p->max_age = (int)(8.0 / (rnd() * 0.8 + 0.2)) + 4;
@@ -723,7 +726,9 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
         break;
     }
     case PT_SPELL: case PT_SPELL_INSTANT: case PT_SPELL_MOB: case PT_SPELL_MOB_AMBIENT: case PT_SPELL_WITCH: {
-        Particle *p = new_particle6(x, y, z, 0.5 - rnd(), vy, 0.5 - rnd());
+        double rv0 = rnd();
+        double rv1 = rnd();
+        Particle *p = new_particle6(x, y, z, 0.5 - rv0, vy, 0.5 - rv1);
         p->type = type; p->kind = PK_SPELL; p->disable_depth = 1;
         p->my *= (double)0.2f;
         if (vx == 0.0 && vz == 0.0) { p->mx *= (double)0.1f; p->mz *= (double)0.1f; }
@@ -1248,9 +1253,9 @@ static void tick_one(World *w, Particle *p) {
 
     case PK_EXPLOSION_HUGE:
         for (int i = 0; i < 6; i++) {
-            double dx = p->x + (rnd() - rnd()) * 4.0;
-            double dy = p->y + (rnd() - rnd()) * 4.0;
-            double dz = p->z + (rnd() - rnd()) * 4.0;
+            double dx = p->x + rnd_diff() * 4.0;
+            double dy = p->y + rnd_diff() * 4.0;
+            double dz = p->z + rnd_diff() * 4.0;
             particles_spawn(w, PT_EXPLOSION_LARGE, dx, dy, dz, (double)((float)p->life / (float)p->lifetime), 0.0, 0.0, 0);
         }
         if (++p->life >= p->lifetime) { p->expired = 1; return; }
@@ -1780,6 +1785,11 @@ void particles_debug_motion(int i, double *mx, double *my, double *mz) {
     if (mx) *mx = p->mx;
     if (my) *my = p->my;
     if (mz) *mz = p->mz;
+}
+void particles_debug_set_view(double x, double y, double z) {
+    cam_player = NULL;
+    cam_px = x; cam_py = y; cam_pz = z;
+    cam_valid = 1;
 }
 void particles_debug_get(int i, int *type, double *x, double *y, double *z, float *r, float *g, float *b, int *tex) {
     const Particle *p = i < part_count ? &parts[i] : &pqueue[i - part_count];

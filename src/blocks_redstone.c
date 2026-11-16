@@ -118,7 +118,7 @@ static int is_diode(BState s) { return is_repeater(s) || is_comparator_state(s);
 
 /* ================================================================== BlockRedstoneWire */
 enum { ATTACH_UP = 0, ATTACH_SIDE = 1, ATTACH_NONE = 2 };
-static int wire_can_provide = 1;   /* BlockRedstoneWire.canProvidePower (instance field) */
+static __thread int wire_can_provide = 1;   /* BlockRedstoneWire.canProvidePower (instance field), per thread */
 
 static int wire_can_connect_to(BState s, int facing) { /* facing -1 = null */
     int id = BS_ID(s);
@@ -174,8 +174,8 @@ static int wire_can_place(const Block *b, World *w, int x, int y, int z) {
 /* blocksNeedingUpdate: a java.util.HashSet<BlockPos>. It never holds more than 7 entries, so its table stays at
  * 16 buckets; iteration is bucket order, insertion order within a bucket. */
 typedef struct { int x, y, z; } IPos;
-static IPos wire_upd[8];
-static int wire_upd_n;
+static __thread IPos wire_upd[8];   /* per thread, as wire_can_provide */
+static __thread int wire_upd_n;
 static void wire_upd_add(int x, int y, int z) {
     for (int i = 0; i < wire_upd_n; i++)
         if (wire_upd[i].x == x && wire_upd[i].y == y && wire_upd[i].z == z) return;
@@ -1007,27 +1007,28 @@ static int button_strong(const Block *b, BState s, World *w, int x, int y, int z
     UNUSED(b, w, x, y, z);
     return bs_get(s, &PROP_POWERED) == 1 && bs_get(s, &PROP_FACING) == (int)side ? 15 : 0;
 }
-/* World.getEntitiesWithinAABB for the blocks that sense entities (wooden buttons, detector rails; the plates and the
- * tripwire count their own): Chunk's entity lists keep an entity killed during this tick - an item a hopper took, a
+/* World.getEntitiesWithinAABB for the blocks that sense entities (wooden buttons, detector rails, the plates; the
+ * tripwire counts its own): Chunk's entity lists keep an entity killed during this tick - an item a hopper took, a
  * cart a player broke - until World.updateEntities reaches it, so a dead entity is still found, as it is here until
- * world_remove_dead_entities. Every entity whose box meets the box and that the filter takes, in world order. */
-static int block_entities_in_aabb(World *w, AABB box, EntityFilter filter, void *ctx, Entity **out, int max) {
-    int n = 0;
-    for (int i = 0; i < world_entity_count(w) && n < max; i++) {
-        Entity *e = world_entity_at(w, i);
-        if (!aabb_intersects(e->bb, box) || (filter && !filter(e, ctx))) continue;
-        out[n++] = e;
-    }
-    return n;
+ * world_remove_dead_entities. Every entity whose box meets the box and that the filter takes, in the chunk and
+ * section order vanilla's list comes back in (a detector rail's comparator reads list.get(0)); the result is local or
+ * a malloc'd array, freed with block_entities_done. */
+static Entity **block_entities_in_aabb(World *w, AABB box, EntityFilter filter, void *ctx, Entity **local, int cap,
+                                       int *n) {
+    return world_entities_in_aabb_all(w, box, filter, ctx, local, cap, n);
 }
+static void block_entities_done(Entity **list, Entity **local) { if (list != local) free(list); }
 
 /* BlockButton.checkPressed: world.getEntitiesWithinAABB(EntityArrow.class, boundingBox.offset(pos)).
  * Arrow / tipped arrow / spectral arrow all have kind ENT_ARROW. */
 static int is_arrow_entity(Entity *e, void *ctx) { UNUSED(ctx); return e->kind == ENT_ARROW; }
 static void button_check_pressed(const Block *b, World *w, int x, int y, int z, BState s) {
     AABB box = b->cls->bounding_box(b, s, w, x, y, z);
-    Entity *list[8];
-    int arrows = block_entities_in_aabb(w, aabb_offset(box, x, y, z), is_arrow_entity, NULL, list, 8) > 0;
+    Entity *local[8];
+    int n;
+    Entity **list = block_entities_in_aabb(w, aabb_offset(box, x, y, z), is_arrow_entity, NULL, local, 8, &n);
+    block_entities_done(list, local);
+    int arrows = n > 0;
     int powered = bs_get(s, &PROP_POWERED) == 1;
     Facing f = (Facing)bs_get(s, &PROP_FACING);
     if (arrows && !powered) {
@@ -1217,17 +1218,19 @@ static int entity_triggers_plate(Entity *e) { return !entity_is_type(e, "bat"); 
 /* World.getEntitiesWithinAABB(EntityLivingBase.class | Entity.class, box) /
  * getEntitiesWithinAABBExcludingEntity(null, box), counted rather than collected.
  * living_only selects the EntityLivingBase overload; check_plate applies doesEntityNotTriggerPressurePlate. */
+typedef struct { int living_only, check_plate; } PlateFilter;
+static int plate_filter(Entity *e, void *ctx) {
+    const PlateFilter *f = ctx;
+    if (!plate_not_spectating(e)) return 0;   /* a dead entity still counts: see block_entities_in_aabb */
+    if (f->living_only && e->kind != ENT_PLAYER && e->kind != ENT_LIVING) return 0;
+    return !f->check_plate || entity_triggers_plate(e);
+}
 static int count_plate_entities(World *w, AABB box, int living_only, int check_plate, int stop_at) {
-    int n = 0;
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *e = world_entity_at(w, i);
-        if (!plate_not_spectating(e)) continue;   /* a dead entity still counts: see block_entities_in_aabb */
-        if (living_only && e->kind != ENT_PLAYER && e->kind != ENT_LIVING) continue;
-        if (!aabb_intersects(e->bb, box)) continue;
-        if (check_plate && !entity_triggers_plate(e)) continue;
-        if (++n >= stop_at) break;
-    }
-    return n;
+    PlateFilter f = {living_only, check_plate};
+    Entity *local[64];
+    int n;
+    block_entities_done(block_entities_in_aabb(w, box, plate_filter, &f, local, 64, &n), local);
+    return n < stop_at ? n : stop_at;
 }
 
 static int plate_compute(const Block *b, World *w, int x, int y, int z) {
@@ -2328,8 +2331,9 @@ void tile_piston_set_progress(World *w, int x, int y, int z, float last, float p
 enum { MOVER_PISTON = 2 };   /* MoverType.PISTON ordinal (SELF, PLAYER, PISTON, SHULKER_BOX, SHULKER) */
 
 /* TileEntityPiston.MOVING_ENTITY: the direction of the push in progress, so the moving block itself does not stop
- * the entity it is pushing (addCollissionAABBs). -1 = none. */
-static int g_piston_moving_dir = -1;
+ * the entity it is pushing (addCollissionAABBs). -1 = none. A ThreadLocal in vanilla too: the integrated server and the
+ * client both run piston tile updates at once. */
+static __thread int g_piston_moving_dir = -1;
 
 typedef struct { BState state; Facing facing; int extending, source; float progress, last; } PistonTile;
 
@@ -2456,8 +2460,8 @@ static void pt_move_entities(World *w, int x, int y, int z, const PistonTile *pt
     double ox = x + ep * FACE_DX[pt->facing], oy = y + ep * FACE_DY[pt->facing], oz = z + ep * FACE_DZ[pt->facing];
     AABB moved = aabb_offset(mm, ox, oy, oz);
     AABB area = aabb_union2(pt_movement_area(moved, dir, d), moved);
-    static Entity **ents;
-    static int cap;
+    static __thread Entity **ents;   /* per thread: the client's and the integrated server's tile ticks run at once */
+    static __thread int cap;
     if (!cap) { cap = 128; ents = xmalloc(sizeof *ents * (size_t)cap); }
     int n;
     while ((n = world_entities_in_aabb(w, NULL, area, pt_pushable, NULL, ents, cap)) == cap) {   /* every one of them */
@@ -3158,8 +3162,10 @@ static void detector_update_connected(World *w, int x, int y, int z, BState s) {
 }
 static void detector_update_powered(const Block *b, World *w, int x, int y, int z, BState s) {
     int was = bs_get(s, &PROP_POWERED) == 1;
-    Entity *carts[1];
-    int now = block_entities_in_aabb(w, detector_box(x, y, z), is_minecart, NULL, carts, 1) > 0;
+    Entity *local[8];
+    int n;
+    block_entities_done(block_entities_in_aabb(w, detector_box(x, y, z), is_minecart, NULL, local, 8, &n), local);
+    int now = n > 0;
     if (now != was) {
         world_set_state(w, x, y, z, bs_with(s, &PROP_POWERED, now), SET_DEFAULT);
         detector_update_connected(w, x, y, z, s);
@@ -3181,12 +3187,19 @@ static void detector_tick(const Block *b, World *w, int x, int y, int z, BState 
     detector_update_powered(b, w, x, y, z, s);
 }
 /* getComparatorInputOverride: while powered, a command block minecart's SuccessCount, else the fill level of a minecart
- * with an inventory (Container.calcRedstoneFromInventory), else 0 */
+ * with an inventory (Container.calcRedstoneFromInventory), else 0 - each of the first one findMinecarts lists */
+static int detector_comparator_of(Entity **carts, int n);
 static int detector_comparator(const Block *b, BState s, World *w, int x, int y, int z) {
     UNUSED(b);
     if (bs_get(s, &PROP_POWERED) != 1) return 0;
-    Entity *carts[64];
-    int n = block_entities_in_aabb(w, detector_box(x, y, z), is_minecart, NULL, carts, 64);
+    Entity *local[64];
+    int n;
+    Entity **carts = block_entities_in_aabb(w, detector_box(x, y, z), is_minecart, NULL, local, 64, &n);
+    int r = detector_comparator_of(carts, n);
+    block_entities_done(carts, local);
+    return r;
+}
+static int detector_comparator_of(Entity **carts, int n) {
     for (int i = 0; i < n; i++) {
         if (!strstr(entity_type_name(carts[i]), "commandblock_minecart")) continue;
         Nbt *logic = minecart_command_nbt(carts[i]);

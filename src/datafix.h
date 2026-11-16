@@ -30,4 +30,30 @@ char *datafix_strict_json(const char *text, int *ok);
 /* ZombieProfToType's static new Random(): seeds it (vanilla seeds from the clock; tests pin it) */
 void datafix_seed_random(int64_t seed);
 
+/* ---- Forge's CompoundDataFixer: the mods' own fixes (ModFixs) ----
+ * CompoundDataFixer.init(mod, version) gives a mod a data version; ModFixs.registerFix(type, fix) its fixes, each with
+ * the version it upgrades to. A front end registers a mod here with the function that runs that mod's fixes of a type
+ * newer than a given version (the Lua API's sc.datafixers, the Forge layer's ModFixs). Wherever the engine runs
+ * vanilla's fixer (datafix_process: a chunk, level.dat, a player, a structure) the data's ForgeDataVersion - a
+ * compound of mod -> version written beside DataVersion (datafix_write_versions), -1 for a mod it does not name - is
+ * read, and for every mod whose version there is older than its own, fn runs on the compound of each type the data
+ * holds, after vanilla's fixes and before vanilla's walkers carry it into the nested data (a chunk's entities and
+ * tile entities, their items), as CompoundDataFixer.process does. fn changes the compound in place (its return value is
+ * ignored: a fix that would replace the root writes the replacement's contents into tag). With no mod registered nothing
+ * changes. */
+typedef Nbt *(*DfModFixFn)(void *ctx, const char *mod, DfType type, Nbt *tag, int data_version);
+int  datafix_mod_init(const char *mod, int version, DfModFixFn fn, void *ctx, const char **err);
+void datafix_mod_clear(void);              /* every mod's registration goes (mods_shutdown) */
+int  datafix_mod_count(void);
+int  datafix_mod_version(const char *mod); /* the mod's data version, -1 when it has none */
+/* CompoundDataFixer.writeVersionData: root's ForgeDataVersion {minecraft: 1343, mod: version...}, when a mod has
+ * registered (a world saved without mods is written exactly as before) */
+void datafix_write_versions(Nbt *root);
+/* DataFixer.registerWalker of a mod (IDataWalker): fn runs on every compound of the type after vanilla's walkers, where
+ * they run; inside it (or a fix) datafix_process_nested carries the fixer into a compound the walker found, as
+ * IDataFixerData.process does. 0 when no fixing is under way. */
+typedef void (*DfModWalkFn)(void *ctx, DfType type, Nbt *tag);
+void datafix_mod_walker(DfType type, DfModWalkFn fn, void *ctx);
+int  datafix_process_nested(DfType type, Nbt *node);
+
 #endif

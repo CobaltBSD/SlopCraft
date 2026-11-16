@@ -1,0 +1,7 @@
+{
+    "id": "duskwatch",
+    "name": "Duskwatch",
+    "version": "1.0.0",
+    "description": "Forge's client, terrain and FML events from Lua: a dimension of endless dusk with its own sky, HUD parts held back, fog and camera, terrain features denied, commands with aliases and completion, and JSON recipes.",
+    "entry": "init.lua"
+}

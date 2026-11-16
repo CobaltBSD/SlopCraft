@@ -562,6 +562,55 @@ static void test_explosion_halves(World *w) {
         for (int z = Z - 3; z <= Z + 3; z++) set_block(w, x, Y - 1, z, 2, 0);
 }
 
+/* [simperf] Explosion.doExplosionA's affectedBlockPositions - which blocks, and in which order (java.util.HashSet
+ * iteration, which the drops and world.rand follow) - for a fixed world.rand and a fixed field of blocks, against
+ * what the engine gave before its "already in the set" test became a hash lookup: the count and an FNV-1a hash of
+ * the positions in order. The set itself has no position twice, and its order runs by HashSet bucket. world.rand is
+ * put back afterwards, so the checks after this one see the stream they always saw. */
+static void test_explosion_set(World *w) {
+    enum { X = 40, Y = 30, Z = 40 };
+    JRandom saved = w->rand;
+    clear_area(w, X - 12, Y - 12, Z - 12, X + 12, Y + 12, Z + 12);
+    uint32_t lcg = 777;
+    for (int x = X - 12; x <= X + 12; x++)
+        for (int y = Y - 12; y <= Y + 12; y++)
+            for (int z = Z - 12; z <= Z + 12; z++) {
+                lcg = lcg * 1103515245u + 12345u;
+                int r = (int)((lcg >> 8) % 16);
+                if (r < 3) set_block(w, x, y, z, r == 0 ? 1 : r == 1 ? 3 : 49, 0);   /* stone, dirt, obsidian in air */
+            }
+    static const struct { float size; double dx, dy, dz; int n; uint64_t hash; } CASES[] = {
+        {4.0f, 0.5, 0.5, 0.5, 631, 0x6d9f627855b0ed31ULL}, {6.0f, 0.3, 0.7, 0.1, 1368, 0xe310a3faad085726ULL},
+        {2.0f, 0.5, 0.0, 0.5, 152, 0x0aeff1a4af99e563ULL},   /* the baseline's */
+    };
+    for (int c = 0; c < (int)(sizeof CASES / sizeof CASES[0]); c++) {
+        jr_seed(&w->rand, 4242 + c);
+        int *xyz = NULL;
+        int n = explosion_affected_blocks(w, NULL, X + CASES[c].dx, Y + CASES[c].dy, Z + CASES[c].dz, CASES[c].size, &xyz);
+        uint64_t h = 1469598103934665603ULL;
+        int dups = 0, order = 1, prev = -1;
+        int table = 16;
+        while (n > table * 3 / 4) table *= 2;
+        for (int i = 0; i < n; i++) {
+            for (int k = 0; k < 3; k++) {
+                uint32_t v = (uint32_t)xyz[i * 3 + k];
+                for (int b = 0; b < 4; b++) { h ^= (v >> (8 * b)) & 0xFF; h *= 1099511628211ULL; }
+            }
+            for (int j = i + 1; j < n; j++)
+                dups += xyz[i * 3] == xyz[j * 3] && xyz[i * 3 + 1] == xyz[j * 3 + 1] && xyz[i * 3 + 2] == xyz[j * 3 + 2];
+            int32_t hh = (int32_t)(((uint32_t)xyz[i * 3 + 1] + (uint32_t)xyz[i * 3 + 2] * 31u) * 31u + (uint32_t)xyz[i * 3]);
+            int bucket = (hh ^ (int32_t)((uint32_t)hh >> 16)) & (table - 1);
+            if (bucket < prev) order = 0;
+            prev = bucket;
+        }
+        free(xyz);
+        CHECK("explosion: affected blocks as before (count, positions, HashSet order)", n == CASES[c].n && h == CASES[c].hash &&
+              !dups && order, "size %.0f: n %d hash %016llx dups %d bucket order %d", CASES[c].size, n, (unsigned long long)h, dups, order);
+    }
+    clear_area(w, X - 12, Y - 12, Z - 12, X + 12, Y + 12, Z + 12);
+    w->rand = saved;
+}
+
 /* ------------------------------------------------------------------ tile NBT that must survive a save */
 static void test_note_and_comparator_nbt(World *w) {
     enum { X = 70, Y = 5, Z = 40 };
@@ -1122,6 +1171,28 @@ static void test_parity_sweep_blocks(World *w, Player *p) {
     world_remove_dead_entities(w);
     clear_area(w, RX - 1, RY, RZ - 1, RX + 1, RY + 2, RZ + 1);
 
+    /* findMinecarts is World.getEntitiesWithinAABB: chunk by chunk, each chunk's sections bottom up, each section in
+     * filing order - the comparator reads list.get(0), here the cart standing in the section below though it was
+     * spawned second */
+    enum { QX = 26, QY = 16, QZ = 66 };
+    clear_area(w, QX - 1, QY - 1, QZ - 1, QX + 1, QY + 2, QZ + 1);
+    set_block(w, QX, QY - 1, QZ, 1, 0);
+    set_block(w, QX, QY, QZ, 28, 0);
+    Entity *upper = spawn(w, "chest_minecart", QX + 0.5, QY + 0.0625, QZ + 0.5);
+    Entity *lower = spawn(w, "chest_minecart", QX + 0.5, QY - 0.0625, QZ + 0.5);
+    ItemStack *ui = upper ? minecart_inventory(upper, &n) : NULL;
+    if (ui) for (int i = 0; i < 27; i++) { stack_free(&ui[i]); ui[i] = stack_make(1, 64, 0); }
+    ItemStack *li = lower ? minecart_inventory(lower, &n) : NULL;
+    if (li) { stack_free(&li[0]); li[0] = stack_make(1, 1, 0); }
+    det->cls->on_entity_collision(det, w, QX, QY, QZ, world_get_state(w, QX, QY, QZ), upper);
+    int qcmp = det->cls->comparator_output(det, world_get_state(w, QX, QY, QZ), w, QX, QY, QZ);
+    CHECK("detector rail: the comparator reads the first cart in chunk order (the lower section's)", powered_at(w, QX, QY, QZ) &&
+          qcmp == 1, "powered %d comparator %d", powered_at(w, QX, QY, QZ), qcmp);
+    if (upper) upper->isDead = 1;
+    if (lower) lower->isDead = 1;
+    world_remove_dead_entities(w);
+    clear_area(w, QX - 1, QY - 1, QZ - 1, QX + 1, QY + 2, QZ + 1);
+
     /* TileEntityPiston: a spectator is not pushed (getEntitiesWithinAABBExcludingEntity: NOT_SPECTATING) */
     enum { PX = 32, PY = 5, PZ = 60 };
     clear_area(w, PX - 2, PY, PZ - 2, PX + 6, PY + 2, PZ + 2);
@@ -1163,7 +1234,52 @@ static void test_parity_sweep_blocks(World *w, Player *p) {
     CHECK("spawner: six husks count as zombies (getEntitiesWithinAABB(EntityZombie.class))", zombies == 0 && delay >= 200,
           "zombies %d delay %d", zombies, delay);
     world_remove_dead_entities(w);
+
+    /* SpawnData.Pos is getTagList("Pos", 6): a list of floats reads as empty, so the spawns land at random around the
+     * spawner, not at the floats' position 50 blocks away */
+    st = tile_get_or_create(w, SX, SY, SZ);
+    sd = nbt_get(st, "SpawnData");
+    nbt_set_string(sd, "id", "minecraft:minecart");
+    Nbt *fpos = nbt_add(sd, nbt_list("Pos", TAG_FLOAT));
+    for (int i = 0; i < 3; i++) {
+        Nbt *f = nbt_new(TAG_FLOAT, NULL);
+        f->v.d = i == 1 ? (double)SY : (i == 0 ? SX : SZ) + 50.5;
+        nbt_add(fpos, f);
+    }
+    nbt_set_int(st, TAG_SHORT, "Delay", 0);
+    tick_tiles(w, 1);
+    int carts = 0, close_by = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->isDead || !entity_is_type(e, "minecart")) continue;
+        carts++;
+        close_by += fabs(e->posX - (SX + 0.5)) <= 5.0 && fabs(e->posZ - (SZ + 0.5)) <= 5.0;
+        e->isDead = 1;
+    }
+    CHECK("spawner: SpawnData.Pos of floats is ignored (getTagList(\"Pos\", 6))", carts > 0 && close_by == carts, "carts %d near %d",
+          carts, close_by);
+    world_remove_dead_entities(w);
     clear_area(w, SX - 5, SY, SZ - 5, SX + 5, SY + 3, SZ + 5);
+
+    /* TileEntityChest's resync counts a player only while their open container shows this chest: one opened, then
+     * broken (the screen's close finds air), leaves no viewer behind for a chest placed there later */
+    enum { VX = 50, VY = 5, VZ = 66 };
+    clear_area(w, VX - 1, VY, VZ - 1, VX + 1, VY + 2, VZ + 1);
+    floor_at(w, VX - 1, VZ - 1, VX + 1, VZ + 1, VY - 1);
+    entity_set_position(&p->e, VX + 2.5, VY, VZ + 0.5);
+    set_block(w, VX, VY, VZ, 146, 2);
+    tile_container_use(w, VX, VY, VZ, 1, &p->e);
+    int open_before = tile_chest_viewers(w, VX, VY, VZ);
+    world_set_air(w, VX, VY, VZ);
+    tile_container_use(w, VX, VY, VZ, -1, &p->e);   /* the close arrives after the block went */
+    set_block(w, VX, VY, VZ, 146, 2);
+    tile_container_use(w, VX, VY, VZ, 1, NULL);     /* opened by something that is no player's container */
+    tick_tiles(w, 200);                             /* one resync (every 200 ticks, offset by the position) */
+    int open_after = tile_chest_viewers(w, VX, VY, VZ);
+    CHECK("chest: a viewer of a broken chest does not count for the next one there", open_before == 1 && open_after == 0,
+          "before %d after %d", open_before, open_after);
+    world_set_air(w, VX, VY, VZ);
+    clear_area(w, VX - 1, VY, VZ - 1, VX + 1, VY + 2, VZ + 1);
 
     /* ItemBlock.setTileEntityNBT: a sign takes BlockEntityTag only from a player who can send commands, and reports a
      * change only when the merge changed something */
@@ -1296,6 +1412,7 @@ int main(int argc, char **argv) {
     test_weather_blocks(w);
     test_explosion_drops(w);
     test_explosion_halves(w);
+    test_explosion_set(w);
     test_note_and_comparator_nbt(w);
     test_piston(w);
     test_container_use(w);

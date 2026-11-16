@@ -2200,7 +2200,7 @@ static void apply_rewards(Player *p, Advancement *a) {
     if (picked) {
         World *w = p->e.world;
         world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.item.pickup", SC_PLAYERS, 0.2f,
-                         ((jr_next_float(&p->e.rand) - jr_next_float(&p->e.rand)) * 0.7f + 1.0f) * 2.0f);
+                         (jr_float_diff(&p->e.rand) * 0.7f + 1.0f) * 2.0f);
     }
     for (int i = 0; i < a->reward_recipe_count; i++) adv_trigger_recipe_unlocked(p, a->reward_recipes[i]);
 }
@@ -2993,12 +2993,6 @@ static void tick_player(Player *p, AdvProgress *pr) {
     /* construct_beacon fires from TileEntityBeacon.updateSegmentColors itself (blocks), not from a poll here */
     S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
 #undef S
-}
-
-void advancements_tick(Game *g) {
-    Player *p = g ? g->player : NULL;
-    if (!p || !g->world || p->e.world != g->world) return;
-    tick_player(p, &PR_local);
 }
 
 /* the same pass for a player the server serves, run from sv_player_tick */

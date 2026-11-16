@@ -4,9 +4,13 @@
 #include "net.h"
 #include "item.h"   /* ITEM_ID_LIMIT: FML's registry sync */
 #include "sc_thread.h"
+#include "cpu.h"    /* the SIMD paths of the block-state codec */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#if SC_X86_SIMD
+#include <immintrin.h>
+#endif
 
 #define SECT "\xC2\xA7"
 
@@ -104,11 +108,21 @@ void pw_string(Buf *b, const char *s) {
 void pw_position(Buf *b, int x, int y, int z) { pw_i64(b, net_pos_encode(x, y, z)); }
 void pw_uuid(Buf *b, const uint8_t uuid[16]) { buf_push(b, uuid, 16); }
 
+/* PacketBuffer.writeCompoundTag -> CompressedStreamTools.writeTag: the type, an empty name whatever the tag is called
+ * where it came from (an item's "tag", a player's "ShoulderEntityLeft"), then the payload */
 void pw_nbt(Buf *b, const Nbt *c) {
     if (!c) { pw_u8(b, 0); return; }
     size_t n;
     uint8_t *raw = nbt_serialize(c, &n);
-    pw_bytes(b, raw, n);
+    size_t name_len = n >= 3 ? (size_t)(raw[1] << 8 | raw[2]) : 0;
+    if (n >= 3 + name_len) {
+        pw_u8(b, raw[0]);
+        pw_u8(b, 0);
+        pw_u8(b, 0);
+        pw_bytes(b, raw + 3 + name_len, n - 3 - name_len);
+    } else {
+        pw_bytes(b, raw, n);
+    }
     free(raw);
 }
 
@@ -301,44 +315,69 @@ char *pr_string_alloc(PRead *r, int max_chars) {
 void pr_position(PRead *r, int *x, int *y, int *z) { net_pos_decode(pr_i64(r), x, y, z); }
 void pr_uuid(PRead *r, uint8_t out[16]) { pr_bytes(r, out, 16); }
 
-/* ---- NBT sizing (so that NBT embedded in a packet can be handed to nbt_parse) ---- */
-static int nbt_skip_payload(const uint8_t *p, size_t len, size_t *pos, int type, int depth) {
-    if (depth > 512) return 0;
+/* ---- NBT sizing (so that NBT embedded in a packet can be handed to nbt_parse) ----
+ * PacketBuffer.readCompoundTag reads with new NBTSizeTracker(0x200000): every tag's read() charges the tracker its
+ * estimated in-memory size in bits (added as bits / 8) and a total past 2 MB throws "Tried to read NBT tag that was
+ * too big". The charges below are each NBTBase.read's, in the order it makes them, so a tag vanilla refuses is refused
+ * here before nbt_parse allocates anything for it - a list of millions of empty compounds or of TAG_END costs a few
+ * bytes on the wire and gigabytes (or a hung thread) to build. Not charged: NBTTagCompound's 288 for a key that
+ * replaces one read before it (a duplicate key in one compound). */
+#define NBT_SIZE_MAX 0x200000ull
+
+static unsigned char_count_mutf8(const uint8_t *s, size_t n) {
+    unsigned c = 0;   /* String.length(): UTF-16 units; modified UTF-8 writes each as its own 1..3 byte sequence */
+    for (size_t i = 0; i < n; i++) c += (s[i] & 0xC0) != 0x80;
+    return c;
+}
+
+static int nbt_skip_payload(const uint8_t *p, size_t len, size_t *pos, int type, int depth, uint64_t *used) {
 #define NEED(n) do { if ((size_t)(n) > len - *pos) return 0; } while (0)
+#define CHARGE(bits) do { *used += (uint64_t)(bits) / 8; if (*used > NBT_SIZE_MAX) return 0; } while (0)
     switch (type) {
-    case TAG_END: return 1;
-    case TAG_BYTE: NEED(1); *pos += 1; return 1;
-    case TAG_SHORT: NEED(2); *pos += 2; return 1;
-    case TAG_INT: case TAG_FLOAT: NEED(4); *pos += 4; return 1;
-    case TAG_LONG: case TAG_DOUBLE: NEED(8); *pos += 8; return 1;
+    case TAG_END: CHARGE(64); return 1;
+    case TAG_BYTE: CHARGE(72); NEED(1); *pos += 1; return 1;
+    case TAG_SHORT: CHARGE(80); NEED(2); *pos += 2; return 1;
+    case TAG_INT: case TAG_FLOAT: CHARGE(96); NEED(4); *pos += 4; return 1;
+    case TAG_LONG: case TAG_DOUBLE: CHARGE(128); NEED(8); *pos += 8; return 1;
     case TAG_BYTE_ARRAY: case TAG_INT_ARRAY: case TAG_LONG_ARRAY: {
+        CHARGE(192);
         NEED(4);
         int32_t n = (int32_t)((uint32_t)p[*pos] << 24 | (uint32_t)p[*pos + 1] << 16 | (uint32_t)p[*pos + 2] << 8 | p[*pos + 3]);
         *pos += 4;
         if (n < 0) return 0;
-        uint64_t sz = (uint64_t)n * (type == TAG_BYTE_ARRAY ? 1u : type == TAG_INT_ARRAY ? 4u : 8u);
+        unsigned esz = type == TAG_BYTE_ARRAY ? 1u : type == TAG_INT_ARRAY ? 4u : 8u;
+        CHARGE((uint64_t)n * esz * 8);
+        uint64_t sz = (uint64_t)n * esz;
         if (sz > len - *pos) return 0;
         *pos += (size_t)sz;
         return 1;
     }
     case TAG_STRING: {
+        CHARGE(288);
         NEED(2);
         size_t n = (size_t)(p[*pos] << 8 | p[*pos + 1]);
         *pos += 2;
         NEED(n);
+        CHARGE(16ull * char_count_mutf8(p + *pos, n));
         *pos += n;
         return 1;
     }
     case TAG_LIST: {
+        CHARGE(296);
+        if (depth > 512) return 0;
         NEED(5);
         int et = p[*pos];
         int32_t n = (int32_t)((uint32_t)p[*pos + 1] << 24 | (uint32_t)p[*pos + 2] << 16 | (uint32_t)p[*pos + 3] << 8 | p[*pos + 4]);
         *pos += 5;
         if (n < 0 || et > TAG_LONG_ARRAY) return 0;
-        for (int32_t i = 0; i < n; i++) if (!nbt_skip_payload(p, len, pos, et, depth + 1)) return 0;
+        if (et == TAG_END && n > 0) return 0;   /* "Missing type on ListTag" */
+        CHARGE(32ull * (uint64_t)n);
+        for (int32_t i = 0; i < n; i++) if (!nbt_skip_payload(p, len, pos, et, depth + 1, used)) return 0;
         return 1;
     }
     case TAG_COMPOUND:
+        CHARGE(384);
+        if (depth > 512) return 0;
         for (;;) {
             NEED(1);
             int t = p[(*pos)++];
@@ -348,11 +387,13 @@ static int nbt_skip_payload(const uint8_t *p, size_t len, size_t *pos, int type,
             size_t n = (size_t)(p[*pos] << 8 | p[*pos + 1]);
             *pos += 2;
             NEED(n);
+            CHARGE(224 + 16ull * char_count_mutf8(p + *pos, n));
             *pos += n;
-            if (!nbt_skip_payload(p, len, pos, t, depth + 1)) return 0;
+            if (!nbt_skip_payload(p, len, pos, t, depth + 1, used)) return 0;
         }
     default: return 0;
     }
+#undef CHARGE
 #undef NEED
 }
 
@@ -366,7 +407,8 @@ size_t net_nbt_size(const uint8_t *p, size_t len) {
     pos += 2;
     if (n > len - pos) return 0;
     pos += n;
-    if (!nbt_skip_payload(p, len, &pos, type, 0)) return 0;
+    uint64_t used = 0;
+    if (!nbt_skip_payload(p, len, &pos, type, 0, &used)) return 0;
     return pos;
 }
 
@@ -765,18 +807,49 @@ static void reader_fail(NetReader *r, const char *why, int timed_out) {
     net_mutex_unlock(r->m);
 }
 
+/* what a first-read handler answered, written as it is: nothing else has been sent on the connection yet (no packet
+ * has been read, so nothing has been answered), and the bytes are few, so this waits for the socket to take them */
+static void reader_write_raw(NetReader *r, const uint8_t *p, size_t n) {
+    NetConn *c = r->c;
+    double end = net_time() + 5.0;
+    net_mutex_lock(r->send_m);
+    while (n > 0) {
+        int w = net_sock_send(c->sock, p, n);
+        if (w < 0) break;
+        if (w == 0) {
+            if (net_time() > end || r->stop) break;
+            net_sleep_ms(1);
+            continue;
+        }
+        p += w;
+        n -= (size_t)w;
+        c->bytes_out += (uint64_t)w;
+    }
+    net_mutex_unlock(r->send_m);
+}
+
+void net_conn_set_first_read_handler(NetConn *c, NetFirstReadHandler fn) { if (c && !c->reader) c->first_read = fn; }
+
 static void reader_main(void *arg) {
     NetReader *r = arg;
     NetConn *c = r->c;
+    int stalled = 0;
     while (!r->stop) {
         /* the write side: whatever a send left in c->out goes out from here too */
         net_mutex_lock(r->send_m);
-        int wr = c->out_pos < c->out.len ? sock_flush(c) : 0;
+        int pending = c->out_pos < c->out.len;
+        uint64_t sent = c->bytes_out;
+        int wr = pending ? sock_flush(c) : 0;
+        int left = c->out_pos < c->out.len;
+        stalled = pending && c->bytes_out == sent ? stalled + 1 : 0;
         net_mutex_unlock(r->send_m);
         if (wr < 0) { reader_fail(r, c->error[0] ? c->error : "Connection reset (send failed)", 0); break; }
-        /* read everything the socket has */
-        int eof = 0;
-        if (net_sock_wait_readable(c->sock, 50) < 0) eof = 1;
+        /* read everything the socket has. [simperf] With output the socket could not take (a full send buffer after
+         * a burst of chunks), the wait ends as soon as it can take more, not on the next 50 ms poll: that poll held a
+         * connection to one kernel buffer per 50 ms (1.3 MB/s with a 64 KB send buffer). A socket that says it is writable and
+         * still takes nothing is left to the poll, so this cannot spin. */
+        int eof = 0, answered = 0;
+        if ((left && stalled < 2 ? net_sock_wait_readwrite(c->sock, 50) : net_sock_wait_readable(c->sock, 50)) < 0) eof = 1;
         while (!eof) {
             buf_reserve(&c->in, 65536);
             int n = net_sock_recv(c->sock, c->in.data + c->in.len, 65536);
@@ -786,7 +859,21 @@ static void reader_main(void *arg) {
             c->in.len += (size_t)n;
             c->bytes_in += (uint64_t)n;
             r->last_read = net_time();
+            if (c->first_read) {
+                /* the handler in front of the decoder (LegacyPingHandler): this read, and only this one */
+                NetFirstReadHandler fn = c->first_read;
+                c->first_read = NULL;
+                Buf reply = {0};
+                if (fn(c, c->in.data + c->in.len - (size_t)n, (size_t)n, &reply)) {
+                    reader_write_raw(r, reply.data, reply.len);
+                    buf_free(&reply);
+                    answered = 1;
+                    break;
+                }
+                buf_free(&reply);
+            }
         }
+        if (answered) { reader_fail(r, "Legacy ping", 0); break; }
         /* every complete frame: answered here when io takes it, queued for the main thread otherwise. After an
          * orderly close, what was read before it is still delivered. The threshold is read after the bytes were:
          * a server switches it on before it sends SPacketLoginSuccess, and the client compresses nothing before
@@ -1082,7 +1169,9 @@ static int sock_write_out(NetConn *c) {
         c->bytes_out += (uint64_t)r;
     }
     if (c->out_pos == c->out.len) { c->out.len = 0; c->out_pos = 0; }
-    else if (c->out_pos > 1 << 16) {
+    /* [simperf] the sent bytes leave the front once they outweigh what is left: moving the whole backlog after every
+     * 64 KB that went out made a large backlog quadratic */
+    else if (c->out_pos > 1 << 16 && c->out_pos >= c->out.len - c->out_pos) {
         memmove(c->out.data, c->out.data + c->out_pos, c->out.len - c->out_pos);
         c->out.len -= c->out_pos;
         c->out_pos = 0;
@@ -1501,10 +1590,19 @@ char *net_text_format_json(const char *json) {
     return xstrdup(json);
 }
 
+/* TextFormatting.getTextWithoutFormattingCodes: FORMATTING_CODE_PATTERN is (?i)\u00a7[0-9A-FK-OR], so only a section
+ * sign followed by one of those code characters goes; any other section sign (and whatever follows it, which may be
+ * the start of a multi-byte character) stays. */
 void net_strip_formatting(char *s) {
     char *w = s;
     for (char *r = s; *r;) {
-        if ((unsigned char)r[0] == 0xC2 && (unsigned char)r[1] == 0xA7 && r[2]) { r += 3; continue; }
+        if ((unsigned char)r[0] == 0xC2 && (unsigned char)r[1] == 0xA7 && r[2]) {
+            int c = (unsigned char)r[2] | 0x20;   /* ASCII lower case; non-letters are compared as they are */
+            if ((r[2] >= '0' && r[2] <= '9') || (c >= 'a' && c <= 'f') || (c >= 'k' && c <= 'o') || c == 'r') {
+                r += 3;
+                continue;
+            }
+        }
         *w++ = *r++;
     }
     *w = 0;
@@ -1519,6 +1617,146 @@ static int effective_bits(int bits) {
      * many bits its ids take [luaent] */
     return bits > 13 && bits <= 16 ? bits : 13;
 }
+
+/* The codec's inner loops. A section is 4096 entries, and in a real world nineteen in twenty of them are written with
+ * 4 bits (a palette of 16 or fewer: over the halloween save's 21136 sections, 19797 are), where BitArray's entries
+ * never straddle a long: sixteen to a long, entry j in bits 4j..4j+3. That form has its own loops below - portable,
+ * and with SSE2 / SSSE3 where the CPU has them (cpu.h) - and every other width keeps the general loop. Each produces
+ * exactly what the general loop does, the same bytes and the same blocks: tests/test_net.c runs every path against
+ * the general one, written out in the test, over real and random sections. */
+static inline uint64_t be64_load(const uint8_t *p) {
+#if defined(__GNUC__) || defined(__clang__)
+    uint64_t w;
+    memcpy(&w, p, 8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    w = __builtin_bswap64(w);
+#endif
+    return w;
+#else
+    uint64_t w = 0;
+    for (int j = 0; j < 8; j++) w = (w << 8) | p[j];
+    return w;
+#endif
+}
+
+static inline void be64_store(uint8_t *p, uint64_t w) {
+#if (defined(__GNUC__) || defined(__clang__)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    w = __builtin_bswap64(w);
+    memcpy(p, &w, 8);
+#else
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(w >> (56 - 8 * i));
+#endif
+}
+
+/* 4-bit entries to blocks. lut is the palette as the general loop reads it - an index past its end is air - with
+ * FML's remap already applied, so every entry is one table read. */
+static void read_states4_c(const uint64_t *words, const uint16_t lut[16], uint16_t *blocks) {
+    for (int k = 0; k < 256; k++) {
+        uint64_t w = words[k];
+        for (int j = 0; j < 16; j++) blocks[k * 16 + j] = lut[(w >> (4 * j)) & 15];
+    }
+}
+
+/* The palette in order of first appearance and every entry's index in it, in one pass; a block equal to the one
+ * before it (most of a section: runs of stone, air, water) takes that one's index without a search. Returns the
+ * palette's length, or -1 when a 257th block appears (the global palette). pal has room for 256 + 8, idx for
+ * 4096 + 8. */
+static int states_palette_c(const uint16_t *blocks, uint16_t *pal, uint8_t *idx) {
+    int n = 0, prev = -1;
+    uint8_t pv = 0;
+    for (int i = 0; i < 4096; i++) {
+        if (blocks[i] == prev) { idx[i] = pv; continue; }
+        prev = blocks[i];
+        int k = 0;
+        while (k < n && pal[k] != blocks[i]) k++;
+        if (k == n) {
+            if (n == 256) return -1;
+            pal[n++] = blocks[i];
+        }
+        idx[i] = pv = (uint8_t)k;
+    }
+    return n;
+}
+
+/* 4-bit indices to longs (native order) */
+static void pack_states4_c(const uint8_t *idx, uint64_t *data) {
+    for (int k = 0; k < 256; k++) {
+        uint64_t w = 0;
+        for (int j = 0; j < 16; j++) w |= (uint64_t)idx[k * 16 + j] << (4 * j);
+        data[k] = w;
+    }
+}
+
+#if SC_X86_SIMD
+/* SSSE3: the two nibbles of every byte split and interleaved back into entry order, and the table read done by
+ * PSHUFB - once for the ids' low bytes, once for their high bytes. Two longs (32 entries) a step. */
+CPU_TARGET("ssse3")
+static void read_states4_ssse3(const uint64_t *words, const uint16_t lut[16], uint16_t *blocks) {
+    uint8_t lo[16], hi[16];
+    for (int v = 0; v < 16; v++) { lo[v] = (uint8_t)lut[v]; hi[v] = (uint8_t)(lut[v] >> 8); }
+    __m128i tlo = _mm_loadu_si128((const __m128i *)lo), thi = _mm_loadu_si128((const __m128i *)hi);
+    __m128i m = _mm_set1_epi8(15);
+    for (int k = 0; k < 256; k += 2) {
+        __m128i x = _mm_loadu_si128((const __m128i *)(words + k));
+        __m128i a = _mm_and_si128(x, m), b = _mm_and_si128(_mm_srli_epi16(x, 4), m);
+        __m128i e0 = _mm_unpacklo_epi8(a, b), e1 = _mm_unpackhi_epi8(a, b);   /* entries 0-15 and 16-31 */
+        __m128i l0 = _mm_shuffle_epi8(tlo, e0), h0 = _mm_shuffle_epi8(thi, e0);
+        __m128i l1 = _mm_shuffle_epi8(tlo, e1), h1 = _mm_shuffle_epi8(thi, e1);
+        __m128i *o = (__m128i *)(blocks + k * 16);
+        _mm_storeu_si128(o, _mm_unpacklo_epi8(l0, h0));
+        _mm_storeu_si128(o + 1, _mm_unpackhi_epi8(l0, h0));
+        _mm_storeu_si128(o + 2, _mm_unpacklo_epi8(l1, h1));
+        _mm_storeu_si128(o + 3, _mm_unpackhi_epi8(l1, h1));
+    }
+}
+
+/* states_palette_c with SSE2. The search happens only where an entry differs from the one before it, so those
+ * places are found eight at a time (PCMPEQW against the entries shifted by one) and the palette is searched eight
+ * entries at a time; an index is written once per eight entries and once more per change. idx has room for
+ * 4096 + 8. */
+static int states_palette_sse2(const uint16_t *blocks, uint16_t *pal, uint8_t *idx) {
+    int n = 0;
+    uint8_t pv = 0;
+    for (int i = 0; i < 4096; i += 8) {
+        __m128i cur = _mm_loadu_si128((const __m128i *)(blocks + i));
+        unsigned m;
+        if (i) m = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(cur, _mm_loadu_si128((const __m128i *)(blocks + i - 1))));
+        else m = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(cur, _mm_slli_si128(cur, 2))) | 1;   /* entry 0 */
+        m &= 0x5555;   /* one bit per entry that differs from the one before it */
+        _mm_storel_epi64((__m128i *)(idx + i), _mm_set1_epi8((char)pv));
+        while (m) {
+            int p = i + (__builtin_ctz(m) >> 1);
+            m &= m - 1;
+            __m128i key = _mm_set1_epi16((short)blocks[p]);
+            int k = n;
+            for (int c = 0; c < n; c += 8) {
+                unsigned e = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128((const __m128i *)(pal + c)), key));
+                int valid = n - c < 8 ? n - c : 8;
+                e &= (1u << (2 * valid)) - 1;   /* the palette's own entries only, not what lies past its end */
+                if (e) { k = c + (__builtin_ctz(e) >> 1); break; }
+            }
+            if (k == n) {
+                if (n == 256) return -1;
+                pal[n++] = blocks[p];
+            }
+            pv = (uint8_t)k;
+            _mm_storel_epi64((__m128i *)(idx + p), _mm_set1_epi8((char)pv));   /* to p + 7: what follows overwrites */
+        }
+    }
+    return n;
+}
+
+/* SSE2: 32 indices (each under 16) to two longs, the odd entry of every byte pair shifted into the high nibble */
+static void pack_states4_sse2(const uint8_t *idx, uint64_t *data) {
+    __m128i lo = _mm_set1_epi16(0x0F), hi = _mm_set1_epi16(0xF0);
+    for (int i = 0; i < 4096; i += 32) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(idx + i)), b = _mm_loadu_si128((const __m128i *)(idx + i + 16));
+        a = _mm_or_si128(_mm_and_si128(a, lo), _mm_and_si128(_mm_srli_epi16(a, 4), hi));
+        b = _mm_or_si128(_mm_and_si128(b, lo), _mm_and_si128(_mm_srli_epi16(b, 4), hi));
+        _mm_storeu_si128((__m128i *)(data + i / 16), _mm_packus_epi16(a, b));
+    }
+}
+#endif
 
 int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
     int raw_bits = pr_u8(r);
@@ -1542,13 +1780,25 @@ int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
     uint64_t mask = (1ull << bits) - 1;
     /* The longs the entries can reach, big-endian on the wire, turned into native words once: the loop used to put
      * one or two of them together from bytes for every one of the 4096 entries. An entry never starts or ends past
-     * long need - 1, so the words past that (a padded array) are never read, as before. */
-    uint64_t words[(4096 * 13 + 63) / 64];
+     * long need - 1, so the words past that (a padded array) are never read, as before. Sized for the widest
+     * section effective_bits lets through (16), not vanilla's 13. */
+    uint64_t words[(4096 * 16 + 63) / 64];
     size_t nw = (size_t)longs < need ? (size_t)longs : need;
-    for (size_t k = 0; k < nw; k++) {
-        uint64_t w = 0;
-        for (int j = 0; j < 8; j++) w = (w << 8) | data[k * 8 + j];
-        words[k] = w;
+    for (size_t k = 0; k < nw; k++) words[k] = be64_load(data + k * 8);
+    if (!global && bits == 4) {
+        /* entries in a short array past its last long read 0, as in the loop below */
+        for (size_t k = nw; k < need; k++) words[k] = 0;
+        uint16_t lut[16];
+        for (int v = 0; v < 16; v++) {
+            int32_t id = v < palette_len ? palette[v] : 0;
+            if (g_fml_remap) id = fml_block_in(id);
+            lut[v] = (uint16_t)(id & 0xFFFF);
+        }
+#if SC_X86_SIMD
+        if (cpu_features() & CPU_SSSE3) { read_states4_ssse3(words, lut, blocks); return 0; }
+#endif
+        read_states4_c(words, lut, blocks);
+        return 0;
     }
     for (int i = 0; i < 4096; i++) {
         uint64_t bit = (uint64_t)i * (uint64_t)bits;
@@ -1569,18 +1819,15 @@ int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
 }
 
 void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
-    int32_t palette[256];
-    int n = 0, overflow = 0;
-    /* the palette in order of first appearance; a block equal to the one before it (most of a section: runs of
-     * stone, air, water) is already in it, so the search is skipped for it - here and in the index pass below */
-    int prev = -1;
-    for (int i = 0; i < 4096 && !overflow; i++) {
-        if (blocks[i] == prev) continue;
-        prev = blocks[i];
-        int found = 0;
-        for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { found = 1; break; }
-        if (!found) { if (n == 256) overflow = 1; else palette[n++] = blocks[i]; }
-    }
+    uint16_t palette[256 + 8] = {0};
+    uint8_t idx[4096 + 8];
+    int n;
+#if SC_X86_SIMD
+    n = (cpu_features() & CPU_SSE2) ? states_palette_sse2(blocks, palette, idx) : states_palette_c(blocks, palette, idx);
+#else
+    n = states_palette_c(blocks, palette, idx);
+#endif
+    int overflow = n < 0;
     int bits = 4;
     while (!overflow && (1 << bits) < n) bits++;
     int global = overflow || bits > 8;
@@ -1598,28 +1845,27 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
         pw_varint(b, 0);
     }
     size_t longs = (size_t)((4096 * bits + 63) / 64);
-    uint64_t *data = xcalloc(longs, sizeof(uint64_t));
-    int prev_block = -1;
-    uint64_t prev_v = 0;
-    for (int i = 0; i < 4096; i++) {
-        uint64_t v = blocks[i];
-        if (!global) {
-            if (blocks[i] == prev_block) v = prev_v;
-            else {
-                for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { v = (uint64_t)k; break; }
-                prev_block = blocks[i];
-                prev_v = v;
-            }
+    uint64_t data[(4096 * 16 + 63) / 64];
+    if (bits == 4) {
+#if SC_X86_SIMD
+        if (cpu_features() & CPU_SSE2) pack_states4_sse2(idx, data); else
+#endif
+        pack_states4_c(idx, data);
+    } else {
+        memset(data, 0, longs * sizeof data[0]);
+        for (int i = 0; i < 4096; i++) {
+            uint64_t v = global ? blocks[i] : idx[i];
+            uint64_t bit = (uint64_t)i * (uint64_t)bits;
+            size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
+            int off = (int)(bit % 64);
+            data[start] |= v << off;
+            if (end != start) data[end] |= v >> (64 - off);
         }
-        uint64_t bit = (uint64_t)i * (uint64_t)bits;
-        size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
-        int off = (int)(bit % 64);
-        data[start] |= v << off;
-        if (end != start) data[end] |= v >> (64 - off);
     }
     pw_varint(b, (int32_t)longs);
-    for (size_t i = 0; i < longs; i++) pw_i64(b, (int64_t)data[i]);
-    free(data);
+    buf_reserve(b, longs * 8);
+    for (size_t i = 0; i < longs; i++) be64_store(b->data + b->len + i * 8, data[i]);
+    b->len += longs * 8;
 }
 
 /* ================================================================== FML's registry sync (net_fml.c): the numbers on the wire

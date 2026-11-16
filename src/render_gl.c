@@ -2,6 +2,7 @@
 #include "render_gl.h"
 #include "util.h"
 #include "platform.h"
+#include "render_shader.h"   /* gl_caps: timer queries only where the GL has them */
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +128,10 @@ static int gpt_on(void) {
     if (g_gpt >= 0) return g_gpt;
     g_gpt = 0;
     if (!getenv("SC_GPUTIME")) return 0;
+    if (!gl_caps()->timer_query) {   /* the version or the extension string, not a (GLX: always non-NULL) pointer */
+        log_warn("SC_GPUTIME: the driver has no timer queries (ARB_timer_query)");
+        return 0;
+    }
     p_gen_queries = (PFNGenQueries)plat_gl_proc("glGenQueries");
     p_query_counter = (PFNQueryCounter)plat_gl_proc("glQueryCounter");
     p_get_query_iv = (PFNGetQueryObjectiv)plat_gl_proc("glGetQueryObjectiv");

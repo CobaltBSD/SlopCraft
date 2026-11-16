@@ -99,15 +99,6 @@ static void tf_delete_to(TextField *t, int start) {   /* deleteFromCursor(0), th
     t->cursor = t->sel_end = start;
 }
 
-static void tf_write(TextField *t, const char *s) {   /* writeText at the cursor, within the maximum length */
-    size_t len = strlen(t->text), add = strlen(s);
-    if (len + add > (size_t)t->max_len) add = (size_t)t->max_len - len;
-    memmove(t->text + t->cursor + add, t->text + t->cursor, len - (size_t)t->cursor + 1);
-    memcpy(t->text + t->cursor, s, add);
-    t->cursor += (int)add;
-    t->sel_end = t->cursor;
-}
-
 static void tabcomp_complete(TabCompleter *tc, TextField *t);
 
 /* TabCompleter.setCompletions */
@@ -115,13 +106,14 @@ static void tabcomp_set(TabCompleter *tc, TextField *t, char words[][64], int n)
     if (!tc->requested) return;
     tc->did_complete = 0;
     tc->count = 0;
-    for (int i = 0; i < n && tc->count < TC_MAX; i++) if (words[i][0]) snprintf(tc->words[tc->count++], 64, "%s", words[i]);
+    for (int i = 0; i < n && tc->count < TC_MAX; i++) if (words[i][0]) utf8_copy(tc->words[tc->count++], 64, words[i]);
     char common[64] = "";
     if (n > 0) {   /* StringUtils.getCommonPrefix */
-        snprintf(common, sizeof common, "%s", words[0]);
+        utf8_copy(common, sizeof common, words[0]);
         for (int i = 1; i < n; i++) {
             int k = 0;
             while (common[k] && common[k] == words[i][k]) k++;
+            while (k > 0 && ((unsigned char)common[k] & 0xC0) == 0x80) k--;   /* Java compares whole chars */
             common[k] = 0;
         }
     }
@@ -133,7 +125,7 @@ static void tabcomp_set(TabCompleter *tc, TextField *t, char words[][64], int n)
     }
     if (common[0] && !same) {
         tf_delete_to(t, word_start(t));
-        tf_write(t, common);
+        textfield_write(t, common);   /* GuiTextField.writeText: UTF-16 maximum length, filtered */
     } else if (tc->count) {
         tc->did_complete = 1;
         tabcomp_complete(tc, t);
@@ -170,7 +162,7 @@ static void tabcomp_complete(TabCompleter *tc, TextField *t) {
         tabcomp_set(tc, t, words, n);
         return;
     }
-    if (tc->count) tf_write(t, tc->words[tc->idx++]);
+    if (tc->count) textfield_write(t, tc->words[tc->idx++]);
     /* ChatTabCompleter: more than one candidate prints the list as chat line 1 (replacing the previous list) */
     if (tc->chat && tc->count > 1) {
         char msg[1024];
@@ -187,7 +179,7 @@ void tabcomp_poll(TabCompleter *tc, TextField *t) {
     tc->serial = g_net.completion_serial;
     static char words[TC_MAX][64];
     int n = g_net.completion_count < TC_MAX ? g_net.completion_count : TC_MAX;
-    for (int i = 0; i < n; i++) snprintf(words[i], 64, "%s", g_net.completions[i]);
+    for (int i = 0; i < n; i++) utf8_copy(words[i], 64, g_net.completions[i]);
     tabcomp_set(tc, t, words, n);
 }
 
@@ -251,6 +243,9 @@ static void chat_history(ChatData *d, int dir) {
     d->history_cursor = n;
 }
 
+/* [luaevents] mods.h: a Lua mod's client command (1 = it was one) */
+int (*g_mods_client_command_hook)(const char *line);
+
 /* GuiScreen.sendChatMessage(msg, addToChat) */
 static void send_message_ex(Game *g, const char *msg, int add_to_history) {
     char *replaced = NULL;
@@ -266,6 +261,9 @@ static void send_message_ex(Game *g, const char *msg, int add_to_history) {
             msg = buf;
         }
     }
+    /* [luaevents] ClientCommandHandler.executeCommand, before the line goes to the server: a Lua mod's client command
+     * (sc.commands.register{client = true}) is run here and the server never sees it */
+    if (msg[0] == '/' && g_mods_client_command_hook && g_mods_client_command_hook(msg + 1)) return;
     if (msg[0] == '/') game_run_command(g, msg);
     else if (net_active()) net_send_chat(msg);
     else if (g->player) {

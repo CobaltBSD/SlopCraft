@@ -43,6 +43,9 @@ static const PotionDef POTIONS[EFF_COUNT] = {
 };
 
 const ModPotionHooks *g_mod_potion_hooks;
+/* EntityPlayerMP.updatePotionMetadata's override (the server sets it): a spectator's metadata, then
+ * EntityTracker.updateVisibility */
+void (*g_player_potion_metadata_hook)(Entity *player);
 
 /* The front ends' potions: the Lua mods' (mods_reg.c) and the Forge layer's, each answering for the ids it holds -
  * Forge's registry gives every one of them its own number. With one front end g_mod_potion_hooks is that one's;
@@ -351,9 +354,12 @@ static void potion_swirl(Entity *e) {
     int show = e->invisible ? jr_next_int_n(&e->rand, 15) == 0 : jr_next_bool(&e->rand);
     if (lv->potion_ambient) show &= jr_next_int_n(&e->rand, 5) == 0;
     if (!show) return;
+    double rv0 = jr_next_double(&e->rand);
+    double rv1 = jr_next_double(&e->rand);
+    double rv2 = jr_next_double(&e->rand);
     world_spawn_particle(e->world, lv->potion_ambient ? PT_SPELL_MOB_AMBIENT : PT_SPELL_MOB,
-                         e->posX + (jr_next_double(&e->rand) - 0.5) * (double)e->width, e->posY + jr_next_double(&e->rand) * (double)e->height,
-                         e->posZ + (jr_next_double(&e->rand) - 0.5) * (double)e->width, (double)(n >> 16 & 0xFF) / 255.0,
+                         e->posX + (rv0 - 0.5) * (double)e->width, e->posY + rv1 * (double)e->height,
+                         e->posZ + (rv2 - 0.5) * (double)e->width, (double)(n >> 16 & 0xFF) / 255.0,
                          (double)(n >> 8 & 0xFF) / 255.0, (double)(n & 0xFF) / 255.0, 0);
 }
 
@@ -399,6 +405,8 @@ void potion_tick_effects(Entity *e) {
             lv->potion_color = potion_color_of(lv->effects, lv->effect_count);
             e->invisible = find_effect(e, EFF_INVISIBILITY) != NULL;
         }
+        if (e->kind == ENT_PLAYER && e->world && !e->world->is_remote && g_player_potion_metadata_hook)
+            g_player_potion_metadata_hook(e);
     }
     potion_swirl(e);
 }
