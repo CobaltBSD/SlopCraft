@@ -7,6 +7,8 @@
 #include "dispense.h"
 #include "events.h"
 #include "player.h"
+#include "tile_tick.h"
+#include "entity_internal.h"
 #include <stdlib.h>
 
 void    stack_damage_item(ItemStack *s, int amount, Entity *entity);   /* item.c: ItemStack.damageItem */
@@ -16,8 +18,6 @@ Entity *projectile_thrower(Entity *p);                                  /* proje
 void entity_spawn_tnt(World *w, double x, double y, double z, Entity *igniter);
 int  world_count_entities_in_aabb(World *w, AABB box, int players_only);
 void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
-int  tile_comparator_output(World *w, int x, int y, int z);  /* -1: no tile entity */
-void tile_drop_inventory(World *w, int x, int y, int z);     /* InventoryHelper.dropInventoryItems (tileentity.c) */
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b); /* World.updateComparatorOutputLevel */
 
 /* exported */
@@ -358,8 +358,6 @@ static int diode_delay(const Block *b, BState s) {
 
 /* Tile-entity NBT fields (tileentity.c keeps tile entities as compounds in Chunk.tile_entities_nbt, so these are
  * written to the save exactly like TileEntity.writeToNBT would). */
-Nbt *tile_get(World *w, int x, int y, int z);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 static int tile_int_field(World *w, int x, int y, int z, const char *name, int def) {
     Nbt *t = tile_get(w, x, y, z);
     return t && nbt_get(t, name) ? (int)nbt_int(t, name, def) : def;
@@ -382,7 +380,6 @@ static int cmp_get(World *w, int x, int y, int z) { return tile_int_field(w, x, 
 static void cmp_set(World *w, int x, int y, int z, int signal) { tile_set_int_field(w, x, y, z, TAG_INT, "OutputSignal", signal); }
 /* BlockRedstoneComparator.breakBlock: world.removeTileEntity before notifyNeighbors, so a neighbour that asks the new
  * block for its output in that notify reads 0 (a fresh TileEntityComparator), not the old signal */
-void tile_remove(World *w, int x, int y, int z);   /* tileentity.c */
 static void cmp_remove(World *w, int x, int y, int z) { tile_remove(w, x, y, z); }
 
 static int diode_is_powered(const Block *b, BState s) {
@@ -1863,7 +1860,6 @@ static void hopper_neighbor(const Block *b, BState s, World *w, int x, int y, in
     hopper_update_state(w, x, y, z, s);
 }
 /* BlockHopper / BlockDispenser.onBlockActivated: displayGUIChest (GuiKind 7 hopper, 8 dispenser / dropper) */
-void player_open_container(Entity *player, World *w, int x, int y, int z, int gui_kind);   /* glue.c */
 int  tile_try_open(World *w, int x, int y, int z, Entity *player);   /* tileentity.c: Lock check + fillWithLoot */
 static int container_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face, float hx, float hy, float hz) {
     UNUSED(s, hand, face, hx, hy, hz);
@@ -2077,8 +2073,7 @@ static int cmd_trigger(World *w, int x, int y, int z) {
 }
 /* BlockCommandBlock.executeChain: chain command blocks in front, following each one's facing */
 static void cmd_execute_chain(World *w, int x, int y, int z, Facing f) {
-    const Nbt *rules = w->info.game_rules;
-    int n = rules ? atoi(nbt_string(rules, "maxCommandChainLength", "65536")) : 65536;
+    int n = gamerule_int(w, "maxCommandChainLength", 65536);   /* GameRules.getInt */
     while (n-- > 0) {
         x += FACE_DX[f]; y += FACE_DY[f]; z += FACE_DZ[f];
         BState s = world_get_state(w, x, y, z);
@@ -2145,8 +2140,6 @@ static void command_placed_by(const Block *b, World *w, int x, int y, int z, BSt
 }
 static int command_comparator(const Block *b, BState s, World *w, int x, int y, int z) { UNUSED(b, s); return cmd_success(w, x, y, z); }
 /* onBlockActivated: EntityPlayer.canUseCommandBlock (creative + op level 2) opens GuiCommandBlock */
-void player_open_container(Entity *player, World *w, int x, int y, int z, int gui_kind);   /* glue.c */
-int player_can_use_command_block(Entity *player);   /* glue.c: creative + permission level 2 */
 enum { GUI_COMMAND_BLOCK_ = 30 };
 static int command_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face, float hx, float hy, float hz) {
     UNUSED(b, s, hand, face, hx, hy, hz);
@@ -2325,7 +2318,6 @@ static int ph_can_move(PistonHelper *h) {
  * extending, source (shouldHeadBeRendered). progress / lastProgress are kept in memory by tile_tick.c; the update runs
  * from tile_entities_tick, so a moved block becomes real on the second tile tick after the block event (0 -> 0.5 -> 1
  * -> placed), and entities in the way are pushed. */
-void tile_remove(World *w, int x, int y, int z);                                          /* tileentity.c */
 void tile_piston_progress(World *w, int x, int y, int z, float *last, float *progress);    /* tile_tick.c */
 void tile_piston_set_progress(World *w, int x, int y, int z, float last, float progress);
 enum { MOVER_PISTON = 2 };   /* MoverType.PISTON ordinal (SELF, PLAYER, PISTON, SHULKER_BOX, SHULKER) */
@@ -3138,7 +3130,6 @@ static const BlockClass RAIL_POWERED = { .java_name = "BlockRailPowered", RAIL_C
 
 /* ---- BlockRailDetector: powered while a minecart (EntityMinecart, any kind) is in getDectectionBox, the block inset
  * by 0.2 on the sides and the top */
-ItemStack *minecart_inventory(Entity *e, int *count);   /* mobs_misc.c: EntityMinecartContainer's slots (addLoot first) */
 Nbt *minecart_command_nbt(Entity *e);                   /* mobs_misc.c: EntityMinecartCommandBlock's logic */
 static int detector_tick_rate(const Block *b, World *w) { UNUSED(b, w); return 20; }
 static int is_minecart(Entity *e, void *ctx) {

@@ -121,7 +121,7 @@ int zip_write_dir(const char *dir, const char *base, const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) { for (int i = 0; i < l.count; i++) free(l.paths[i]); free(l.paths); return 0; }
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm *tm = util_localtime(&now, &(struct tm){0});
     unsigned dos_time = tm ? (unsigned)((tm->tm_hour << 11) | (tm->tm_min << 5) | (tm->tm_sec / 2)) : 0;
     unsigned dos_date = tm ? (unsigned)(((tm->tm_year - 80) << 9) | ((tm->tm_mon + 1) << 5) | tm->tm_mday) : 0;
     Buf cd = {0};

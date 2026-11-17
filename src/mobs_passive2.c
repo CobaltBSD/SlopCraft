@@ -30,10 +30,6 @@ static AITask *wander_avoid(Entity *e, int pri, double speed) {
     return t;
 }
 static int item_id(const char *name) { const Item *it = item_by_name(name); return it ? it->id : 0; }
-void player_open_container(Entity *e, World *w, int x, int y, int z, int kind);   /* glue.c */
-const char *sound_type_step(SoundTypeId t);
-float sound_type_volume(SoundTypeId t);
-float sound_type_pitch(SoundTypeId t);
 
 /* ================================================================== AbstractHorse */
 enum { HT_HORSE, HT_DONKEY, HT_MULE, HT_ZOMBIE, HT_SKELETON, HT_LLAMA };
@@ -1406,7 +1402,7 @@ static int bat_can_spawn(Entity *e) {
     int n = world_get_light(e->world, x, y, z, 1);
     int n2 = 4;
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm *tm = util_localtime(&now, &(struct tm){0});
     if (tm && ((tm->tm_mon + 1 == 10 && tm->tm_mday >= 20) || (tm->tm_mon + 1 == 11 && tm->tm_mday <= 3))) n2 = 7;
     else if (jr_next_bool(R(e))) return 0;
     if (n > jr_next_int_n(R(e), n2)) return 0;

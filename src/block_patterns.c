@@ -6,8 +6,9 @@
 #include "events.h"
 #include "util.h"
 #include "advancements.h"   /* advancements hooks */
+#include "tile_tick.h"
+#include "entity_internal.h"
 
-int tile_skull_type(World *w, int x, int y, int z);     /* tileentity.c: -1 if no tile */
 
 /* pattern cell predicates */
 enum { P_PUMPKIN = '^', P_BODY = '#', P_AIR = '~' };
@@ -199,7 +200,6 @@ void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z) {
     }
 }
 
-void wither_ignite(Entity *e);
 
 /* BlockSkull.checkWitherSpawn (called after a skull tile entity gets its type from the item) */
 void block_skull_check_wither_spawn(World *w, int x, int y, int z) {

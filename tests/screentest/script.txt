@@ -1,0 +1,54 @@
+30 cheats 1
+40 cmd gamemode 1
+45 cmd time set 14000
+50 cmd summon wither ~ ~8 ~ {NoAI:1b}
+60 wait 6
+100 key 1
+110 mouse 300 300
+111 down 0
+112 up 0
+120 mouse 427 145
+121 down 0
+122 up 0
+140 key 1
+160 mouse 300 300
+161 down 0
+162 up 0
+180 mouse 266 76
+181 down 0
+182 up 0
+190 mouse 266 232
+191 down 0
+192 up 0
+200 mouse 20 72
+201 down 0
+202 up 0
+210 key 1
+220 mouse 20 20
+221 down 0
+222 up 0
+230 key 1
+240 cmd fill ~ ~ ~ ~ ~1 ~ air
+241 cmd fill ~-1 ~-1 ~1 ~1 ~-1 ~3 iron_block
+242 cmd fill ~-1 ~ ~1 ~1 ~2 ~3 air
+243 cmd setblock ~ ~ ~2 beacon 0 replace {Levels:1}
+244 look 0 30
+245 wait 1
+246 down 1
+247 up 1
+248 wait 1
+250 down 1
+251 up 1
+252 wait 3
+260 mouse 20 20
+261 down 0
+262 up 0
+265 wait 1
+270 mouse 20 72
+271 down 0
+272 up 0
+275 wait 1
+280 mouse 580 238
+281 down 0
+282 up 0
+300 quit

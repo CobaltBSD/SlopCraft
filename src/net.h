@@ -460,6 +460,14 @@ char *net_text_format_events(const char *json, NetTextEvent *events, int max, in
 /* The same, and *failed is set when a TextComponentTranslation could not be formatted even from the en_us fallback
  * (an unsupported conversion, a stray '%'): vanilla's formatting throws there, and the chat line is lost. */
 char *net_text_format_events_ex(const char *json, NetTextEvent *events, int max, int *count, int *failed);
+/* One component as ITextComponent's iterator yields it (a TextComponentTranslation: its children; empty ones too),
+ * what GuiUtilRenderComponents.splitText walks: Style.getFormattingCode, getUnformattedComponentText, and the index
+ * of its click / hover span in the events (-1 none; spans are not compacted here) */
+typedef struct NetTextComp { char code[24]; char *text; int ev; } NetTextComp;
+/* ITextComponent.Serializer.jsonToComponent's components in iteration order (malloc'd, *n of them; NULL when json is
+ * not a component's JSON); up to max events recorded as net_text_format_events records them, *nevents of them */
+NetTextComp *net_text_components(const char *json, int *n, NetTextEvent *events, int max, int *nevents);
+void net_text_components_free(NetTextComp *c, int n);
 /* I18n.translateToFallback: the en_us string of a key (NULL when unset; then the key itself is the fallback) */
 extern const char *(*net_translate_fallback)(const char *key);
 
@@ -804,5 +812,8 @@ void    entity_net_set_last_damage(Entity *e, float f);   /* EntityLivingBase.la
 /* EntityLivingBase.handleStatusUpdate hurt (2/33/36/37), death (3), shield (29/30), teleport (46); 1 if handled */
 int     entity_net_living_status(Entity *e, int op);
 void    entity_net_set_position_and_rotation(Entity *e, double x, double y, double z, float yaw, float pitch);
+
+/* net_client.c */
+void net_adopt_window(int window_id, const char *type);
 
 #endif

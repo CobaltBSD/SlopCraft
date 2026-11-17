@@ -16,8 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int player_is_hand_active(Player *p);   /* item_use.c */
-int player_active_hand(Player *p);
 
 float gen_biome_temperature_at(int id, int x, int y, int z);  /* gen_biome.c */
 int gen_biome_sky_color(int id);                              /* gen_biome.c: a Lua biome's own, -1 */
@@ -228,7 +226,6 @@ void rw_set_nether_brightness(int dimension) {
 }
 
 /* ------------------------------------------------------------------ per tick */
-void render_damage_tick(void);   /* render_entities.c: RenderGlobal.updateClouds (damaged block cleanup) */
 static int lightning_flash;          /* World.lastLightningBolt: 2 while a bolt is visible, counts down per tick */
 int  ench_level(const ItemStack *s, int id);                   /* combat.c */
 const ItemStack *ent_equipment(const Entity *e, int slot);   /* model_entity.c */
@@ -261,15 +258,54 @@ static void apply_night_vision(float *r, float *g, float *b, float f) {
     *b = *b * (1.0f - f) + *b * k * f;
 }
 
-/* ActiveRenderInfo.getBlockStateAtEntityViewpoint: the block at the camera (the view entity's position plus the
- * ActiveRenderInfo.position of the last camera setup, so the third-person camera behind the player counts) */
+/* ActiveRenderInfo.projectViewFromEntity: the view entity's position plus the ActiveRenderInfo.position of the last
+ * camera setup, so the third-person camera behind the player counts */
+static Vec3d view_point(Entity *e, float partial) {
+    return v3d(e->prevPosX + (e->posX - e->prevPosX) * (double)partial + cam_off[0],
+               e->prevPosY + (e->posY - e->prevPosY) * (double)partial + cam_off[1],
+               e->prevPosZ + (e->posZ - e->prevPosZ) * (double)partial + cam_off[2]);
+}
+
+/* [luasys] a mod's fluid block (Forge's BlockFluidBase, a Lua one or the Forge layer's) at x, y, z: isWithinFluid -
+ * the viewpoint below its surface (above it for a gas, its filled percentage negative) - as 1 / 0, with its
+ * densityDir and getFluid().getColor(); -1 when the block is no such fluid (mods.h g_forge_fluid_hook op 2) */
+static int mod_fluid_view(World *w, BState s, int x, int y, int z, double vy, int *dir, int *rgb) {
+    const Block *b = bs_block(s);
+    double info[3] = {0, 0, 0}, filled = 1.0;
+    if (!(b->flags & BF_MOD_FLUID) || !g_forge_fluid_hook || !g_forge_fluid_hook(2, b, w, x, y, z, info)) return -1;
+    g_forge_fluid_hook(0, b, w, x, y, z, &filled);
+    *rgb = (int)info[0];
+    *dir = (int)info[1];
+    float f = (float)filled;
+    return f < 0.0f ? vy > (double)((float)y + f + 1.0f) : vy < (double)((float)y + f);
+}
+
+/* [luasys] Forge's Block.getFogColor of the block at the viewpoint (ex, ey, ez): a mod's fluid block (BlockFluidBase)
+ * gives its fluid's colour (0xRRGGBB) from within it; from beyond its surface the next block's answers
+ * (pos.down(densityDir)) - another of its fluid's blocks, or a block whose material then stands in *m. -1: no fluid's
+ * colour. EntityRenderer.updateFogColor's own GL-free half (tests/test_luafluid.c asks it). */
+int rw_mod_fluid_fog(World *w, double ex, double ey, double ez, const Material **m) {
+    int x = floor_i(ex), y = floor_i(ey), z = floor_i(ez), dir, rgb;
+    for (int depth = 0; depth < 16; depth++) {
+        BState s = world_get_state(w, x, y, z);
+        int in = mod_fluid_view(w, s, x, y, z, ey, &dir, &rgb);
+        if (in < 0) { if (depth && m) *m = blk_material(s); break; }
+        if (in) return rgb & 0xFFFFFF;
+        y -= dir;
+    }
+    return -1;
+}
+
+/* ActiveRenderInfo.getBlockStateAtEntityViewpoint: the block at the camera; a liquid's surface (BlockLiquid's height)
+ * passed shows the block above, and Forge's Block.getStateAtViewpoint then answers - BlockFluidBase's the block
+ * past its surface (pos.down(densityDir)) when the viewpoint is not within it */
 static const Material *material_at_eyes(World *w, Entity *e, float partial) {
-    Vec3d eye = v3d(e->prevPosX + (e->posX - e->prevPosX) * (double)partial + cam_off[0],
-                    e->prevPosY + (e->posY - e->prevPosY) * (double)partial + cam_off[1],
-                    e->prevPosZ + (e->posZ - e->prevPosZ) * (double)partial + cam_off[2]);
+    Vec3d eye = view_point(e, partial);
     int x = floor_i(eye.x), y = floor_i(eye.y), z = floor_i(eye.z);
     BState s = world_get_state(w, x, y, z);
     const Material *m = blk_material(s);
+    int dir, rgb, in = mod_fluid_view(w, s, x, y, z, eye.y, &dir, &rgb);
+    if (in >= 0) return in ? m : blk_material(world_get_state(w, x, y - dir, z));
     if (m->liquid) {
         const Block *b = bs_block(s);
         float h = liquid_height_percent(b->cls->meta_from_state(b, s)) - 0.11111111f;
@@ -539,7 +575,15 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
         fog_r *= a; fog_g *= a; fog_b *= a;
     }
     const Material *m = material_at_eyes(w, e, partial);
-    if (m == &MAT_WATER) {
+    /* [luasys] Forge's Block.getFogColor of the block at the viewpoint: a mod's fluid block (BlockFluidBase) gives its
+     * fluid's colour from within it, and from beyond its surface the next block's (pos.down(densityDir)) */
+    Vec3d eye = view_point(e, partial);
+    int fluid_rgb = rw_mod_fluid_fog(w, eye.x, eye.y, eye.z, &m);
+    if (fluid_rgb >= 0) {
+        fog_r = (float)(fluid_rgb >> 16 & 255) / 255.0f;
+        fog_g = (float)(fluid_rgb >> 8 & 255) / 255.0f;
+        fog_b = (float)(fluid_rgb & 255) / 255.0f;
+    } else if (m == &MAT_WATER) {
         /* Respiration and Water Breathing lighten the underwater fog */
         float f4 = 0.0f;
         if (entity_is_living(e)) {
@@ -816,7 +860,13 @@ void rw_setup_camera(World *w, Player *p, float partial, int width, int height) 
         glTranslatef(0.0f, 0.3f, 0.0f);
         BState s = world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ));
         if (BS_ID(s) == ID_BED) glRotatef((float)(hf_to_horizontal_index(bs_get(s, &PROP_HFACING)) * 90), 0.0f, 1.0f, 0.0f);
-        /* the yaw/pitch turned here are undone by the unconditional rotation below, leaving only the bed's */
+        /* the yaw/pitch turned here are undone by the unconditional rotation below, leaving only the bed's - unless
+         * a CameraSetup handler changes that rotation ([luagui]: Forge posts it in bed too), so with a handler both
+         * are made */
+        if (g_rw_camera_hook) {
+            glRotatef(e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * partial + 180.0f, 0.0f, -1.0f, 0.0f);
+            glRotatef(e->prevRotationPitch + (e->rotationPitch - e->prevRotationPitch) * partial, -1.0f, 0.0f, 0.0f);
+        }
     } else if (g_options.third_person_view > 0) {
         double dist = 4.0;
         float ya = e->rotationYaw, pa = e->rotationPitch;
@@ -844,9 +894,9 @@ void rw_setup_camera(World *w, Player *p, float partial, int width, int height) 
     } else {
         glTranslatef(0.0f, 0.0f, 0.05f);
     }
-    if (!sleeping) {
+    if (!sleeping || g_rw_camera_hook) {
         /* [luaevents] Forge's orientCamera posts EntityViewRenderEvent.CameraSetup with the yaw (+180), the pitch and
-         * a roll of 0, and turns by what the handlers left: roll, then pitch, then yaw */
+         * a roll of 0, and turns by what the handlers left: roll, then pitch, then yaw (asleep too: [luagui]) */
         float cyaw = yaw + 180.0f, cpitch = pitch, croll = 0.0f;
         if (g_rw_camera_hook) g_rw_camera_hook(partial, &cyaw, &cpitch, &croll);
         if (croll != 0.0f) glRotatef(croll, 0.0f, 0.0f, 1.0f);

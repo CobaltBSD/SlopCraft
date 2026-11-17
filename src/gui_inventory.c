@@ -8,6 +8,8 @@
 #include "model.h"
 #include "entity.h"
 #include "mods.h"           /* ModCreative: the mod items and mod tabs the creative menu shows, through a hook */
+#include "gui_screens.h"
+#include "render_mobs.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -875,7 +877,7 @@ void cs_draw(Screen *s, Game *g, int mx, int my, float partial) {
     gui_draw_default_background(g);
     cs_draw_container(cs, g, mx, my, partial);
     if (cs->draw_post) cs->draw_post(cs, g, mx, my, partial);
-    cs_render_hovered_tooltip(cs, g, mx, my);
+    if (!cs->hovered_tooltip || !cs->hovered_tooltip(cs, g, mx, my)) cs_render_hovered_tooltip(cs, g, mx, my);
 }
 
 void cs_default_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
@@ -902,6 +904,14 @@ void cs_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     if (!g->player) return;
     /* --- recipe book agent: GuiRecipeBook.mouseClicked runs before the slots --- */
     if (cs->pre_click && cs->pre_click(cs, g, mx, my, button)) return;
+    /* GuiContainer.mouseClicked: super.mouseClicked first - [forgegui4] the loop over buttonList, for a screen whose own
+     * buttons (none) did not run it: the mods' (GuiContainer's actionPerformed is GuiScreen's: nothing) */
+    if (screen_mods_press(mx, my, NULL) == 2) return;
+    /* [forgegui5] then the slot code, whatever the loop did - but not over a container an action closed (GuiBeacon's
+     * confirm / cancel, a handler's screen): vanilla's goes on to it over the closed window, where those buttons
+     * (inside the gui, over no slot) click nothing; only a mod's button placed over a slot or outside the gui would
+     * click there - a window the server has closed, which it drops - and the engine's container is closed */
+    if (screen_press_keeps(s) && g->screen != s) return;
     cs->event_button = button;
     cs->last_mx = mx;
     cs->last_my = my;
@@ -963,6 +973,8 @@ void cs_mouse_drag(Screen *s, Game *g, int mx, int my, int button) {
 void cs_mouse_up(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     if (!g->player) return;
+    /* GuiInventory.mouseReleased: "if (this.buttonClicked) this.buttonClicked = false; else super.mouseReleased" */
+    if (cs->book_button_clicked) { cs->book_button_clicked = 0; return; }
     if (button == cs->event_button) cs->event_button = -1;
     int slot = cs_slot_at(cs, mx, my);
     int outside = clicked_outside(cs, mx, my);
@@ -1056,7 +1068,8 @@ void cs_tick(Screen *s, Game *g) {
     if (cs->on_tick && cs->on_tick(cs, g)) return;
 }
 
-void cs_close(Screen *s, Game *g) {
+/* GuiContainer.onGuiClosed: Container.onContainerClosed (and the window's close for a server's) */
+void cs_closed(Screen *s, Game *g) {
     ContainerScreen *cs = s->data;
     if (!cs) return;
     if (g->player) {
@@ -1069,6 +1082,12 @@ void cs_close(Screen *s, Game *g) {
         if (cs->on_close) cs->on_close(cs, g);
         if (net_active()) net_send_close_window(0);
     }
+}
+
+void cs_close(Screen *s, Game *g) {
+    ContainerScreen *cs = s->data;
+    (void)g;
+    if (!cs) return;
     stack_free(&cs->shift_clicked);
     free(cs->ext);
     free(cs);
@@ -1078,11 +1097,9 @@ void cs_close(Screen *s, Game *g) {
 static void cs_wheel(Screen *s, Game *g, int delta) { (void)s; (void)g; (void)delta; }
 
 const ScreenClass CONTAINER_SCREEN_CLASS = {
-    "GuiContainer", cs_init, cs_draw, cs_tick, cs_key, cs_mouse_down, cs_mouse_up, cs_mouse_drag, cs_wheel, cs_close, 0
-};
+    "GuiContainer", cs_init, cs_draw, cs_tick, cs_key, cs_mouse_down, cs_mouse_up, cs_mouse_drag, cs_wheel, cs_close, 0, cs_closed};
 
 /* ================================================================== GuiInventory (survival) */
-void render_player_inventory_preview(Player *p, int x, int y, int scale, float mouse_x, float mouse_y);
 Screen *screen_creative_inventory(void);
 
 /* --- recipe book agent: GuiInventory's GuiRecipeBook (button id 10 at guiLeft + 104, height/2 - 22) --- */
@@ -1125,22 +1142,39 @@ static void draw_effect_panels(Game *g, int gui_left, int gui_top) {
 }
 
 static void inventory_layout(ContainerScreen *cs, Game *g) {
+    int bx, by;
     if (!g_inventory_book) return;
     cs->left = recipe_book_layout(g_inventory_book, cs, g, g->scaled_width, g->scaled_height);
+    inventory_book_button_pos(cs, g, &bx, &by);
+    cs_book_button_init(cs, bx, by);
 }
 
+/* GuiInventory.actionPerformed: the recipe button toggles the book ([forgegui3] a mod's button of its id too) */
+static void inventory_book_action(Screen *s, Game *g, Button *act) {
+    ContainerScreen *cs = s->data;
+    if (act->id != 10) return;
+    recipe_book_toggle(g_inventory_book, cs, g);
+    inventory_book_button_pos(cs, g, &cs->book_button.x, &cs->book_button.y);
+    cs->book_button_clicked = 1;   /* this.buttonClicked = true */
+}
+
+/* GuiInventory.mouseClicked: the recipe book first; it taking the press, or a narrow screen's open book, returns before
+ * super.mouseClicked - [forgegui4] no button of the list is pressed then, the mods' neither; then the buttons */
 static int inventory_pre_click(ContainerScreen *cs, Game *g, int mx, int my, int button) {
     if (!g_inventory_book) return 0;
-    int bx, by;
-    inventory_book_button_pos(cs, g, &bx, &by);
-    if (button == 0 && recipe_book_button_hit(bx, by, mx, my)) {
-        gui_play_click();
-        recipe_book_toggle(g_inventory_book, cs, g);
-        return 1;
-    }
-    if (recipe_book_mouse_down(g_inventory_book, cs, g, mx, my, button)) return 1;
-    recipe_book_slot_clicked(g_inventory_book, 0);
+    int r = recipe_book_mouse_down(g_inventory_book, cs, g, mx, my, button);
+    if (r == 1 || (recipe_book_narrow(g_inventory_book) && recipe_book_visible(g_inventory_book))) { screen_press_consumed(); return 1; }
+    /* super.mouseClicked: the loop, then - [forgegui5] whatever it did - the slot code (cs_mouse_down), with guiLeft
+     * where a toggled book left it */
+    if (cs_book_button_press(cs, mx, my, button, inventory_book_action) == 2) return 1;
     return 0;
+}
+
+/* GuiInventory.handleMouseClick: GuiContainer's (the window click), then recipeBookGui.slotClicked(slot) - the ghost
+ * recipe dropped for a click on a slot (not on none: -999 outside the window) numbered up to 9 */
+static void inventory_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
+    cs_default_handle_click(cs, g, slot, button, type);
+    if (slot >= 0) recipe_book_slot_clicked(g_inventory_book, slot);
 }
 
 static int inventory_pre_key(ContainerScreen *cs, Game *g, int key, uint32_t chr) {
@@ -1153,11 +1187,7 @@ static void inventory_draw_bg(ContainerScreen *cs, Game *g, int mx, int my, floa
     tex_bind(INV_TEXTURE);
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
-    if (g_inventory_book) {
-        int bx, by;
-        inventory_book_button_pos(cs, g, &bx, &by);
-        recipe_book_draw_button(g_inventory_book, bx, by, INV_TEXTURE, 178, 0, mx, my);
-    }
+    if (g_inventory_book) cs_book_button_draw(cs, INV_TEXTURE, 178, 0, mx, my);
     render_player_inventory_preview(g->player, cs->left + 51, cs->top + 75, 30,
                                     (float)(cs->left + 51) - (float)mx, (float)(cs->top + 75 - 50) - (float)my);
 }
@@ -1205,6 +1235,7 @@ static Screen *screen_survival_inventory(void) {
     cs->layout = inventory_layout;
     cs->pre_click = inventory_pre_click;
     cs->pre_key = inventory_pre_key;
+    cs->handle_click = inventory_handle_click;
     return container_screen_open(cs);
 }
 
@@ -1919,15 +1950,18 @@ static void creative_draw_fg(ContainerScreen *cs, Game *g, int mx, int my) {
 }
 
 /* The page arrows, above the tab strip, and only when there is more than one page - so in a game with no mods
- * this sets visible = 0 and nothing new is ever drawn or clickable. */
+ * nothing new is ever drawn or clickable. [forgegui2] Forge's initGui: "if (tabCount > 12) { buttonList.add(new
+ * GuiButton(101, guiLeft, guiTop - 50, 20, 20, "<")); buttonList.add(new GuiButton(102, guiLeft + xSize - 20, ...,
+ * ">")); }" - in the screen's buttonList, never disabled (actionPerformed clamps the page). */
 static void creative_layout_pages(ContainerScreen *cs) {
     CreativeExt *x = cs->ext;
-    int many = creative_pages() > 1;
-    button_init(&x->prev_page, 0, cs->left, cs->top - 50, 20, 20, "<");
-    button_init(&x->next_page, 1, cs->left + cs->xsize - 20, cs->top - 50, 20, 20, ">");
-    x->prev_page.visible = x->next_page.visible = many;
-    x->prev_page.enabled = many && g_tab_page > 0;
-    x->next_page.enabled = many && g_tab_page < creative_pages() - 1;
+    memset(&x->prev_page, 0, sizeof x->prev_page);
+    memset(&x->next_page, 0, sizeof x->next_page);
+    if (creative_pages() <= 1) return;
+    button_init(&x->prev_page, 101, cs->left, cs->top - 50, 20, 20, "<");
+    button_init(&x->next_page, 102, cs->left + cs->xsize - 20, cs->top - 50, 20, 20, ">");
+    screen_button_ref(&x->prev_page);
+    screen_button_ref(&x->next_page);
 }
 
 static void creative_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -1945,8 +1979,7 @@ static void creative_draw(Screen *s, Game *g, int mx, int my, float partial) {
     }
     cs_draw_container(cs, g, mx, my, partial);
     if (x->has_effects) draw_effect_panels(g, cs->left, cs->top);
-    creative_layout_pages(cs);
-    if (x->prev_page.visible) {
+    if (creative_pages() > 1) {   /* "if (maxPages != 0)" */
         char page[32];
         button_draw(&x->prev_page, mx, my);
         button_draw(&x->next_page, mx, my);
@@ -1977,21 +2010,26 @@ static void creative_draw(Screen *s, Game *g, int mx, int my, float partial) {
     cs_render_hovered_tooltip(cs, g, mx, my);
 }
 
+/* GuiContainerCreative.actionPerformed (Forge): the page buttons, by id ([forgegui3] a mod's button of theirs too) */
+static void creative_action(Screen *s, Game *g, Button *act) {
+    if (act->id == 101) g_tab_page = g_tab_page - 1 > 0 ? g_tab_page - 1 : 0;
+    else if (act->id == 102) g_tab_page = g_tab_page + 1 < creative_pages() - 1 ? g_tab_page + 1 : creative_pages() - 1;
+}
+
 static void creative_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     CreativeExt *x = cs->ext;
     if (button == 0) {
         int tabs[16], nt = page_tabs(tabs, 16);
-        creative_layout_pages(cs);
-        if (button_hit(&x->prev_page, mx, my) || button_hit(&x->next_page, mx, my)) {
-            gui_play_click();
-            g_tab_page += button_hit(&x->next_page, mx, my) ? 1 : -1;
-            if (g_tab_page < 0) g_tab_page = 0;
-            if (g_tab_page > creative_pages() - 1) g_tab_page = creative_pages() - 1;
-            return;
-        }
+        /* GuiContainerCreative.mouseClicked: a press on a tab returns before super.mouseClicked (the tab is chosen on
+         * the release) - [forgegui4] no button of the list is pressed, the mods' neither */
         for (int i = 0; i < nt; i++)
-            if (creative_mouse_over_tab(cs, tabs[i], mx - cs->left, my - cs->top)) return;
+            if (creative_mouse_over_tab(cs, tabs[i], mx - cs->left, my - cs->top)) { screen_press_consumed(); return; }
+        /* the page buttons ([forgegui2] ActionPerformedEvent.Pre, cancelled: the loop ends), then [forgegui3] the mods'
+         * (game.c screen_buttons_click: [forgegui4] each the press is on); one on a page button ends the press */
+        Button *pages[2] = {&x->prev_page, &x->next_page};
+        /* [forgegui5] then GuiContainer's slot code (cs_mouse_down), a page button pressed or not */
+        if (screen_buttons_click(pages, 2, mx, my, creative_action) == 2) return;
     }
     cs_mouse_down(s, g, mx, my, button);
 }
@@ -2085,6 +2123,7 @@ static void creative_layout(ContainerScreen *cs, Game *g) {
     x->search.bordered = 0;
     creative_set_tab(cs, g, keep_tab);
     creative_detect_and_send(g);   /* inventoryContainer.addListener(CreativeCrafting) runs detectAndSendChanges */
+    creative_layout_pages(cs);
 }
 
 static void creative_init(Screen *s, Game *g) {
@@ -2094,8 +2133,7 @@ static void creative_init(Screen *s, Game *g) {
 
 static const ScreenClass CREATIVE_SCREEN_CLASS = {
     "GuiContainerCreative", creative_init, creative_draw, cs_tick, creative_key, creative_mouse_down, creative_mouse_up,
-    cs_mouse_drag, creative_wheel, cs_close, 0
-};
+    cs_mouse_drag, creative_wheel, cs_close, 0, cs_closed};
 
 Screen *screen_creative_inventory(void) {
     ContainerScreen *cs = container_screen_alloc(-2);

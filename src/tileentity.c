@@ -1025,8 +1025,7 @@ int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const 
     if (cmd && !(bet && bet->type == TAG_COMPOUND)) {   /* no BlockEntityTag on the stack, applied or not */
         /* BlockCommandBlock.onBlockPlacedBy without a BlockEntityTag: TrackOutput from the sendCommandFeedback rule,
          * auto only for the chain command block */
-        const char *fb = w->info.game_rules ? nbt_string(w->info.game_rules, "sendCommandFeedback", "true") : "true";
-        nbt_set_int(t, TAG_BYTE, "TrackOutput", strcmp(fb, "false") != 0);
+        nbt_set_int(t, TAG_BYTE, "TrackOutput", gamerule_bool(w, "sendCommandFeedback", 1) != 0);
         nbt_set_int(t, TAG_BYTE, "auto", bid == 211);
     }
     if (st->tag) {

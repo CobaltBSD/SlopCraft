@@ -525,8 +525,7 @@ int main(int argc, char **argv) {
     World *ow = testworld_open(root, "dragontest");   /* created from the pinned seed if it is not there */
     if (!ow) return 1;
     if (ow->info.seed != SEED) { printf("existing %s has seed %lld, delete it first\n", dir, (long long)ow->info.seed); return 1; }
-    if (!ow->info.game_rules) ow->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
-    nbt_set_string(ow->info.game_rules, "doMobSpawning", "false");
+    gamerule_set(ow, "doMobSpawning", "false");
 
     printf("---- structure lookup (seed %d)\n", SEED);
     test_structure_lookup(ow);
@@ -541,8 +540,7 @@ int main(int argc, char **argv) {
 
     World *end = world_open(dir, 1);
     if (!end) { printf("cannot open the End of %s\n", dir); return 1; }
-    if (!end->info.game_rules) end->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
-    nbt_set_string(end->info.game_rules, "doMobSpawning", "false");
+    gamerule_set(end, "doMobSpawning", "false");
     end->read_only = 1;
 
     printf("---- DragonFight NBT\n");

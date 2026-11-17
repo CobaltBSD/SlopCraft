@@ -33,6 +33,7 @@
 #include "entity_internal.h"
 #include "game.h"
 #include "item.h"
+#include "platform.h"
 #include "player.h"
 #include "server.h"
 #include "world.h"
@@ -431,6 +432,30 @@ static int l_nbt_newindex(lua_State *ls) {
     return l_nbt_set(ls);
 }
 
+/* __sys.nbt_assign(view, compound): the view's compound becomes a copy of the other (a view, or a table as sc.nbt.new
+ * takes one) - IFixableData.fixTagCompound handing back a compound of its own, whose data the next fix gets */
+static int l_nbt_assign(lua_State *ls) {
+    Nbt *dst = check_view(ls, 1), *src;
+    if (lua_istable(ls, 2)) src = modlua_to_nbt(ls, 2, "");
+    else {
+        Nbt *from = check_view(ls, 2);
+        if (from == dst) return 0;
+        size_t len = 0;
+        uint8_t *raw = nbt_serialize(from, &len);
+        src = raw ? nbt_parse(raw, len) : NULL;
+        free(raw);
+    }
+    if (!src || src->type != TAG_COMPOUND || dst->type != TAG_COMPOUND) { nbt_free(src); return luaL_error(ls, "a compound expected"); }
+    for (int i = 0; i < dst->count; i++) nbt_free(dst->children[i]);
+    free(dst->children);
+    dst->children = src->children;
+    dst->count = src->count;
+    src->children = NULL;
+    src->count = 0;
+    nbt_free(src);
+    return 0;
+}
+
 /* sc.nbt.new(): a compound of the mod's own, valid until the call that made it returns */
 static Nbt *g_scratch[16];
 static int g_scratch_n;
@@ -469,6 +494,22 @@ static int l_r_double(lua_State *ls) { lua_pushnumber(ls, jr_next_double(check_r
 static int l_r_bool(lua_State *ls) { lua_pushboolean(ls, jr_next_bool(check_rand(ls))); return 1; }
 static int l_r_long(lua_State *ls) { lua_pushnumber(ls, (lua_Number)jr_next_long(check_rand(ls))); return 1; }
 static int l_r_gaussian(lua_State *ls) { lua_pushnumber(ls, jr_next_gaussian(check_rand(ls))); return 1; }
+/* a long a Lua number cannot hold exactly (past 2^53) crosses as hi (signed), lo (the unsigned low 32 bits) */
+static int64_t long_arg(lua_State *ls, int idx) {
+    if (lua_isnumber(ls, idx + 1))
+        return (int64_t)(((uint64_t)(uint32_t)(int32_t)(int64_t)luaL_checknumber(ls, idx) << 32)
+                         | (uint32_t)(int64_t)luaL_checknumber(ls, idx + 1));
+    return (int64_t)luaL_optnumber(ls, idx, 0);
+}
+/* random:long_parts(): nextLong() exactly, as hi, lo */
+static int l_r_long_parts(lua_State *ls) {
+    uint64_t v = (uint64_t)jr_next_long(check_rand(ls));
+    lua_pushnumber(ls, (lua_Number)(int32_t)(uint32_t)(v >> 32));
+    lua_pushnumber(ls, (lua_Number)(uint32_t)v);
+    return 2;
+}
+/* random:set_seed(seed | hi, lo): Random.setSeed */
+static int l_r_set_seed(lua_State *ls) { JRandom *r = check_rand(ls); jr_seed(r, long_arg(ls, 2)); return 0; }
 
 static void push_rand(lua_State *ls, JRandom *r) {
     RandRef *u = lua_newuserdata(ls, sizeof *u);
@@ -479,12 +520,12 @@ static void push_rand(lua_State *ls, JRandom *r) {
     lua_setmetatable(ls, -2);
 }
 
-/* __sys.random(seed): a Random of the mod's own, seeded as new Random(seed) */
+/* __sys.random(seed | hi, lo): a Random of the mod's own, seeded as new Random(seed) */
 static int l_new_random(lua_State *ls) {
     RandRef *u = lua_newuserdata(ls, sizeof *u);
     memset(u, 0, sizeof *u);
     u->r = &u->own;
-    jr_seed(&u->own, (int64_t)luaL_optnumber(ls, 1, 0));
+    jr_seed(&u->own, long_arg(ls, 1));
     luaL_getmetatable(ls, "sc.sys.random");
     lua_setmetatable(ls, -2);
     return 1;
@@ -565,6 +606,33 @@ static void colors_resolve(void *ctx, World *w, int x, int y, int z) {
     mods_unlock();
 }
 
+/* IItemColor.colorMultiplier(stack, tintIndex) as RenderItem asks it, for every stack drawn: the whole stack, its NBT
+ * too (render_colors.c item_stack_color_multiplier); the bake-time answers per damage value stay for the callers that
+ * know only the item and its damage */
+extern int (*g_mods_item_stack_color_hook)(const ItemStack *st, int tint, int *out);
+static uint8_t g_item_stack_colors[32000];
+
+static int item_stack_color(const ItemStack *st, int tint, int *out) {
+    if (!L || !st || st->id <= 0 || st->id >= 32000 || !g_item_stack_colors[st->id] || tint < 0 || tint > 3) return 0;
+    int r = 0;
+    mods_lock();
+    if (glue_fn("colors_item_stack")) {
+        push_stack(L, st);
+        lua_pushinteger(L, tint);
+        if (glue_call(2, 1) && lua_isnumber(L, -1)) { *out = (int)(int64_t)lua_tonumber(L, -1); r = 1; }
+        lua_pop(L, 1);
+    }
+    mods_unlock();
+    return r;
+}
+/* __sys.item_stack_colors(id): the item's handler is asked per stack as it is drawn */
+static int l_item_stack_colors(lua_State *ls) {
+    int id = (int)luaL_checknumber(ls, 1);
+    if (id > 0 && id < 32000) g_item_stack_colors[id] = 1;
+    g_mods_item_stack_color_hook = item_stack_color;
+    return 0;
+}
+
 /* __sys.colors_hook(): the bake and resolve hooks, once */
 static int l_colors_hook(lua_State *ls) {
     (void)ls;
@@ -612,6 +680,31 @@ static int l_tint_block(lua_State *ls) {
 static int l_tint_item(lua_State *ls) {
     mods_models_item_tint((int)luaL_checknumber(ls, 1), (int)luaL_checknumber(ls, 2), (int)luaL_checknumber(ls, 3),
                           (int)(int64_t)luaL_checknumber(ls, 4));
+    return 0;
+}
+
+/* __sys.color_of(kind, name, meta, tint) -> BlockColors.colorMultiplier(state, null, null, tint) (kind 0, the state of
+ * the metadata value) / ItemColors.colorMultiplier of a stack of the item and damage with no tag (1): -1 for none */
+int block_color_multiplier_raw(BState s, World *w, int x, int y, int z, int tint_index);   /* render.h */
+int item_color_multiplier_raw(int item_id, int damage, int tint_index);
+static int l_color_of(lua_State *ls) {
+    int kind = (int)luaL_checknumber(ls, 1), meta = (int)luaL_optnumber(ls, 3, 0), tint = (int)luaL_optnumber(ls, 4, 0);
+    const char *name = luaL_checkstring(ls, 2);
+    if (kind == 0) {
+        const Block *b = block_by_name(name);
+        if (!b || b->id <= 0) return 0;
+        lua_pushinteger(ls, block_color_multiplier_raw(b->cls->state_from_meta(b, meta & 15), NULL, 0, 0, 0, tint));
+    } else {
+        const Item *it = item_by_name(name);
+        if (!it) return 0;
+        lua_pushinteger(ls, item_color_multiplier_raw(it->id, meta, tint));
+    }
+    return 1;
+}
+
+/* __sys.color_handler(kind, id): a Lua mod's handler is the block's (0) or item's (1) now, vanilla's replaced */
+static int l_color_handler(lua_State *ls) {
+    mods_models_color_handler((int)luaL_checknumber(ls, 1), (int)luaL_checknumber(ls, 2), MODS_COLOR_LUA);
     return 0;
 }
 
@@ -792,19 +885,31 @@ static int l_forced_read(lua_State *ls) {
 
 /* __sys.forced_write(dim, holders, lua_mods): the Lua mods' tickets (holders as forced_read gives them) written into
  * forcedchunks.dat in Forge's layout, beside what the file holds of every other owner (the Forge layer's mods; a
- * player ticket under "forge" stays when its ModId is not a Lua mod's) */
-static int is_lua_owner(lua_State *ls, int set, const char *mod) {
-    lua_getfield(ls, set, mod);
-    int r = lua_toboolean(ls, -1);
-    lua_pop(ls, 1);
-    return r;
+ * player ticket under "forge" stays when its ModId is not a Lua mod's).
+ *
+ * The Forge layer's ForgeChunkManager.saveWorld is Forge's own: it writes the whole file from its own tickets, on
+ * vanilla's file IO thread, whenever that thread gets to it - after this write or before it. So what the Lua mods
+ * wrote last is kept per world ({Holders, Owners}) and the layer hands the file back once its write is done
+ * (g_mods_forced_merge_hook, from slopcraft.forge.ChunkLoading), which puts the Lua mods' holders back in: the file
+ * ends up with both front ends' tickets whichever writes last, as the Lua side keeps the layer's. */
+#define FORCED_MAX 64
+static struct { char dir[1100]; Nbt *lua; } g_forced[FORCED_MAX];   /* by the world's chunk directory */
+static int g_forced_n;
+/* the file and g_forced are the server thread's and vanilla's file IO thread's (the hook): a lock of their own, not
+ * mods_lock, which the server thread holds while the layer waits for that thread at a world's unload */
+static volatile int g_forced_spin;
+static void forced_lock(void) { while (__sync_lock_test_and_set(&g_forced_spin, 1)) plat_sleep_ms(1); }
+static void forced_unlock(void) { __sync_lock_release(&g_forced_spin); }
+
+static int forced_owner(const Nbt *lua, const char *mod) {
+    const Nbt *o = nbt_get(lua, "Owners");
+    for (int i = 0; o && i < o->count; i++) if (o->children[i]->str && !strcmp(o->children[i]->str, mod)) return 1;
+    return 0;
 }
 
-static int l_forced_write(lua_State *ls) {
-    World *w = server_world((int)luaL_checknumber(ls, 1));
+/* the file as it is, its Lua owners' entries replaced by lua's Holders */
+static int forced_merge(World *w, const Nbt *lua) {
     char dir[1100], path[1200];
-    luaL_checktype(ls, 2, LUA_TTABLE);
-    luaL_checktype(ls, 3, LUA_TTABLE);
     chunk_dir(w, dir, sizeof dir);
     if (!dir[0] || w->read_only) return 0;
     snprintf(path, sizeof path, "%s/forcedchunks.dat", dir);
@@ -816,11 +921,11 @@ static int l_forced_write(lua_State *ls) {
     for (int i = 0; ol && ol->type == TAG_LIST && i < ol->count; i++) {
         Nbt *h = ol->children[i];
         const char *owner = nbt_string(h, "Owner", "");
-        if (h->type != TAG_COMPOUND || is_lua_owner(ls, 3, owner)) continue;
+        if (h->type != TAG_COMPOUND || forced_owner(lua, owner)) continue;
         if (!strcmp(owner, "forge")) {
             Nbt *ts = nbt_get(h, "Tickets");
             for (int j = ts && ts->type == TAG_LIST ? ts->count - 1 : -1; j >= 0; j--)
-                if (is_lua_owner(ls, 3, nbt_string(ts->children[j], "ModId", ""))) {
+                if (forced_owner(lua, nbt_string(ts->children[j], "ModId", ""))) {
                     nbt_free(ts->children[j]);
                     memmove(&ts->children[j], &ts->children[j + 1], sizeof(Nbt *) * (size_t)(ts->count - j - 1));
                     ts->count--;
@@ -837,17 +942,61 @@ static int l_forced_write(lua_State *ls) {
         ol->count = k;
     }
     nbt_free(old);
-    for (int i = 1; i <= (int)lua_objlen(ls, 2); i++) {
-        lua_rawgeti(ls, 2, i);
-        Nbt *h = NULL, *ts = NULL;
-        const char *owner = tstr(ls, -1, "owner", "");
+    const Nbt *hs = nbt_get(lua, "Holders");
+    for (int i = 0; hs && i < hs->count; i++) {
+        const char *owner = nbt_string(hs->children[i], "Owner", "");
+        Nbt *h = NULL;
         for (int k = 0; k < list->count && !h; k++) if (!strcmp(nbt_string(list->children[k], "Owner", ""), owner)) h = list->children[k];
         if (!h) {
             h = nbt_add(list, nbt_new(TAG_COMPOUND, NULL));
             nbt_set_string(h, "Owner", owner);
         }
-        ts = nbt_get(h, "Tickets");
+        Nbt *ts = nbt_get(h, "Tickets");
         if (!ts || ts->type != TAG_LIST) { nbt_remove(h, "Tickets"); ts = nbt_add(h, nbt_new(TAG_LIST, "Tickets")); }
+        ts->list_type = TAG_COMPOUND;
+        const Nbt *from = nbt_get(hs->children[i], "Tickets");
+        for (int j = 0; from && j < from->count; j++) nbt_add(ts, nbt_clone(from->children[j]));
+    }
+    int ok = write_file(path, root, 0);
+    nbt_free(root);
+    return ok;
+}
+
+/* mods.h g_mods_forced_merge_hook: the Forge layer wrote forcedchunks.dat; the Lua mods' last tickets go back in */
+static void forced_merge_hook(World *w) {
+    char dir[1100];
+    chunk_dir(w, dir, sizeof dir);
+    if (!dir[0]) return;
+    forced_lock();
+    for (int i = 0; i < g_forced_n; i++)
+        if (!strcmp(g_forced[i].dir, dir)) { forced_merge(w, g_forced[i].lua); break; }
+    forced_unlock();
+}
+
+static int l_forced_write(lua_State *ls) {
+    World *w = server_world((int)luaL_checknumber(ls, 1));
+    luaL_checktype(ls, 2, LUA_TTABLE);
+    luaL_checktype(ls, 3, LUA_TTABLE);
+    if (!w) return 0;
+    Nbt *lua = nbt_new(TAG_COMPOUND, "");
+    Nbt *owners = nbt_add(lua, nbt_new(TAG_LIST, "Owners"));
+    owners->list_type = TAG_STRING;
+    lua_pushnil(ls);
+    while (lua_next(ls, 3)) {
+        if (lua_type(ls, -2) == LUA_TSTRING && lua_toboolean(ls, -1)) {
+            Nbt *o = nbt_new(TAG_STRING, NULL);
+            o->str = strdup(lua_tostring(ls, -2));
+            nbt_add(owners, o);
+        }
+        lua_pop(ls, 1);
+    }
+    Nbt *list = nbt_add(lua, nbt_new(TAG_LIST, "Holders"));
+    list->list_type = TAG_COMPOUND;
+    for (int i = 1; i <= (int)lua_objlen(ls, 2); i++) {
+        lua_rawgeti(ls, 2, i);
+        Nbt *h = nbt_add(list, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_string(h, "Owner", tstr(ls, -1, "owner", ""));
+        Nbt *ts = nbt_add(h, nbt_new(TAG_LIST, "Tickets"));
         ts->list_type = TAG_COMPOUND;
         lua_getfield(ls, -1, "tickets");
         for (int j = 1; lua_istable(ls, -1) && j <= (int)lua_objlen(ls, -1); j++) {
@@ -876,8 +1025,19 @@ static int l_forced_write(lua_State *ls) {
         }
         lua_pop(ls, 2);
     }
-    lua_pushboolean(ls, write_file(path, root, 0));
-    nbt_free(root);
+    /* kept for the Forge layer's write (forced_merge_hook) */
+    char dir[1100];
+    chunk_dir(w, dir, sizeof dir);
+    forced_lock();
+    int k = 0;
+    while (k < g_forced_n && strcmp(g_forced[k].dir, dir)) k++;
+    if (k == g_forced_n && g_forced_n < FORCED_MAX) snprintf(g_forced[g_forced_n++].dir, sizeof g_forced[0].dir, "%s", dir);
+    if (k < g_forced_n) { nbt_free(g_forced[k].lua); g_forced[k].lua = nbt_clone(lua); }
+    g_mods_forced_merge_hook = forced_merge_hook;
+    int ok = forced_merge(w, lua);
+    forced_unlock();
+    nbt_free(lua);
+    lua_pushboolean(ls, ok);
     return 1;
 }
 
@@ -1124,7 +1284,9 @@ static Nbt *lua_fix(void *ctx, const char *mod, DfType type, Nbt *tag, int ver) 
         lua_pushstring(L, DF_NAMES[type]);
         lua_pushinteger(L, ver);
         push_view(L, tag);
-        glue_call(4, 0);
+        /* a fix that raised an error: the exception leaves CompoundDataFixer.process and the load fails */
+        if (glue_call(4, 1) && lua_toboolean(L, -1) == 0 && !lua_isnil(L, -1)) datafix_fail();
+        lua_pop(L, 1);
         views_expire();
     }
     mods_unlock();
@@ -1154,7 +1316,9 @@ static void lua_walk(void *ctx, DfType type, Nbt *tag) {
         unsigned gen = g_nbt_gen;
         lua_pushstring(L, DF_NAMES[type]);
         push_view(L, tag);
-        glue_call(2, 0);
+        lua_pushinteger(L, datafix_data_version("minecraft"));   /* IDataWalker.process's version: the data's */
+        if (glue_call(3, 1) && lua_toboolean(L, -1) == 0 && !lua_isnil(L, -1)) datafix_fail();
+        lua_pop(L, 1);
         if (g_nbt_gen == gen) views_expire();
     }
     mods_unlock();
@@ -1176,6 +1340,12 @@ static int l_datafix_nested(lua_State *ls) {
     int ok = datafix_process_nested((DfType)t, n);
     g_nbt_gen = gen;   /* the nested fixes' views went; the caller's stay */
     lua_pushboolean(ls, ok);
+    return 1;
+}
+
+/* __sys.datafix_data_version(mod): IDataFixerData.getVersion - the data's version for the mod, while fixing */
+static int l_datafix_data_version(lua_State *ls) {
+    lua_pushinteger(ls, datafix_data_version(luaL_checkstring(ls, 1)));
     return 1;
 }
 
@@ -1374,6 +1544,44 @@ static int l_loot_generate(lua_State *ls) {
     return 1;
 }
 
+/* __sys.resource_set_order(names) -> the names (namespace:path) in the order a HashSet<ResourceLocation> they were added
+ * to in turn iterates them: ResourceLocation.hashCode is 31 * namespace.hashCode() + path.hashCode(), and two in one
+ * tree bin compare by namespace, then path (compareTo) */
+static int l_resource_set_order(lua_State *ls) {
+    luaL_checktype(ls, 1, LUA_TTABLE);
+    int n = (int)lua_objlen(ls, 1);
+    int32_t *hash = xmalloc(sizeof(int32_t) * (size_t)(n + 1));
+    const char **keys = xmalloc(sizeof(char *) * (size_t)(n + 1));
+    int *perm = xmalloc(sizeof(int) * (size_t)(n + 1));
+    char **cmp = xmalloc(sizeof(char *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        lua_rawgeti(ls, 1, i + 1);
+        keys[i] = lua_tostring(ls, -1);   /* still in the table: it stays valid */
+        lua_pop(ls, 1);
+        if (!keys[i]) keys[i] = "";
+        const char *colon = strchr(keys[i], ':');
+        char ns[128] = "minecraft";
+        const char *path = keys[i];
+        if (colon) { snprintf(ns, sizeof ns, "%.*s", (int)(colon - keys[i]), keys[i]); path = colon + 1; }
+        hash[i] = (int32_t)((uint32_t)java_string_hash(ns) * 31u + (uint32_t)java_string_hash(path));
+        /* compared as namespace, then path: a separator below every character a namespace may hold */
+        size_t ln = strlen(ns), lp = strlen(path);
+        cmp[i] = xmalloc(ln + lp + 2);
+        memcpy(cmp[i], ns, ln);
+        cmp[i][ln] = 1;
+        memcpy(cmp[i] + ln + 1, path, lp + 1);
+    }
+    if (n) java_hashmap_order_keys(hash, (const char *const *)cmp, n, perm);
+    lua_createtable(ls, n, 0);
+    for (int i = 0; i < n; i++) { lua_pushstring(ls, keys[perm[i]]); lua_rawseti(ls, -2, i + 1); }
+    for (int i = 0; i < n; i++) free(cmp[i]);
+    free(cmp);
+    free(hash);
+    free(keys);
+    free(perm);
+    return 1;
+}
+
 static int l_loot_loads(lua_State *ls) { lua_pushboolean(ls, loot_table_loads(luaL_checkstring(ls, 1))); return 1; }
 
 /* ================================================================== what the other parts share (mod_lua_internal.h) */
@@ -1415,14 +1623,17 @@ void modlua_sys_open(void) {
         {"nbt_read", l_nbt_read}, {"nbt_write", l_nbt_write}, {"nbt_new", l_nbt_new}, {"random", l_new_random},
         {"colors_hook", l_colors_hook}, {"block_states", l_block_states}, {"item_info", l_item_info},
         {"tint_block", l_tint_block}, {"tint_item", l_tint_item}, {"positional", l_positional},
+        {"color_handler", l_color_handler}, {"color_of", l_color_of},
+        {"item_stack_colors", l_item_stack_colors},
         {"chunk_caps_listen", l_chunk_caps_listen},
         {"force", l_force}, {"forced", l_forced}, {"entity_info", l_entity_info}, {"entity_by_uuid", l_entity_by_uuid},
         {"entity_alive", l_entity_alive}, {"forced_read", l_forced_read}, {"forced_write", l_forced_write},
-        {"fake_player", l_fake_player},
+        {"fake_player", l_fake_player}, {"ticket_event", modlua_l_ticket_event},   /* [luagui] mod_lua.c */
         {"datafix_init", l_datafix_init}, {"datafix_types", l_datafix_types}, {"datafix_walker", l_datafix_walker},
-        {"datafix_nested", l_datafix_nested}, {"mods", l_mods}, {"name_uuid", l_name_uuid},
+        {"datafix_nested", l_datafix_nested}, {"datafix_data_version", l_datafix_data_version}, {"mods", l_mods}, {"name_uuid", l_name_uuid},
         {"regids_hook", l_regids_hook},
         {"loot_hook", l_loot_hook}, {"loot_generate", l_loot_generate}, {"loot_loads", l_loot_loads},
+        {"resource_set_order", l_resource_set_order}, {"nbt_assign", l_nbt_assign},
         {NULL, NULL}};
     static const luaL_Reg NBT_M[] = {
         {"get", l_nbt_get}, {"set", l_nbt_set}, {"type", l_nbt_type}, {"has", l_nbt_has}, {"keys", l_nbt_keys},
@@ -1435,7 +1646,7 @@ void modlua_sys_open(void) {
         {"attack", l_fp_attack}, {"interact", l_fp_interact}, {"set_sneaking", l_fp_set_sneaking}, {NULL, NULL}};
     static const luaL_Reg RAND_M[] = {
         {"int", l_r_int}, {"float", l_r_float}, {"double", l_r_double}, {"bool", l_r_bool}, {"long", l_r_long},
-        {"gaussian", l_r_gaussian}, {NULL, NULL}};
+        {"gaussian", l_r_gaussian}, {"long_parts", l_r_long_parts}, {"set_seed", l_r_set_seed}, {NULL, NULL}};
 
     /* the NBT view's metatable: methods, then keys (l_nbt_index) */
     lua_newtable(L);
@@ -1494,9 +1705,15 @@ void modlua_sys_close(void) {
     if (L && glue_fn("close")) glue_call(0, 0);
     fakes_free_all();
     datafix_mod_clear();
+    g_mods_forced_merge_hook = NULL;
+    for (int i = 0; i < g_forced_n; i++) nbt_free(g_forced[i].lua);
+    g_forced_n = 0;
     if (g_loot_on) { g_loot_mod_function_hook = NULL; g_loot_mod_condition_hook = NULL; }
     if (g_regids_on) mods_reg_custom_hooks(NULL, NULL);
     memset(g_positional, 0, sizeof g_positional);
+    memset(g_item_stack_colors, 0, sizeof g_item_stack_colors);
+    if (g_mods_item_stack_color_hook == item_stack_color) g_mods_item_stack_color_hook = NULL;
+    mods_models_color_handlers_drop(MODS_COLOR_LUA);
     g_colors_hooked = g_chunk_caps_on = g_regids_on = g_loot_on = 0;
     views_expire();
     modlua_fluid_close();

@@ -231,22 +231,8 @@ static void gcf_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
-static void gcf_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void gcf_action(Screen *s, Game *g, Button *b) {   /* GuiCreateFlatWorld.actionPerformed */
     FlatData *d = s->data;
-    ScrollList *l = &d->list;
-    l->mouse_x = x;
-    if (button == 0 && sl_mouse_in_bounds(l, y)) {
-        int idx = sl_index_at(l, x, y);
-        if (idx >= 0) {
-            g_flat_selected = idx;
-            l->selected = idx;
-            l->enabled = 0;
-            gcf_layers_changed(d);
-            return;
-        }
-    }
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
     int n = g_flat.layer_count - g_flat_selected - 1;
     switch (b->id) {
     case 1: game_display_screen(g, screen_create_world_resume()); return;
@@ -272,6 +258,25 @@ static void gcf_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     gcf_layers_changed(d);
 }
 
+/* GuiCreateFlatWorld.handleMouseInput: super.handleMouseInput (mouseClicked: the loop over buttonList), then the
+ * layer list's handleMouseInput - [forgegui5] in that order, the list whatever the loop did */
+static void gcf_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    FlatData *d = s->data;
+    ScrollList *l = &d->list;
+    (void)g;
+    if (bl_press(&d->buttons, x, y, button, gcf_action) == 2) return;
+    l->mouse_x = x;
+    if (button == 0 && sl_mouse_in_bounds(l, y)) {
+        int idx = sl_index_at(l, x, y);
+        if (idx >= 0) {
+            g_flat_selected = idx;
+            l->selected = idx;
+            l->enabled = 0;
+            gcf_layers_changed(d);
+        }
+    }
+}
+
 static void gcf_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
     if (button == 0) ((FlatData *)s->data)->list.enabled = 1;
@@ -286,7 +291,7 @@ static void gcf_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((Flat
 static void customize_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
 static const ScreenClass FLAT_WORLD_CLASS = {"GuiCreateFlatWorld", gcf_init, gcf_draw, NULL, gcf_key,
-                                             gcf_mouse_down, gcf_mouse_up, NULL, gcf_wheel, customize_close, 1};
+                                             gcf_mouse_down, gcf_mouse_up, NULL, gcf_wheel, customize_close, 1, NULL};
 
 Screen *screen_create_flat_world(const char *preset) {
     flat_from_string(&g_flat, preset);
@@ -381,23 +386,8 @@ static void fp_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 static void fp_tick(Screen *s, Game *g) { (void)g; textfield_tick(&((FlatPresetsData *)s->data)->export); }
 
-static void fp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void fp_action(Screen *s, Game *g, Button *b) {   /* GuiFlatPresets.actionPerformed */
     FlatPresetsData *d = s->data;
-    textfield_click(&d->export, x, y, button);
-    ScrollList *l = &d->list;
-    l->mouse_x = x;
-    if (button == 0 && sl_mouse_in_bounds(l, y)) {
-        int idx = sl_index_at(l, x, y);
-        if (idx >= 0) {
-            l->selected = idx;
-            l->enabled = 0;
-            textfield_set(&d->export, FLAT_PRESETS[idx].info);
-            fp_update_validity(d);
-            return;
-        }
-    }
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
     if (b->id == 0 && b->enabled) {
         flat_from_string(&g_flat, d->export.text);
         g_flat_selected = -1;
@@ -408,6 +398,26 @@ static void fp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         char cur[1024];
         flat_to_string(&g_flat, cur, sizeof cur);
         game_display_screen(g, screen_create_flat_world(cur));
+    }
+}
+
+/* GuiFlatPresets: mouseClicked - export.mouseClicked, then super.mouseClicked (the loop over buttonList) - and then
+ * handleMouseInput's list.handleMouseInput: [forgegui5] field, buttons, list, the list whatever the loop did */
+static void fp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    FlatPresetsData *d = s->data;
+    (void)g;
+    textfield_click(&d->export, x, y, button);
+    if (bl_press(&d->buttons, x, y, button, fp_action) == 2) return;
+    ScrollList *l = &d->list;
+    l->mouse_x = x;
+    if (button == 0 && sl_mouse_in_bounds(l, y)) {
+        int idx = sl_index_at(l, x, y);
+        if (idx >= 0) {
+            l->selected = idx;
+            l->enabled = 0;
+            textfield_set(&d->export, FLAT_PRESETS[idx].info);
+            fp_update_validity(d);
+        }
     }
 }
 
@@ -425,7 +435,7 @@ static void fp_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void fp_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((FlatPresetsData *)s->data)->list, delta); }
 
 static const ScreenClass FLAT_PRESETS_CLASS = {"GuiFlatPresets", fp_init, fp_draw, fp_tick, fp_key,
-                                               fp_mouse_down, fp_mouse_up, NULL, fp_wheel, customize_close, 1};
+                                               fp_mouse_down, fp_mouse_up, NULL, fp_wheel, customize_close, 1, NULL};
 
 Screen *screen_flat_presets(void) {
     FlatPresetsData *d = xcalloc(1, sizeof *d);
@@ -906,52 +916,56 @@ static void cs_randomize(Screen *s, CustomData *d) {
     (void)s;
 }
 
-static void cs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void cs_world_action(Screen *s, Game *g, Button *b) {   /* GuiCustomizeWorldScreen.actionPerformed */
     CustomData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        switch (b->id) {
-        case 300: {
-            char json[4096];
-            cs_to_json(&d->settings, json, sizeof json);
-            gui_create_world_set_options(json);
-            snprintf(g_custom_json, sizeof g_custom_json, "%s", json);
-            game_display_screen(g, screen_create_world_resume());
-            return;
-        }
-        case 305: {   /* the presets screen, which comes back to this one with its page, scroll and flag */
-            cs_to_json(&d->settings, g_custom_json, sizeof g_custom_json);
-            g_cs_parent.valid = 1;
-            g_cs_parent.page = d->page;
-            g_cs_parent.amount = d->list.amount;
-            g_cs_parent.modified = d->settings_modified;
-            game_display_screen(g, screen_customize_presets());
-            return;
-        }
-        case 301: cs_randomize(s, d); break;
-        case 302: if (d->page > 0) { d->page--; d->list.amount = 0; cs_build_page(s, d); } break;
-        case 303: if (d->page < 3) { d->page++; d->list.amount = 0; cs_build_page(s, d); } break;
-        case 304:
-            if (d->settings_modified) { d->confirm_mode = 304; cs_set_confirm_controls(d, 1); }
-            break;
-        case 306:
-            if (d->confirm_mode == 304) cs_restore_defaults(s, d);
-            d->confirm_mode = 0;
-            d->confirm_dismissed = 1;
-            cs_set_confirm_controls(d, 0);
-            break;
-        case 307:
-            d->confirm_mode = 0;
-            d->confirm_dismissed = 1;
-            cs_set_confirm_controls(d, 0);
-            break;
-        default: break;
-        }
-        cs_update_page_controls(d);
-        Button *def = bl_find(&d->buttons, 304);
-        if (def && !d->confirm_mode) def->enabled = d->settings_modified;
+    switch (b->id) {
+    case 300: {
+        char json[4096];
+        cs_to_json(&d->settings, json, sizeof json);
+        gui_create_world_set_options(json);
+        snprintf(g_custom_json, sizeof g_custom_json, "%s", json);
+        game_display_screen(g, screen_create_world_resume());
         return;
     }
+    case 305: {   /* the presets screen, which comes back to this one with its page, scroll and flag */
+        cs_to_json(&d->settings, g_custom_json, sizeof g_custom_json);
+        g_cs_parent.valid = 1;
+        g_cs_parent.page = d->page;
+        g_cs_parent.amount = d->list.amount;
+        g_cs_parent.modified = d->settings_modified;
+        game_display_screen(g, screen_customize_presets());
+        return;
+    }
+    case 301: cs_randomize(s, d); break;
+    case 302: if (d->page > 0) { d->page--; d->list.amount = 0; cs_build_page(s, d); } break;
+    case 303: if (d->page < 3) { d->page++; d->list.amount = 0; cs_build_page(s, d); } break;
+    case 304:
+        if (d->settings_modified) { d->confirm_mode = 304; cs_set_confirm_controls(d, 1); }
+        break;
+    case 306:
+        if (d->confirm_mode == 304) cs_restore_defaults(s, d);
+        d->confirm_mode = 0;
+        d->confirm_dismissed = 1;
+        cs_set_confirm_controls(d, 0);
+        break;
+    case 307:
+        d->confirm_mode = 0;
+        d->confirm_dismissed = 1;
+        cs_set_confirm_controls(d, 0);
+        break;
+    default: break;
+    }
+    cs_update_page_controls(d);
+    Button *def = bl_find(&d->buttons, 304);
+    if (def && !d->confirm_mode) def->enabled = d->settings_modified;
+    return;
+}
+
+static void cs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    CustomData *d = s->data;
+    /* GuiCustomizeWorldScreen.mouseClicked: super.mouseClicked, then - [forgegui5] whatever the loop did, unless it
+     * left a confirmation up or just dismissed one - the list's mouseClicked */
+    if (bl_press(&d->buttons, x, y, button, cs_world_action) == 2) return;
     if (d->confirm_mode || d->confirm_dismissed) return;
     ScrollList *l = &d->list;
     l->mouse_x = x;
@@ -1014,7 +1028,7 @@ static void cs_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void cs_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((CustomData *)s->data)->list, delta); }
 
 static const ScreenClass CUSTOMIZE_CLASS = {"GuiCustomizeWorldScreen", cs_init, cs_draw, cs_tick, cs_key,
-                                            cs_mouse_down, cs_mouse_up, NULL, cs_wheel, customize_close, 1};
+                                            cs_mouse_down, cs_mouse_up, NULL, cs_wheel, customize_close, 1, NULL};
 
 Screen *screen_customize_world(const char *settings) {
     CustomData *d = xcalloc(1, sizeof *d);
@@ -1191,9 +1205,19 @@ static void cp_back(Game *g, const char *json) {
     game_display_screen(g, p);
 }
 
+static void cp_action(Screen *s, Game *g, Button *b) {   /* GuiScreenCustomizePresets.actionPerformed */
+    CustomPresetsData *d = s->data;
+    if (b->id == 0) cp_back(g, d->export.text);
+    else if (b->id == 1) cp_back(g, g_custom_json);
+}
+
+/* GuiScreenCustomizePresets: mouseClicked - export.mouseClicked, then super.mouseClicked - and then handleMouseInput's
+ * list.handleMouseInput: [forgegui5] field, buttons, list, the list whatever the loop did */
 static void cp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     CustomPresetsData *d = s->data;
+    (void)g;
     textfield_click(&d->export, x, y, button);
+    if (bl_press(&d->buttons, x, y, button, cp_action) == 2) return;
     ScrollList *l = &d->list;
     l->mouse_x = x;
     if (button == 0 && sl_mouse_in_bounds(l, y)) {
@@ -1205,13 +1229,8 @@ static void cp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
             cp_update_validity(d);
             cp_preset_json(idx, json, sizeof json);
             textfield_set(&d->export, json);
-            return;
         }
     }
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
-    if (b->id == 0) cp_back(g, d->export.text);
-    else if (b->id == 1) cp_back(g, g_custom_json);
 }
 
 static void cp_mouse_up(Screen *s, Game *g, int x, int y, int button) {
@@ -1230,7 +1249,7 @@ static void cp_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void cp_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((CustomPresetsData *)s->data)->list, delta); }
 
 static const ScreenClass CUSTOM_PRESETS_CLASS = {"GuiScreenCustomizePresets", cp_init, cp_draw, cp_tick, cp_key,
-                                                 cp_mouse_down, cp_mouse_up, NULL, cp_wheel, customize_close, 1};
+                                                 cp_mouse_down, cp_mouse_up, NULL, cp_wheel, customize_close, 1, NULL};
 
 Screen *screen_customize_presets(void) {
     static int named;

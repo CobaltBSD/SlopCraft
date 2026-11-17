@@ -63,6 +63,10 @@ typedef struct Button {
     int id, x, y, w, h;
     char label[128];
     int enabled, visible, hovered;
+    /* [forgegui] the button's identity in GuiScreen.buttonList as the mods see it (game.h ScreenButton), and whether
+     * a mod took it out of the list: kept where the screen finds it by id, but neither drawn nor pressed */
+    unsigned serial;
+    int removed;
 } Button;
 void button_init(Button *b, int id, int x, int y, int w, int h, const char *label);
 void button_draw(Button *b, int mx, int my);
@@ -274,5 +278,16 @@ void hud_set_overlay_message(Game *g, const char *msg, int animate_color);
 void chat_scroll(int lines);
 void chat_reset_scroll(void);
 int gui_ingame_update_counter(void);
+
+/* gui_advancements.c */
+struct Advancement;
+void gui_advancement_toast_hook(Game *g, struct Advancement *a);
+
+/* gui_command.c */
+void gui_command_block_updated(Game *g, int x, int y, int z);
+
+/* gui_sysinfo.c */
+void sysinfo_memory(uint64_t *in_use, uint64_t *allocated, uint64_t *physical);
+const char *sysinfo_cpu(void);
 
 #endif

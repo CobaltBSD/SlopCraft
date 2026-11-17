@@ -54,6 +54,20 @@ local TOWER = sc.structures.register {
     },
 }
 assert(TOWER == "LsTower")
+-- two more IWorldGenerators, registered heavier first: GameRegistry.generateWorld runs the lighter first, at the end of
+-- the chunk's own populate (Chunk.populate), before any neighbour is populated; "order" lists each chunk they ran for
+-- since it was last asked
+local order = {}
+local function marker(name, weight)
+    sc.structures.register { name = name, dimensions = { 7 }, weight = weight, range = 0,
+        can_spawn = function(ctx)
+            order[#order + 1] = name .. "@" .. ctx.x .. "," .. ctx.z
+            return false
+        end,
+        start = function() end }
+end
+marker("LsHeavy", 5)
+marker("LsLight", -3)
 -- vanilla's names and a name taken twice are refused
 assert(not pcall(sc.structures.register, { name = "Village", spacing = { 8, 3, 1 }, start = function() end }))
 assert(not pcall(sc.structures.register, { name = "LsTower", spacing = { 8, 3, 1 }, start = function() end }))
@@ -114,7 +128,13 @@ sc.commands.register {
                 end
                 out[#out + 1] = s.x .. "," .. s.z .. ":" .. s.id .. ":" .. box_text(s.box) .. ":" .. data_text(s.data) .. ":" .. table.concat(ps, "")
             end
+            table.sort(out)   -- the starts themselves; their order is the map's (keys)
             return table.concat(out, "\n")
+        elseif what == "keys" then
+            -- structureMap.values()' order: fastutil's Long2ObjectOpenHashMap, as for vanilla's structures
+            local out = {}
+            for _, s in ipairs(sc.structures.starts("LsTower", 7)) do out[#out + 1] = s.x .. "," .. s.z end
+            return table.concat(out, ";")
         elseif what == "count" then
             return tostring(#sc.structures.starts("LsTower", 7))
         elseif what == "pieces" then
@@ -129,6 +149,10 @@ sc.commands.register {
             return table.concat(chests, ";")
         elseif what == "slabs" then
             return table.concat(slabs, ";")
+        elseif what == "order" then   -- what ran since the last time asked
+            local r = table.concat(order, ";")
+            order = {}
+            return r
         elseif what == "carved" then
             return tostring(carved)
         elseif what == "inside" then

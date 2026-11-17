@@ -3,6 +3,7 @@
 #include "blocks_internal.h"
 #include <stdlib.h>
 #include "mods.h"   /* a Forge block's own dropBlockAsItemWithChance */
+#include "tile_tick.h"
 
 void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
 
@@ -127,7 +128,6 @@ static void drop_xp(World *w, int x, int y, int z, int n) {
 void entity_set_location_and_angles(Entity *e, double x, double y, double z, float yaw, float pitch);
 void living_spawn_explosion_particles(Entity *e);
 
-ItemStack tile_banner_item(World *w, int x, int y, int z);   /* tileentity.c: TileEntityBanner.getItem, empty if no tile */
 
 void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s, int fortune) {
     block_drop_as_item_with_chance(b, w, x, y, z, s, 1.0f, fortune);
@@ -955,7 +955,6 @@ static int pumpkin_can_place(const Block *b, World *w, int x, int y, int z) {
     /* BlockPumpkin.canPlaceBlockAt: block.material.isReplaceable() (water, lava, fire, any snow layer, ...) */
     return bs_block(world_get_state(w, x, y, z))->material->replaceable && bs_block(below)->cls->is_top_solid(bs_block(below), below);
 }
-void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z);   /* block_patterns.c */
 static void pumpkin_added(const Block *b, World *w, int x, int y, int z, BState s) { block_pumpkin_try_spawn_golem(w, x, y, z); }
 static const BlockClass CLS_PUMPKIN = {
     .java_name = "BlockPumpkin", .state_from_meta = hfacing_from_meta, .meta_from_state = hfacing_to_meta,
@@ -975,10 +974,6 @@ static BState structure_placement(const Block *b, World *w, int x, int y, int z,
     return bs_with(b->default_state, &PROP_MODE, 3);
 }
 /* onBlockActivated / onBlockPlacedBy / neighborChanged act on TileEntityStructure (structure_block.c) */
-int  structure_block_used_by(World *w, int x, int y, int z, Entity *player);
-void structure_block_created_by(World *w, int x, int y, int z, Entity *placer);
-void structure_block_neighbor_changed(World *w, int x, int y, int z);
-void structure_block_install(void);
 static int structure_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face,
                                float hx, float hy, float hz) {
     (void)b; (void)s; (void)hand; (void)face; (void)hx; (void)hy; (void)hz;

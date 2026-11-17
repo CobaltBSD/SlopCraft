@@ -78,6 +78,14 @@ RES_OBJ         Windows only: the resource object with the executable's icon
 WINDRES         the resource compiler that builds it
 \end{lstlisting}
 
+\noindent The default \texttt{CFLAGS} (and \texttt{RELEASE\_CFLAGS}) include \texttt{-Wmissing-prototypes}, and the
+tree builds without a warning under it: a function that another file calls has its one prototype in the header of
+the module that defines it (\src{src/X.h} for \src{src/X.c}, or the subsystem's internal header such as
+\src{src/entity\_internal.h} or \src{src/blocks\_internal.h}), the defining file includes that header, and every
+other function is \texttt{static}. A caller and the definition can then never disagree about a signature without
+the compiler saying so. The unit tests (\src{tests/run.sh}) are compiled without the flag: their stubs and helpers
+are deliberately file-local definitions.
+
 \noindent \texttt{make CC=gcc} builds with gcc, and \texttt{AUDIO=alsa make} forces the ALSA backend on a system
 that would otherwise pick sndio (\texttt{make AUDIO\_OBJ=src/audio\_alsa.o PLATFORM\_LIBS='...'} is the long way).
 Running \texttt{make exe} with all of the macros set builds exactly one front end with no detection and no
@@ -1020,12 +1028,13 @@ The Unix-only code can be type-checked without X11, sndio, libdrm, Mesa, evdev o
 headers first and then compile the guarded bodies against the stubs:
 
 \begin{lstlisting}
-F='-std=c99 -Wall -Wextra -Wno-unused-parameter -fsyntax-only -Isrc -Itools/unixcheck/stubs'
+F='-std=c99 -Wall -Wextra -Wno-unused-parameter -Wmissing-prototypes -fsyntax-only -Isrc -Itools/unixcheck/stubs'
 clang $F tools/unixcheck/check_x11.c
 clang $F tools/unixcheck/check_sndio.c
 clang $F tools/unixcheck/check_drm.c        # DRM hardware path (GBM+EGL) + Linux evdev input
 clang $F tools/unixcheck/check_drm_soft.c   # DRM software path (dumb buffers) + OpenBSD wscons input
 clang $F tools/unixcheck/check_tty_egl.c    # the terminal front end's EGL path, src/gl_egl.c
+clang $F tools/unixcheck/check_tty.c        # the terminal front end itself, src/platform_tty.c
 clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_openbsd.c
 clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_drm_sandbox.c
 clang $F -Itools/deps/include -DSC_HAVE_LUA tools/unixcheck/check_openbsd_lua.c

@@ -142,6 +142,19 @@ public final class Worldgen {
     private static Field sortedGenerators;
     private static java.lang.reflect.Method computeSorted;
 
+    private static Field generatorIndex;
+
+    /** a generator's modGenerationWeight (GameRegistry.worldGeneratorIndex, what sortedGeneratorList is sorted by) */
+    @SuppressWarnings("unchecked")
+    private static int weightOf(net.minecraftforge.fml.common.IWorldGenerator g) throws ReflectiveOperationException {
+        if (generatorIndex == null) {
+            generatorIndex = net.minecraftforge.fml.common.registry.GameRegistry.class.getDeclaredField("worldGeneratorIndex");
+            generatorIndex.setAccessible(true);
+        }
+        Integer w = ((java.util.Map<net.minecraftforge.fml.common.IWorldGenerator, Integer>) generatorIndex.get(null)).get(g);
+        return w == null ? 0 : w;
+    }
+
     /** GameRegistry.sortedGeneratorList, made as generateWorld makes it (by weight, and for equal weights in the order
      *  of the HashSet the generators were registered into) */
     @SuppressWarnings("unchecked")
@@ -165,8 +178,11 @@ public final class Worldgen {
      *  chunk in GameRegistry's order, each given the same Random seeded as Forge seeds it (note Java's precedence:
      *  nextLong() >> 2 + 1 is a shift by three), with the dimension's chunk generator and chunk provider. Forge's own
      *  loop, run here so that each generator runs with its mod as the active container, as FML finds it on the stack
-     *  (what a cascade it causes is logged under, and what a registry call inside it is attributed to). */
-    static void generators(int dim, int cx, int cz) {
+     *  (what a cascade it causes is logged under, and what a registry call inside it is attributed to). Only those of
+     *  weight lo .. hi: the engine runs the list in ranges, the Lua mods' generators (their structures) in their
+     *  places by weight between them (mods.c mods_generate_world) - the Random is seeded afresh for each generator,
+     *  so a split loop is the same loop. */
+    static void generators(int dim, int cx, int cz, int lo, int hi) {
         boolean saved = Host.logicalServer();
         Host.setLogicalServer(true);
         net.minecraftforge.fml.common.ModContainer active = net.minecraftforge.fml.common.Loader.instance().activeModContainer();
@@ -180,7 +196,12 @@ public final class Worldgen {
                 long xSeed = fmlRandom.nextLong() >> 2 + 1L;
                 long zSeed = fmlRandom.nextLong() >> 2 + 1L;
                 long chunkSeed = (xSeed * cx + zSeed * cz) ^ worldSeed;
+                boolean all = lo == Integer.MIN_VALUE && hi == Integer.MAX_VALUE;
                 for (net.minecraftforge.fml.common.IWorldGenerator g : gens) {
+                    if (!all) {
+                        int wt = weightOf(g);
+                        if (wt < lo || wt > hi) continue;
+                    }
                     fmlRandom.setSeed(chunkSeed);
                     net.minecraftforge.fml.common.ModContainer owner = ModLoader.ownerOf(g.getClass().getName(), null);
                     net.minecraftforge.fml.common.Loader.instance().setActiveModContainer(owner != null ? owner : active);
@@ -313,6 +334,76 @@ public final class Worldgen {
             return new Object[] {names.toArray(new String[0]), data, new float[] {chance}};
         } catch (Throwable t) {
             if (!creaturesFailed) { creaturesFailed = true; Host.log(1, "forge: the spawn list of dimension " + dim + " at " + x + "," + y + "," + z + ": " + t); }
+            return null;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    /* [forgegui] ForgeEventFactory.getPotentialSpawns over the engine's own list of a vanilla world (src/spawner.c:
+     * WorldServer.getSpawnListEntryForTypeAt and canCreatureTypeSpawnHere): WorldEvent.PotentialSpawns with the list
+     * as SpawnListEntry objects - an entry's object the same each time it is asked for (keyed by name, weight, group
+     * and its place), so an identity test of a handler's finds it - and what the handlers left. names / data: each
+     * entry's registry name and {weight, min, max, placement, orig}; -> {String[], int[]} the same way, orig kept for
+     * the engine's entries and, for one a handler added, a number of its own object (<= -2, as src/spawner.c's
+     * in_list tells entries apart); {} when cancelled (nothing spawns); null when it cannot be asked. */
+    private static final Map<String, net.minecraft.world.biome.Biome.SpawnListEntry> ENGINE_ENTRIES = new HashMap<>();
+    private static final Map<net.minecraft.world.biome.Biome.SpawnListEntry, Integer> ADDED = new java.util.WeakHashMap<>();
+    private static int addedCount;
+    private static volatile boolean potentialFailed;
+
+    @SuppressWarnings("unchecked")
+    static Object[] potentialSpawns(int dim, int cat, int x, int y, int z, String[] names, int[] data) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(true);
+        try {
+            World w = Peers.world(dim, false);
+            if (w == null || names == null || data == null || data.length < names.length * 5) return null;
+            net.minecraft.entity.EnumCreatureType[] types = net.minecraft.entity.EnumCreatureType.values();
+            if (cat < 0 || cat >= types.length) return null;
+            List<net.minecraft.world.biome.Biome.SpawnListEntry> list = new java.util.ArrayList<>(names.length);
+            java.util.IdentityHashMap<net.minecraft.world.biome.Biome.SpawnListEntry, Integer> origOf = new java.util.IdentityHashMap<>();
+            for (int i = 0; i < names.length; i++) {
+                int o = i * 5;
+                Class<? extends net.minecraft.entity.Entity> k = net.minecraft.entity.EntityList.getClass(new net.minecraft.util.ResourceLocation(names[i]));
+                if (k == null || !net.minecraft.entity.EntityLiving.class.isAssignableFrom(k)) continue;
+                String key = names[i] + "/" + data[o] + "/" + data[o + 1] + "/" + data[o + 2] + "/" + data[o + 4];
+                net.minecraft.world.biome.Biome.SpawnListEntry e = ENGINE_ENTRIES.get(key);
+                if (e == null) {
+                    if (ENGINE_ENTRIES.size() > 4096) ENGINE_ENTRIES.clear();
+                    e = new net.minecraft.world.biome.Biome.SpawnListEntry((Class<? extends net.minecraft.entity.EntityLiving>) k, data[o], data[o + 1], data[o + 2]);
+                    ENGINE_ENTRIES.put(key, e);
+                }
+                origOf.put(e, data[o + 4]);
+                list.add(e);
+            }
+            net.minecraftforge.event.world.WorldEvent.PotentialSpawns ev = new net.minecraftforge.event.world.WorldEvent.PotentialSpawns(
+                w, types[cat], new net.minecraft.util.math.BlockPos(x, y, z), list);
+            if (net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(ev)) return new Object[0];
+            List<net.minecraft.world.biome.Biome.SpawnListEntry> out = ev.getList();
+            java.util.List<String> on = new java.util.ArrayList<>(out.size());
+            int[] od = new int[out.size() * 5];
+            for (net.minecraft.world.biome.Biome.SpawnListEntry e : out) {
+                net.minecraft.util.ResourceLocation key = e == null ? null : net.minecraft.entity.EntityList.getKey(e.entityClass);
+                if (key == null) continue;
+                int k = on.size() * 5;
+                Integer orig = origOf.get(e);
+                if (orig == null) {
+                    synchronized (ADDED) {
+                        orig = ADDED.get(e);
+                        if (orig == null) { orig = -(1 << 29) - (addedCount++ & ((1 << 28) - 1)); ADDED.put(e, orig); }
+                    }
+                }
+                net.minecraft.entity.EntityLiving.SpawnPlacementType p =
+                    net.minecraft.entity.EntitySpawnPlacementRegistry.getPlacementForEntity(e.entityClass);
+                od[k] = e.itemWeight; od[k + 1] = e.minGroupCount; od[k + 2] = e.maxGroupCount;
+                od[k + 3] = p == net.minecraft.entity.EntityLiving.SpawnPlacementType.IN_WATER ? 1 : 0;
+                od[k + 4] = orig;
+                on.add(key.toString());
+            }
+            return new Object[] {on.toArray(new String[0]), java.util.Arrays.copyOf(od, on.size() * 5)};
+        } catch (Throwable t) {
+            if (!potentialFailed) { potentialFailed = true; Host.log(1, "forge: WorldEvent.PotentialSpawns in dimension " + dim + ": " + t); }
             return null;
         } finally {
             Host.setLogicalServer(saved);

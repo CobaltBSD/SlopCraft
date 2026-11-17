@@ -268,6 +268,25 @@ static Nbt *tile_at(World *w, int x, int y, int z) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ the generators' place and order
+ * GameRegistry.generateWorld at the end of Chunk.populate: a chunk populated with none of its neighbours to the west
+ * and north there (so no neighbourhood of it is), its own structures already run for it - by weight, the lighter
+ * first though registered second, the start-less generator's can_spawn asked for that chunk alone. A world of its own:
+ * the others' starts are compared between worlds explored differently. */
+static void test_generator_order(void) {
+    World *base, *w = open_dim("f", &base);
+    if (!w) { CHECK(0, "a world for the generators' order"); return; }
+    lstruct(w, "order", NULL, NULL, NULL);   /* what the other worlds' chunks ran */
+    world_get_chunk(w, 300, 300); world_get_chunk(w, 301, 300); world_get_chunk(w, 300, 301);
+    CHECK(!strcmp(lstruct(w, "order", NULL, NULL, NULL), ""), "nothing populated yet: %s", g_reply);
+    world_get_chunk(w, 301, 301);   /* (300, 300) has its three neighbours to the south-east: it is populated */
+    CHECK(!strcmp(lstruct(w, "order", NULL, NULL, NULL), "LsLight@300,300;LsHeavy@300,300"),
+          "the generators ran with the chunk's populate, lightest first: %s", g_reply);
+    world_close(w);
+    world_close(base);
+    g_game.world = NULL;
+}
+
 static char g_dump_b[1 << 16];
 
 static void test_structure(void) {
@@ -362,13 +381,45 @@ static void test_structure(void) {
     snprintf(want, sizeof want, "\"Village\",\"%d\",\"%d\"", px, pz);
     CHECK(strstr(out, "commands.locate.success") && strstr(out, want), "/locate Village is the mod's getNearestStructurePos (%d %d): %s", px, pz, out);
 
-    /* MapGenStructureData: data/LsTower.dat in vanilla's layout, read back as it was */
+    /* MapGenStructureData: DIM7/data/LsTower.dat (Forge's per-world storage) in vanilla's layout, read back as it was */
     snprintf(g_dump_b, sizeof g_dump_b, "%s", lstruct(w, "dump", NULL, NULL, NULL));
     uint64_t hb = hash_pieces(w);
     CHECK(strlen(g_dump_b) > 20, "the starts: %.200s", g_dump_b);
+    /* MapGenStructure.structureMap is a fastutil Long2ObjectOpenHashMap(1024): 2048 slots, ChunkPos.asLong's key at
+     * HashCommon.mix(key) & 2047 (the next free one up on a collision), values() from the top slot down - the order
+     * generateStructure builds overlapping starts in and getStructureAt finds them in */
+    {
+        char keys[4096];
+        snprintf(keys, sizeof keys, "%s", lstruct(w, "keys", NULL, NULL, NULL));
+        int kx[256], kz[256], nk = 0, collide = 0, descending = 1;
+        for (char *p = keys; *p && nk < 256;) {
+            if (sscanf(p, "%d,%d", &kx[nk], &kz[nk]) == 2) nk++;
+            char *semi = strchr(p, ';');
+            if (!semi) break;
+            p = semi + 1;
+        }
+        int slot[256];
+        for (int i = 0; i < nk; i++) {
+            uint64_t k = (uint64_t)(uint32_t)kx[i] | (uint64_t)(uint32_t)kz[i] << 32;
+            uint64_t h = k * 0x9E3779B97F4A7C15ULL;
+            h ^= h >> 32;
+            slot[i] = (int)((h ^ (h >> 16)) & 2047);
+            for (int j = 0; j < i; j++) collide |= slot[j] == slot[i];
+            if (i && !(kx[i - 1] == 0 && kz[i - 1] == 0) && slot[i] > slot[i - 1]) descending = 0;
+        }
+        CHECK(nk >= 2 && (collide || descending), "the starts in structureMap.values()' order (%d of them, %s): %s",
+              nk, collide ? "a collision" : "by slot", keys);
+        GenStructOrder *o = gen_struct_order_new();
+        gen_struct_order_put(o, 3, 4);
+        gen_struct_order_put(o, 0, 0);   /* key 0: fastutil's null key, listed first */
+        gen_struct_order_put(o, -1, 0);
+        int xz[6], n = gen_struct_order_list(o, xz, 3);
+        CHECK(n == 3 && xz[0] == 0 && xz[1] == 0, "chunk 0, 0 (key 0) first, as fastutil's iterator gives the null key");
+        gen_struct_order_free(o);
+    }
     world_save_all(w);
     char path[1200];
-    snprintf(path, sizeof path, "%s/b/data/LsTower.dat", g_dir);
+    snprintf(path, sizeof path, "%s/b/DIM7/data/LsTower.dat", g_dir);
     Nbt *root = nbt_load_gzip(path);
     Nbt *feat = root ? nbt_get(nbt_get(root, "data"), "Features") : NULL;
     char key[32];
@@ -387,8 +438,10 @@ static void test_structure(void) {
     snprintf(seen, sizeof seen, "%d,%d", sx, sz);
     CHECK(s && !strcmp(nbt_string(s, "seen", ""), seen), "the start's own data (writeToNBT)");
     nbt_free(root);
-    snprintf(path, sizeof path, "%s/b/data/Village_DIM7.dat", g_dir);
-    CHECK(file_exists(path), "the replaced villages of dimension 7 in their own file");
+    snprintf(path, sizeof path, "%s/b/DIM7/data/Village.dat", g_dir);
+    CHECK(file_exists(path), "the replaced villages of dimension 7 in that dimension's own data folder");
+    snprintf(path, sizeof path, "%s/b/data/Village.dat", g_dir);
+    CHECK(!file_exists(path), "and not in the overworld's");
     fire_world(MOD_EV_WORLD_UNLOAD, w);   /* the structure maps go */
     fire_world(MOD_EV_WORLD_LOAD, w);
     CHECK(!strcmp(lstruct(w, "dump", NULL, NULL, NULL), g_dump_b), "read back from the file as they were:\n%.300s\n%.300s", g_reply, g_dump_b);
@@ -441,6 +494,7 @@ int main(int argc, char **argv) {
     if (mods_count() == 1) {
         test_vanilla(root);
         test_structure();
+        test_generator_order();
     }
 
     mods_shutdown();

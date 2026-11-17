@@ -34,7 +34,7 @@
  *        test_saves --datafix runs only the data fixer unit checks.
  * Build (Git Bash, project root, after make):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_saves.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_saves.c $(ls src/[a-z]*.o src/forge/[a-z]*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_saves.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
  *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && ./build/test_saves.exe
  */
@@ -554,6 +554,10 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
             sim_write(&sim, idx, (int)zn);
             written++;
         }
+        /* RegionFile.write runs once per save; the engine's queue replaces a chunk's save that has not been written
+         * yet by its newer one (fewer writes, the same chunk on disk), which on a loaded machine moves sectors the
+         * simulation allocates for every pass. Let each pass reach the disk before the next one starts. */
+        region_flush();
     }
     region_close_all();
     uint8_t *nd = file_read(out, &len);
@@ -1606,6 +1610,119 @@ static void test_missing_mappings(void) {
     delete_tree_simple(D);
 }
 
+/* ---- the save queue (region.c: AnvilChunkLoader.chunksToSave, ThreadedFileIOBase) under load: thousands of
+ * chunks in several region folders, each saved again (some many times) while the writer and the compressors work
+ * through the queue, read back while queued and after it drained. A read must always see the newest save of a
+ * chunk (the queued copy, or the file once written), the index the queue keeps must agree with it at every step,
+ * and the files must end with exactly the last save of every chunk. */
+#define SQ_DIRS 4
+#define SQ_SPAN 40                      /* chunks -SQ_SPAN/2 .. SQ_SPAN/2-1 on each axis: 4 x 4 regions' corners */
+static int sq_jobs_run[64], sq_jobs_n;
+static void sq_job(void *arg) { if (sq_jobs_n < 64) sq_jobs_run[sq_jobs_n++] = (int)(intptr_t)arg; }
+static void sq_payload(uint8_t *b, int n, int d, int cx, int cz, int ver) {
+    uint32_t h = (uint32_t)(d * 7919 + cx * 104729 + cz * 1299709 + ver * 15485863);
+    for (int i = 0; i < n; i++) { h = h * 1103515245u + 12345u; b[i] = (uint8_t)(h >> 16); }
+}
+static Nbt *sq_chunk(int d, int cx, int cz, int ver) {
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *l = nbt_add(root, nbt_new(TAG_COMPOUND, "Level"));
+    nbt_set_int(l, TAG_INT, "xPos", cx);
+    nbt_set_int(l, TAG_INT, "zPos", cz);
+    nbt_set_int(l, TAG_INT, "Ver", ver);
+    int n = 64 + (int)(((unsigned)(cx * 31 + cz * 17 + ver * 5)) % 3000u);   /* 1-sector and multi-sector chunks */
+    uint8_t buf[3100];
+    sq_payload(buf, n, d, cx, cz, ver);
+    nbt_add(l, mk_bytes("Payload", buf, n));
+    return root;
+}
+/* the chunk read is save number ver of (d, cx, cz) */
+static int sq_check(const Nbt *t, int d, int cx, int cz, int ver) {
+    const Nbt *l = t ? nbt_get(t, "Level") : NULL;
+    if (!l || nbt_int(l, "xPos", 1 << 30) != cx || nbt_int(l, "zPos", 1 << 30) != cz || nbt_int(l, "Ver", -1) != ver) return 0;
+    const Nbt *p = nbt_get(l, "Payload");
+    int n = 64 + (int)(((unsigned)(cx * 31 + cz * 17 + ver * 5)) % 3000u);
+    uint8_t buf[3100];
+    sq_payload(buf, n, d, cx, cz, ver);
+    return p && p->type == TAG_BYTE_ARRAY && p->count == n && !memcmp(p->bytes, buf, (size_t)n);
+}
+static void test_save_queue_stress(void) {
+    const char *base = "build/tmp/save_queue_stress";
+    delete_tree_simple(base);
+    char dirs[SQ_DIRS][256];
+    static int ver[SQ_DIRS][SQ_SPAN][SQ_SPAN];
+    memset(ver, 0, sizeof ver);
+    for (int d = 0; d < SQ_DIRS; d++) {
+        snprintf(dirs[d], sizeof dirs[d], "%s/w%d/region", base, d);
+        dir_create_all(dirs[d]);
+    }
+    /* a folder whose name another one's starts with: the index must tell them apart */
+    snprintf(dirs[SQ_DIRS - 1], sizeof dirs[0], "%s/w0/regionX", base);
+    dir_create_all(dirs[SQ_DIRS - 1]);
+    region_flush();
+    conv_rng = 12345;
+    int saves = 0, bad_queued = 0, bad_exists = 0, jobs = 0, max_pending = 0;
+    double t0 = util_wall_millis();
+    for (int round = 0; round < 6; round++) {
+        /* round 0 saves every chunk; the later ones a random part of them, some twice in a row (a waiting entry
+         * replaced) and some just after the writer took the older save (a second entry behind the one it writes) */
+        int count = round == 0 ? SQ_DIRS * SQ_SPAN * SQ_SPAN : 2500;
+        for (int k = 0; k < count; k++) {
+            int d, x, z;
+            if (round == 0) { d = k / (SQ_SPAN * SQ_SPAN); x = (k / SQ_SPAN) % SQ_SPAN; z = k % SQ_SPAN; }
+            else { d = conv_next(SQ_DIRS); x = conv_next(SQ_SPAN); z = conv_next(SQ_SPAN); }
+            int cx = x - SQ_SPAN / 2, cz = z - SQ_SPAN / 2;
+            Nbt *c = sq_chunk(d, cx, cz, ++ver[d][x][z]);
+            CHECK(region_write_chunk(dirs[d], cx, cz, c), "save queue: region_write_chunk");
+            nbt_free(c);
+            saves++;
+            if (k % 7 == 0) {               /* read some back while they are queued (or just written) */
+                int rd = conv_next(SQ_DIRS), rx = conv_next(SQ_SPAN), rz = conv_next(SQ_SPAN);
+                if (ver[rd][rx][rz]) {
+                    Nbt *t = region_read_chunk(dirs[rd], rx - SQ_SPAN / 2, rz - SQ_SPAN / 2);
+                    if (!sq_check(t, rd, rx - SQ_SPAN / 2, rz - SQ_SPAN / 2, ver[rd][rx][rz])) bad_queued++;
+                    nbt_free(t);
+                }
+                int ex = region_chunk_exists(dirs[rd], rx - SQ_SPAN / 2, rz - SQ_SPAN / 2);
+                if (ex != (ver[rd][rx][rz] != 0)) {
+                    if (bad_exists < 5)
+                        printf("  region_chunk_exists %s %d,%d says %d, saved version %d, pending %d\n", dirs[rd],
+                               rx - SQ_SPAN / 2, rz - SQ_SPAN / 2, ex, ver[rd][rx][rz], region_pending_saves());
+                    bad_exists++;
+                }
+            }
+            if (k % 997 == 0 && jobs < 64) region_submit_job(sq_job, (void *)(intptr_t)jobs++);
+            int p = region_pending_saves();
+            if (p > max_pending) max_pending = p;
+        }
+    }
+    double t_queue = util_wall_millis() - t0;
+    region_flush();
+    double t_all = util_wall_millis() - t0;
+    CHECK(region_pending_saves() == 0, "save queue: empty after region_flush (%d)", region_pending_saves());
+    CHECK(bad_queued == 0, "save queue: %d reads while queued did not return the newest save", bad_queued);
+    CHECK(bad_exists == 0, "save queue: region_chunk_exists wrong %d times", bad_exists);
+    CHECK(max_pending > 100, "save queue: the queue really was long (%d)", max_pending);
+    int order = sq_jobs_n == jobs;
+    for (int i = 0; i < sq_jobs_n; i++) if (sq_jobs_run[i] != i) order = 0;
+    CHECK(order, "save queue: the %d file jobs ran once each, in the order queued (%d ran)", jobs, sq_jobs_n);
+    region_close_all();
+    int bad_file = 0, chunks = 0;
+    for (int d = 0; d < SQ_DIRS; d++)
+        for (int x = 0; x < SQ_SPAN; x++)
+            for (int z = 0; z < SQ_SPAN; z++) {
+                if (!ver[d][x][z]) continue;
+                chunks++;
+                Nbt *t = region_read_chunk(dirs[d], x - SQ_SPAN / 2, z - SQ_SPAN / 2);
+                if (!sq_check(t, d, x - SQ_SPAN / 2, z - SQ_SPAN / 2, ver[d][x][z])) bad_file++;
+                nbt_free(t);
+            }
+    region_close_all();
+    CHECK(bad_file == 0, "save queue: %d of %d chunks in the files are not their last save", bad_file, chunks);
+    printf("save queue stress: %d saves of %d chunks in %d folders, at most %d queued; queued in %.0f ms, written in %.0f ms\n",
+           saves, chunks, SQ_DIRS, max_pending, t_queue, t_all);
+    delete_tree_simple(base);
+}
+
 int main(int argc, char **argv) {
     const char *saves = argc > 1 ? argv[1] : "build/testgame/saves";
     if (strstr(saves, "1.12.2/saves")) { printf("refusing to run on the real saves folder\n"); return 2; }
@@ -1618,6 +1735,7 @@ int main(int argc, char **argv) {
     test_converter();
     test_block_ids();
     test_missing_mappings();
+    test_save_queue_stress();
     test_section_paths_random();
     DIR *dd = opendir(saves);
     if (!dd) { printf("no saves folder %s\n", saves); return 1; }

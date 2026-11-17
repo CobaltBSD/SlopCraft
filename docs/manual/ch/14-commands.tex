@@ -666,7 +666,13 @@ and joined with \java{joinNiceString}. With one argument it prints \emph{rule}\t
 \texttt{QueryResult} to the value as an integer (\texttt{true} is 1, unparsable is 0); an unknown rule is
 \ckey{commands.gamerule.norule}. With more it joins the remaining arguments as the value, refuses anything but
 \texttt{true} or \texttt{false} for a boolean rule, and otherwise stores the value --- creating a custom rule when the
-name is new. Rules are strings in \texttt{level.dat}'s \texttt{GameRules} compound. The built-in rules and defaults are:
+name is new. Rules are strings in \texttt{level.dat}'s \texttt{GameRules} compound, read as \java{GameRules.Value}
+reads them: a rule is true when its string is \texttt{true} in any case (\java{Boolean.parseBoolean}), and its
+integer is the string as \java{Integer.parseInt} reads it, or else 1 or 0 from that boolean (\texttt{abc} is 0,
+\texttt{TRUE} is 1, \texttt{\ 5} is 0). A save has one set of rules, the overworld's: as \java{DerivedWorldInfo} does,
+the Nether and the End read and write it, so a \texttt{/gamerule} run in any dimension, by a player, a command block,
+a function or a mod, is what every dimension's blocks and entities see from the next read on. The built-in rules and
+defaults are:
 
 \begin{longtable}{@{}lll@{\qquad}lll@{}}
 \toprule

@@ -528,6 +528,8 @@ void server_thread_stop(void);
 int  server_has_thread(void);
 /* WorldInfo.setAllowCommands on the server's overworld (the --script "cheats" developer op) */
 void server_set_allow_commands(int on);
+void server_exec_as_owner(const char *line);      /* --exec / script "cmd": run as the owner at level 4, server thread */
+void sv_run_owner_commands(void);                 /* (the server thread, between ticks) */
 /* IntegratedServer.shareToLAN (server_lan.c): server_publish_split plus the ThreadLanServerPing announcement, so
  * the world shows up in other players' server lists. port 0 = a free ephemeral one (HttpUtil.getSuitableLanPort). */
 int  server_share_to_lan(Game *g, int port, int game_type, int allow_cheats, char *err, size_t errlen);
@@ -671,5 +673,23 @@ int  sv_can_send_commands(const char *name, const uint8_t uuid[16]);
 /* ------------------------------------------------------------------ play (server_play.c) */
 void sv_handle_play(ServerPlayer *sp, int id, PRead *r);
 void sv_set_player_location(ServerPlayer *sp, double x, double y, double z, float yaw, float pitch, int flags);
+
+/* server_net.c */
+int server_pvp_allowed(const Entity *victim);   /* EntityPlayerMP.canAttackPlayer's pvp check */
+
+/* server_players.c */
+int server_player_can_send_commands(Entity *e);
+int server_send_player_json(Entity *player, const char *json);
+void server_player_died(Entity *e);   /* SPacketCombatEvent + the death message in chat */
+void server_player_item_use_finished(Entity *e);   /* EntityPlayerMP.onItemUseFinish's status 9 */
+void server_player_slept(Entity *e, int x, int y, int z);
+void server_player_game_state(Entity *e, int reason, float value);
+void server_sync_player_position(Entity *e);   /* EntityPlayerMP.setPositionAndUpdate */
+int server_queue_dimension_change(Entity *e, int dim);   /* 1 when the server took it */
+int server_player_changing_dimension(const Entity *e);   /* isInvulnerableDimensionChange */
+int sv_entity_change_dimension(Entity *e, int dim);   /* any other entity of a server world */
+
+/* server_progress.c */
+void server_recipe_book_remove(Entity *player, const char *const *names, int n);
 
 #endif

@@ -1308,12 +1308,13 @@ const EntityVT *entity_vt(const Entity *e) { return &STUB_VT; }
 const char *entity_type_name(const Entity *e) { return e->type ? e->type->name : e->kind == ENT_PLAYER ? "minecraft:player" : ""; }
 const char *entity_type_base_name(const EntityType *t) { (void)t; return NULL; }   /* no mod entity types here */
 void (*g_mods_entity_tick_hook)(Entity *e);
-int entity_is_type(const Entity *e, const char *name) {
+int (entity_is_type)(const Entity *e, const char *name) {
     const char *n = entity_type_name(e);
     if (!strncmp(n, "minecraft:", 10)) n += 10;
     if (!strncmp(name, "minecraft:", 10)) name += 10;
     return !strcmp(n, name);
 }
+int entity_is_type_cached(const Entity *e, const char *name, uintptr_t cache[8]) { (void)cache; return (entity_is_type)(e, name); }
 Entity *entity_create(World *w, const EntityType *t) {
     Entity *e = xcalloc(1, sizeof *e);
     e->kind = t->kind;

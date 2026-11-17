@@ -21,7 +21,6 @@ int entity_spawn_template(World *w, const Nbt *tag, float yaw);
  * shape that two threads corrupt. gen_create is the natural place, since it runs on the game thread and every
  * generator - including a worker's own instance - is made there. */
 static void light_luts_init(void);
-void gen_noise_prewarm(void);     /* gen_noise.c */
 void datafix_prewarm(void);       /* datafix.c */
 
 void gen_prewarm(void) {
@@ -313,10 +312,16 @@ int gen_event_post(int ev, int type, struct World *w, JRandom *r, int cx, int cz
 
 /* InitMapGenEvent, which Forge posts from the constructor of the overworld's, the Nether's and the End's generators:
  * asked the first time the generator is used with its world, which is after every mod has registered its handlers */
+void (*g_mods_init_map_gen_hook)(struct World *w, int kind);
+
 unsigned gen_map_gens(ChunkGenerator *g, struct World *w) {
     if (!g || g->map_gens_asked || !w || w->is_remote) return g ? g->java_map_gens : 0;
     g->map_gens_asked = 1;
-    if (!g_gen_map_gens_hook || (g->kind != GEN_OVERWORLD && g->kind != GEN_HELL && g->kind != GEN_END)) return 0;
+    if (g->kind != GEN_OVERWORLD && g->kind != GEN_HELL && g->kind != GEN_END) return 0;
+    /* [luagui] the Lua mods' InitMapGenEvent: a handler's replacement (the structures API) chains its hooks onto the
+     * ones asked below */
+    if (g_mods_init_map_gen_hook) g_mods_init_map_gen_hook(w, g->kind);
+    if (!g_gen_map_gens_hook) return 0;
     gen_events_refresh();
     if (g_gen_event_mask & (1u << GEV_INIT_MAPGEN)) g->java_map_gens = g_gen_map_gens_hook(w, g->kind);
     return g->java_map_gens;

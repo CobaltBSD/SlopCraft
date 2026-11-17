@@ -11,6 +11,7 @@
 #include "entity_internal.h"
 #include "stats.h"
 #include "net.h"
+#include "server.h"
 #include <limits.h>
 
 #define SECT "\xC2\xA7"
@@ -880,7 +881,6 @@ int sb_entity_same_team(Entity *e, Entity *other) {
     return t && t == sb_entity_team(other);
 }
 /* EntityPlayer.canAttackPlayer(target), for the attacker */
-int server_pvp_allowed(const Entity *victim);   /* server_net.c: EntityPlayerMP.canAttackPlayer's pvp check */
 int sb_can_attack_player(Entity *attacker, Entity *target) {
     /* EntityPlayerMP.canAttackPlayer overrides the team rule with server.properties' pvp: on a server with
      * pvp=false one player can never hurt another, whatever team they are on */

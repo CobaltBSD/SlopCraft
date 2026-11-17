@@ -108,8 +108,10 @@
 
 CC = cc
 # -ffp-contract=off: no a*b+c fused into one FMA behind the code's back (RELEASE_CFLAGS below says why), so that
-# these flags with a -march added cannot move worldgen off vanilla's numbers, or a SIMD path off its portable one
-CFLAGS = -O2 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Isrc -ffp-contract=off
+# these flags with a -march added cannot move worldgen off vanilla's numbers, or a SIMD path off its portable one.
+# -Wmissing-prototypes: a function another file calls has its one prototype in the defining module's header (and
+# everything else is static), so a caller and the definition can never disagree about a signature unnoticed
+CFLAGS = -O2 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Wmissing-prototypes -Isrc -ffp-contract=off
 
 # The front end. Empty means "the platform target works it out", so an override is never silently overruled.
 PLATFORM_OBJ =
@@ -1190,7 +1192,7 @@ forge:
 # its game directory), which llvm-profdata merges; gcc writes a .gcda beside every object, which -fprofile-use
 # finds there. Either way the training only steers code layout and inlining: the program computes exactly what it
 # did.
-RELEASE_CFLAGS = -O3 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Isrc -ffp-contract=off -flto=auto
+RELEASE_CFLAGS = -O3 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Wmissing-prototypes -Isrc -ffp-contract=off -flto=auto
 
 release:
 	@$(MAKE) CFLAGS='$(RELEASE_CFLAGS)' EXE='$(EXE)'

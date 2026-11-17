@@ -3,6 +3,9 @@
 #include "item.h"
 #include "mods.h"
 #include "mods_reg.h"     /* the Lua mods' potions and potion types */
+#include "entity_internal.h"
+#include "tile_tick.h"
+#include "crafting.h"
 const char *attribute_name(int attr);   /* entity_living.c */
 #include "stats.h"
 #include "world.h"
@@ -17,20 +20,9 @@ const char *attribute_name(int attr);   /* entity_living.c */
 #include <time.h>
 
 /* ------------------------------------------------------------------ external hooks (implemented elsewhere) */
-void   player_open_sign_editor(Entity *player, int x, int y, int z);
 int    block_portal_try_create(World *w, int x, int y, int z);
-RayHit player_ray_trace_liquid(Entity *player, int stop_on_liquid);
 /* must return 1 if the block is IGrowable and canGrow (and grow it when canUseBonemeal), else 0 */
 int    block_try_bonemeal(World *w, int x, int y, int z, JRandom *rand);
-/* World.checkNoEntityCollision(box, except): 1 if no live entity that preventEntitySpawning intersects */
-int    world_check_no_entity_collision(World *w, AABB box, Entity *except);
-/* InventoryPlayer.addItemStackToInventory: returns 1 if the whole stack was stored */
-int    player_inventory_add(Entity *player, ItemStack *stack);
-void   player_set_active_hand(Entity *player, int hand);
-int    player_can_eat(Entity *player, int ignore_hunger);
-/* ItemBlock.setTileEntityNBT + per tile type item values (bed color, banner base/patterns, skull type/owner with
- * rotation = extra). Returns 1 if BlockEntityTag data was applied (vanilla setTileEntityNBT result). */
-int    tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const ItemStack *stack, int extra);
 /* maps.c: ItemEmptyMap / ItemWritableBook / ItemWrittenBook.onItemRightClick (1 SUCCESS, 0 PASS) */
 int    item_extra_right_click(const Item *it, World *w, Entity *player, int hand);
 
@@ -637,8 +629,6 @@ static char *cap_key(const char *prefix, const char *color) {
 
 extern void (*g_tile_prepare_save_hook)(Nbt *list);    /* region.c */
 extern void (*g_world_dir_hook)(const char *save_dir);  /* world.c */
-void tile_prepare_save(Nbt *list);                      /* tileentity.c */
-void loot_set_world_dir(const char *save_dir);          /* loot.c */
 
 void item_init(void) {
     if (g_inited) return;
@@ -1370,12 +1360,15 @@ static const char *potion_base_name(const ItemStack *s) {
 /* Item.getItemStackDisplayName (not ItemStack.getDisplayName: display.Name is the caller's business) with the
  * ItemPotion / ItemSplashPotion / ItemLingeringPotion / ItemTippedArrow / ItemBanner / ItemShield / ItemSkull /
  * ItemMonsterPlacer / ItemWrittenBook overrides. */
+int (*g_item_lua_name_hook)(const ItemStack *s, char *out, int len);
+
 char *item_display_name(const ItemStack *st, char *out, int len) {
     char key[192];
     const char *v = NULL;
     int id = stack_empty(st) ? 0 : st->id;
     const ItemModHooks *h = mod_hooks(st);
     if (h && h->name && h->name(st, out, len)) return out;
+    if (!h && id && g_item_lua_name_hook && g_item_lua_name_hook(st, out, len)) return out;
     switch (id) {
     case 373: case 438: case 441: case 440: {
         const char *pre = id == 373 ? "potion" : id == 438 ? "splash_potion" : id == 441 ? "lingering_potion" : "tipped_arrow";
@@ -2152,7 +2145,6 @@ static int use_sign_like(Entity *p, World *w, int x, int y, int z, Facing face, 
     return 1;
 }
 
-void block_skull_check_wither_spawn(World *w, int x, int y, int z);   /* block_patterns.c */
 static int use_skull(Entity *p, World *w, int x, int y, int z, Facing face) {
     const Block *skull = block_or_null(144);
     if (face == FACE_DOWN || !skull) return -1;
@@ -2312,7 +2304,6 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
     return 0;
 }
 
-int block_end_portal_try_create(World *w, int x, int y, int z);   /* block_patterns.c: BlockPattern portalShape */
 /* Item.itemRand: the static Random the items share (new Random(), seeded once) - never a World's */
 static JRandom *item_rand(void) {
     static __thread JRandom r;   /* one per thread: Java's is safe to share, a JRandom is not */

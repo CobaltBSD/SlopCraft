@@ -1562,8 +1562,6 @@ static void emit_quad(const Particle *p, const Billboard *bb, float px, float py
 /* ---- FX layer 3 (renderLitParticles): each class binds its own texture and sets its own state */
 float world_light_brightness(World *w, int x, int y, int z);   /* World.getLightBrightness */
 /* ParticleItemPickup / ParticleMobAppearance draw an entity through the RenderManager (render_entities.c) */
-void render_particle_entity(Entity *e, double x, double y, double z, float yaw, float partial, int packed_light, int shadow);
-void render_particle_mob_appearance(World *w, Entity *view, float partial, float age_frac);
 void rm_lighting_off(void);
 
 static void render_lit(World *w, const Particle *p, const Billboard *bb, double cx, double cy, double cz, float partial,

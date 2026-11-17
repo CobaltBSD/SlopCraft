@@ -15,7 +15,7 @@ local ACID = sc.fluids.register {
     density = 1200, viscosity = 1000, temperature = 320, luminosity = 6,
     color = 0xFF40FF40, rarity = "uncommon",
     block = { kind = "classic", quanta = 8, can_create_sources = false },    -- sc.fluids.block
-    bucket = true,                          -- mymod:acid_bucket
+    bucket = true,                          -- forge:bucketfilled holds it
 }
 
 sc.tiles.register {
@@ -40,7 +40,12 @@ sc.blocks.register { name = "vat", material = "iron",
 made from the table, while the mod loads. It returns the fluid of that name and whether this call registered it: the
 first fluid of a name is the one every lookup finds (\java{FluidRegistry}'s default), and a second registration of the
 name, by any mod, gets the first one back and \texttt{false}. Fluids are numbered as Forge numbers them --- water 1,
-lava 2, then in the order they are registered. The table's fields, each with \java{Fluid}'s default:
+lava 2, then in the order they are registered. A world remembers which mod's fluid was the default of each name, as
+Forge does in \src{level.dat}'s \texttt{Forge.DefaultFluidList} (\java{writeDefaultFluidList}): when the world opens
+again that fluid is the default and takes the number of the one it displaces, one that is not here reverts to this
+installation's default, and a world without the list goes back to them (\java{loadFluidDefaults}).
+\texttt{sc.fluids.is\_default(f)} is \java{isFluidDefault}, \texttt{sc.fluids.add\_bucket\_for\_fluid(f)}
+\java{addBucketForFluid}. The table's fields, each with \java{Fluid}'s default:
 
 \begin{longtable}{@{}p{0.26\linewidth}p{0.68\linewidth}@{}}
 \toprule
@@ -61,8 +66,8 @@ lava 2, then in the order they are registered. The table's fields, each with \ja
                                     the name shown without a \src{.lang} entry \\
 \texttt{block}                    & a table: the fluid's block, made with \texttt{sc.fluids.block} (its name the
                                     fluid's unless given); or a block's name: \java{setBlock} \\
-\texttt{bucket}                   & \texttt{true} (or an item table): \java{addBucketForFluid}, the fluid's own
-                                    bucket item, \texttt{<mod>:<name>\_bucket} \\
+\texttt{bucket}                   & \texttt{true}: \java{addBucketForFluid} (and \java{enableUniversalBucket}): the
+                                    universal bucket, \texttt{forge:bucketfilled}, takes the fluid \\
 \bottomrule
 \end{longtable}
 
@@ -75,7 +80,8 @@ and 1300. \texttt{sc.fluids.get(name)} is \java{getFluid}, \texttt{.is\_register
 \texttt{.registered()} a copy of the name-to-fluid map, \texttt{.id(fluid)} and \texttt{.max\_id()} the numbers,
 \texttt{.default\_name(fluid)} the \texttt{mod:name} that registered it, \texttt{.for\_block(name)}
 \java{lookupFluidForBlock} (flowing water and lava are water's and lava's), \texttt{.has\_bucket(fluid)},
-\texttt{.bucket\_fluids()} and \texttt{.bucket\_item(fluid)}.
+\texttt{.bucket\_fluids()}, \texttt{.bucket\_item(fluid)} (\java{getFilledBucket} of a bucket's worth: the stack, or
+\texttt{nil}), \texttt{.enable\_universal\_bucket()} and \texttt{.universal\_bucket\_enabled()}.
 
 \paragraph{Stacks.} \texttt{sc.fluids.stack(fluid or name, amount [, tag])} is a \java{FluidStack}, or \texttt{nil} for
 a fluid that is not registered (\java{getFluidStack}). It has \texttt{.fluid}, \texttt{.amount} and \texttt{.tag} (a
@@ -97,14 +103,28 @@ stack \java{drain(FluidStack, boolean)}) and \texttt{:properties()} (\java{getTa
 \texttt{can\_fill\_type(self, stack)}, \texttt{can\_drain\_type(self, stack)} and \texttt{on\_change(self)}
 (\java{onContentsChanged}) may be replaced. \texttt{store} is a table the tank keeps its saved form in
 (\java{writeToNBT}'s, \texttt{\{Empty = ""\}} when empty) and reads it from: a tile's \texttt{data}, so the tank is saved
-with the chunk. A tank tied to a tile tells \texttt{sc.fluids.on("filling" or "draining", fn(e))} what it took or gave
-(\java{FluidEvent}: \texttt{e.fluid}, \texttt{x, y, z}, \texttt{dimension}, \texttt{tank}, \texttt{amount});
-\texttt{sc.fluids.fire(kind, stack, x, y, z, amount)} posts \texttt{"spilled"} and \texttt{"motion"}.
+with the chunk. A tank tied to a tile posts \java{FluidEvent.FluidFillingEvent} or \java{FluidDrainingEvent} as
+\java{FluidTank} does, on the event bus every mod shares: \texttt{sc.on("fluid\_filling", fn(e))} (or
+\texttt{"fluid\_draining"}, \texttt{"fluid\_motion"}, \texttt{"fluid\_spilled"}; \texttt{sc.fluids.on("filling", fn)}
+is the same) hears it with \texttt{e.fluid} (a \texttt{FluidStack}), \texttt{x, y, z}, \texttt{dimension},
+\texttt{tank} (a Lua tank; \texttt{nil} for a Java mod's) and \texttt{amount}, and a Forge mod's handler hears it on
+\java{MinecraftForge.EVENT\_BUS} (\src{java/full/slopcraft/forge/FluidEvents.java}); a Java mod's \java{FluidTank}
+event reaches the Lua handlers after the Forge ones. \texttt{sc.fluids.fire(kind, stack, x, y, z, amount [, tank])} is
+\java{FluidEvent.fireEvent}.
 \texttt{sc.fluids.handlers.empty()}, \texttt{.void()} and \texttt{.concatenate(h, ...)} are Forge's
-\java{EmptyFluidHandler}, \java{VoidFluidHandler} and \java{FluidHandlerConcatenate}.
+\java{EmptyFluidHandler}, \java{VoidFluidHandler} and \java{FluidHandlerConcatenate};
+\texttt{.fluid\_map([\{\{fluid, h\}, ...\}])} with \texttt{:add(fluid, h)} is \java{FluidHandlerFluidMap} (a handler per
+fluid, in the order added: fill and drain of a stack go to its fluid's, drain of an amount to the first that gives some).
 
 A tile type's \texttt{fluid\_handler(tile, side)} is its capability: the handler on that side (\texttt{"down"} ..
 \texttt{"east"}, or \texttt{nil} for none in particular), or \texttt{nil} where it has none.
+\texttt{sc.fluids.tile\_handler([capacity])} is such a function for \java{TileFluidHandler}: one tank (a bucket's worth)
+from every side, written into the tile's record at its root as Forge's \java{writeToNBT} writes it
+(\texttt{FluidName}, \texttt{Amount}, \texttt{Tag}, or \texttt{Empty} \texttt{""}) and read back from there on load and
+when a command rewrites the record (\src{mod\_lua\_ext.c} \texttt{tile\_record}, \texttt{modlua\_tile\_root\_load}); like
+Forge's, its tank posts no \java{FluidEvent} and is not sent to the client.
+\texttt{sc.fluids.item\_container(item, capacity)} is \java{ItemFluidContainer}: the
+item's handler a \java{FluidHandlerItemStack} of that capacity.
 
 \paragraph{Containers.} An item stack (\texttt{\{item, count, damage, tag\}} or \texttt{"mod:item@damage"}) has an
 \java{IFluidHandlerItem} when its item has one: the same three calls, and \texttt{:container()}, the stack as the
@@ -112,9 +132,16 @@ handler left it. \texttt{sc.fluids.container\{item, capacity, simple, empty, can
 Forge's \java{FluidHandlerItemStack}: the contents in the stack's tag under \texttt{Fluid}, as Forge writes them;
 \texttt{simple} is \java{FluidHandlerItemStackSimple} (filled and emptied whole), \texttt{empty = "consume"} its
 \java{Consumable} and \texttt{empty = "mod:item"} its \java{SwapEmpty}. \texttt{sc.fluids.item\_handler(items,
-fn(stack))} gives items a handler of the mod's own. Vanilla's bucket, water, lava and milk buckets and every fluid's
-own bucket are \java{FluidBucketWrapper}s: a bucket takes a bucket's worth of water, lava, milk (when a mod registers
-\texttt{milk}) or a fluid with a bucket.
+fn(stack))} attaches a handler to those items' stacks --- any item's, a vanilla one's too, \texttt{"*"} every stack's
+--- as an \java{AttachCapabilitiesEvent<ItemStack>} handler does: the item's own (a bucket's wrapper, a container's)
+answers first, then the attached ones in the order they were attached, the first that gives one for the stack
+(\texttt{fn} may return nil) being the stack's, as \java{CapabilityDispatcher} asks its providers. Vanilla's bucket, water, lava and milk buckets and the universal
+bucket are \java{FluidBucketWrapper}s: a bucket takes a bucket's worth of water, lava, milk (when a mod registers
+\texttt{milk}) or a fluid with a bucket. \texttt{sc.fluids.dispense\_container(item)} gives an item Forge's
+\java{DispenseFluidContainer} as its dispenser behaviour (the universal bucket has it): a dispenser empties a full
+container into the block in front (the empty one left in the slot) and fills an empty one from a source there (the
+filled one added to the dispenser, or dispensed when it does not fit), as Forge's \java{dumpContainer} and
+\java{fillContainer} do, through \src{dispense.c}'s \texttt{g\_dispense\_mod\_hook}.
 
 \paragraph{FluidUtil.} \texttt{sc.fluids.util} has \java{FluidUtil}'s calls. A \java{FluidActionResult} is the resulting
 stack, \texttt{nil} for \java{FAILURE}; a player is a name.
@@ -146,11 +173,36 @@ stack, \texttt{nil} for \java{FAILURE}; a player is a name.
 \bottomrule
 \end{longtable}
 
-\paragraph{Buckets.} A fluid with \texttt{bucket = true} has an item of its own, \texttt{<mod>:<name>\_bucket} (a table
-for \texttt{bucket} gives its \texttt{sc.items.register} fields): right-clicked, it pours the fluid on the block looked
-at as \java{UniversalBucket.onItemRightClick} does, and the hand holds an empty bucket. The vanilla bucket fills from
-such a fluid's source --- Forge's \java{FillBucketEvent}, answered as \java{UniversalBucket.onFillBucket} answers it:
-the fluid's bucket, or the use cancelled when the block can be pointed at but not picked up.
+\paragraph{Buckets.} A fluid with \texttt{bucket = true} goes into Forge's \java{UniversalBucket}: one item,
+\texttt{forge:bucketfilled} (stacks of one, the Miscellaneous tab), registered once a fluid asks for it, with the
+fluid in its tag as \java{FluidStack.writeToNBT} writes it (\texttt{\{FluidName, Amount, Tag\}} at the root), so a
+\java{FluidStack}'s tag goes into the bucket and comes out again. Its name is \java{getItemStackDisplayName}'s:
+\texttt{item.forge.bucketFilled.<fluid>} when the language has it, else Forge's \texttt{"\%s Bucket"} with the fluid's
+localized name (\src{mod\_lua\_fluid.c} \texttt{ub\_name}); its creative entries are \java{getSubItems}': a full
+bucket of each fluid it takes but water, lava and milk, in the registry's order. Right-clicked, it posts
+\java{FillBucketEvent} first (\java{ForgeEventFactory.onBucketUse}: cancelled, the use fails; allowed, the handler's
+bucket is held), then pours the fluid on the block looked at as \java{onItemRightClick} does, the hand holding an empty
+vanilla bucket. The vanilla bucket fills from such a fluid's source --- Forge's \java{FillBucketEvent}, answered as
+\java{UniversalBucket.onFillBucket} answers it at low priority: the universal bucket with the fluid, or the use
+cancelled when the block can be pointed at but not picked up. Its model is \java{ModelDynBucket}'s, one per fluid,
+made the first time a stack of that fluid is drawn (\java{BakedDynBucketOverrideHandler.handleItemState}, which the
+engine asks through the item-model hook every front end shares, \src{mods.h} \texttt{ModModelHooks.item\_stack}): the
+empty bucket's image (\texttt{forge:items/bucket\_base}), the fluid's still texture through Forge's fluid mask in
+strips (\java{ItemTextureQuadConverter}), untinted as Forge's \texttt{dynbucket} blockstate asks, and the cover
+(\texttt{forge:items/bucket\_cover}, blank unless a resource pack carries both the bucket and Forge's cover mask, as
+\java{BucketCoverSprite} reads them); upside down for a fluid lighter than air; a bucket with no registered fluid in it
+is drawn with water. A resource pack's \texttt{bucket\_base}, \texttt{bucket\_cover} or \texttt{bucket\_fluid} image
+replaces Forge's.
+
+Forge has one universal bucket. When a Java mod enables it too, the Lua side's \texttt{forge:bucketfilled} is that
+item: the Forge layer's \java{UniversalBucket} instance stands for the engine's item (its id both ways,
+\java{ForgeModContainer.universalBucket}, its \java{FillBucketEvent} handler, and the registry's
+\texttt{forge:bucketfilled}, which it takes over as a Forge override keeping the item's number) rather than registering
+a second one, and
+a Java fluid with a bucket (\java{FluidRegistry.addBucketForFluid}) is one of the bucket's fluids on the Lua side
+(its creative entries, \texttt{sc.fluids.bucket\_item}, the model). When only a Java mod enabled it, the Lua side takes
+the layer's item as the universal bucket (\texttt{FluidBucketWrapper} its handler,
+\texttt{sc.fluids.universal\_bucket\_enabled()} true) and leaves its name, use and creative entries to its Java side.
 
 \paragraph{Fluid blocks.} \texttt{sc.fluids.block\{name, fluid, kind, ...\}} registers a \java{BlockFluidClassic}
 (\texttt{kind = "classic"}, the default) or a \java{BlockFluidFinite} (\texttt{"finite"}) of the fluid, and returns its
@@ -179,7 +231,9 @@ gas hangs from the top of its block), it is pushed along \java{getFlowVector}, i
 \texttt{max\_scaled\_light}, and it draws no face against its own material. Its model is built per position as
 \java{ModelFluid} builds it: the four corner heights and the flow of \java{getExtendedState}, the still texture on top
 (the flowing one, turned, where it flows), the flowing one on the sides and the overlay against a solid face, tinted
-with the fluid's colour. \texttt{sc.fluids.block\_info(name)} gives the block's object, whose
+with the fluid's colour, the flow's turn from \java{MathHelper}'s sine table; asked with no position it is Forge's
+inventory quad. Its light is \java{getPackedLightmapCoords}': the brighter of its own and the block past its surface
+(above it, below a gas), as for a Java mod's \java{BlockFluidBase}. \texttt{sc.fluids.block\_info(name)} gives the block's object, whose
 \texttt{:can\_displace}, \texttt{:displace\_if\_possible}, \texttt{:set\_displacement(block, can)},
 \texttt{:quanta\_value}, \texttt{:filled\_percentage}, \texttt{:flow\_vector}, \texttt{:is\_source},
 \texttt{:place(x, y, z, stack, do\_place)}, \texttt{:drain(x, y, z, do\_drain)} and \texttt{:can\_drain} are
@@ -188,8 +242,35 @@ with the fluid's colour. \texttt{sc.fluids.block\_info(name)} gives the block's 
 (\texttt{2147483647} for no fluid).
 
 \paragraph{Against Forge.} The engine's fluid hook is chained in front of the Forge layer's, so a Forge fluid and a Lua
-fluid answer each for itself; nothing of this is installed until a mod registers a fluid block. What differs: a
-fluid's bucket is an item of its own rather than \java{UniversalBucket}'s one item with the fluid in its NBT (a
-\java{FluidStack}'s tag does not go into a bucket), the model's tint is the fluid's colour without its alpha, the fog
-and the view from inside a fluid block (\java{getFogColor}, \java{getStateAtViewpoint}) are the material's, and a
-Forge mod's fluid block is not a handler from Lua (its density counts as 1000).
+fluid answer each for itself; nothing of this is installed until a mod registers a fluid block. The view from inside
+a fluid block is \java{BlockFluidBase}'s (\src{render\_world.c}): within the fluid (below its surface, above it for a
+gas, as \java{isWithinFluid} reads \java{getFilledPercentage}) the fog takes the fluid's colour
+(\java{getFogColor}) and its density and the field of view are the block's material's (water's or lava's fog, or
+none); beyond the surface both are the next block's (\java{getStateAtViewpoint}, \texttt{pos.down(densityDir)}). The
+water overlay shows while the eyes are within a fluid of water's material (\java{ForgeHooks.isInsideOfMaterial}). The
+same holds for a Java mod's \java{BlockFluidBase} (\src{slopcraft.forge.Blocks.fluid}); the fog colour is
+\texttt{rw\_mod\_fluid\_fog}, which \texttt{tests/test\_luafluid.c} checks without a GL context. The block's model is
+\java{ModelFluid}'s, per position: every vertex has the fluid's colour, its alpha too, as \java{putVertex} fills the
+quad's \java{COLOR} element, under tint 0 and with no \java{IBlockColor} of the block's own; the mesher multiplies it by
+the tint and the shading and keeps the alpha, so a fluid whose colour is translucent blends in the translucent layer
+as in Forge.
+
+\paragraph{The Forge layer's fluids.} Forge has one \java{FluidRegistry}, so the Lua side's has the Java mods' fluids
+too: once the game is ready they are read from the layer (\src{mods.h} \texttt{g\_forge\_fluids\_hook}) and registered
+after the Lua mods' (a name both registered is the first one's, as \java{registerFluid} keeps it), so
+\texttt{sc.fluids.get}, \texttt{for\_block}, \texttt{density} and \texttt{temperature} know them. A Java mod's
+\java{IFluidBlock} is a handler from Lua as Forge wraps one, \java{FluidBlockWrapper} over its \java{getFluid},
+\java{canDrain}, \java{drain}, \java{place} and \java{getFilledPercentage}, each asked of the Java block through the
+layer (\texttt{g\_forge\_fluid\_block\_hook}, \src{slopcraft.forge.Blocks.fluidBlock}); \texttt{try\_place\_fluid}
+places such a fluid through its block. A Java mod's \java{BlockFluidBase} has the density and temperature it was given
+(\java{setDensity}, \java{setTemperature}, apart from its fluid's), as \java{BlockFluidBase.getDensity(world, pos)} reads
+them; another \java{IFluidBlock} has its fluid's. A \java{FluidStack} drained from a Java block crosses with its tag, and
+one placed into it takes the Lua stack's tag along; a Java fluid's \texttt{:does\_vaporize} is the layer's
+\java{Fluid.doesVaporize} (its block's material). The other way, the Lua mods' fluids go into the layer's \java{FluidRegistry}
+before any Forge mod's pre-initialisation (\src{slopcraft.forge.Registrar.luaFluid}, under the Lua mod's id, with its
+block's stand-in and its bucket), so Java code sees them: \java{FluidRegistry.getFluid}, \java{FluidUtil.getFluidContained}
+of a universal bucket full of a Lua fluid, a Java tank filling with one. The universal bucket a Lua mod enabled is the
+one Forge's \java{UniversalBucket} item is, as is the other way round. \texttt{sh tests/run.sh fluidmix} plays it out
+in a real Forge game: a Forge mod (\src{java/testmods/fluidmix}) and a Lua mod (\src{tests/fluidmix/fluidmixlua}) side
+by side, each one's tank's \java{FluidEvent} heard by the other, one universal bucket filled with either one's fluid,
+and each one's fluid looked up, contained and tanked by the other.

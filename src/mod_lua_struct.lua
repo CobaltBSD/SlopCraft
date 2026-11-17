@@ -28,7 +28,7 @@ local HFACING = {north = true, south = true, west = true, east = true}
 local PLANE = {"north", "east", "south", "west"}   -- EnumFacing.Plane.HORIZONTAL
 
 local named = {}        -- getStructureName -> def (own structures and replaced ones)
-local own = {}          -- the own structures, in the order they were registered (GameRegistry's generator order)
+local own = {}          -- the own structures by weight, then in the order registered (GameRegistry's generator order)
 local replacing = {}    -- EVM type -> the replacement (a carver's or a structure's def)
 local states = {}       -- def -> dimension -> its MapGenStructure state
 
@@ -166,10 +166,17 @@ function Ctx:random_for(x, z, salt)
 end
 function Ctx:sea_level() return S.sea_level(self.dimension) end
 
+-- World.getSeed into a context: ctx.seed a number (exact up to 2^53), and exactly as ctx.seed_hi, ctx.seed_lo - a Lua
+-- number is a double, so a long crosses whole only in halves (random:set_seed(hi, lo) takes them back)
+local function seeded(t)
+    t.seed, t.seed_hi, t.seed_lo = S.seed(t.dimension)
+    return t
+end
+
 -- canSpawnStructureAtCoords' context: this.rand seeded for the chunk as recursiveGenerate seeds it
 local function new_ctx(d, st, dim, cx, cz)
     S.random_chunk(st.rand, dim, cx, cz)
-    return setmetatable({x = cx, z = cz, dimension = dim, seed = S.seed(dim), random = st.rand, structure = d.name}, Ctx)
+    return setmetatable(seeded({x = cx, z = cz, dimension = dim, random = st.rand, structure = d.name}), Ctx)
 end
 
 local function has_dim(d, dim)
@@ -181,11 +188,8 @@ end
 ------------------------------------------------------------------------------------------------------------------------
 -- a structure's state in a dimension, MapGenStructureData
 ------------------------------------------------------------------------------------------------------------------------
-local function file_of(d, dim)
-    local home = d.home
-    if home == nil then home = d.dims and d.dims[1] or 0 end
-    return dim == home and d.name or (d.name .. "_DIM" .. dim)
-end
+-- one <Name>.dat per dimension, in that dimension's data folder (Forge's per-world storage: S.data_path)
+local function file_of(d, dim) return d.name end
 
 -- initializeStructureData: the starts in the data file go back into the structure map
 local function state_of(d, dim)
@@ -193,7 +197,7 @@ local function state_of(d, dim)
     if not per then per = {}; states[d] = per end
     local st = per[dim]
     if st then return st end
-    st = {starts = {}, no = {}, dirty = false, rand = S.random_new(), build_rand = S.random_new()}
+    st = {starts = {}, no = {}, dirty = false, rand = S.random_new(), build_rand = S.random_new(), order = S.order_new()}
     per[dim] = st
     local path, read_only = S.data_path(dim, file_of(d, dim))
     st.path, st.read_only = path, read_only
@@ -204,10 +208,23 @@ local function state_of(d, dim)
             s.dimension, s.sizeable = dim, true
             if not s.box then s:update_box() end
             st.starts[key_of(s.x, s.z)] = s
+            st.order:put(s.x, s.z)
         end
         S.log(string.format("structures: %d %s start(s) read from %s", #list, d.name, path))
     end
     return st
+end
+
+-- structureMap.values(): the starts in fastutil's Long2ObjectOpenHashMap order (gen_structures.c, as vanilla's
+-- structures are kept), the list made again only after a start was put
+local function in_map_order(st)
+    local list = st.listed
+    if list then return list end
+    list = {}
+    local xz = st.order:list()
+    for i = 1, #xz, 2 do list[#list + 1] = st.starts[key_of(xz[i], xz[i + 1])] end
+    st.listed = list
+    return list
 end
 
 -- MapStorage.saveAllData for it: every sizeable start, written when one changed
@@ -258,6 +275,8 @@ local function ensure_starts(d, st, dim, cx, cz)
                 if can_spawn(d, ctx) then
                     local s = make_start(d, dim, i, j, ctx)
                     st.starts[k] = s
+                    st.order:put(i, j)   -- structureMap.put
+                    st.listed = nil
                     if s.sizeable then st.dirty = true end   -- setStructureStart
                 else
                     st.no[k] = true
@@ -295,16 +314,15 @@ local function build_start(d, s, dim, clip, rand, cx, cz)
 end
 
 -- generateStructure(world, rand, chunk): every sizeable start whose box meets the chunk's (x << 4) + 8 .. + 15,
--- built with rand (in the order of their chunks, so a world comes out the same whatever order it was explored in)
+-- built with rand, in structureMap.values()' order (fastutil's, as for vanilla's structures)
 local function generate_structure(d, st, dim, cx, cz, rand)
     local bx, bz = cx * 16 + 8, cz * 16 + 8
     local clip = {bx, 1, bz, bx + 15, 512, bz + 15}
     local list = {}
-    for _, s in pairs(st.starts) do
+    for _, s in ipairs(in_map_order(st)) do
         local b = s.box
         if s.sizeable and b and b[4] >= bx and b[1] <= bx + 15 and b[6] >= bz and b[3] <= bz + 15 then list[#list + 1] = s end
     end
-    table.sort(list, function(a, b) if a.z ~= b.z then return a.z < b.z end return a.x < b.x end)
     for _, s in ipairs(list) do
         build_start(d, s, dim, clip, rand, cx, cz)
         st.dirty = true   -- setStructureStart
@@ -325,8 +343,8 @@ end
 local function nearest(d, dim, x, z, unexplored)
     local st = state_of(d, dim)
     if d.nearest then
-        local ctx = setmetatable({x = floor(x / 16), z = floor(z / 16), dimension = dim, seed = S.seed(dim), random = st.rand,
-                                  structure = d.name}, Ctx)
+        local ctx = setmetatable(seeded({x = floor(x / 16), z = floor(z / 16), dimension = dim, random = st.rand,
+                                         structure = d.name}), Ctx)
         local ok, ox, oz = call(d.mod, dim, d.nearest, ctx, x, z, unexplored and true or false)
         if ok and type(ox) == "number" and type(oz) == "number" then return true, floor(ox), floor(oz) end
         return false
@@ -353,8 +371,8 @@ local function nearest(d, dim, x, z, unexplored)
     return false
 end
 
--- getStructureAt: a sizeable start whose box and one of whose pieces' boxes hold the position (the first by chunk
--- when ordered, any when only whether there is one counts)
+-- getStructureAt: a sizeable start whose box and one of whose pieces' boxes hold the position (the first in
+-- structureMap's order when ordered, any when only whether there is one counts)
 local function structure_at(st, x, y, z, ordered)
     local function holds(s)
         if not (s.sizeable and s.box and inside(s.box, x, y, z)) then return false end
@@ -365,7 +383,7 @@ local function structure_at(st, x, y, z, ordered)
         for _, s in pairs(st.starts) do if holds(s) then return s end end
         return nil
     end
-    for _, k in ipairs(sorted_keys(st.starts)) do if holds(st.starts[k]) then return st.starts[k] end end
+    for _, s in ipairs(in_map_order(st)) do if holds(s) then return s end end
 end
 -- isPositionInStructure: a sizeable start's box alone
 local function in_bounds(st, x, y, z)
@@ -430,8 +448,13 @@ function sc.structures.register(t)
     local d = make_def(t, t.name)
     d.dims = dims_of(t, "sc.structures.register") or {0}
     named[d.name] = d
-    own[#own + 1] = d
-    for _, dim in ipairs(d.dims) do S.struct_own(dim) end
+    -- GameRegistry.registerWorldGenerator(generator, modGenerationWeight): generateWorld runs the generators sorted by
+    -- weight, lightest first; one weight keeps the order they were registered in
+    d.weight = type(t.weight) == "number" and math.floor(t.weight) or 0
+    local at = #own + 1
+    while at > 1 and own[at - 1].weight > d.weight do at = at - 1 end
+    table.insert(own, at, d)
+    for _, dim in ipairs(d.dims) do S.struct_own(dim, d.weight) end
     return d.name
 end
 
@@ -472,12 +495,12 @@ local function def_named(name)
     if not d then error("no structure \"" .. tostring(name) .. "\"", 3) end
     return d
 end
--- the structure map's starts, by their chunks
+-- the structure map's starts, in its order (structureMap.values())
 function sc.structures.starts(name, dim)
     local d = def_named(name)
     local st = state_of(d, dim or cur_dim())
     local out = {}
-    for _, k in ipairs(sorted_keys(st.starts)) do out[#out + 1] = st.starts[k] end
+    for i, s in ipairs(in_map_order(st)) do out[i] = s end
     return out
 end
 -- getStructureAt
@@ -499,12 +522,13 @@ function sc.structures.list() return sorted_keys(named) end
 -- the engine's way in (mod_lua_struct.c)
 ------------------------------------------------------------------------------------------------------------------------
 
--- a chunk and its neighbours are populated: each own structure in the dimension (as an IWorldGenerator, in
--- registration order, each with GameRegistry.generateWorld's Random for the chunk) makes the starts within range and
--- builds the chunk's share of every start that reaches it
-function G.struct_settle(dim, cx, cz)
+-- GameRegistry.generateWorld at the end of the chunk's populate, reaching the own structures of one weight (mods.c
+-- runs every front end's generators as one list sorted by weight): each, in registration order, with
+-- generateWorld's Random for the chunk, makes the starts within range and builds the chunk's share of every start
+-- that reaches it (generateStructure's +8 box, the four chunks the populate may write)
+function G.struct_generate(dim, cx, cz, weight)
     for _, d in ipairs(own) do
-        if has_dim(d, dim) then
+        if d.weight == weight and has_dim(d, dim) then
             local st = state_of(d, dim)
             ensure_starts(d, st, dim, cx, cz)
             S.random_fml(st.build_rand, dim, cx, cz)
@@ -531,9 +555,9 @@ function G.struct_carve(dim, ty, cx, cz)
     d.rand = d.rand or S.random_new()
     if d.generate then
         S.random_seed(d.rand, dim)
-        call(d.mod, dim, d.generate, S.chunk, {x = cx, z = cz, dimension = dim, seed = S.seed(dim), random = d.rand})
+        call(d.mod, dim, d.generate, S.chunk, seeded({x = cx, z = cz, dimension = dim, random = d.rand}))
     elseif d.recursive then
-        local ctx = {origin_x = cx, origin_z = cz, dimension = dim, seed = S.seed(dim), random = d.rand}
+        local ctx = seeded({origin_x = cx, origin_z = cz, dimension = dim, random = d.rand})
         for i = cx - d.range, cx + d.range do
             for j = cz - d.range, cz + d.range do
                 S.random_base(d.rand, dim, i, j)
@@ -549,7 +573,7 @@ end
 function G.struct_op(dim, ty, op, rand, cx, cz, x, y, z, flag)
     local d = replacing[ty]
     if not d or d.carver then return 0, 0, 0, 0 end
-    local ctx = {x = cx, z = cz, dimension = dim, seed = S.seed(dim)}
+    local ctx = seeded({x = cx, z = cz, dimension = dim})
     if op == 0 then
         if d.generate then call(d.mod, dim, d.generate, ctx)
         elseif d.start then ensure_starts(d, state_of(d, dim), dim, cx, cz) end

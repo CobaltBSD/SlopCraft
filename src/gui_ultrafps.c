@@ -115,6 +115,7 @@ static void ultra_init(Screen *s, Game *g) {
     (void)g;
     UltraData *d = s->data;
     button_init(&d->done, 200, s->width / 2 - 100, s->height - 27, 200, 20, i18n("gui.done"));
+    screen_button_ref(&d->done);   /* [forgegui2] the screen's buttonList, as Video Settings' Done (the rows are a list) */
     float amount = d->list.amount;
     sl_init(&d->list, s->width, s->height, 32, s->height - 32, 25, 400, s->width / 2 + 124 + 32);
     d->list.amount = amount;
@@ -155,10 +156,17 @@ static void ultra_leave(Screen *s, Game *g, int to_video) {
     game_display_screen(g, to_video ? screen_video_settings_back(back) : NULL);
 }
 
+static void ultra_action(Screen *s, Game *g, Button *b) {   /* actionPerformed: Done, id 200 ([forgegui3] a mod's too) */
+    if (b->id == 200) ultra_leave(s, g, 1);
+}
+
 static void ultra_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     UltraData *d = s->data;
     if (button != 0) return;
-    if (button_hit(&d->done, x, y)) { gui_play_click(); ultra_leave(s, g, 1); return; }
+    /* Done, then [forgegui3] the mods' buttons (game.c screen_buttons_click: [forgegui4] each the press is on) */
+    Button *done[1] = {&d->done};
+    int on_done = button_hit(&d->done, x, y);
+    if (screen_buttons_click(done, 1, x, y, ultra_action) == 2 || on_done) return;
     ScrollList *l = &d->list;
     l->mouse_x = x;
     if (!sl_mouse_in_bounds(l, y)) return;
@@ -200,7 +208,7 @@ static void ultra_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void ultra_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
 static const ScreenClass ULTRAFPS_CLASS = {"UltraFPSSettings", ultra_init, ultra_draw, NULL, ultra_key, ultra_mouse_down,
-                                           ultra_mouse_up, NULL, ultra_wheel, ultra_close, 1};
+                                           ultra_mouse_up, NULL, ultra_wheel, ultra_close, 1, NULL};
 
 Screen *screen_ultrafps_settings(const ScreenClass *options_parent) {
     static int threads_at_start = -1;   /* the setting the batcher pool was started with: only this screen changes it */

@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-void biome_colors_init(void);          /* biome_colors.c: GrassColorReloadListener / FoliageColorReloadListener */
 void particles_clear(void);            /* particles.c: particles keep sprite pointers of the old atlas */
 
 /* ================================================================== ResourcePackRepository / refreshResources */
@@ -427,18 +426,21 @@ static void packs_apply(Game *g, PacksState *st) {
     game_refresh_resources(g);
 }
 
-static void packs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void packs_action(Screen *s, Game *g, Button *b) {   /* GuiScreenResourcePacks.actionPerformed */
     PacksState *st = s->data;
-    g_packs = st;
-    Button *b = bl_press(&st->buttons, x, y, button);
-    if (b && b->id == 2) {
+    if (b->id == 2) {
         plat_open_url(assets_packs_dir());   /* OpenGlHelper.openFile(getDirResourcepacks()) */
-    } else if (b && b->id == 1) {
+    } else if (b->id == 1) {
         if (st->changed) packs_apply(g, st);
         const ScreenClass *parent = st->parent, *grandparent = st->grandparent;
         game_display_screen(g, screen_recreate(parent, grandparent));
-        return;
     }
+}
+
+static void packs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    PacksState *st = s->data;
+    g_packs = st;
+    if (bl_press(&st->buttons, x, y, button, packs_action) == 2) return;
     /* GuiListExtended.mouseClicked for both lists; a used click disables the list's drag scrolling (setEnabled(false),
      * and this screen never re-enables it) */
     for (int i = 0; i < 2; i++) {
@@ -448,10 +450,9 @@ static void packs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         int idx = sl_index_at(l, x, y);
         if (idx < 0) continue;
         int ex = sl_entry_x(l), ey = sl_entry_y(l, idx);
-        if (entry_pressed(g, st, i, idx, x - ex, y - ey)) {
-            if (g->screen != s) return;   /* the GuiYesNo replaced this screen */
-            l->enabled = 0;
-        }
+        /* "if (mousePressed) { setEnabled(false); return true; }" - [forgegui5] the GuiYesNo put up over it too: this
+         * screen's state is kept for its return (in_yesno), the list disabled as vanilla's object's is */
+        if (entry_pressed(g, st, i, idx, x - ex, y - ey)) l->enabled = 0;
     }
 }
 
@@ -477,7 +478,7 @@ static void packs_close(Screen *s, Game *g) {
 }
 
 static const ScreenClass PACKS_CLASS = {"GuiScreenResourcePacks", packs_init, packs_draw, NULL, packs_key,
-                                        packs_mouse_down, NULL, NULL, packs_wheel, packs_close, 1};
+                                        packs_mouse_down, NULL, NULL, packs_wheel, packs_close, 1, NULL};
 
 /* the incompatibility GuiYesNo: the pack moves on "Yes"; the resource pack screen comes back either way */
 static void back_to_packs(Game *g, int yes, int id, const char *arg) {

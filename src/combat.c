@@ -13,7 +13,6 @@
 #include "commands.h"     /* commands_nbt_to_string: the SNBT of a hover event */
 #include <float.h>
 
-void player_wake_up(Player *p);
 void stack_hit_entity(ItemStack *s, Entity *attacker);
 
 /* ------------------------------------------------------------------ damage sources */
@@ -741,7 +740,6 @@ Entity *combat_death_attacker(Entity *e) {
     return id && e->world ? world_entity_by_id(e->world, id) : NULL;
 }
 
-int server_send_player_json(Entity *player, const char *json);   /* server_players.c */
 
 void combat_on_death(Entity *e) {
     if (!e || !e->lv) return;

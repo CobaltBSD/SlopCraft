@@ -114,16 +114,6 @@ int world_load_info(const char *dir, WorldInfo *info) {
     return 0;
 }
 
-/* GameRules value: "true"/"false" as 1/0, numbers as themselves, def when the rule is absent */
-int gamerule_int(World *w, const char *name, int def) {
-    if (w->derived_from) w = w->derived_from;    /* DerivedWorldInfo.getGameRulesInstance: the overworld's rules */
-    const char *v = nbt_string(w->info.game_rules, name, NULL);
-    if (!v) return def;
-    if (!strcmp(v, "true")) return 1;
-    if (!strcmp(v, "false")) return 0;
-    return atoi(v);
-}
-
 /* GameRules: the 1.12.2 constructor's rules with their defaults, in the TreeMap (name) order WorldInfo writes them.
  * Every level.dat vanilla writes carries the full compound; rules missing from an older or hand-made file are added
  * with their defaults, as GameRules.readFromNBT leaves them. */
@@ -154,12 +144,127 @@ static const char *const DEFAULT_RULES[][2] = {
     {"spectatorsGenerateChunks", "true"},
 };
 
+#define DEFAULT_RULE_COUNT ((int)(sizeof DEFAULT_RULES / sizeof DEFAULT_RULES[0]))
+
+/* Bumped by everything that changes a rule's string (gamerule_set, a level.dat read or rebuilt): the parsed rules a
+ * root World keeps (GameRuleCache) are for one generation. Atomic: the client's and the server's threads each have
+ * their own Worlds, but both may write. */
+static unsigned g_gamerule_gen = 1;
+static void gamerules_changed(void) { __atomic_add_fetch(&g_gamerule_gen, 1, __ATOMIC_RELEASE); }
+
 static Nbt *ensure_game_rules(Nbt *data) {
     Nbt *r = nbt_get(data, "GameRules");
     if (!r) { r = nbt_new(TAG_COMPOUND, "GameRules"); nbt_add(data, r); }
-    for (size_t i = 0; i < sizeof DEFAULT_RULES / sizeof DEFAULT_RULES[0]; i++)
+    for (int i = 0; i < DEFAULT_RULE_COUNT; i++)
         if (!nbt_get(r, DEFAULT_RULES[i][0])) nbt_set_string(r, DEFAULT_RULES[i][0], DEFAULT_RULES[i][1]);
+    gamerules_changed();
     return r;
+}
+
+/* ------------------------------------------------------------------ game rules (GameRules)
+ * WorldServerMulti's DerivedWorldInfo.getGameRulesInstance hands out the overworld's GameRules, so the Nether and
+ * the End read and write the overworld's rules: every reader and writer here goes to the root World
+ * (World.derived_from), never to the copy of level.dat a dimension was opened from. Every write goes through
+ * gamerule_set, which bumps the generation; the readers take the vanilla rules from a parsed copy per root World
+ * that is rebuilt when the generation has moved, and a mod's rule from the NBT. */
+
+/* GameRules.Value.setValue: valueBoolean = Boolean.parseBoolean (equalsIgnoreCase "true"); valueInteger = 1/0 from
+ * that, replaced by Integer.parseInt when the string is a number (so "abc" is 0, "TRUE" is 1, "07" is 7). Java's
+ * parseInt: an optional sign, then decimal digits, nothing else (no blanks), in int range. */
+int gamerule_value_bool(const char *v) { return v && !str_casecmp(v, "true"); }
+int gamerule_value_int(const char *v) {
+    int b = gamerule_value_bool(v);
+    if (!v || !*v) return b;
+    const char *p = v;
+    int neg = *p == '-';
+    if (*p == '-' || *p == '+') p++;
+    if (!*p) return b;
+    long long n = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return b;
+        n = n * 10 + (*p - '0');
+        if (n > (long long)INT_MAX + 1) return b;
+    }
+    if (!neg && n > INT_MAX) return b;
+    return (int)(neg ? -n : n);
+}
+
+struct GameRuleCache {
+    unsigned gen;
+    unsigned char present[DEFAULT_RULE_COUNT], b[DEFAULT_RULE_COUNT];
+    int i[DEFAULT_RULE_COUNT];
+};
+static World *rules_root(World *w) {
+    while (w->derived_from) w = w->derived_from;
+    return w;
+}
+/* a vanilla rule's index in DEFAULT_RULES (in name order, so a binary search), or -1 for any other name */
+static int default_rule_index(const char *name) {
+    int lo = 0, hi = DEFAULT_RULE_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1, c = strcmp(name, DEFAULT_RULES[mid][0]);
+        if (!c) return mid;
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return -1;
+}
+static const struct GameRuleCache *rules_cache(World *root) {
+    unsigned gen = __atomic_load_n(&g_gamerule_gen, __ATOMIC_ACQUIRE);
+    struct GameRuleCache *c = __atomic_load_n(&root->rule_cache, __ATOMIC_ACQUIRE);
+    if (c && __atomic_load_n(&c->gen, __ATOMIC_ACQUIRE) == gen) return c;
+    if (!c) {   /* (the client's and the server's thread may both read one World: one cache wins) */
+        struct GameRuleCache *mine = xcalloc(1, sizeof *mine), *none = NULL;
+        if (__atomic_compare_exchange_n(&root->rule_cache, &none, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) c = mine;
+        else { free(mine); c = none; }
+    }
+    for (int k = 0; k < DEFAULT_RULE_COUNT; k++) {
+        const char *v = nbt_string(root->info.game_rules, DEFAULT_RULES[k][0], NULL);
+        c->present[k] = v != NULL;
+        c->b[k] = (unsigned char)gamerule_value_bool(v);
+        c->i[k] = gamerule_value_int(v);
+    }
+    __atomic_store_n(&c->gen, gen, __ATOMIC_RELEASE);
+    return c;
+}
+
+/* GameRules.getBoolean; def when the world has no such rule */
+int gamerule_bool(World *w, const char *name, int def) {
+    World *r = rules_root(w);
+    int k = default_rule_index(name);
+    if (k >= 0) {
+        const struct GameRuleCache *c = rules_cache(r);
+        return c->present[k] ? c->b[k] : def;
+    }
+    const char *v = nbt_string(r->info.game_rules, name, NULL);
+    return v ? gamerule_value_bool(v) : def;
+}
+/* GameRules.getInt; def when the world has no such rule */
+int gamerule_int(World *w, const char *name, int def) {
+    World *r = rules_root(w);
+    int k = default_rule_index(name);
+    if (k >= 0) {
+        const struct GameRuleCache *c = rules_cache(r);
+        return c->present[k] ? c->i[k] : def;
+    }
+    const char *v = nbt_string(r->info.game_rules, name, NULL);
+    return v ? gamerule_value_int(v) : def;
+}
+int gamerule_int_value(World *w, const char *name, int def) { return gamerule_int(w, name, def); }
+
+/* GameRules.setOrCreateGameRule on the root World's rules (made, with the level.dat compound they live in, when the
+ * world has none yet): the one writer of a rule's string */
+void gamerule_set(World *w, const char *name, const char *value) {
+    w = rules_root(w);
+    if (!w->info.game_rules) {
+        if (!w->info.raw) w->info.raw = nbt_new(TAG_COMPOUND, "");
+        Nbt *d = nbt_get(w->info.raw, "Data");
+        if (!d) d = nbt_add(w->info.raw, nbt_new(TAG_COMPOUND, "Data"));
+        Nbt *r = nbt_get(d, "GameRules");
+        if (!r || r->type != TAG_COMPOUND) r = nbt_add(d, nbt_new(TAG_COMPOUND, "GameRules"));
+        w->info.game_rules = r;
+    }
+    nbt_set_string(w->info.game_rules, name, value);
+    gamerules_changed();
 }
 
 /* ------------------------------------------------------------------ the world's block numbering (FML's id map)
@@ -2263,9 +2368,14 @@ int world_get_light(World *w, int x, int y, int z, int check_neighbors) {
     return blk > sky ? blk : sky;
 }
 
+/* [luagui] a Lua dimension's provider functions, asked as the world asks (mods.h) */
+int (*g_mods_provider_fn_hook)(struct World *w, int what, float partial, float *out);
+
 float world_get_celestial_angle(World *w, float partial) {
     if (w->dimension == 1) return 0.0f;      /* WorldProviderEnd */
     if (w->dimension == -1) return 0.5f;     /* WorldProviderHell */
+    float fn;
+    if (w->dimension != 0 && g_mods_provider_fn_hook && g_mods_provider_fn_hook(w, 0, partial, &fn)) return fn;
     if (w->dimension != 0 && g_world_mod_dimension_hook) {
         /* a mod provider whose calculateCelestialAngle keeps the sun still (Twilight Forest's endless dusk) */
         int fixed = g_world_mod_dimension_hook(w->dimension, WORLD_DIM_CELESTIAL);
@@ -2307,6 +2417,10 @@ float world_get_sun_brightness(World *w, float partial) {
 
 int world_get_moon_phase(World *w) {
     /* [luaevents] a mod provider's getMoonPhase (a Lua dimension's moon_phase) */
+    float fn;
+    if (w->dimension != 0 && w->dimension != -1 && w->dimension != 1 && g_mods_provider_fn_hook &&
+        g_mods_provider_fn_hook(w, 1, 0.0f, &fn))
+        return (int)fn & 7;
     if (w->dimension != 0 && w->dimension != -1 && w->dimension != 1 && g_world_mod_dimension_hook) {
         int m = g_world_mod_dimension_hook(w->dimension, WORLD_DIM_MOON);
         if (m >= 0) return m & 7;
@@ -3410,7 +3524,6 @@ static World *world_alloc(const char *dir, int dimension) {
     return w;
 }
 
-void region_prewarm(void);   /* region.c: its file and queue mutexes, forced on this thread */
 
 World *world_open(const char *dir, int dimension) {
     region_prewarm();
@@ -3592,6 +3705,8 @@ void world_close(World *w) {
     free(w->block_events[1]);
     gen_destroy(w->generator);
     nbt_free(w->info.raw);
+    free(w->rule_cache);
+    gamerules_changed();    /* (a World allocated where this one was must not find its parsed rules) */
     world_block_ids_free(w);
     double t0 = plat_time();
     int pending = region_pending_saves();

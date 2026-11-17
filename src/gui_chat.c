@@ -19,7 +19,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* glue.c: EntityPlayer.wakeUpPlayer */
 
 /* GuiNewChat.sentMessages: every line sent since the chat was last cleared */
 static char **g_sent;
@@ -101,11 +100,35 @@ static void tf_delete_to(TextField *t, int start) {   /* deleteFromCursor(0), th
 
 static void tabcomp_complete(TabCompleter *tc, TextField *t);
 
+/* [luagui] ClientCommandHandler.latestAutoComplete: the client commands' completions of the last request (grey, as
+ * autoComplete formats them), which setCompletions puts in front of the server's */
+int (*g_mods_client_complete_hook)(const char *line, char out[][64], int max);
+static char g_latest_auto[TC_MAX][64];
+static int g_latest_auto_n;
+
+/* TextFormatting.getTextWithoutFormattingCodes: "\u00a7" and one of 0-9 a-f k-o r taken out, in place */
+static void strip_formatting(char *s) {
+    char *o = s;
+    for (const char *p = s; *p; ) {
+        if ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA7 && p[2] && strchr("0123456789abcdefklmnorABCDEFKLMNOR", p[2])) {
+            p += 3;
+            continue;
+        }
+        *o++ = *p++;
+    }
+    *o = 0;
+}
+
 /* TabCompleter.setCompletions */
-static void tabcomp_set(TabCompleter *tc, TextField *t, char words[][64], int n) {
+static void tabcomp_set(TabCompleter *tc, TextField *t, char words_in[][64], int n_in) {
     if (!tc->requested) return;
     tc->did_complete = 0;
     tc->count = 0;
+    /* Forge: newCompl = concat(ClientCommandHandler.instance.latestAutoComplete, newCompl) */
+    static char words[TC_MAX][64];
+    int n = 0;
+    for (int i = 0; i < g_latest_auto_n && n < TC_MAX; i++) memcpy(words[n++], g_latest_auto[i], 64);
+    for (int i = 0; i < n_in && n < TC_MAX; i++) memmove(words[n++], words_in[i], 64);
     for (int i = 0; i < n && tc->count < TC_MAX; i++) if (words[i][0]) utf8_copy(tc->words[tc->count++], 64, words[i]);
     char common[64] = "";
     if (n > 0) {   /* StringUtils.getCommonPrefix */
@@ -117,6 +140,7 @@ static void tabcomp_set(TabCompleter *tc, TextField *t, char words[][64], int n)
             common[k] = 0;
         }
     }
+    strip_formatting(common);   /* Forge: s2 = TextFormatting.getTextWithoutFormattingCodes(s2) */
     const char *word = t->text + word_start(t);   /* substring(wordStart): to the end of the text */
     int same = 1;
     for (int k = 0; same; k++) {
@@ -143,7 +167,11 @@ static void tabcomp_complete(TabCompleter *tc, TextField *t) {
         char prefix[TEXTFIELD_MAX + 1];
         snprintf(prefix, sizeof prefix, "%.*s", t->cursor, t->text);
         if (!prefix[0]) return;
-        /* requestCompletions: CPacketTabComplete(prefix, getTargetBlockPos(), hasTargetBlock) */
+        /* requestCompletions: ClientCommandHandler.instance.autoComplete(prefix) first ([luagui]: in the chat only, as
+         * it asks mc.currentScreen instanceof GuiChat), then CPacketTabComplete(prefix, getTargetBlockPos(),
+         * hasTargetBlock) */
+        g_latest_auto_n = tc->chat && prefix[0] == '/' && g_mods_client_complete_hook
+                        ? g_mods_client_complete_hook(prefix + 1, g_latest_auto, TC_MAX) : 0;
         int has_pos = 1, x = tc->tx, y = tc->ty, z = tc->tz;
         if (tc->chat) {   /* ChatTabCompleter.getTargetBlockPos: the block under the crosshair, if any */
             has_pos = g->hit.type == HIT_BLOCK;
@@ -162,7 +190,12 @@ static void tabcomp_complete(TabCompleter *tc, TextField *t) {
         tabcomp_set(tc, t, words, n);
         return;
     }
-    if (tc->count) textfield_write(t, tc->words[tc->idx++]);
+    if (tc->count) {   /* Forge: setText(getTextWithoutFormattingCodes(completions.get(idx++))) */
+        char w[64];
+        snprintf(w, sizeof w, "%s", tc->words[tc->idx++]);
+        strip_formatting(w);
+        textfield_write(t, w);
+    }
     /* ChatTabCompleter: more than one candidate prints the list as chat line 1 (replacing the previous list) */
     if (tc->chat && tc->count > 1) {
         char msg[1024];
@@ -247,6 +280,8 @@ static void chat_history(ChatData *d, int dir) {
 int (*g_mods_client_command_hook)(const char *line);
 
 /* GuiScreen.sendChatMessage(msg, addToChat) */
+static void send_message_ex(Game *g, const char *msg, int add_to_history);
+
 static void send_message_ex(Game *g, const char *msg, int add_to_history) {
     char *replaced = NULL;
     char buf[1100];
@@ -325,7 +360,8 @@ static void chat_key(Screen *s, Game *g, int key, uint32_t chr) {
  * ItemStack(compound)), "Invalid Item!" when that is empty; show_entity, only with advanced tooltips (F3+H), its name,
  * "Type: <type>" when the compound has a string type, and its id, or "Invalid Entity!"; show_text the value wrapped to
  * max(width / 2, 200) (FontRenderer.listFormattedStringToWidth) */
-static void component_hover(Screen *s, Game *g, const NetTextEvent *ev, int mx, int my) {
+void gui_component_hover(Screen *s, Game *g, const NetTextEvent *ev, int mx, int my) {
+    if (!ev) return;
     if (ev->hover_action == NET_HOVER_ITEM) {
         Nbt *t = commands_parse_snbt(ev->hover, NULL, 0);
         ItemStack st = t ? stack_from_nbt(t) : stack_make(0, 0, 0);
@@ -378,17 +414,21 @@ static void chat_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
     /* GuiChat.drawScreen: GuiScreen.handleComponentHover for the chat component under the cursor */
     const NetTextEvent *ev = chat_event_at(g, mx, my);
-    if (ev && ev->hover_action != NET_HOVER_NONE) component_hover(s, g, ev, mx, my);
+    if (ev && ev->hover_action != NET_HOVER_NONE) gui_component_hover(s, g, ev, mx, my);
 }
 
-/* GuiScreen.confirmClicked(31102009): open the remembered link on "Yes", then show this chat screen again (initGui
- * restores its default text) */
+/* GuiScreen.confirmClicked(31102009): open the remembered link (clickedLinkURI) on "Yes", then show the screen
+ * again (displayGuiScreen(this): the screen's reopen makes it from the arg it gave; GuiChat's initGui restores its
+ * default text) */
 static char g_clicked_link[512];
+static Screen *(*g_link_reopen)(const char *arg);
 static void link_confirmed(Game *g, int yes, int id, const char *arg) {
     if (id != 31102009) return;
     if (yes && g_clicked_link[0]) plat_open_url(g_clicked_link);
     g_clicked_link[0] = 0;
-    game_display_screen(g, arg[0] == 'S' ? screen_sleep_mp() : screen_chat(arg + 1));
+    Screen *(*reopen)(const char *) = g_link_reopen;
+    g_link_reopen = NULL;
+    game_display_screen(g, reopen ? reopen(arg) : NULL);
 }
 
 /* java.net.URI: the scheme ("alpha *( alpha / digit / + / - / . )" before ':') or 0 when the text is not a URI */
@@ -406,13 +446,13 @@ static int uri_scheme(const char *s, char *scheme, size_t n) {
     return 1;
 }
 
-/* GuiScreen.handleComponentClick; returns 1 when the click was used */
-static int handle_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
-    ChatData *d = s->data;
+/* gui_screens.h: GuiScreen.handleComponentClick; returns 1 when the click was used */
+int gui_component_click(Screen *s, Game *g, const NetTextEvent *ev, void (*set_text)(Screen *s, const char *text, int replace),
+                        Screen *(*reopen)(const char *arg), const char *arg) {
     if (!ev) return 0;
     if (plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT)) {
-        /* the insertion goes in at the cursor (GuiChat.setText(text, false)), and the click is not used */
-        if (ev->insertion[0]) textfield_write(&d->input, ev->insertion);
+        /* the insertion goes to setText(text, false), and the click is not used */
+        if (ev->insertion[0] && set_text) set_text(s, ev->insertion, 0);
         return 0;
     }
     if (ev->click == NET_CLICK_NONE) return 0;
@@ -425,9 +465,8 @@ static int handle_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
             return 1;
         }
         if (g_options.chat_links_prompt) {
-            char arg[260];
-            snprintf(arg, sizeof arg, "%c%s", d->sleep ? 'S' : 'C', d->initial);
             snprintf(g_clicked_link, sizeof g_clicked_link, "%s", ev->value);
+            g_link_reopen = reopen;
             game_display_screen(g, screen_confirm_open_link(link_confirmed, ev->value, 31102009, arg, 0));
         } else {
             plat_open_url(ev->value);
@@ -435,20 +474,43 @@ static int handle_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
         return 1;
     }
     case NET_CLICK_OPEN_FILE: plat_open_url(ev->value); return 1;
-    case NET_CLICK_SUGGEST_COMMAND: textfield_set(&d->input, ev->value); return 1;   /* GuiChat.setText(text, true) */
+    case NET_CLICK_SUGGEST_COMMAND: if (set_text) set_text(s, ev->value, 1); return 1;
     case NET_CLICK_RUN_COMMAND: send_message_ex(g, ev->value, 0); return 1;
     default: log_warn("Don't know how to handle click event %d", ev->click); return 1;
     }
 }
 
+/* GuiChat.setText(text, replace): the whole input, or written in at the cursor */
+static void chat_set_text(Screen *s, const char *text, int replace) {
+    ChatData *d = s->data;
+    if (replace) textfield_set(&d->input, text);
+    else textfield_write(&d->input, text);
+}
+
+/* the chat (or GuiSleepMP) shown again after GuiConfirmOpenLink: arg is 'S' or 'C' and the default text */
+static Screen *chat_reopen(const char *arg) { return arg[0] == 'S' ? screen_sleep_mp() : screen_chat(arg + 1); }
+
+static int handle_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
+    ChatData *d = s->data;
+    char arg[260];
+    snprintf(arg, sizeof arg, "%c%s", d->sleep ? 'S' : 'C', d->initial);
+    return gui_component_click(s, g, ev, chat_set_text, chat_reopen, arg);
+}
+
+/* GuiSleepMP.actionPerformed: id 1 wakes the player (GuiChat's is GuiScreen's: nothing) */
+static void chat_action(Screen *s, Game *g, Button *b) {
+    if (b->id == 1) sleep_wake(g);
+}
+
 static void chat_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     ChatData *d = s->data;
-    /* GuiChat.mouseClicked: the chat component under the mouse first */
-    if (button == 0 && handle_component_click(s, g, chat_event_at(g, x, y))) return;
+    /* GuiChat.mouseClicked: the chat component under the mouse first, which handled returns before
+     * super.mouseClicked - [forgegui4] no button of the list is pressed, the mods' neither */
+    if (button == 0 && handle_component_click(s, g, chat_event_at(g, x, y))) { screen_press_consumed(); return; }
+    /* then inputField.mouseClicked (setCanLoseFocus(false): it keeps the focus), then super.mouseClicked */
     textfield_click(&d->input, x, y, button);
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b && b->id == 1) { sleep_wake(g); return; }
-    d->input.focused = 1;   /* setCanLoseFocus(false) */
+    d->input.focused = 1;
+    bl_press(&d->buttons, x, y, button, chat_action);
 }
 
 static void chat_wheel(Screen *s, Game *g, int delta) {
@@ -459,15 +521,19 @@ static void chat_wheel(Screen *s, Game *g, int delta) {
     chat_scroll(d);
 }
 
+static void chat_closed(Screen *s, Game *g) {
+    (void)s; (void)g;
+    chat_reset_scroll();          /* GuiNewChat.resetScroll on close */
+}
+
 static void chat_close(Screen *s, Game *g) {
     (void)g;
-    chat_reset_scroll();          /* GuiNewChat.resetScroll on close */
     free(s->data);
     s->data = NULL;
 }
 
 static const ScreenClass CHAT_CLASS = {"GuiChat", chat_init, chat_draw, chat_tick, chat_key, chat_mouse_down,
-                                       NULL, NULL, chat_wheel, chat_close, 0};
+                                       NULL, NULL, chat_wheel, chat_close, 0, chat_closed};
 
 Screen *screen_chat(const char *initial) {
     ChatData *d = xcalloc(1, sizeof *d);
@@ -479,7 +545,7 @@ Screen *screen_chat(const char *initial) {
 
 /* GuiSleepMP: GuiChat plus a "Leave Bed" button; opened by Minecraft.runTick while the player sleeps */
 static const ScreenClass SLEEP_CLASS = {"GuiSleepMP", chat_init, chat_draw, chat_tick, chat_key, chat_mouse_down,
-                                        NULL, NULL, chat_wheel, chat_close, 0};
+                                        NULL, NULL, chat_wheel, chat_close, 0, chat_closed};
 
 Screen *screen_sleep_mp(void) {
     ChatData *d = xcalloc(1, sizeof *d);

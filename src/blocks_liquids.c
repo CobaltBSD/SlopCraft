@@ -5,7 +5,6 @@
 
 /* ------------------------------------------------------------------ externs (implemented elsewhere) */
 void entity_set_portal(Entity *e, int x, int y, int z);       /* Entity.setPortal */
-void entity_change_dimension(Entity *e, int dimension);        /* Entity.changeDimension */
 
 /* exported */
 int    block_portal_try_create(World *w, int x, int y, int z);
@@ -29,10 +28,7 @@ static const Property PROP_EYE = {"eye", 2, V_BOOL2};
 
 /* ------------------------------------------------------------------ shared world helpers */
 static int top_solid(BState s) { const Block *b = bs_block(s); return b->cls->is_top_solid(b, s); }
-static int game_rule(World *w, const char *name) {
-    const char *v = w->info.game_rules ? nbt_string(w->info.game_rules, name, "true") : "true";
-    return strcmp(v, "false") != 0;
-}
+static int game_rule(World *w, const char *name) { return gamerule_bool(w, name, 1); }   /* GameRules.getBoolean */
 /* true when "y in range && !world.isBlockLoaded(pos)" */
 static int unloaded(World *w, int x, int y, int z) { return y >= 0 && y < 256 && !world_is_chunk_loaded(w, x >> 4, z >> 4); }
 static int vaporizes(World *w) { return w->dimension == -1; }  /* WorldProvider.doesWaterVaporize (hell) */

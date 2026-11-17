@@ -341,6 +341,7 @@ static Widget *w_add(Widgets *ws, int kind, int id, int x, int y, int w, int h, 
     memset(wd, 0, sizeof *wd);
     wd->kind = kind;
     button_init(&wd->s.b, id, x, y, w, h, label ? label : "");
+    screen_button_ref(&wd->s.b);   /* [forgegui2] in the screen's buttonList, as vanilla's initGui adds it there */
     return wd;
 }
 
@@ -370,7 +371,7 @@ static void sound_label(int cat, char *out, size_t n) {
 /* GuiButton.drawButton incl. GuiOptionSlider/sound slider mouseDragged */
 static void w_draw(Game *g, Widget *wd, int mx, int my) {
     Button *b = &wd->s.b;
-    if (!b->visible) return;
+    if (!b->visible || b->removed) return;
     if (wd->kind == W_SLIDER && wd->s.dragging) {
         float v = clampf((float)(mx - (b->x + 4)) / (float)(b->w - 8), 0.0f, 1.0f);
         float f = opt_denormalize(wd->opt, v);
@@ -398,14 +399,44 @@ static void w_draw(Game *g, Widget *wd, int mx, int my) {
 
 static void ws_draw(Game *g, Widgets *ws, int mx, int my) { for (int i = 0; i < ws->n; i++) w_draw(g, &ws->w[i], mx, my); }
 
-/* GuiScreen.mouseClicked for widget lists. Returns pressed widget (sound played except for sound sliders). */
-static Widget *ws_press(Game *g, Widgets *ws, int mx, int my, int button) {
-    if (button != 0) return NULL;
+/* GuiScreen.actionPerformed of an options screen, with the widget it acts on */
+typedef void (*WidgetAction)(Screen *s, Game *g, Widget *wd);
+static Widgets *ws_pressing;
+static WidgetAction ws_acting;
+
+/* [forgegui4] game.c ScreenAction for a widget list's press: the button Pre left as one of the list's widgets, or
+ * another (one of the screen's kept elsewhere, a mod's) as a plain button the screen switches on by id */
+static void ws_act(Screen *s, Game *g, Button *act) {
+    static Widget other;
+    Widgets *ws = ws_pressing;
+    Widget *aw = NULL;
+    for (int k = 0; ws && k < ws->n && !aw; k++) if (&ws->w[k].s.b == act) { aw = &ws->w[k]; ws->selected = k; }
+    if (!aw) {
+        memset(&other, 0, sizeof other);
+        other.kind = W_BUTTON;
+        other.s.b = *act;
+        aw = &other;
+    }
+    if (ws_acting) ws_acting(s, g, aw);
+}
+
+/* GuiScreen.mouseClicked for widget lists: [forgegui4] every widget the press is on, in the list's order (sound
+ * played except for sound sliders) - GuiButton.mousePressed first (a slider takes the value under the pointer and
+ * starts dragging), then [forgegui2] Forge's ActionPerformedEvent.Pre (cancelled: nothing more, the loop ends), the
+ * press sound of the button it left, actionPerformed with it (act: one of this list, or another - one of the screen's
+ * kept elsewhere, a mod's - as a plain button the screen switches on by id) and Post; then [forgegui3] the mods'
+ * buttons (game.c screen_mods_press). 0 when nothing was acted on, 1 when something was, 2 when the screen is no
+ * longer up. */
+static int ws_press(Game *g, Widgets *ws, int mx, int my, int button, WidgetAction act) {
+    unsigned shown = screen_shown();
+    int pressed = 0, r;
+    if (button != 0) return 0;
+    ws_pressing = ws;
+    ws_acting = act;
     for (int i = 0; i < ws->n; i++) {
         Widget *wd = &ws->w[i];
-        Button *b = &wd->s.b;
+        Button *b = &wd->s.b, *a;
         if (!button_hit(b, mx, my)) continue;
-        ws->selected = i;
         if (wd->kind == W_SLIDER) {
             wd->s.value = clampf((float)(mx - (b->x + 4)) / (float)(b->w - 8), 0.0f, 1.0f);
             opt_set_float(g, wd->opt, opt_denormalize(wd->opt, wd->s.value));
@@ -417,12 +448,19 @@ static Widget *ws_press(Game *g, Widgets *ws, int mx, int my, int button) {
             gui_save_options(g);
             sound_label(b->id, b->label, sizeof b->label);
             wd->s.dragging = 1;
-            return wd;
         }
-        gui_play_click();
-        return wd;
+        int go = screen_button_act(b, &a);
+        if (screen_shown() != shown) return 2;
+        if (!go) return pressed;
+        Widget *aw = NULL;
+        for (int k = 0; a && k < ws->n && !aw; k++) if (&ws->w[k].s.b == a) aw = &ws->w[k];
+        ws->selected = aw ? (int)(aw - ws->w) : -1;
+        if (!aw || aw->kind != W_SOUND) gui_play_click();   /* GuiScreenOptionsSounds.Button.playPressSound: none */
+        pressed |= a != NULL;
+        if (!screen_button_done(ws_act, a)) return 2;
     }
-    return NULL;
+    r = screen_mods_press(mx, my, ws_act);
+    return r == 2 ? 2 : pressed | r;
 }
 
 static void ws_release(Widgets *ws, int button) {
@@ -500,10 +538,8 @@ static void difficulty_lock_confirm(Game *g, int yes, int id, const char *arg) {
     game_display_screen(g, screen_options_for(parent));
 }
 
-static void options_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void options_action(Screen *s, Game *g, Widget *wd) {   /* GuiOptions.actionPerformed */
     OptionsData *d = s->data;
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
     Button *b = &wd->s.b;
     if (wd->kind == W_OPTION) {
         opt_cycle(g, wd->opt);
@@ -544,6 +580,11 @@ static void options_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
+static void options_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    OptionsData *d = s->data;
+    ws_press(g, &d->ws, x, y, button, options_action);
+}
+
 static void options_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
     ws_release(&((OptionsData *)s->data)->ws, button);
@@ -559,7 +600,7 @@ static void options_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void options_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-const ScreenClass OPTIONS_CLASS = {"GuiOptions", options_init, options_draw, NULL, options_key, options_mouse_down, options_mouse_up, NULL, NULL, options_close, 1};
+const ScreenClass OPTIONS_CLASS = {"GuiOptions", options_init, options_draw, NULL, options_key, options_mouse_down, options_mouse_up, NULL, NULL, options_close, 1, NULL};
 
 Screen *screen_options_for(const ScreenClass *parent_cls) {
     OptionsData *d = xcalloc(1, sizeof *d);
@@ -693,22 +734,25 @@ static void video_relayout_if_scaled(Screen *s, Game *g, int old_scale) {
     video_init(s, g);
 }
 
-static void video_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void video_action(Screen *s, Game *g, Widget *wd) {   /* GuiVideoSettings.actionPerformed */
     VideoData *d = s->data;
-    int old_scale = g_options.gui_scale;
-    Widget *wd = ws_press(g, &d->done, x, y, button);
-    if (wd && wd->s.b.id == 200) {
+    if (wd->s.b.id == 200) {
         BackRef back = d->back;
         gui_save_options(g);
         game_display_screen(g, backref_screen(back));
         return;
     }
-    if (wd && wd->s.b.id == 201) {   /* UltraFPS Settings... */
+    if (wd->s.b.id == 201) {   /* UltraFPS Settings... */
         const ScreenClass *options_parent = d->back.grandparent;
         gui_save_options(g);
         game_display_screen(g, screen_ultrafps_settings(options_parent));
-        return;
     }
+}
+
+static void video_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    VideoData *d = s->data;
+    int old_scale = g_options.gui_scale;
+    if (ws_press(g, &d->done, x, y, button, video_action) == 2) return;
     /* GuiListExtended.mouseClicked -> GuiOptionsRowList.Row.mousePressed */
     ScrollList *l = &d->list;
     l->mouse_x = x;
@@ -750,7 +794,7 @@ static void video_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 
 static void video_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((VideoData *)s->data)->list, delta); }
 
-const ScreenClass VIDEO_SETTINGS_CLASS = {"GuiVideoSettings", video_init, video_draw, NULL, options_key, video_mouse_down, video_mouse_up, NULL, video_wheel, options_close, 1};
+const ScreenClass VIDEO_SETTINGS_CLASS = {"GuiVideoSettings", video_init, video_draw, NULL, options_key, video_mouse_down, video_mouse_up, NULL, video_wheel, options_close, 1, NULL};
 
 Screen *screen_video_settings(Screen *parent) {
     VideoData *d = xcalloc(1, sizeof *d);
@@ -802,10 +846,8 @@ static void sounds_draw(Screen *s, Game *g, int mx, int my, float partial) {
     ws_draw(g, &d->ws, mx, my);
 }
 
-static void sounds_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void sounds_action(Screen *s, Game *g, Widget *wd) {   /* GuiScreenOptionsSounds.actionPerformed */
     SoundsData *d = s->data;
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
     if (wd->s.b.id == 200) {
         BackRef back = d->back;
         gui_save_options(g);
@@ -816,12 +858,17 @@ static void sounds_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
+static void sounds_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    SoundsData *d = s->data;
+    ws_press(g, &d->ws, x, y, button, sounds_action);
+}
+
 static void sounds_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
     ws_release(&((SoundsData *)s->data)->ws, button);
 }
 
-const ScreenClass SOUNDS_CLASS = {"GuiScreenOptionsSounds", sounds_init, sounds_draw, NULL, options_key, sounds_mouse_down, sounds_mouse_up, NULL, NULL, options_close, 1};
+const ScreenClass SOUNDS_CLASS = {"GuiScreenOptionsSounds", sounds_init, sounds_draw, NULL, options_key, sounds_mouse_down, sounds_mouse_up, NULL, NULL, options_close, 1, NULL};
 
 Screen *screen_sounds(Screen *parent) {
     SoundsData *d = xcalloc(1, sizeof *d);
@@ -940,11 +987,28 @@ static void controls_draw(Screen *s, Game *g, int mx, int my, float partial) {
     ws_draw(g, &d->ws, mx, my);
 }
 
+static void controls_action(Screen *s, Game *g, Widget *wd) {   /* GuiControls.actionPerformed */
+    ControlsData *d = s->data;
+    if (wd->s.b.id == 200) {
+        BackRef back = d->back;
+        gui_save_options(g);
+        game_display_screen(g, backref_screen(back));
+    } else if (wd->s.b.id == 201) {
+        for (int i = 0; i < g_options.key_count; i++) g_options.keys[i].code = g_options.keys[i].default_code;
+    } else if (wd->kind == W_OPTION) {
+        opt_cycle(g, wd->opt);
+        opt_label(wd->opt, wd->s.b.label, sizeof wd->s.b.label);
+    }
+}
+
 static void controls_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     ControlsData *d = s->data;
+    /* GuiControls.mouseClicked: a key being bound, or a press its key list took, returns before super.mouseClicked
+     * - [forgegui4] no button of the list is pressed, the mods' neither */
     if (d->binding >= 0) {
         g_options.keys[d->binding].code = -100 + button;
         d->binding = -1;
+        screen_press_consumed();
         return;
     }
     if (button == 0) {
@@ -959,23 +1023,17 @@ static void controls_mouse_down(Screen *s, Game *g, int x, int y, int button) {
                 change->x = ex + 105; change->y = ey;
                 reset->x = ex + 190; reset->y = ey;
                 reset->enabled = g_options.keys[k].code != g_options.keys[k].default_code;
-                if (button_hit(change, x, y)) { d->binding = k; l->enabled = 0; return; }
-                if (button_hit(reset, x, y)) { g_options.keys[k].code = g_options.keys[k].default_code; l->enabled = 0; return; }
+                if (button_hit(change, x, y)) { d->binding = k; l->enabled = 0; screen_press_consumed(); return; }
+                if (button_hit(reset, x, y)) {
+                    g_options.keys[k].code = g_options.keys[k].default_code;
+                    l->enabled = 0;
+                    screen_press_consumed();
+                    return;
+                }
             }
         }
     }
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
-    if (wd->s.b.id == 200) {
-        BackRef back = d->back;
-        gui_save_options(g);
-        game_display_screen(g, backref_screen(back));
-    } else if (wd->s.b.id == 201) {
-        for (int i = 0; i < g_options.key_count; i++) g_options.keys[i].code = g_options.keys[i].default_code;
-    } else if (wd->kind == W_OPTION) {
-        opt_cycle(g, wd->opt);
-        opt_label(wd->opt, wd->s.b.label, sizeof wd->s.b.label);
-    }
+    ws_press(g, &d->ws, x, y, button, controls_action);
 }
 
 static void controls_mouse_up(Screen *s, Game *g, int x, int y, int button) {
@@ -1002,13 +1060,15 @@ static void controls_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void controls_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((ControlsData *)s->data)->list, delta); }
 
+static void controls_closed(Screen *s, Game *g) { (void)s; gui_save_options(g); }
+
 static void controls_close(Screen *s, Game *g) {
-    gui_save_options(g);
+    (void)g;
     free(s->data);
     s->data = NULL;
 }
 
-const ScreenClass CONTROLS_CLASS = {"GuiControls", controls_init, controls_draw, NULL, controls_key, controls_mouse_down, controls_mouse_up, NULL, controls_wheel, controls_close, 1};
+const ScreenClass CONTROLS_CLASS = {"GuiControls", controls_init, controls_draw, NULL, controls_key, controls_mouse_down, controls_mouse_up, NULL, controls_wheel, controls_close, 1, controls_closed};
 
 Screen *screen_controls(Screen *parent) {
     ControlsData *d = xcalloc(1, sizeof *d);
@@ -1091,7 +1151,7 @@ static void language_init(Screen *s, Game *g) {
     Widgets *ws = &d->ws;
     ws->n = 0;
     ws->selected = -1;
-    w_option(ws, OPT_FORCE_UNICODE_FONT, s->width / 2 - 155, s->height - 38);
+    w_option(ws, OPT_FORCE_UNICODE_FONT, s->width / 2 - 155, s->height - 38)->s.b.id = 100;   /* GuiOptionButton(100, ...) */
     w_add(ws, W_BUTTON, 6, s->width / 2 - 155 + 160, s->height - 38, 150, 20, i18n("gui.done"));
     float amount = d->list.amount;
     sl_init(&d->list, s->width, s->height, 32, s->height - 65 + 4, 18, 220, s->width / 2 + 124);
@@ -1115,30 +1175,8 @@ static void language_draw(Screen *s, Game *g, int mx, int my, float partial) {
     ws_draw(g, &d->ws, mx, my);
 }
 
-static void language_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void language_action(Screen *s, Game *g, Widget *wd) {   /* GuiLanguage.actionPerformed */
     LanguageData *d = s->data;
-    ScrollList *l = &d->list;
-    l->mouse_x = x;
-    if (button == 0 && sl_mouse_in_bounds(l, y)) {
-        int idx = sl_index_at(l, x, y);
-        if (idx >= 0 && idx < g_lang_count) {
-            l->enabled = 0;
-            /* GuiLanguage.List.elementClicked (also for the language already chosen): the language is set, every
-             * resource reloads, the font follows Minecraft.isUnicode, the options are saved */
-            snprintf(g_options.lang, sizeof g_options.lang, "%s", g_langs[idx].code);
-            game_refresh_resources(g);
-            font_init(gui_is_unicode());
-            font_set_bidi(gui_language_bidirectional(g_options.lang));   /* setBidiFlag(isCurrentLanguageBidirectional) */
-            gui_save_options(g);
-            recompute_scaled(g);
-            s->width = g->scaled_width;
-            s->height = g->scaled_height;
-            language_init(s, g);   /* the new labels (and the layout for a changed unicode scale) */
-            return;
-        }
-    }
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
     if (wd->kind == W_OPTION) {
         opt_cycle(g, wd->opt);
         opt_label(wd->opt, wd->s.b.label, sizeof wd->s.b.label);
@@ -1155,6 +1193,32 @@ static void language_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
+/* GuiLanguage.handleMouseInput: super.handleMouseInput (mouseClicked: the loop over buttonList), then the list's
+ * handleMouseInput - [forgegui5] in that order, the list whatever the loop did */
+static void language_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    LanguageData *d = s->data;
+    ScrollList *l = &d->list;
+    if (ws_press(g, &d->ws, x, y, button, language_action) == 2) return;
+    l->mouse_x = x;
+    if (button == 0 && sl_mouse_in_bounds(l, y)) {
+        int idx = sl_index_at(l, x, y);
+        if (idx >= 0 && idx < g_lang_count) {
+            l->enabled = 0;
+            /* GuiLanguage.List.elementClicked (also for the language already chosen): the language is set, every
+             * resource reloads, the font follows Minecraft.isUnicode, the options are saved */
+            snprintf(g_options.lang, sizeof g_options.lang, "%s", g_langs[idx].code);
+            game_refresh_resources(g);
+            font_init(gui_is_unicode());
+            font_set_bidi(gui_language_bidirectional(g_options.lang));   /* setBidiFlag(isCurrentLanguageBidirectional) */
+            gui_save_options(g);
+            recompute_scaled(g);
+            s->width = g->scaled_width;
+            s->height = g->scaled_height;
+            language_init(s, g);   /* the new labels (and the layout for a changed unicode scale) */
+        }
+    }
+}
+
 static void language_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
     LanguageData *d = s->data;
@@ -1165,7 +1229,7 @@ static void language_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 static void language_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((LanguageData *)s->data)->list, delta); }
 
 static const ScreenClass LANGUAGE_CLASS = {"GuiLanguage", language_init, language_draw, NULL, options_key,
-                                           language_mouse_down, language_mouse_up, NULL, language_wheel, options_close, 1};
+                                           language_mouse_down, language_mouse_up, NULL, language_wheel, options_close, 1, NULL};
 
 Screen *screen_language(Screen *parent) {
     LanguageData *d = xcalloc(1, sizeof *d);
@@ -1203,10 +1267,8 @@ static void chat_options_draw(Screen *s, Game *g, int mx, int my, float partial)
     ws_draw(g, &d->ws, mx, my);
 }
 
-static void chat_options_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void chat_options_action(Screen *s, Game *g, Widget *wd) {   /* ScreenChatOptions.actionPerformed */
     ChatOptData *d = s->data;
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
     if (wd->kind == W_OPTION) {
         opt_cycle(g, wd->opt);
         opt_label(wd->opt, wd->s.b.label, sizeof wd->s.b.label);
@@ -1217,13 +1279,18 @@ static void chat_options_mouse_down(Screen *s, Game *g, int x, int y, int button
     }
 }
 
+static void chat_options_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    ChatOptData *d = s->data;
+    ws_press(g, &d->ws, x, y, button, chat_options_action);
+}
+
 static void chat_options_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
     ws_release(&((ChatOptData *)s->data)->ws, button);
 }
 
 static const ScreenClass CHAT_OPTIONS_CLASS = {"ScreenChatOptions", chat_options_init, chat_options_draw, NULL, options_key,
-                                               chat_options_mouse_down, chat_options_mouse_up, NULL, NULL, options_close, 1};
+                                               chat_options_mouse_down, chat_options_mouse_up, NULL, NULL, options_close, 1, NULL};
 
 Screen *screen_chat_options(Screen *parent) {
     ChatOptData *d = xcalloc(1, sizeof *d);
@@ -1259,7 +1326,7 @@ static void skin_init(Screen *s, Game *g) {
         w_add(ws, W_BUTTON, n, s->width / 2 - 155 + n % 2 * 160, s->height / 6 + 24 * (n >> 1), 150, 20, label);
     }
     Widget *hand = w_option(ws, OPT_MAIN_HAND, s->width / 2 - 155 + n % 2 * 160, s->height / 6 + 24 * (n >> 1));
-    hand->s.b.id = 100;
+    hand->s.b.id = 199;   /* GuiOptionButton(199, ...) */
     hand->opt = OPT_MAIN_HAND;
     if (++n % 2 == 1) ++n;
     w_add(ws, W_BUTTON, 200, s->width / 2 - 100, s->height / 6 + 24 * (n >> 1), 200, 20, i18n("gui.done"));
@@ -1273,16 +1340,14 @@ static void skin_draw(Screen *s, Game *g, int mx, int my, float partial) {
     ws_draw(g, &d->ws, mx, my);
 }
 
-static void skin_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void skin_action(Screen *s, Game *g, Widget *wd) {   /* GuiCustomizeSkin.actionPerformed */
     SkinData *d = s->data;
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
     int id = wd->s.b.id;
     if (id >= 0 && id < 7) {
         g_options.model_parts[id] = !g_options.model_parts[id];   /* GameSettings.switchModelPartEnabled */
         skin_part_label(id, wd->s.b.label, sizeof wd->s.b.label);
         if (g->player) net_send_client_settings();               /* ... sendSettingsToServer (no save until Done) */
-    } else if (id == 100) {
+    } else if (id == 199) {
         opt_cycle(g, OPT_MAIN_HAND);
         opt_label(OPT_MAIN_HAND, wd->s.b.label, sizeof wd->s.b.label);
     } else if (id == 200) {
@@ -1292,13 +1357,18 @@ static void skin_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
+static void skin_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    SkinData *d = s->data;
+    ws_press(g, &d->ws, x, y, button, skin_action);
+}
+
 static void skin_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
     ws_release(&((SkinData *)s->data)->ws, button);
 }
 
 static const ScreenClass SKIN_CLASS = {"GuiCustomizeSkin", skin_init, skin_draw, NULL, options_key,
-                                       skin_mouse_down, skin_mouse_up, NULL, NULL, options_close, 1};
+                                       skin_mouse_down, skin_mouse_up, NULL, NULL, options_close, 1, NULL};
 
 Screen *screen_skin_customisation(Screen *parent) {
     SkinData *d = xcalloc(1, sizeof *d);
@@ -1438,10 +1508,8 @@ static void snooper_draw(Screen *s, Game *g, int mx, int my, float partial) {
     ws_draw(g, &d->ws, mx, my);
 }
 
-static void snooper_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void snooper_action(Screen *s, Game *g, Widget *wd) {   /* GuiSnooper.actionPerformed */
     SnooperData *d = s->data;
-    Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (!wd) return;
     if (wd->s.b.id == 2) {
         BackRef back = d->back;
         gui_save_options(g);
@@ -1450,6 +1518,11 @@ static void snooper_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         g_options.snooper_enabled = !g_options.snooper_enabled;   /* setOptionValue(SNOOPER_ENABLED, 1): no save */
         opt_label(OPT_SNOOPER_ENABLED, wd->s.b.label, sizeof wd->s.b.label);
     }
+}
+
+static void snooper_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    SnooperData *d = s->data;
+    ws_press(g, &d->ws, x, y, button, snooper_action);
 }
 
 static void snooper_mouse_up(Screen *s, Game *g, int x, int y, int button) {
@@ -1466,7 +1539,7 @@ static void snooper_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 static const ScreenClass SNOOPER_CLASS = {"GuiSnooper", snooper_init, snooper_draw, NULL, snooper_key,
-                                          snooper_mouse_down, snooper_mouse_up, NULL, snooper_wheel, options_close, 1};
+                                          snooper_mouse_down, snooper_mouse_up, NULL, snooper_wheel, options_close, 1, NULL};
 
 Screen *screen_snooper(Screen *parent) {
     SnooperData *d = xcalloc(1, sizeof *d);

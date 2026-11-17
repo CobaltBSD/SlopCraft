@@ -20,28 +20,20 @@
 #include "crafting.h"
 #include "tile_tick.h"
 #include "events.h"
+#include "entity_internal.h"
 #include <stdlib.h>
 #include <math.h>
 #include <time.h>
 
 /* ------------------------------------------------------------------ externs implemented elsewhere */
-Nbt *tile_get(World *w, int x, int y, int z);                       /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
-int  tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const ItemStack *st, int extra);
-int  tile_skull_type(World *w, int x, int y, int z);
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);      /* item.c */
 int  stack_is_damageable(const ItemStack *s);
-void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z);  /* block_patterns.c */
-void block_skull_check_wither_spawn(World *w, int x, int y, int z);
 /* projectiles.c / mobs_misc.c spawn helpers (declared in entity_internal.h, which block code does not include) */
 Entity *arrow_create(World *w, Entity *shooter, int kind);          /* 0 arrow 1 tipped 2 spectral */
 void    arrow_set_from_item(Entity *arrow, const ItemStack *st);
 void    projectile_shoot(Entity *p, double x, double y, double z, float velocity, float inaccuracy);
 Entity *throwable_create(World *w, const char *name, Entity *thrower);
-void    thrown_set_item(Entity *p, ItemStack st);
-Entity *boat_create(World *w, double x, double y, double z, int type);
-Entity *firework_create(World *w, double x, double y, double z, const ItemStack *st);
 Nbt    *nbt_clone(const Nbt *t);
 void    nbt_remove(Nbt *c, const char *name);                       /* entity.c */
 void    entity_after_spawn_init(Entity *e);                         /* EntityLiving.onInitialSpawn */
@@ -165,6 +157,9 @@ static int dispenser_add_item(ItemStack *slots, int count, ItemStack st) {
     stack_free(&st);
     return -1;
 }
+
+int (*g_dispense_mod_hook)(World *w, int x, int y, int z, int facing, const ItemStack *st, ItemStack *result,
+                           ItemStack *extra);
 
 /* TileEntity.markDirty */
 static void tile_dirty(World *w, int x, int y, int z) {
@@ -456,8 +451,6 @@ static int dispense_shulker_box(const Src *s, ItemStack *st) {
 /* BehaviorDispenseOptional for Items.SKULL: an air block where canDispenserPlace (the wither base) holds gets the skull
  * (ItemSkull-style profile / type, rotation from the facing) and checkWitherSpawn; otherwise ItemArmor.dispenseArmor,
  * which fails when it returns an empty stack (no mob, or the last item was put on) */
-int block_skull_can_dispenser_place(World *w, int x, int y, int z, int skull_meta);   /* block_patterns.c */
-int block_pumpkin_can_dispenser_place(World *w, int x, int y, int z);
 static int dispense_skull(const Src *s, ItemStack *st) {
     World *w = s->w;
     int ox, oy, oz;
@@ -780,7 +773,29 @@ void block_dispense(World *w, int x, int y, int z, int dropper) {
             if (!t) { for (int i = 0; i < 9; i++) stack_free(&slots[i]); return; }
         }
     } else {
-        int ev = dispense_stack(&s, cur, dispense_behavior_of(cur->id));
+        ItemStack result = {0}, extra = {0};
+        int mod = g_dispense_mod_hook && !stack_empty(cur)
+                ? g_dispense_mod_hook(w, x, y, z, (int)s.facing, cur, &result, &extra) : 0;
+        int ev = EV_DISPENSE;
+        if (mod == 1) {
+            /* a behaviour a mod registered (Forge's DispenseFluidContainer): the stack it gives back takes the slot;
+             * one it hands the dispenser goes in through TileEntityDispenser.addItemStack while the slot still holds
+             * the old stack, else it is dispensed by the behaviour's own BehaviorDefaultDispenseItem */
+            if (!stack_empty(&extra)) {
+                ItemStack keep = stack_copy(&extra);
+                if (dispenser_add_item(slots, 9, extra) < 0) nested_default_dispense(&s, &keep);
+                stack_free(&keep);
+            }
+            stack_free(cur);
+            *cur = result;
+        } else if (mod == 2) {
+            default_dispense_stack(&s, cur);           /* super.dispenseStack: one of it dropped */
+        } else if (mod == 3) {
+            nested_default_dispense(&s, cur);          /* its BehaviorDefaultDispenseItem's dispense */
+        } else {
+            ev = dispense_stack(&s, cur, dispense_behavior_of(cur->id));
+        }
+        if (mod == 2 || mod == 3) { stack_free(&result); stack_free(&extra); }
         if (ev < 0) {   /* empty bucket that filled but still had siblings: TileEntityDispenser.addItemStack */
             int fill = -ev;
             if (dispenser_add_item(slots, 9, stack_make(fill, 1, 0)) < 0) {

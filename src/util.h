@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>    /* time_t, struct tm: util_localtime / util_gmtime */
 
 /* Floating point rounds as Java's does: every multiply and every add on its own. A compiler may otherwise fuse a*b+c
  * into one FMA instruction wherever the target has one (-march=native, -mfma), and one rounding instead of two
@@ -36,6 +37,11 @@ int dir_delete_tree(const char *path);              /* the folder and everything
 int dir_list(const char *path, void (*cb)(void *ctx, const char *name, int is_dir), void *ctx);
 double file_mtime(const char *path);                 /* File.lastModified in seconds (0 when missing) */
 int64_t util_wall_millis(void);                     /* System.currentTimeMillis (wall clock, ms) */
+/* localtime / gmtime into the caller's struct (localtime_s / localtime_r): the C library's own share one static
+ * struct between every thread, which the server thread's log lines and the client's dates overwrote under each other.
+ * Return out, or NULL when the time cannot be converted. */
+struct tm *util_localtime(const time_t *t, struct tm *out);
+struct tm *util_gmtime(const time_t *t, struct tm *out);
 /* the process's memory in bytes (SC_TIMELOG's start-up marks): resident now and at its peak (Windows: the working
  * set; Unix: getrusage's maxrss, with no figure for now), and committed private memory (Windows only). 0 for what
  * the system does not say. */
@@ -164,5 +170,9 @@ Nbt *nbt_set_string(Nbt *c, const char *name, const char *s);
 void thread_guard_set_client(void);
 void thread_guard_client_only(const char *what);
 int  thread_is_client(void);   /* 1 on the thread thread_guard_set_client was called on */
+
+/* nbt.c */
+size_t nbt_mutf8_to_utf8(const uint8_t *in, size_t n, char *out);
+size_t nbt_utf8_to_mutf8(const char *s, uint8_t *out);
 
 #endif

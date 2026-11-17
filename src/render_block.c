@@ -275,8 +275,16 @@ static void emit_quad(BlockCtx *c, const BakedQuad *q, const int *bright, const 
         float mr, mg, mb;
         if (mul) { mr = mul[i] * tr; mg = mul[i] * tg; mb = mul[i] * tb; }
         else { mr = tr; mg = tg; mb = tb; }
-        uint8_t r, g, b;
-        if (mul || tinted) {
+        uint8_t r, g, b, a = 255;
+        if (q->has_color) {
+            /* a vertex colour of the quad's own (UnpackedBakedQuad's COLOR element: ModelFluid's), which Forge's
+             * VertexLighterFlat multiplies by the tint, the diffuse shading and the occlusion, keeping its alpha */
+            uint32_t vc = q->color[i];
+            r = (uint8_t)(int)((float)base * mr * (float)(vc >> 16 & 0xFF) / 255.0f);
+            g = (uint8_t)(int)((float)base * mg * (float)(vc >> 8 & 0xFF) / 255.0f);
+            b = (uint8_t)(int)((float)base * mb * (float)(vc & 0xFF) / 255.0f);
+            a = (uint8_t)(vc >> 24);
+        } else if (mul || tinted) {
             r = (uint8_t)(int)((float)base * mr);
             g = (uint8_t)(int)((float)base * mg);
             b = (uint8_t)(int)((float)base * mb);
@@ -285,7 +293,7 @@ static void emit_quad(BlockCtx *c, const BakedQuad *q, const int *bright, const 
         }
         int p = bright[i];
         rmesh_push(c->out, c->bx + q->pos[i][0], c->by + q->pos[i][1], c->bz + q->pos[i][2], q->uv[i][0], q->uv[i][1],
-                   r, g, b, 255, (float)(p >> 16 & 0xFFFF), (float)(p & 0xFFFF));
+                   r, g, b, a, (float)(p >> 16 & 0xFFFF), (float)(p & 0xFFFF));
     }
 }
 
@@ -640,7 +648,13 @@ void blockrender_model_immediate(BState s, World *w, int x, int y, int z, int li
             for (int v = 0; v < 4; v++) {
                 float u = q->uv[v][0], tv = q->uv[v][1];
                 if (override_sprite) retexture(q, v, override_sprite, &u, &tv);
-                vb_push(&g_imm, q->pos[v][0] + (float)off.x, q->pos[v][1] + (float)off.y, q->pos[v][2] + (float)off.z, u, tv, argb);
+                uint32_t c = argb;
+                if (q->has_color && !override_sprite) {   /* the quad's vertex colour (ModelFluid's), its alpha too */
+                    uint32_t vc = q->color[v];
+                    c = (uint32_t)((int)a * (int)(vc >> 24) / 255) << 24 | (uint32_t)(r * (int)(vc >> 16 & 0xFF) / 255) << 16 |
+                        (uint32_t)(g * (int)(vc >> 8 & 0xFF) / 255) << 8 | (uint32_t)(bl * (int)(vc & 0xFF) / 255);
+                }
+                vb_push(&g_imm, q->pos[v][0] + (float)off.x, q->pos[v][1] + (float)off.y, q->pos[v][2] + (float)off.z, u, tv, c);
             }
         }
     vb_draw(&g_imm, GL_QUADS);
@@ -671,10 +685,16 @@ void blockrender_item_model_rgb(const BakedModel *m, int item_id, int damage, co
             }
             c = color;
         }
-        rb_color4ub((GLubyte)(int)((float)(c >> 16 & 0xFF) * lr), (GLubyte)(int)((float)(c >> 8 & 0xFF) * lg),
-                   (GLubyte)(int)((float)(c & 0xFF) * lb), 255);
+        GLubyte cr = (GLubyte)(int)((float)(c >> 16 & 0xFF) * lr), cg = (GLubyte)(int)((float)(c >> 8 & 0xFF) * lg);
+        GLubyte cb = (GLubyte)(int)((float)(c & 0xFF) * lb);
+        rb_color4ub(cr, cg, cb, 255);
         rb_normal3f((float)FACE_DX[q->face], (float)FACE_DY[q->face], (float)FACE_DZ[q->face]);
         for (int v = 0; v < 4; v++) {
+            if (q->has_color) {   /* LightUtil.renderQuadColor: the quad's vertex colour times the tint, its alpha kept */
+                uint32_t vc = q->color[v];
+                rb_color4ub((GLubyte)(cr * (int)(vc >> 16 & 0xFF) / 255), (GLubyte)(cg * (int)(vc >> 8 & 0xFF) / 255),
+                            (GLubyte)(cb * (int)(vc & 0xFF) / 255), (GLubyte)(vc >> 24));
+            }
             rb_texcoord2f(q->uv[v][0], q->uv[v][1]);
             rb_vertex3f(q->pos[v][0], q->pos[v][1], q->pos[v][2]);
         }

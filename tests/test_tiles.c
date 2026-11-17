@@ -924,8 +924,7 @@ int main(int argc, char **argv) {
     World *w = testworld_open(root, "flat_test");
     if (!w) return 1;
     w->read_only = 1;
-    if (!w->info.game_rules) w->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
-    nbt_set_string(w->info.game_rules, "doMobSpawning", "false");
+    gamerule_set(w, "doMobSpawning", "false");
     for (int cx = -1; cx <= 7; cx++)
         for (int cz = -1; cz <= 7; cz++) world_get_chunk(w, cx, cz);
     Player *p = player_create(w);

@@ -3,6 +3,8 @@
 #include "world.h"
 #include "blocks_internal.h"
 #include "mods.h"   /* Forge's PlayerSleepInBedEvent / PlayerWakeUpEvent (mods agent) */
+#include "entity_internal.h"
+#include "server.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -64,11 +66,6 @@ void player_open_sign_editor(Entity *e, int x, int y, int z) {
 /* Entity.changeDimension. A player served by the integrated or dedicated server is moved by the server itself
  * (PlayerList.changePlayerDimension); the host of a LAN world and a pure single-player session fall through to
  * the client hook, which is dimension.c's game_change_dimension. */
-int server_queue_dimension_change(Entity *e, int dim);   /* server_players.c: 1 when the server took it */
-int sv_entity_change_dimension(Entity *e, int dim);      /* server_players.c: any other entity of a server world */
-
-void pearl_before_change_dimension(Entity *e, int dim);  /* projectiles.c: EntityEnderPearl.changeDimension */
-
 void entity_change_dimension(Entity *e, int dim) {
     pearl_before_change_dimension(e, dim);
     if (server_queue_dimension_change(e, dim)) return;
@@ -122,7 +119,6 @@ static int sleep_enemy(Entity *o, void *player) {
     return 1;
 }
 
-void server_player_slept(Entity *e, int x, int y, int z);   /* server_players.c */
 void player_spawn_shoulder_entities(Entity *player);        /* entity.c: EntityPlayer.spawnShoulderEntities */
 
 /* the bed's EnumFacing (BlockHorizontal.FACING) at x y z; vanilla reads it without checking the block, here a block

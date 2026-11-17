@@ -69,7 +69,16 @@ public final class ChunkLoading {
     static void worldLoad(World w) { lifecycle("loadWorld", w); }
     /** WorldEvent.Save (ForgeInternalHandler.onDimensionSave): Forge queues forcedchunks.dat on vanilla's file IO
      *  thread */
-    static void worldSave(World w) { lifecycle("saveWorld", w); }
+    static void worldSave(World w) {
+        lifecycle("saveWorld", w);
+        // saveWorld writes the whole file from the layer's tickets alone; the Lua mods' (src/mod_lua_sys.c, which keeps
+        // the layer's in its own writes) go back in right after that write, on the same thread
+        if (started && w != null && !w.isRemote)
+            net.minecraft.world.storage.ThreadedFileIOBase.getThreadedIOInstance().queueIO(() -> {
+                try { Engine.forcedMerge(w); } catch (Throwable t) { Host.log(1, "forge: forcedchunks.dat: " + t); }
+                return false;
+            });
+    }
 
     private static final Map<String, String> SRG_IO = new HashMap<>();
     static {
@@ -139,11 +148,66 @@ public final class ChunkLoading {
         }
     }
 
+    /* [forgegui] Forge has one bus, on which every ticket's ForceChunkEvent and UnforceChunkEvent is posted: a Lua mod's
+     * ticket's here too (luaTicket, from src/mod_lua.c's ticket event: a Ticket of the Lua mod's id over the chunk -
+     * the engine holds the chunk for the Lua ticket already, so it is not held again), and a Forge mod's ticket's
+     * events reach the Lua mods' handlers after this bus's (Listener's LOWEST: Engine.ticketEvent) */
+    private static ForgeChunkManager.Ticket luaPosting;
+    private static java.lang.reflect.Constructor<ForgeChunkManager.Ticket> ticketMaker;
+    private static java.lang.reflect.Field ticketChunks;
+    private static boolean luaTicketFailed;
+
+    static void luaTicket(boolean force, int dim, int cx, int cz, String mod, int type) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(true);
+        try {
+            World w = Peers.world(dim, false);
+            if (w == null) return;
+            if (ticketMaker == null) {
+                ticketMaker = ForgeChunkManager.Ticket.class.getDeclaredConstructor(String.class, ForgeChunkManager.Type.class, World.class);
+                ticketMaker.setAccessible(true);
+                ticketChunks = ForgeChunkManager.Ticket.class.getDeclaredField("requestedChunks");
+                ticketChunks.setAccessible(true);
+            }
+            ForgeChunkManager.Ticket t = ticketMaker.newInstance(mod, type == 1 ? ForgeChunkManager.Type.ENTITY : ForgeChunkManager.Type.NORMAL, w);
+            ChunkPos p = new ChunkPos(cx, cz);
+            @SuppressWarnings("unchecked")
+            java.util.Set<ChunkPos> chunks = (java.util.Set<ChunkPos>) ticketChunks.get(t);
+            if (force) chunks.add(p);   // forceChunk: requestedChunks.add(location), then the event
+            ForgeChunkManager.Ticket was = luaPosting;
+            luaPosting = t;
+            try {
+                MinecraftForge.EVENT_BUS.post(force ? new ForgeChunkManager.ForceChunkEvent(t, p) : new ForgeChunkManager.UnforceChunkEvent(t, p));
+            } finally {
+                luaPosting = was;
+            }
+        } catch (Throwable x) {
+            if (!luaTicketFailed) { luaTicketFailed = true; Host.log(1, "forge: a Lua mod's ticket event: " + x); }
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    static void toLua(boolean force, ForgeChunkManager.Ticket t, ChunkPos p) {
+        if (t == null || t == luaPosting || p == null || t.world == null || t.world.isRemote) return;
+        Engine.ticketEvent(force, t.world.sc_dim, p.x, p.z, t.getModId(), t.getType() == ForgeChunkManager.Type.ENTITY ? 1 : 0);
+    }
+
     public static final class Listener {
         @SubscribeEvent
-        public void onForce(ForgeChunkManager.ForceChunkEvent e) { held(e.getTicket().world, e.getLocation(), 1); }
+        public void onForce(ForgeChunkManager.ForceChunkEvent e) {
+            if (e.getTicket() != luaPosting) held(e.getTicket().world, e.getLocation(), 1);
+        }
 
         @SubscribeEvent
-        public void onUnforce(ForgeChunkManager.UnforceChunkEvent e) { held(e.getTicket().world, e.getLocation(), -1); }
+        public void onUnforce(ForgeChunkManager.UnforceChunkEvent e) {
+            if (e.getTicket() != luaPosting) held(e.getTicket().world, e.getLocation(), -1);
+        }
+
+        @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.LOWEST)
+        public void forceToLua(ForgeChunkManager.ForceChunkEvent e) { toLua(true, e.getTicket(), e.getLocation()); }
+
+        @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.LOWEST)
+        public void unforceToLua(ForgeChunkManager.UnforceChunkEvent e) { toLua(false, e.getTicket(), e.getLocation()); }
     }
 }

@@ -1013,6 +1013,30 @@ void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, 
 
 int recipe_book_button_hit(int x, int y, int mx, int my) { return hit(x, y, 20, 18, mx, my); }
 
+/* [forgegui2] gui_container.h: "this.recipeButton = new GuiButtonImage(10, x, y, 20, 18, ...);
+ * this.buttonList.add(this.recipeButton)" */
+void cs_book_button_init(ContainerScreen *cs, int x, int y) {
+    button_init(&cs->book_button, 10, x, y, 20, 18, "");
+    screen_button_ref(&cs->book_button);
+}
+
+void cs_book_button_draw(ContainerScreen *cs, const char *texture, int u, int v, int mx, int my) {
+    const Button *b = &cs->book_button;
+    if (!b->visible || b->removed) return;
+    tex_bind(texture);
+    glColor4f(1, 1, 1, 1);
+    gui_draw_tex(b->x, b->y, u, v + (hit(b->x, b->y, b->w, b->h, mx, my) ? 19 : 0), b->w, b->h);
+}
+
+/* GuiScreen.mouseClicked over the button: ActionPerformedEvent.Pre (game.c), the sound, actionPerformed, Post;
+ * [forgegui3] past it, the mods' buttons (game.c screen_buttons_click: [forgegui4] each the press is on) */
+int cs_book_button_press(ContainerScreen *cs, int mx, int my, int button, ScreenAction act) {
+    Button *own[1] = {&cs->book_button};
+    if (button != 0) return 0;
+    int on = button_hit(&cs->book_button, mx, my);
+    return screen_buttons_click(own, 1, mx, my, act) == 2 ? 2 : on;
+}
+
 /* ---------------------------------------------------------------- placing a recipe
  * ContainerPlayer/ContainerWorkbench + RecipeItemHelper on the server; done locally here. */
 /* InventoryPlayer.storeItemStack: the selected slot, the off hand (40), then the main inventory - a stack that
@@ -1259,8 +1283,9 @@ int recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx,
             return 1;
         }
     }
-    /* clicks inside the panel are swallowed so they do not reach the container slots */
-    return hit(rb->x, rb->y, RB_W, RB_H, mx, my);
+    /* clicks inside the panel are swallowed so they do not reach the container slots ([forgegui4] the buttonList's
+     * buttons get them: vanilla's false) */
+    return hit(rb->x, rb->y, RB_W, RB_H, mx, my) ? 2 : 0;
 }
 
 int recipe_book_key(RecipeBook *rb, ContainerScreen *cs, Game *g, int key, uint32_t chr) {
@@ -1291,3 +1316,5 @@ void recipe_book_server_ghost(int recipe) {
     if (!g_live_book || recipe < 0 || recipe >= crafting_recipe_count()) return;
     g_live_book->ghost = recipe;
 }
+
+int recipe_book_ghost(void) { return g_live_book ? g_live_book->ghost : -1; }

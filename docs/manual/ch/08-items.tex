@@ -1138,6 +1138,21 @@ copies a written book with a tag onto $k$ writable books: $k$ written books with
 $+1$, allowed while the original's generation is below 2 (at 2 the recipe matches but gives nothing); the original
 stays in the grid.
 
+Reading a written book, the screen keeps the page shown as its text components (\java{cachedComponents}): the page's
+JSON is read into components --- in the order \java{ITextComponent}'s iterator gives them, a translation's pieces
+included --- and split into lines of 116 pixels by \java{GuiUtilRenderComponents.splitText} with both of its flags
+set: a newline ends a line, a component that does not fit is cut at its last space (the space dropped) or moved whole
+to the next line when it has no space, and every piece keeps its style's formatting codes in front of its text. A line
+is drawn as its pieces' texts one after another, so a component with no colour or format of its own goes on in the
+codes of the one before it, as in vanilla. A page that is not a component's JSON is drawn as plain text, an invalid
+book tag as ``* Invalid book tag *''. The component under the pointer (\java{getClickedComponentAt}) shows its hover
+event (\texttt{show\_text}, \texttt{show\_item}, \texttt{show\_entity}, as in the chat), and a left click on it runs its click
+event: \texttt{change\_page} turns to that page when the book has it, \texttt{run\_command} sends the value as chat and
+closes the book, \texttt{open\_url} opens the browser (with Web Links on, after \java{GuiConfirmOpenLink} with Prompt on
+Links, the book shown again at the same page after the answer), \texttt{open\_file} opens the file and
+\texttt{suggest\_command} does nothing. A click that was used ends there: no button of the screen --- a mod's
+neither --- is pressed under it.
+
 \section{Tests}
 
 \src{tests/test\_items.c} (68 checks) covers stack sizes, durability and subtypes of 57 items, enchantability and food

@@ -273,10 +273,10 @@ static void test_plant_drops(World *w) {
     kill_items(w);
     /* Block.spawnAsEntity honours the doTileDrops game rule */
     set_block(w, X, Y, Z, 4, 0);
-    nbt_set_string(w->info.game_rules, "doTileDrops", "false");
+    gamerule_set(w, "doTileDrops", "false");
     block_drop_as_item(block_by_id(4), w, X, Y, Z, world_get_state(w, X, Y, Z), 0);
     int off = count_items(w, 4, -1);
-    nbt_set_string(w->info.game_rules, "doTileDrops", "true");
+    gamerule_set(w, "doTileDrops", "true");
     block_drop_as_item(block_by_id(4), w, X, Y, Z, world_get_state(w, X, Y, Z), 0);
     int on = count_items(w, 4, -1);
     CHECK("doTileDrops false -> no block drops; true -> cobblestone", off == 0 && on == 1, "%d %d", off, on);
@@ -902,6 +902,35 @@ static const Nbt *sub_tag(const Nbt *t, const char *a, const char *b) {
     return x && b ? nbt_get(x, b) : x;
 }
 
+/* BlockCauldron with a full inventory: the bucket of water that does not fit is EntityPlayer.dropItem(stack, false) -
+ * an item entity of it - and the stack the player holds stays (it used to be thrown instead, the new one leaked) */
+static void test_cauldron_full_inventory(World *w, Player *p) {
+    enum { X = 130, Y = 5, Z = 40 };
+    clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 3, Z + 3);
+    floor_at(w, X - 3, Z - 3, X + 3, Z + 3, Y - 1);
+    kill_items(w);
+    p->game_type = 0; p->is_creative = 0; p->allow_edit = 1;
+    entity_set_position(&p->e, X + 1.5, Y, Z + 0.5);
+    for (int i = 0; i < 36; i++) { stack_free(&p->main[i]); p->main[i] = stack_make(1, 64, 0); }
+    stack_free(&p->main[p->current_item]);
+    p->main[p->current_item] = stack_make(325, 16, 0);             /* empty buckets */
+    set_block(w, X, Y, Z, 118, 3);                                    /* a full cauldron */
+    Vec3d hit = {0.5, 1.0, 0.5};
+    player_use_item_on_block(p, X, Y, Z, FACE_UP, hit, 0);
+    int dropped = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_ITEM && !e->isDead && e->item.id == 326 && e->item.count == 1) dropped++;
+    }
+    const ItemStack *held = &p->main[p->current_item];
+    int level = block_state_meta(world_get_state(w, X, Y, Z));
+    CHECK("cauldron, full inventory: the water bucket is dropped, the buckets stay held", dropped == 1 &&
+          held->id == 325 && held->count == 15 && level == 0, "dropped %d held %d x%d level %d", dropped, held->id, held->count, level);
+    for (int i = 0; i < 36; i++) { stack_free(&p->main[i]); memset(&p->main[i], 0, sizeof p->main[i]); }
+    kill_items(w);
+    clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 3, Z + 3);
+}
+
 static void test_tile_items(World *w, Player *p) {
     enum { X = 120, Y = 5, Z = 40 };
     clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 3, Z + 3);
@@ -1397,8 +1426,7 @@ int main(int argc, char **argv) {
     World *w = testworld_open(root, "flat_test");
     if (!w) return 1;
     w->read_only = 1;
-    if (!w->info.game_rules) w->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
-    nbt_set_string(w->info.game_rules, "doMobSpawning", "false");
+    gamerule_set(w, "doMobSpawning", "false");
     for (int cx = 1; cx <= 4; cx++)
         for (int cz = 1; cz <= 4; cz++) world_get_chunk(w, cx, cz);
     g_test_world = w;
@@ -1422,6 +1450,7 @@ int main(int argc, char **argv) {
     test_double_plant_shears(w, p);
     test_command_blocks(w);
     test_tile_items(w, p);
+    test_cauldron_full_inventory(w, p);
     test_parity_sweep_blocks(w, p);
 
     printf("%d passed, %d failed\n", passes, fails);

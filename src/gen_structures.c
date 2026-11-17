@@ -704,6 +704,38 @@ static void lmap_free(LongMap *m) {
 }
 static inline int64_t chunk_key(int cx, int cz) { return (int64_t)(((uint64_t)(uint32_t)cx) | ((uint64_t)(uint32_t)cz << 32)); }
 
+/* [luastruct] the same map for a mod's own MapGenStructure (mod_lua_struct.lua keeps the starts; this keeps where
+ * structureMap would hold their keys): put in the order recursiveGenerate puts them, read back in values() order */
+struct GenStructOrder { LongMap map; };
+static Start g_order_mark;   /* every value: only the keys are wanted */
+GenStructOrder *gen_struct_order_new(void) {
+    GenStructOrder *o = xcalloc(1, sizeof *o);
+    lmap_init(&o->map);
+    return o;
+}
+void gen_struct_order_put(GenStructOrder *o, int cx, int cz) { if (o) lmap_put(&o->map, chunk_key(cx, cz), &g_order_mark); }
+int gen_struct_order_size(const GenStructOrder *o) { return o ? o->map.size : 0; }
+/* the keys in structureMap.values()' order, as x, z pairs: the null key (chunk 0, 0) first, then the slots from the
+ * top down (lmap_next); returns how many */
+int gen_struct_order_list(const GenStructOrder *o, int *xz, int max) {
+    int n = 0;
+    if (!o) return 0;
+    if (o->map.has_null && n < max) { xz[n * 2] = 0; xz[n * 2 + 1] = 0; n++; }
+    for (int pos = o->map.n; --pos >= 0 && n < max;)
+        if (o->map.key[pos] != 0) {
+            xz[n * 2] = (int)(int32_t)(uint32_t)((uint64_t)o->map.key[pos] & 0xFFFFFFFFu);
+            xz[n * 2 + 1] = (int)(int32_t)(uint32_t)((uint64_t)o->map.key[pos] >> 32);
+            n++;
+        }
+    return n;
+}
+void gen_struct_order_free(GenStructOrder *o) {
+    if (!o) return;
+    free(o->map.key);
+    free(o->map.val);
+    free(o);
+}
+
 /* ---- MapGenStructure instances ---- */
 typedef struct MapGenS {
     int type, enabled;              /* enabled: the generator generates and populates this structure */

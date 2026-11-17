@@ -304,6 +304,8 @@ const char *modlua_ext_block_def(lua_State *ls, int t, ModBlockDef *d) {
             int finite = !strcmp(fb, "finite");
             if (!finite && strcmp(fb, "classic")) return "fluid_block is classic or finite";
             d->fluid = MOD_FLUID_FORGE;
+            /* BlockFluidBase.getPackedLightmapCoords: past the surface is above it, below for a gas (densityDir) */
+            d->fluid_light = 1 | (tnum(ls, t, "fluid_density", 1) <= 0 ? 2 : 0);
             d->has_state_flags = 1;
             for (int m = 0; m < 16; m++)
                 d->state_flags[m] = (uint8_t)(MSF_VALID | MSF_NO_COLLISION | (finite || m == 0 ? MSF_COLLIDE_LIQUID : 0));
@@ -573,6 +575,22 @@ static int tile_index(const char *id) {
     for (int i = 0; id && i < g_tile_count; i++) if (!strcmp(g_tile_ids[i], id)) return i;
     return -1;
 }
+/* [luasys] tile types whose record carries fields of the Lua side's at its root, beside id and LuaData: a
+ * TileFluidHandler's tank (FluidTank.writeToNBT into the tile's own compound), mod_lua_fluid.lua's tile_root_save /
+ * tile_root_load */
+static unsigned char g_tile_root[MAX_LUA_TILES];
+void modlua_tile_root_fields(const char *id) { int ti = tile_index(id); if (ti >= 0) g_tile_root[ti] = 1; }
+static int tile_root(const char *id) { int ti = tile_index(id); return ti >= 0 && g_tile_root[ti]; }
+/* the tile table on the stack's top reads its root fields from its record (TileEntity.readFromNBT) */
+void modlua_tile_root_load(const Nbt *tag) {
+    lua_getfield(L, -1, "id");
+    int on = tile_root(lua_tostring(L, -1));
+    lua_pop(L, 1);
+    if (!on || !tag || !modlua_glue_fn("tile_root_load")) return;
+    lua_pushvalue(L, -2);
+    push_nbt(L, tag);
+    modlua_glue_call(2, 0);
+}
 
 static void world_key(char *out, size_t cap, const World *w) { snprintf(out, cap, "%d%c", w->dimension, w->is_remote ? 'c' : 's'); }
 static void tile_key(char *out, size_t cap, const World *w, int x, int y, int z) {
@@ -660,6 +678,7 @@ static void t_load(void *ctx, World *w, int x, int y, int z, const Nbt *tag) {
     mods_lock();
     tile_new(w, x, y, z, ti, tag);
     modlua_ent_tile_load(w, x, y, z, g_tile_ids[ti], tag);   /* [luaent] its inventory, before on_load sees it */
+    modlua_tile_root_load(tag);   /* [luasys] readFromNBT of the root's fields */
     tile_call(-1, "on_load", 0, w);
     lua_pop(L, 1);
     mods_unlock();
@@ -695,6 +714,20 @@ static Nbt *tile_record(void) {
     d = lua_istable(L, -1) ? to_nbt(L, -1, "LuaData", 0) : NULL;
     lua_pop(L, 1);
     if (d) nbt_add(t, d);
+    if (tile_root(nbt_string(t, "id", NULL)) && modlua_glue_fn("tile_root_save")) {   /* [luasys] writeToNBT's root fields */
+        lua_pushvalue(L, -2);
+        modlua_glue_call(1, 1);
+        if (lua_istable(L, -1)) {
+            int r = lua_gettop(L);
+            lua_pushnil(L);
+            while (lua_next(L, r)) {
+                Nbt *c = lua_type(L, -2) == LUA_TSTRING ? to_nbt(L, -1, lua_tostring(L, -2), 0) : NULL;
+                if (c) nbt_add(t, c);
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+    }
     return t;
 }
 
@@ -1361,7 +1394,17 @@ ModDrawList *modlua_draw_begin(ModDrawList *out, float partial, int width, int h
 }
 void modlua_draw_end(ModDrawList *prev) { g_dl = prev; }
 
-static int pass_wanted(int pass) { return pass == MOD_PASS_TILES ? g_remote_tiles > 0 : g_render_count[pass == MOD_PASS_HUD] > 0; }
+/* [luagui] the world pass's draw object for a RenderWorldLastEvent handler (push_event): what it draws goes into the
+ * recording being made, as a sc.render.on("world") callback's does */
+void modlua_push_world_draw(float partial) {
+    if (g_dl) push_draw(MOD_PASS_WORLD, partial, 0, 0);
+    else lua_pushnil(L);
+}
+
+static int pass_wanted(int pass) {
+    if (pass == MOD_PASS_WORLD && mods_listened(MOD_EV_RENDER_WORLD_LAST)) return 1;   /* [luagui] */
+    return pass == MOD_PASS_TILES ? g_remote_tiles > 0 : g_render_count[pass == MOD_PASS_HUD] > 0;
+}
 
 /* One pass's callbacks, recorded into out. The caller holds the locks. */
 static void record_pass(int pass, float partial, int width, int height, ModDrawList *out) {
@@ -1406,6 +1449,17 @@ static void record_pass(int pass, float partial, int width, int height, ModDrawL
             lua_pop(L, 1);
         }
         lua_pop(L, 2);
+        /* [luagui] RenderWorldLastEvent (ForgeHooksClient.dispatchRenderLast, after the world, before the hand): a
+         * bus event whose handlers draw into this recording through e.draw */
+        if (pass == MOD_PASS_WORLD && mods_listened(MOD_EV_RENDER_WORLD_LAST)) {
+            ModEvent ev;
+            memset(&ev, 0, sizeof ev);
+            ev.type = MOD_EV_RENDER_WORLD_LAST;
+            ev.w = g_game.world;
+            ev.f0 = partial;
+            mods_fire(&ev);
+            g_dl = out;
+        }
     }
     g_dl = NULL;
 }
@@ -1595,8 +1649,10 @@ static int l_models_cube(lua_State *ls) {
     return 1;
 }
 
-/* the quads of the list at idx (nested lists flattened) into out: MODS_QUAD_FLOATS each; the count */
-static int quads_of(int idx, float *out, int cap, int *particle) {
+/* the quads of the list at idx (nested lists flattened) into out: MODS_QUAD_FLOATS each, and their vertex colours
+ * into colors (4 each: a quad's color, one ARGB for all four, or colors, one per vertex - an UnpackedBakedQuad's
+ * COLOR element; white and opaque without); the count */
+static int quads_of(int idx, float *out, uint32_t *colors, int cap, int *particle) {
     int n = 0;
     idx = idx < 0 ? lua_gettop(L) + idx + 1 : idx;
     /* [luaevents] the reads are raw: the quads are the mod's tables, read outside any protected call */
@@ -1629,6 +1685,17 @@ static int quads_of(int idx, float *out, int cap, int *particle) {
             (lua_pushliteral(L, "shade"), lua_rawget(L, idx)); out[22] = lua_isnil(L, -1) || lua_toboolean(L, -1) ? 1.0f : 0.0f; lua_pop(L, 1);
             out[23] = (float)cull;
             out[24] = (float)si;
+            for (int v = 0; v < 4; v++) colors[v] = 0xFFFFFFFFu;
+            (lua_pushliteral(L, "color"), lua_rawget(L, idx));
+            if (lua_isnumber(L, -1)) for (int v = 0; v < 4; v++) colors[v] = (uint32_t)(int64_t)lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            (lua_pushliteral(L, "colors"), lua_rawget(L, idx));
+            for (int v = 0; lua_istable(L, -1) && v < 4; v++) {
+                lua_rawgeti(L, -1, v + 1);
+                if (lua_isnumber(L, -1)) colors[v] = (uint32_t)(int64_t)lua_tonumber(L, -1);
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
             if (*particle < 0) *particle = si;
             n = 1;
         }
@@ -1638,7 +1705,7 @@ static int quads_of(int idx, float *out, int cap, int *particle) {
     lua_pop(L, 1);
     for (int i = 1; i <= (int)lua_objlen(L, idx) && n < cap; i++) {
         lua_rawgeti(L, idx, i);
-        n += quads_of(-1, out + n * MODS_QUAD_FLOATS, cap - n, particle);
+        n += quads_of(-1, out + n * MODS_QUAD_FLOATS, colors + n * 4, cap - n, particle);
         lua_pop(L, 1);
     }
     return n;
@@ -1646,6 +1713,7 @@ static int quads_of(int idx, float *out, int cap, int *particle) {
 
 #define MAX_LUA_QUADS 512
 static float g_quad_buf[MAX_LUA_QUADS * MODS_QUAD_FLOATS];
+static uint32_t g_quad_colors[MAX_LUA_QUADS * 4];
 
 /* the model function of the block (def at the top of the stack) for state s, called; the quad count */
 static int model_quads(BState s, World *w, int x, int y, int z, int *particle, int *ao) {
@@ -1670,7 +1738,7 @@ static int model_quads(BState s, World *w, int x, int y, int z, int *particle, i
     /* [luaent] Block.getExtendedState: what the model reads beyond the state, as a third argument */
     if (w) modlua_ent_push_extended(s, w, x, y, z);
     else lua_pushnil(L);
-    if (mod && run_as(mod, w, 3, 1)) { n = quads_of(-1, g_quad_buf, MAX_LUA_QUADS, particle); lua_pop(L, 1); }
+    if (mod && run_as(mod, w, 3, 1)) { n = quads_of(-1, g_quad_buf, g_quad_colors, MAX_LUA_QUADS, particle); lua_pop(L, 1); }
     return n;
 }
 
@@ -1719,7 +1787,7 @@ static void mh_bake(void *ctx) {
              * picks its model by the state a position has */
             for (int i = 0; i < b->state_count; i++) {
                 int particle, ao, n = model_quads(BS_MAKE(b->id, i), NULL, 0, 0, 0, &particle, &ao);
-                mods_models_block_state(b->id, i, g_quad_buf, n, ao, particle);
+                mods_models_block_state_c(b->id, i, g_quad_buf, n, ao, particle, g_quad_colors);
             }
             for (int m = 0; m < 16; m++) {
                 BState ms = b->cls->state_from_meta(b, m);
@@ -1749,7 +1817,7 @@ static void mh_resolve(void *ctx, World *w, int x, int y, int z) {
         lua_pop(L, 1);
         if (dyn) {
             int particle, ao, n = model_quads(s, w, x, y, z, &particle, &ao);
-            mods_models_position(x, y, z, g_quad_buf, n, ao, particle);
+            mods_models_position_c(x, y, z, g_quad_buf, n, ao, particle, g_quad_colors);
         }
     }
     lua_pop(L, 2);
@@ -2042,6 +2110,9 @@ static int lg_generate(void *ctx, const char *name, World *w, int cx, int cz, ui
     lua_pushinteger(L, cz); lua_setfield(L, -2, "z");
     lua_pushinteger(L, w ? w->dimension : 0); lua_setfield(L, -2, "dimension");
     lua_pushnumber(L, w ? (lua_Number)w->info.seed : 0); lua_setfield(L, -2, "seed");
+    /* [luasys] the seed exactly, as its halves (a Lua number is exact only to 2^53) */
+    lua_pushnumber(L, w ? (lua_Number)(int32_t)(uint32_t)((uint64_t)w->info.seed >> 32) : 0); lua_setfield(L, -2, "seed_hi");
+    lua_pushnumber(L, w ? (lua_Number)(uint32_t)(uint64_t)w->info.seed : 0); lua_setfield(L, -2, "seed_lo");
     reg_get(&K_CHUNK_MT);
     lua_setmetatable(L, -2);
     g_primer = primer;
@@ -2061,6 +2132,9 @@ static void lg_populate(void *ctx, const char *name, World *w, int cx, int cz) {
     lua_pushinteger(L, cz); lua_setfield(L, -2, "z");
     lua_pushinteger(L, w ? w->dimension : 0); lua_setfield(L, -2, "dimension");
     lua_pushnumber(L, w ? (lua_Number)w->info.seed : 0); lua_setfield(L, -2, "seed");
+    /* [luasys] the seed exactly, as its halves (a Lua number is exact only to 2^53) */
+    lua_pushnumber(L, w ? (lua_Number)(int32_t)(uint32_t)((uint64_t)w->info.seed >> 32) : 0); lua_setfield(L, -2, "seed_hi");
+    lua_pushnumber(L, w ? (lua_Number)(uint32_t)(uint64_t)w->info.seed : 0); lua_setfield(L, -2, "seed_lo");
     run_as(mod, w, 1, 0);
 }
 

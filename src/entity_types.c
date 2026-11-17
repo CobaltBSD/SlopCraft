@@ -241,10 +241,26 @@ const char *entity_type_name(const Entity *e) {
     }
 }
 
-int entity_is_type(const Entity *e, const char *name) {
+int (entity_is_type)(const Entity *e, const char *name) {
     if (!e || !name) return 0;
     const char *n = entity_type_name(e);
     return !strcmp(strip_ns(n), strip_ns(name));
+}
+
+/* entity_is_type's per-call-site cache (entity.h): eight slots, each the EntityType's address with the answer in its
+ * low bit (a type is at least 8-aligned), picked by the address. Only entities whose answer depends on their type
+ * alone are cached: entity_type_name is the type's name for them, and a type's name never changes. A slot is one
+ * word, written and read whole, so a client and a server thread sharing a call site can only miss, never mix up. */
+int entity_is_type_cached(const Entity *e, const char *name, uintptr_t cache[8]) {
+    const EntityType *t = e ? e->type : NULL;
+    if (!t || e->kind == ENT_PLAYER || (t->flags & ETF_UNKNOWN)) return (entity_is_type)(e, name);
+    uintptr_t key = (uintptr_t)t;
+    unsigned slot = (unsigned)(((uint64_t)key * 0x9E3779B97F4A7C15ull) >> 61);
+    uintptr_t v = __atomic_load_n(&cache[slot], __ATOMIC_RELAXED);
+    if ((v & ~(uintptr_t)1) == key) return (int)(v & 1);
+    int r = !strcmp(strip_ns(t->name), strip_ns(name));
+    __atomic_store_n(&cache[slot], key | (uintptr_t)r, __ATOMIC_RELAXED);
+    return r;
 }
 
 const EntityVT *entity_vt(const Entity *e) {

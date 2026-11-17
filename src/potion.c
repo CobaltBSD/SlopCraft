@@ -640,7 +640,6 @@ void entity_potion_drink(Entity *player, const ItemStack *potion) {
 }
 
 /* EntityPotion.onImpact (splash); lingering potions spawn an area effect cloud (mobs_misc.c) */
-Entity *area_effect_cloud_from_potion(Entity *potion_entity, const ItemStack *stack);
 
 static int living_filter(Entity *o, void *ctx) { (void)ctx; return entity_is_living(o) && !o->isDead; }
 

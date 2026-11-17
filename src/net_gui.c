@@ -20,6 +20,7 @@
 #include "net.h"
 #include "skins.h"   /* rendering (rnd) */
 #include "gui.h"
+#include "mods.h"          /* [luagui] RenderGameOverlayEvent.BossInfo */
 #include "gui_container.h"
 #include "gui_screens.h"
 #include "textures.h"
@@ -31,6 +32,7 @@
 #include "stats.h"          /* GuiStats.onStatsUpdated */
 #include "scoreboard.h"     /* single player scoreboard mirror and player name (commands agent) */
 #include "gui_enchant.h"     /* ContainerRepair.updateRepairOutput, run on this side too (see the anvil below) */
+#include "entity_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -199,22 +201,39 @@ static void craft_book_button_pos(ContainerScreen *cs, Game *g, int *x, int *y) 
 }
 
 static void craft_layout(ContainerScreen *cs, Game *g) {
-    if (g_craft_book) cs->left = recipe_book_layout(g_craft_book, cs, g, g->scaled_width, g->scaled_height);
+    if (g_craft_book) {
+        int bx, by;
+        cs->left = recipe_book_layout(g_craft_book, cs, g, g->scaled_width, g->scaled_height);
+        craft_book_button_pos(cs, g, &bx, &by);
+        cs_book_button_init(cs, bx, by);
+    }
 }
 
+/* GuiCrafting.actionPerformed: the recipe button toggles the book ([forgegui3] a mod's button of its id too) */
+static void craft_book_action(Screen *s, Game *g, Button *act) {
+    ContainerScreen *cs = s->data;
+    if (act->id != 10) return;
+    recipe_book_toggle(g_craft_book, cs, g);
+    craft_book_button_pos(cs, g, &cs->book_button.x, &cs->book_button.y);
+}
+
+/* GuiCrafting.mouseClicked: the recipe book first; it taking the press, or a narrow screen's open book, returns before
+ * super.mouseClicked - [forgegui4] no button of the list is pressed then, the mods' neither; then the buttons */
 static int craft_pre_click(ContainerScreen *cs, Game *g, int mx, int my, int button) {
-    int bx, by;
     if (!g_craft_book) return 0;
     craft_book_sync(cs);
-    craft_book_button_pos(cs, g, &bx, &by);
-    if (button == 0 && recipe_book_button_hit(bx, by, mx, my)) {
-        gui_play_click();
-        recipe_book_toggle(g_craft_book, cs, g);
-        return 1;
-    }
-    if (recipe_book_mouse_down(g_craft_book, cs, g, mx, my, button)) return 1;
-    recipe_book_slot_clicked(g_craft_book, 0);
+    int r = recipe_book_mouse_down(g_craft_book, cs, g, mx, my, button);
+    if (r == 1 || (recipe_book_narrow(g_craft_book) && recipe_book_visible(g_craft_book))) { screen_press_consumed(); return 1; }
+    /* super.mouseClicked: the loop, then - [forgegui5] whatever it did - the slot code (cs_mouse_down) */
+    if (cs_book_button_press(cs, mx, my, button, craft_book_action) == 2) return 1;
     return 0;
+}
+
+/* GuiCrafting.handleMouseClick: PlayerControllerMP.windowClick, then recipeBookGui.slotClicked(slot) - the ghost
+ * recipe dropped for a click on a slot (not on none: -999 outside the window) numbered up to 9 */
+static void craft_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
+    net_handle_click(cs, g, slot, button, type);
+    if (slot >= 0) recipe_book_slot_clicked(g_craft_book, slot);
 }
 
 static int craft_pre_key(ContainerScreen *cs, Game *g, int key, uint32_t chr) {
@@ -228,11 +247,7 @@ static void craft_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial
         recipe_book_draw(g_craft_book, cs, g, mx, my);
     }
     bg_full(cs);
-    if (g_craft_book) {
-        int bx, by;
-        craft_book_button_pos(cs, g, &bx, &by);
-        recipe_book_draw_button(g_craft_book, bx, by, cs->texture, 0, 168, mx, my);
-    }
+    if (g_craft_book) cs_book_button_draw(cs, cs->texture, 0, 168, mx, my);
 }
 
 static void craft_fg(ContainerScreen *cs, Game *g, int mx, int my) {
@@ -494,9 +509,11 @@ static void anvil_key(Screen *s, Game *g, int key, uint32_t chr) {
     cs_key(s, g, key, chr);
 }
 
+/* GuiRepair.mouseClicked: super.mouseClicked (GuiContainer's: the loop, the slots), then nameField.mouseClicked -
+ * [forgegui5] in that order */
 static void anvil_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
-    textfield_click(&g_anvil.name, mx, my, button);
     cs_mouse_down(s, g, mx, my, button);
+    textfield_click(&g_anvil.name, mx, my, button);
 }
 
 static void anvil_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -531,6 +548,12 @@ static void beacon_fg(ContainerScreen *cs, Game *g, int mx, int my) {
 
 static int net_win_tick(ContainerScreen *cs, Game *g);
 
+/* GuiBeacon.initGui after GuiContainer's: the confirm and cancel buttons; the powers wait for updateScreen */
+static void beacon_layout(ContainerScreen *cs, Game *g) {
+    (void)g;
+    beacon_view_init(&g_net_beacon, cs->left, cs->top);
+}
+
 static int beacon_net_tick(ContainerScreen *cs, Game *g) {
     if (net_win_tick(cs, g)) return 1;
     net_beacon_sync_fields();
@@ -539,18 +562,23 @@ static int beacon_net_tick(ContainerScreen *cs, Game *g) {
 }
 
 /* GuiScreen.mouseClicked over the buttons (an enabled one clicks, then actionPerformed), then GuiContainer's slots */
+/* GuiBeacon.actionPerformed's part past the buttons: a power chosen (tileBeacon.setField), confirm and cancel */
+static void beacon_acted(Screen *s, Game *g, int r) {
+    if (r == BEACON_BTN_POWER) {   /* tileBeacon.setField */
+        g_net.window_props[1] = g_net_beacon.primary;
+        g_net.window_props[2] = g_net_beacon.secondary;
+        return;
+    }
+    if (r == BEACON_BTN_CONFIRM) net_send_beacon(g_net_beacon.primary, g_net_beacon.secondary);
+    if (r == BEACON_BTN_CONFIRM || r == BEACON_BTN_CANCEL) game_display_screen(g, NULL);   /* CPacketCloseWindow */
+}
+
+/* GuiBeacon has GuiContainer's mouseClicked: the loop over buttonList, then - [forgegui5] whatever it did - the slot
+ * code (cs_mouse_down; not over the window confirm / cancel closed) */
 static void beacon_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
-    ContainerScreen *cs = s->data;
     if (button == 0) {
         net_beacon_sync_fields();
-        int r = beacon_view_click(&g_net_beacon, cs, mx, my, net_beacon_has_payment());
-        if (r == BEACON_BTN_POWER) {   /* tileBeacon.setField */
-            g_net.window_props[1] = g_net_beacon.primary;
-            g_net.window_props[2] = g_net_beacon.secondary;
-            return;
-        }
-        if (r == BEACON_BTN_CONFIRM) net_send_beacon(g_net_beacon.primary, g_net_beacon.secondary);
-        if (r == BEACON_BTN_CONFIRM || r == BEACON_BTN_CANCEL) { game_display_screen(g, NULL); return; }   /* CPacketCloseWindow */
+        beacon_view_click(&g_net_beacon, mx, my, net_beacon_has_payment(), beacon_acted);
     }
     cs_mouse_down(s, g, mx, my, button);
 }
@@ -560,7 +588,6 @@ static void beacon_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
  * horse that can be saddled and takes one saddle, the armour slot for one that wears armour (horse armour, or a
  * llama's carpet; one item), and a chested donkey, mule or llama shows its columns of chest slots; the screen draws
  * those slots' backgrounds and the animal turning to follow the mouse. */
-ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
 enum { NHF_SADDLE = 1, NHF_ARMOR = 2, NHF_LLAMA = 4 };
 static struct { int entity_id, flags, columns, size; } g_net_horse;
 
@@ -763,6 +790,8 @@ static void merchant_layout(ContainerScreen *cs, Game *g) {
     NetWinExt *x = ext(cs);
     button_init(&x->next, 1, cs->left + 120 + 27, cs->top + 24 - 1, 12, 19, "");
     button_init(&x->prev, 2, cs->left + 36 - 19, cs->top + 24 - 1, 12, 19, "");
+    screen_button_ref(&x->next);   /* [forgegui4] "this.addButton(new MerchantButton(...))": the buttonList */
+    screen_button_ref(&x->prev);
 }
 
 /* GuiMerchant.MerchantButton.drawButton: u 176 (+ width hovered, + 2 * width disabled), v 0 / height for back */
@@ -840,11 +869,22 @@ static void merchant_select(ContainerScreen *cs, int index) {
     net_send_trade_select(index);
 }
 
+/* GuiMerchant.actionPerformed compares the button it gets with its own two, so a mod's does nothing here */
+static void merchant_action(Screen *s, Game *g, Button *act) {
+    ContainerScreen *cs = s->data;
+    NetWinExt *x = ext(cs);
+    if (act == &x->next) merchant_select(cs, x->selected + 1);
+    else if (act == &x->prev) merchant_select(cs, x->selected - 1);
+}
+
 static void merchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     NetWinExt *x = ext(cs);
-    if (button == 0 && x->next.enabled && button_hit(&x->next, mx, my)) { gui_play_click(); merchant_select(cs, x->selected + 1); return; }
-    if (button == 0 && x->prev.enabled && button_hit(&x->prev, mx, my)) { gui_play_click(); merchant_select(cs, x->selected - 1); return; }
+    /* [forgegui4] mouseClicked's loop: its next and previous buttons (ActionPerformedEvent), then the mods'
+     * (game.c screen_buttons_click); one on its own buttons ends the press */
+    Button *own[2] = {&x->next, &x->prev};
+    /* [forgegui5] then GuiContainer's slot code (cs_mouse_down), a trade button pressed or not */
+    if (button == 0 && screen_buttons_click(own, 2, mx, my, merchant_action) == 2) return;
     cs_mouse_down(s, g, mx, my, button);
 }
 
@@ -862,20 +902,16 @@ static void cs_wheel_noop(Screen *s, Game *g, int delta) { (void)s; (void)g; (vo
 
 static const ScreenClass MERCHANT_CLASS = {
     "GuiMerchant", cs_init, merchant_draw, cs_tick, cs_key, merchant_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0
-};
+    cs_wheel_noop, cs_close, 0, cs_closed};
 static const ScreenClass ENCHANT_CLASS = {
     "GuiEnchantment", cs_init, enchant_screen_draw, cs_tick, cs_key, enchant_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0
-};
+    cs_wheel_noop, cs_close, 0, cs_closed};
 static const ScreenClass ANVIL_CLASS = {
     "GuiRepair", cs_init, anvil_draw, cs_tick, anvil_key, anvil_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0
-};
+    cs_wheel_noop, cs_close, 0, cs_closed};
 static const ScreenClass BEACON_CLASS = {
     "GuiBeacon", cs_init, cs_draw, cs_tick, cs_key, beacon_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0
-};
+    cs_wheel_noop, cs_close, 0, cs_closed};
 
 /* ---- the factory -------------------------------------------------------------------------------------- */
 static void add_server_slots(Container *c, int n, const int *xy) {
@@ -969,6 +1005,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         cs->layout = craft_layout;
         cs->pre_click = craft_pre_click;
         cs->pre_key = craft_pre_key;
+        cs->handle_click = craft_handle_click;
         break;
     }
     case NW_FURNACE: {
@@ -1064,10 +1101,9 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         cs->draw_bg = beacon_bg;
         cs->draw_fg = beacon_fg;
         cs->on_tick = beacon_net_tick;
+        cs->layout = beacon_layout;
         net_beacon_sync_fields();
-        beacon_view_init(&g_net_beacon, net_beacon_has_payment());   /* initGui; the powers wait for updateScreen */
-        g_net_beacon.built = 0;
-        g_net_beacon.nbtn = 2;
+        g_net_beacon.nbtn = 0;
         cls = &BEACON_CLASS;
         break;
     }
@@ -1552,6 +1588,27 @@ void net_boss_overlay_draw(Game *g) {
     for (int k = 0; k < n; k++) {
         const NetBossBar *b = order[k];
         int x = sw / 2 - 91, color = b->color >= 0 && b->color < 7 ? b->color : 0, overlay = b->overlay >= 0 && b->overlay < 5 ? b->overlay : 0;
+        /* [luagui] ForgeHooksClient.bossBarRenderPre: RenderGameOverlayEvent.BossInfo for this bar - cancelled, it is
+         * not drawn; the next bar is getIncrement() lower - and bossBarRenderPost after it */
+        ModHudInfo bi;
+        memset(&bi, 0, sizeof bi);
+        bi.boss_name = b->name;
+        bi.boss_percent = b->percent;
+        bi.boss_color = color;
+        bi.boss_overlay = overlay;
+        bi.boss_x = x;
+        bi.boss_y = y;
+        bi.boss_increment = 10 + 9;
+        bi.boss_darken = (b->flags & 1) != 0;
+        bi.boss_music = (b->flags & 2) != 0;
+        bi.boss_fog = (b->flags & 4) != 0;
+        memcpy(bi.boss_uuid, b->uuid, 16);   /* [forgegui] the Forge layer's answer for this bar (mods.c) */
+        if (g_hud_overlay_hook && !mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, g->partial, sw, g->scaled_height, &bi)) {
+            y += bi.boss_increment;
+            mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 1, g->partial, sw, g->scaled_height, NULL);
+            if (y >= g->scaled_height / 3) break;
+            continue;
+        }
         glColor4f(1, 1, 1, 1);
         tex_bind("textures/gui/bars.png");
         gui_draw_tex(x, y, 0, color * 5 * 2, 182, 5);
@@ -1562,7 +1619,8 @@ void net_boss_overlay_draw(Game *g) {
             if (overlay > 0) gui_draw_tex(x, y, 0, 80 + (overlay - 1) * 5 * 2 + 5, w, 5);
         }
         font_draw_shadow(b->name, (float)(sw / 2 - font_width(b->name) / 2), (float)(y - 9), 0xFFFFFF);
-        y += 10 + 9;
+        y += g_hud_overlay_hook ? bi.boss_increment : 10 + 9;
+        if (g_hud_overlay_hook) mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 1, g->partial, sw, g->scaled_height, NULL);
         if (y >= g->scaled_height / 3) break;
     }
     tex_bind("textures/gui/icons.png");
@@ -1706,6 +1764,16 @@ static void forge_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     glColor4f(1, 1, 1, 1);
 }
 
+/* [luasys] renderHoveredToolTip of the mod's subclass: what is under the pointer to its hook, as vanilla's
+ * hoveredSlot (nothing while an item is held, as vanilla draws no tooltip then) */
+static int forge_tooltip(ContainerScreen *cs, Game *g, int mx, int my) {
+    const NetForgeGuiHooks *h = forge_hooks_of(cs);
+    if (!h->tooltip) return 0;
+    int i = g->player && stack_empty(&g->player->cursor) ? cs->hovered : -1;
+    const ItemStack *st = i >= 0 && i < cs->c.count ? cs->c.slots[i].st : NULL;
+    return h->tooltip(forge_handle_of(cs), i, st, mx, my);
+}
+
 static void forge_post(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)g;
     if (forge_hooks_of(cs)->draw) forge_hooks_of(cs)->draw(forge_handle_of(cs), 2, mx, my, partial);
@@ -1780,6 +1848,7 @@ Screen *net_gui_forge_container_hooks(Game *g, int window_id, int handle, int xs
     cs->draw_bg = forge_bg;
     cs->draw_fg = forge_fg;
     cs->draw_post = forge_post;
+    cs->hovered_tooltip = forge_tooltip;
     cs->pre_click = forge_pre_click;
     cs->pre_key = forge_pre_key;
     cs->layout = forge_layout;
@@ -1866,19 +1935,20 @@ static void fs_wheel(Screen *s, Game *g, int delta) {
     if (delta && f->h->wheel)
         f->h->wheel(f->handle, mx / g->scale_factor, my / g->scale_factor, delta);
 }
-static void fs_close(Screen *s, Game *g) {
+static void fs_closed(Screen *s, Game *g) {
     ForgeScreen *f = s->data;
     (void)g;
     if (f->h->closed) f->h->closed(f->handle);
-    free(f);
+}
+static void fs_close(Screen *s, Game *g) {
+    (void)g;
+    free(s->data);
 }
 static const ScreenClass FORGE_SCREEN_CLASS = {
-    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 0
-};
+    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 0, fs_closed};
 /* the same, for a screen whose doesGuiPauseGame is true (vanilla's default: a mod's options screen) */
 static const ScreenClass FORGE_PAUSE_SCREEN_CLASS = {
-    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 1
-};
+    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 1, fs_closed};
 
 Screen *net_gui_forge_screen(Game *g, int handle) { return net_gui_forge_screen_hooks(g, handle, &g_net_forge_gui_hooks); }
 

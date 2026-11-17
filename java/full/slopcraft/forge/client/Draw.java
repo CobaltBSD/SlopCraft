@@ -718,7 +718,15 @@ public final class Draw {
         element(parent, ElementType.PORTAL);
         element(parent, ElementType.HOTBAR);
         element(parent, ElementType.CROSSHAIRS);
-        element(parent, ElementType.BOSSHEALTH);
+        // GuiIngameForge.renderBossHealth: "if (pre(BOSSHEALTH)) return;", GuiBossOverlay.renderBossHealth's bars
+        // (ForgeHooksClient.bossBarRenderPre / Post around each), post(BOSSHEALTH)
+        bossAnswers = new int[0];
+        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.BOSSHEALTH))) {
+            hudCancelled |= 1 << ElementType.BOSSHEALTH.ordinal();
+        } else {
+            bossBars(partial, res);
+            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.BOSSHEALTH));
+        }
         net.minecraft.entity.player.EntityPlayer player = mc.player;
         boolean bars = player != null && mc.playerController != null && mc.playerController.gameIsSurvivalOrAdventure();
         if (bars) {
@@ -744,20 +752,32 @@ public final class Draw {
         }
         element(parent, ElementType.POTION_ICONS);
         element(parent, ElementType.SUBTITLES);
+        // [luagui] GuiIngameForge.renderHUDText: the Text event is TEXT's Pre (no other is posted); the lists, each line
+        // on its box (Gui.drawRect, -1873784752) and a null skipped without its row; Post(TEXT) cancelled or not; then
+        // renderFPSGraph's FPS_GRAPH with the debug screen's lagometer
         java.util.ArrayList<String> left = new java.util.ArrayList<>(), right = new java.util.ArrayList<>();
-        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.TEXT))) {
+        if (post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Text(parent, left, right))) {
             hudCancelled |= 1 << ElementType.TEXT.ordinal();
         } else {
-            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Text(parent, left, right));
-            // GuiIngameForge.renderHUDText: the lists down the left and right edges
             net.minecraft.client.gui.FontRenderer fr = mc.fontRenderer;
-            for (int i = 0; i < left.size(); i++) if (left.get(i) != null) fr.drawStringWithShadow(left.get(i), 2, 2 + i * 10, 0xE0E0E0);
-            for (int i = 0; i < right.size(); i++) {
-                String s = right.get(i);
-                if (s != null) fr.drawStringWithShadow(s, width - fr.getStringWidth(s) - 2, 2 + i * 10, 0xE0E0E0);
+            int top = 2;
+            for (String msg : left) {
+                if (msg == null) continue;
+                net.minecraft.client.gui.Gui.drawRect(1, top - 1, 2 + fr.getStringWidth(msg) + 1, top + fr.FONT_HEIGHT - 1, -1873784752);
+                fr.drawString(msg, 2, top, 14737632);
+                top += fr.FONT_HEIGHT;
             }
-            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.TEXT));
+            top = 2;
+            for (String msg : right) {
+                if (msg == null) continue;
+                int w = fr.getStringWidth(msg), l = width - 2 - w;
+                net.minecraft.client.gui.Gui.drawRect(l - 1, top - 1, l + w + 1, top + fr.FONT_HEIGHT - 1, -1873784752);
+                fr.drawString(msg, l, top, 14737632);
+                top += fr.FONT_HEIGHT;
+            }
         }
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.TEXT));
+        if (mc.gameSettings.showDebugInfo && mc.gameSettings.showLagometer) element(parent, ElementType.FPS_GRAPH);
         // GuiIngameForge.renderChat: RenderGameOverlayEvent.Chat (its Pre, at the chat's corner: 0, height - 48), the
         // chat, then Post(CHAT) - with GuiNewChat's lines the engine's as they are drawn (r4: Quark's item icons read
         // them and the corner)
@@ -768,6 +788,90 @@ public final class Draw {
             post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.CHAT));
         post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.ALL));
         hudTail(partial, res);
+    }
+
+    /* [forgegui] GuiBossOverlay.renderBossHealth as Forge patches it, over the bars the engine's HUD drew this frame
+     * (Engine.bossBars: the server's SPacketUpdateBossInfo bars, or the integrated world's own): for each, from y 12,
+     * RenderGameOverlayEvent.BossInfo with the BossInfoClient, x, y and an increment of 10 + FONT_HEIGHT that a handler
+     * may change; j += getIncrement(); RenderGameOverlayEvent.Post(BOSSINFO); and no more bars once j reaches a third
+     * of the screen. Each bar's answer - cancelled (it is not drawn), its increment - is the engine's from the next
+     * frame on (bossAnswers, mods.c mods_boss_answers), as a cancelled element's is. */
+    private static int[] bossAnswers = new int[0];
+    public static int[] bossAnswers() { return bossAnswers; }
+    private static final java.util.Map<java.util.UUID, net.minecraft.client.gui.BossInfoClient> BOSS_INFOS = new java.util.HashMap<>();
+    private static final java.util.Map<java.util.UUID, Float> BOSS_PERCENTS = new java.util.HashMap<>();
+
+    private static void bossBars(float partial, net.minecraft.client.gui.ScaledResolution res) {
+        Object[] r = slopcraft.forge.Engine.bossBars();
+        if (r == null || r.length < 4) { BOSS_INFOS.clear(); BOSS_PERCENTS.clear(); return; }
+        long[] u = (long[]) r[0];
+        String[] names = (String[]) r[1];
+        float[] pc = (float[]) r[2];
+        int[] st = (int[]) r[3];
+        int n = names.length;
+        int[] answers = new int[n * 2];
+        java.util.Set<java.util.UUID> live = new java.util.HashSet<>();
+        Minecraft mc = Minecraft.getMinecraft();
+        int w = res.getScaledWidth(), j = 12;
+        for (int i = 0; i < n; i++) {
+            answers[i * 2 + 1] = 10 + mc.fontRenderer.FONT_HEIGHT;
+            if (j >= res.getScaledHeight() / 3) continue;   // (the loop's break: the engine draws none past it either)
+            java.util.UUID id = new java.util.UUID(u[i * 2], u[i * 2 + 1]);
+            live.add(id);
+            net.minecraft.client.gui.BossInfoClient info;
+            try { info = bossInfo(id, names[i], pc[i], st[i * 3], st[i * 3 + 1], st[i * 3 + 2]); }
+            catch (Throwable t) { Host.log(1, "forge: a boss bar: " + t); continue; }
+            int k = w / 2 - 91;
+            net.minecraftforge.client.event.RenderGameOverlayEvent.BossInfo ev = new net.minecraftforge.client.event.RenderGameOverlayEvent.BossInfo(
+                new net.minecraftforge.client.event.RenderGameOverlayEvent(partial, res), ElementType.BOSSINFO, info, k, j, 10 + mc.fontRenderer.FONT_HEIGHT);
+            answers[i * 2] = post(ev) ? 1 : 0;
+            answers[i * 2 + 1] = ev.getIncrement();
+            j += ev.getIncrement();
+            post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(
+                new net.minecraftforge.client.event.RenderGameOverlayEvent(partial, res), ElementType.BOSSINFO));
+        }
+        BOSS_INFOS.keySet().retainAll(live);
+        BOSS_PERCENTS.keySet().retainAll(live);
+        bossAnswers = answers;
+    }
+
+    /** the bar as GuiBossOverlay keeps it: a BossInfoClient made from SPacketUpdateBossInfo's ADD (the only way vanilla
+     *  makes one), the same object for the same uuid from frame to frame with its fields set as the bar has them now */
+    private static net.minecraft.client.gui.BossInfoClient bossInfo(java.util.UUID id, String name, float percent, int color,
+                                                                    int overlay, int flags) throws java.io.IOException {
+        net.minecraft.world.BossInfo.Color[] colors = net.minecraft.world.BossInfo.Color.values();
+        net.minecraft.world.BossInfo.Overlay[] overlays = net.minecraft.world.BossInfo.Overlay.values();
+        net.minecraft.world.BossInfo.Color c = colors[color >= 0 && color < colors.length ? color : 0];
+        net.minecraft.world.BossInfo.Overlay o = overlays[overlay >= 0 && overlay < overlays.length ? overlay : 0];
+        net.minecraft.client.gui.BossInfoClient info = BOSS_INFOS.get(id);
+        // the engine has the name as getFormattedText gave it: its text, without the reset formatting ends with
+        String text = name.endsWith("§r") ? name.substring(0, name.length() - 2) : name;
+        if (info == null) {
+            net.minecraft.network.PacketBuffer buf = new net.minecraft.network.PacketBuffer(io.netty.buffer.Unpooled.buffer());
+            buf.writeUniqueId(id);
+            buf.writeEnumValue(net.minecraft.network.play.server.SPacketUpdateBossInfo.Operation.ADD);
+            buf.writeTextComponent(new net.minecraft.util.text.TextComponentString(text));
+            buf.writeFloat(percent);
+            buf.writeEnumValue(c);
+            buf.writeEnumValue(o);
+            buf.writeByte(flags & 7);
+            net.minecraft.network.play.server.SPacketUpdateBossInfo p = new net.minecraft.network.play.server.SPacketUpdateBossInfo();
+            p.readPacketData(buf);
+            info = new net.minecraft.client.gui.BossInfoClient(p);
+            BOSS_INFOS.put(id, info);
+            BOSS_PERCENTS.put(id, percent);
+            return info;
+        }
+        if (!name.equals(info.getName().getFormattedText()) && !text.equals(info.getName().getUnformattedText()))
+            info.setName(new net.minecraft.util.text.TextComponentString(text));
+        Float was = BOSS_PERCENTS.put(id, percent);   // (setPercent starts BossInfoClient's easing from where it is)
+        if (was == null || was != percent) info.setPercent(percent);
+        info.setColor(c);
+        info.setOverlay(o);
+        info.setDarkenSky((flags & 1) != 0);
+        info.setPlayEndBossMusic((flags & 2) != 0);
+        info.setCreateFog((flags & 4) != 0);
+        return info;
     }
 
     /** what follows the HUD whether or not it was drawn */

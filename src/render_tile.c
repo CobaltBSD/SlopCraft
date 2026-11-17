@@ -19,12 +19,12 @@
 #include "particles.h"
 #include "events.h"
 #include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
+#include "tile_tick.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);                          /* tileentity.c */
 float tile_shulker_progress(World *w, int x, int y, int z, float partial);
 
 #define PI_F ((float)M_PI)
@@ -1105,7 +1105,6 @@ typedef enum { TE_NONE, TE_CHEST, TE_ENDER_CHEST, TE_SHULKER, TE_SIGN, TE_BANNER
  * shows its (mirrored, rotated) bounding box when in SAVE mode or with "show bounding box"; SAVE mode with "show air"
  * also marks every air (blue) and structure void (red) block inside it with a small black-outlined box. Full bright,
  * no fog, blended. */
-int player_can_use_command_block(Entity *player);   /* glue.c */
 
 static int nbt_enum(const Nbt *t, const char *key, const char *const *names, int n, int def) {
     const char *v = nbt_string(t, key, "");
@@ -1249,7 +1248,6 @@ static void render_structure(World *w, int x, int y, int z, const Nbt *t, float 
     glColor4f(1, 1, 1, 1);
 }
 
-int render_damaged_list(int (*out)[4], int max);   /* render_entities.c: RenderGlobal.damagedBlocks */
 
 /* the block entity compound at x/y/z in its chunk's list (NULL when none) */
 static const Nbt *tile_find_nbt(World *w, int x, int y, int z) {

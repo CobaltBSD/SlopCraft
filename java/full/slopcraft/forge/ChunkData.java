@@ -106,7 +106,14 @@ public final class ChunkData {
                 return Tiles.bytes(r);
             }
             NBTTagCompound root = Tiles.nbt(data);
-            if (caps != null) root.getCompoundTag("Level").setTag("ForgeCaps", caps);
+            if (caps != null) {
+                // one CapabilityDispatcher per chunk in Forge, so one ForgeCaps: the entries already there (the Lua
+                // mods' chunk capabilities, written before this) stay beside the Java providers' own
+                NBTTagCompound level = root.getCompoundTag("Level");
+                NBTTagCompound all = level.getCompoundTag("ForgeCaps");
+                for (String k : caps.getKeySet()) all.setTag(k, caps.getTag(k));
+                level.setTag("ForgeCaps", all);
+            }
             if (c != null) Events.post(new ChunkDataEvent.Save(c, root));
             return Tiles.bytes(root);
         } catch (Throwable t) {

@@ -540,6 +540,7 @@ int   world_light_from_neighbors(World *w, int x, int y, int z);
 int   living_is_valid_light_level(Entity *e);                     /* EntityMob.isValidLightLevel */
 int   world_is_air(World *w, int x, int y, int z);
 int   world_contains_any_liquid(World *w, AABB bb);
+/* World.checkNoEntityCollision(box, except): 1 if no live entity that preventEntitySpawning intersects (glue.c) */
 int   world_check_no_entity_collision(World *w, AABB box, Entity *except);
 /* ageable */
 void  ageable_set_growing_age(Entity *e, int age);
@@ -701,6 +702,8 @@ int   spawner_can_creature_type_spawn_at(int placement, World *w, int x, int y, 
 /* IChunkGenerator.getPossibleCreatures: the spawn list at a position, structures (swamp hut / ocean monument /
  * nether fortress) overriding the biome's. Returns the number of entries written. */
 int   spawner_possible_creatures(World *w, int cat, int x, int y, int z, const char **names, int *weights, int max);
+/* [forgegui] the same after WorldEvent.PotentialSpawns (the Forge layer's, then the Lua mods'), with each entry's orig */
+int   spawner_potential_spawns(World *w, int cat, int x, int y, int z, const char **names, int *weights, int *origs, int max);
 int   world_sea_level(World *w);                 /* World.getSeaLevel (spawner.c) */
 
 /* ------------------------------------------------------------------ MobSpawnerBaseLogic (spawner.c)
@@ -791,5 +794,100 @@ int   entity_material_acceleration(World *w, AABB bb, const Material *m, Entity 
  * whole onUpdate of (items, experience orbs) */
 void  entity_client_base_update(Entity *e);
 void  entity_client_water_movement(Entity *e);
+
+/* combat.c */
+void combat_tracker_free(struct CombatTracker *t);
+
+/* dimension.c */
+void dimension_entity_in_portal(Entity *e, int x, int y, int z);
+
+/* entity.c */
+void entity_free_living(Entity *e);   /* attributes, modifiers, combat tracker, shoulder parrots */
+const char *fall_sound(SoundTypeId t);
+void entity_handle_falling(Entity *e, double dy, int on_ground);   /* EntityPlayerMP.handleFalling */
+void entity_spawn_tnt_chain(World *w, double x, double y, double z, Entity *placer);
+Entity *entity_tnt_placer(Entity *tnt);
+
+/* glue.c */
+RayHit player_ray_trace_liquid(Entity *e, int stop_on_liquid);   /* Item.rayTrace */
+
+/* leash.c */
+float leash_distance(const Entity *e, const Entity *h);
+Vec3d leash_follow_offset(const Entity *e, const Entity *h, float f);
+
+/* mobs_hostile.c */
+void endermite_set_player_spawned(Entity *e, int v);
+
+/* mobs_hostile2.c */
+int guardian_has_targeted_entity(const Entity *e);
+float guardian_attack_animation_scale(const Entity *e, float partial);
+int shulker_try_teleport(Entity *e);
+void shulker_client_set_attached(Entity *e, int present, int x, int y, int z);
+void vex_setup(Entity *vex, Entity *owner, int bx, int by, int bz, int life);
+Entity *evoker_fangs_create(World *w, double x, double y, double z, float yaw, int warmup, Entity *owner);
+void wither_ignite(Entity *e);
+void mobs_hostile2_register(void (*reg)(const EntityType *t));
+
+/* mobs_misc.c */
+void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thundering);   /* thunder */
+Entity *area_effect_cloud_create(World *w, double x, double y, double z);
+void area_effect_cloud_setup(Entity *c, float radius, float radius_on_use, int wait, int duration, int radius_per_tick_mode);
+void area_effect_cloud_add_effect(Entity *c, int potion, int duration, int amplifier, int ambient, int particles);
+int area_effect_cloud_bottle_breath(World *w, Entity *player);
+void area_effect_cloud_set_owner(Entity *c, Entity *owner, int particle);
+Entity *area_effect_cloud_from_potion(Entity *pe, const ItemStack *st);
+Entity *boat_create(World *w, double x, double y, double z, int type);
+int minecart_loot_pending(Entity *e);   /* */   /* gui_enchant.h (pulling in gui.h is not wanted here) */
+ItemStack *minecart_inventory(Entity *e, int *count);   /* EntityMinecartContainer's slots (addLoot first) */
+void minecart_handle_status(Entity *e, int state);
+Entity *minecart_container_at(World *w, int x, int y, int z);
+int minecart_spectator_open(Entity *e, Entity *player);
+int hanging_set_position(Entity *e, double x, double y, double z);
+void hanging_broken_by_move(Entity *e);
+void armor_stand_handle_status(Entity *e, int state);
+void firework_status_explode(Entity *e);
+Entity *firework_create(World *w, double x, double y, double z, const ItemStack *st);
+void ender_eye_move_towards(Entity *e, int x, int y, int z);
+int spawn_egg_right_click(World *w, Entity *player, ItemStack *stack);
+
+/* mobs_passive.c */
+void pig_set_saddled(Entity *e, int s);
+int pig_boost(Entity *e);
+void sheep_set_color(Entity *e, int color);
+void sheep_handle_status(Entity *e, int state);
+void chicken_set_jockey(Entity *e, int j);
+void rabbit_on_set_move_to(Entity *e, double *speed);
+void rabbit_handle_status(Entity *e, int state);
+void wolf_handle_status(Entity *e, int state);
+
+/* mobs_passive2.c */
+void horse_set_jump_power(Entity *e, int n);   /* IJumpingMount.setJumpPower */
+const char *parrot_mimic_key_at(int i);
+void parrot_play_ambient_sound(World *w, Entity *entity);
+void parrot_set_partying_near(World *w, int x, int y, int z, int playing);
+void squid_handle_status(Entity *e, int state);
+void mobs_passive2_register(void (*reg)(const EntityType *t));
+ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);
+void horse_inventory_changed(Entity *e, const ItemStack *old_armor_stack);
+void villager_verify_selling_item(Entity *e, const ItemStack *st);
+
+/* pathfinding.c */
+PathNodeType nav_node_type_for_entity(Entity *e, int x, int y, int z);
+void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s);
+
+/* projectiles.c */
+void arrow_after_move(Entity *e);
+void projectile_set_shooter(Entity *e, Entity *shooter);
+void pearl_before_change_dimension(Entity *e, int dim);   /* EntityEnderPearl.changeDimension */
+void arrow_handle_status(Entity *e, int state);
+void thrown_set_item(Entity *p, ItemStack st);
+void throwable_handle_status(Entity *e, int state);
+Entity *fireball_create(World *w, const char *name, Entity *shooter, double ax, double ay, double az);
+void fireball_set_explosion_power(Entity *fb, int power);
+void wither_skull_set_invulnerable(Entity *s, int v);
+Entity *shulker_bullet_create(World *w, Entity *owner, Entity *target, int axis);
+float fishing_hook_liquid_height(World *w, int x, int y, int z);
+void fishing_hook_handle_status(Entity *e, int state);
+int ender_eye_launch(World *w, Entity *player);
 
 #endif

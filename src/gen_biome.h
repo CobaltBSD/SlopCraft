@@ -509,4 +509,10 @@ void end_free(ChunkGenerator *g);
 struct Chunk *end_generate(ChunkGenerator *g, struct World *w, int cx, int cz);
 void end_populate(ChunkGenerator *g, struct World *w, int cx, int cz);
 
+/* gen_features.c */
+int gen_pick_random_flower(int biome, JRandom *rand, int x, int z);   /* Biome.pickRandomFlower */
+
+/* gen_noise.c */
+void gen_noise_prewarm(void);
+
 #endif

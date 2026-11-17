@@ -95,4 +95,32 @@ void tile_tick_forget_world(World *w);
 int *tile_gateway_cooldown(World *w, int x, int y, int z);
 int tile_dropper_insert(World *w, int x, int y, int z, int side, const ItemStack *one);
 
+/* tileentity.c */
+Nbt *tile_get(World *w, int x, int y, int z);
+void tile_client_lock(World *w);   /* edits of the client world's tile entities */
+void tile_client_unlock(World *w);
+void tile_remove(World *w, int x, int y, int z);
+Nbt *tile_get_or_create(World *w, int x, int y, int z);
+void tile_on_block_changed(World *w, int x, int y, int z, BState old_state, BState new_state);
+int tile_sign_execute_command(World *w, int x, int y, int z, Entity *player);   /* 0 if no tile */
+int tile_comparator_output(World *w, int x, int y, int z);
+void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st);
+void tile_drop_inventory(World *w, int x, int y, int z);   /* InventoryHelper.dropInventoryItems */
+void tile_set_custom_name(World *w, int x, int y, int z, const char *name);
+ItemStack tile_jukebox_get_record(World *w, int x, int y, int z);   /* copy; empty if none / no tile */
+void tile_jukebox_set_record(World *w, int x, int y, int z, ItemStack s);
+int tile_bed_color(World *w, int x, int y, int z);   /* EnumDyeColor meta, -1 if no tile */
+ItemStack tile_banner_item(World *w, int x, int y, int z);   /* TileEntityBanner.getItem; empty if no tile */
+int tile_flower_pot_contents(World *w, int x, int y, int z, int *damage);   /* item id, 0 empty, -1 no tile */
+void tile_flower_pot_set(World *w, int x, int y, int z, int item_id, int damage);
+int tile_skull_type(World *w, int x, int y, int z);   /* -1 if no tile */
+Nbt *game_profile_normalize(const Nbt *o, const char *name);   /* NBTUtil.readGameProfileFromNBT + write */
+Nbt *tile_skull_owner(World *w, int x, int y, int z);   /* newly allocated GameProfile compound or NULL */
+void tile_prepare_save(Nbt *list);
+Nbt *tile_client_nbt(World *w, int x, int y, int z);
+int tile_shulker_make_drop(World *w, int x, int y, int z, int block_id, ItemStack *out);
+/* ItemBlock.setTileEntityNBT + per tile type item values (bed color, banner base/patterns, skull type/owner with
+ * rotation = extra). Returns 1 if BlockEntityTag data was applied (vanilla setTileEntityNBT result). */
+int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const ItemStack *st, int extra);
+
 #endif

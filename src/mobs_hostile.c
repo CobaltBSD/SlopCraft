@@ -7,7 +7,6 @@
 #include "advancements.h"   /* advancements hooks */
 #include <time.h>
 
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 
 enum { I_IRON_SHOVEL = 256, I_IRON_AXE = 258, I_FLINT_AND_STEEL = 259, I_BOW = 261, I_ARROW = 262, I_IRON_SWORD = 267,
        I_STONE_SWORD = 272, I_GOLD_SWORD = 283, I_GOLDEN_APPLE = 322, I_SKULL = 397, I_RECORD_13 = 2256, I_RECORD_WAIT = 2267,
@@ -55,7 +54,7 @@ static void uuid_const(const char *s, int64_t *m, int64_t *l) { uuid_from_string
 
 static int is_halloween(void) {
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm *tm = util_localtime(&now, &(struct tm){0});
     return tm && tm->tm_mon + 1 == 10 && tm->tm_mday == 31;
 }
 
@@ -2436,7 +2435,6 @@ const EntityVT MAGMA_CUBE_VT = {
 };
 
 /* ================================================================== registration */
-void mobs_hostile2_register(void (*reg)(const EntityType *t));
 
 void mobs_hostile_register(void (*reg)(const EntityType *t)) {
     const EntityType types[] = {

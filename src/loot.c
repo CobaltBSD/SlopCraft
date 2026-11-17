@@ -95,21 +95,42 @@ int (*g_loot_mod_function_hook)(const char *name, const JVal *f, ItemStack *st, 
                                 int validate);
 int (*g_loot_mod_condition_hook)(const char *name, const JVal *c, JRandom *rand, const LootCtx *ctx, int validate);
 
-/* a ResourceLocation outside the minecraft namespace, lower-cased ("mymod:fn"), for the mods' own; NULL otherwise */
-static const char *rl_mod_name(const char *s, char *out, size_t n) {
+/* LootConditionManager's and LootFunctionManager's own serializers (1.12.2): no mod may register these names */
+static const char *const VANILLA_CONDITIONS[] = {"random_chance", "random_chance_with_looting", "entity_properties",
+                                                 "killed_by_player", "entity_scores", NULL};
+static const char *const VANILLA_FUNCTIONS[] = {"set_count", "enchant_with_levels", "enchant_randomly", "set_nbt",
+                                                "furnace_smelt", "looting_enchant", "set_damage", "set_attributes",
+                                                "set_data", NULL};
+
+/* a ResourceLocation that names no vanilla serializer, lower-cased ("mymod:fn"), for the mods' own; NULL for vanilla's
+ * (fns: functions, else conditions). A mod may register a name in the minecraft namespace too, as Forge's
+ * registerCondition / registerFunction let it (only a name already taken is refused): "minecraft:" is then spelled out. */
+static const char *rl_mod_name_of(const char *s, char *out, size_t n, int fns) {
     const char *c = s ? strchr(s, ':') : NULL;
-    if (!c || c == s || (c - s == 9 && !strncmp(s, "minecraft", 9))) return NULL;
+    if (!s || c == s) return NULL;
     size_t k = 0;
+    if (!c || (c - s == 9 && !strncmp(s, "minecraft", 9))) {
+        const char *path = c ? c + 1 : s;
+        char low[64];
+        size_t i = 0;
+        for (; path[i] && i + 1 < sizeof low; i++) low[i] = (char)(path[i] >= 'A' && path[i] <= 'Z' ? path[i] + 32 : path[i]);
+        low[i] = 0;
+        for (const char *const *v = fns ? VANILLA_FUNCTIONS : VANILLA_CONDITIONS; *v; v++) if (!strcmp(*v, low)) return NULL;
+        snprintf(out, n, "minecraft:%s", low);
+        return out;
+    }
     for (; s[k] && k + 1 < n; k++) out[k] = (char)(s[k] >= 'A' && s[k] <= 'Z' ? s[k] + 32 : s[k]);
     out[k] = 0;
     return out;
 }
+#define rl_mod_condition(s, out, n) rl_mod_name_of(s, out, n, 0)
+#define rl_mod_function(s, out, n) rl_mod_name_of(s, out, n, 1)
 
 static int lv_condition(const JVal *c) {
     char b[64], nb[128];
     if (!c || c->type != J_OBJ) return 0;
     const char *name = jv_string(json_get(c, "condition"), b, sizeof b);
-    if (name && g_loot_mod_condition_hook && rl_mod_name(name, nb, sizeof nb))
+    if (name && g_loot_mod_condition_hook && rl_mod_condition(name, nb, sizeof nb))
         return g_loot_mod_condition_hook(nb, c, NULL, NULL, 1);
     if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return 0;
     if (!strcmp(name, "random_chance")) return jv_number(json_get(c, "chance"));
@@ -151,7 +172,7 @@ static int lv_function(const JVal *f) {
     char b[64], nb[128];
     if (!f || f->type != J_OBJ) return 0;
     const char *name = jv_string(json_get(f, "function"), b, sizeof b);
-    if (name && g_loot_mod_function_hook && rl_mod_name(name, nb, sizeof nb))
+    if (name && g_loot_mod_function_hook && rl_mod_function(name, nb, sizeof nb))
         return lv_conditions(json_get(f, "conditions")) && g_loot_mod_function_hook(nb, f, NULL, NULL, NULL, 1);
     if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return 0;
     if (!lv_conditions(json_get(f, "conditions"))) return 0;
@@ -263,6 +284,75 @@ static JVal *loot_table_parse(const char *text, const char *name, const char *fr
     }
     return j;
 }
+/* ForgeHooks.readPoolName / readLootEntryName, as LootTableManager deserializes a built-in table (loadLootTable with
+ * custom false; a world's own table is "custom": its unnamed pools and entries are named "custom#<hash>" and nothing
+ * is checked): a pool's or entry's name must be a JSON primitive (JsonUtils.getString); a table outside minecraft's
+ * namespace must name every pool ("Missing `name` entry for pool #n") and give each entry of a pool a name of its own
+ * (its entryName, else the item's or table's name, "empty" for an empty one: "Duplicate entry name"), where one of
+ * minecraft's gets "main", "pool1", ... and "#n" on a repeat. Such a JsonParseException fails the table: the empty
+ * table, logged as any table that does not load. 1 when the table passes. */
+static int forge_loot_names_ok(const JVal *t, const char *ns, const char *name, const char *from) {
+    const JVal *pools = json_get(t, "pools");
+    int vanilla = !strcmp(ns, "minecraft"), pool_count = 0, ok = 1;
+    char why[300] = "";
+    char **names = NULL;
+    int cap = 0;
+    for (int p = 0; ok && pools && pools->type == J_ARR && p < pools->count; p++) {
+        const JVal *pool = pools->items[p], *pn = json_get(pool, "name");
+        char b[64];
+        if (pn) {
+            if (!jv_string(pn, b, sizeof b)) { snprintf(why, sizeof why, "Expected name to be a string"); ok = 0; break; }
+        } else {
+            pool_count++;
+            if (!vanilla) {
+                snprintf(why, sizeof why, "Loot Table \"%s\" Missing `name` entry for pool #%d", name, pool_count - 1);
+                ok = 0;
+                break;
+            }
+        }
+        const JVal *entries = json_get(pool, "entries");
+        int n = 0, entry_count = 0;   /* LootTableContext.resetPoolCtx: each pool's names apart */
+        for (int i = 0; ok && entries && entries->type == J_ARR && i < entries->count; i++) {
+            const JVal *e = entries->items[i], *en = json_get(e, "entryName");
+            char tb[64], nb[200];
+            const char *type = jv_string(json_get(e, "type"), tb, sizeof tb), *en_s = NULL;
+            entry_count++;
+            if (en) {
+                if (!(en_s = jv_string(en, nb, sizeof nb))) { snprintf(why, sizeof why, "Expected entryName to be a string"); ok = 0; break; }
+            } else if (type && (!strcmp(type, "item") || !strcmp(type, "loot_table"))) {
+                en_s = jv_string(json_get(e, "name"), nb, sizeof nb);
+            } else if (type && !strcmp(type, "empty")) {
+                en_s = "empty";
+            }
+            /* validateEntryName: a name not seen in this pool yet is the entry's */
+            int seen = !en_s;
+            for (int k = 0; k < n && !seen; k++) seen = !strcmp(names[k], en_s);
+            char named[240];
+            if (seen) {
+                if (!vanilla) {
+                    snprintf(why, sizeof why, "Loot Table \"%s\" Duplicate entry name \"%s\" for pool #%d entry #%d", name,
+                             en_s ? en_s : "null", pool_count - 1, entry_count - 1);
+                    ok = 0;
+                    break;
+                }
+                for (int x = 0;; x++) {   /* minecraft's own: "<name>#<x>", the first free */
+                    snprintf(named, sizeof named, "%s#%d", en_s ? en_s : "null", x);
+                    int taken = 0;
+                    for (int k = 0; k < n && !taken; k++) taken = !strcmp(names[k], named);
+                    if (!taken) break;
+                }
+                en_s = named;
+            }
+            if (n == cap) { cap = cap ? cap * 2 : 16; names = xrealloc(names, sizeof(char *) * (size_t)cap); }
+            names[n++] = xstrdup(en_s);
+        }
+        for (int k = 0; k < n; k++) free(names[k]);
+    }
+    free(names);
+    if (!ok) log_warn("Couldn't load loot table %s from %s: %s", name, from, why);
+    return ok;
+}
+
 /* Forge's LootTableLoadEvent for a built-in table (mods.c sets it; NULL without mods): 0 cancelled, *replacement the
  * table's JSON as the listeners left it (malloc'd) */
 int (*g_loot_table_hook)(const char *name, const char *json, char **replacement);
@@ -305,6 +395,9 @@ static JVal *load_table(const char *name) {
         char from[400];
         snprintf(from, sizeof from, "/assets/%s/%s", ns, file);
         j = loot_table_parse((const char *)data, name, from, &none);
+        char rl[160];
+        snprintf(rl, sizeof rl, "%s:%s", ns, path);   /* the ResourceLocation, as Forge's messages print it */
+        if (j && !forge_loot_names_ok(j, ns, rl, from)) { json_free(j); j = NULL; }
         if (j && g_loot_table_hook) {
             /* ForgeHooks.loadLootTable: a built-in table (not a world's own) that loaded goes through
              * LootTableLoadEvent, whose listeners may add pools, take some away or replace it; cancelled, it is the
@@ -363,7 +456,7 @@ static int killer_looting(const LootCtx *ctx) {
 static int test_condition(const JVal *c, JRandom *rand, const LootCtx *ctx) {
     char cb[64], cn[128];
     const char *raw = jv_string(json_get(c, "condition"), cb, sizeof cb);
-    if (raw && g_loot_mod_condition_hook && rl_mod_name(raw, cn, sizeof cn)) return g_loot_mod_condition_hook(cn, c, rand, ctx, 0);
+    if (raw && g_loot_mod_condition_hook && rl_mod_condition(raw, cn, sizeof cn)) return g_loot_mod_condition_hook(cn, c, rand, ctx, 0);
     const char *cond = rl_minecraft_path(raw, cn, sizeof cn);
     if (!cond) return 0;
     if (!strcmp(cond, "killed_by_player")) {
@@ -549,7 +642,7 @@ static void set_attributes(const JVal *f, ItemStack *st, JRandom *rand) {
 static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const LootCtx *ctx) {
     char fb[64], fnb[128];
     const char *raw = jv_string(json_get(f, "function"), fb, sizeof fb);
-    if (raw && g_loot_mod_function_hook && rl_mod_name(raw, fnb, sizeof fnb)) { g_loot_mod_function_hook(fnb, f, st, rand, ctx, 0); return; }
+    if (raw && g_loot_mod_function_hook && rl_mod_function(raw, fnb, sizeof fnb)) { g_loot_mod_function_hook(fnb, f, st, rand, ctx, 0); return; }
     const char *fn = rl_minecraft_path(raw, fnb, sizeof fnb);
     if (!fn) return;
     const Item *it = item_by_id(st->id);

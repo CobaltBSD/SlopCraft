@@ -13,13 +13,10 @@
 #include "render.h"
 #include "blocks_internal.h"
 #include "assets.h"
+#include "tile_tick.h"
 #include <stdlib.h>
 #include <string.h>
 
-int biome_grass_color(World *w, int x, int y, int z);
-int biome_foliage_color(World *w, int x, int y, int z);
-int biome_water_color(World *w, int x, int y, int z);
-int tile_flower_pot_contents(World *w, int x, int y, int z, int *item_damage);
 
 void render_colors_set_biome_blend(int enabled);
 
@@ -96,8 +93,34 @@ static int redstone_color(int power) {
  * resolved when the models were baked; -1 when it has none. NULL without the mod layer. */
 int (*g_mods_block_color_hook)(BState s, World *w, int x, int y, int z, int tint);
 int (*g_mods_item_color_hook)(int item_id, int damage, int tint);
+/* [luasys] IItemColor.colorMultiplier(stack, tint) asked with the whole stack, its NBT included, as it is drawn: 1 and
+ * *out when a mod's handler answers for the item (render.h) */
+int (*g_mods_item_stack_color_hook)(const struct ItemStack *st, int tint, int *out);
+
+/* BlockColors.registerBlockColorHandler / ItemColors.registerItemColorHandler for a vanilla block or item: Forge's
+ * maps hold one handler per block (item), the last registered, so a mod's handler replaces vanilla's own there; the
+ * front end that registered it (mods_models.c mods_models_color_handler), 0 = vanilla's */
+uint8_t g_mods_block_color_owner[4096];
+uint8_t g_mods_item_color_owner[32000];
+
+/* a mod's handler's answer for the state (mods_models.c, as resolved at bake time or at the position) */
+static int mod_block_color(BState s, World *w, int x, int y, int z, int tint) {
+    int c = g_mods_block_color_hook ? g_mods_block_color_hook(s, w, x, y, z, tint) : -1;
+    /* a mod's handler that answers with the biome's own colour (BiomeColorHelper, Biome.getFoliageColorAtPos):
+     * 0x01000000 | 1 grass, 2 foliage, 3 water - the biome's colour here, as vanilla's grass and leaves get it */
+    if (c != -1 && (c & 0x7F000000) == 0x01000000) {
+        switch (c & 0xFF) {
+        case 1: return w ? biome_avg(w, x, y, z, biome_grass_color) : grass_color_default();
+        case 2: return w ? biome_avg(w, x, y, z, biome_foliage_color) : FOLIAGE_BASIC;
+        case 3: return w ? biome_avg(w, x, y, z, biome_water_color) : -1;
+        default: return -1;
+        }
+    }
+    return c;
+}
 
 static int block_color_raw(BState s, World *w, int x, int y, int z, int tint, int depth) {
+    if ((unsigned)BS_ID(s) < 4096 && g_mods_block_color_owner[BS_ID(s)]) return mod_block_color(s, w, x, y, z, tint);
     switch (BS_ID(s)) {
     case ID_DOUBLE_PLANT: {
         const char *v = prop_value(s, "variant");
@@ -139,20 +162,8 @@ static int block_color_raw(BState s, World *w, int x, int y, int z, int tint, in
         return biome_avg(w, x, y, z, biome_grass_color);
     case ID_WATERLILY:
         return w ? 2129968 : 7455580;
-    default: {
-        int c = g_mods_block_color_hook ? g_mods_block_color_hook(s, w, x, y, z, tint) : -1;
-        /* a mod's handler that answers with the biome's own colour (BiomeColorHelper, Biome.getFoliageColorAtPos):
-         * 0x01000000 | 1 grass, 2 foliage, 3 water - the biome's colour here, as vanilla's grass and leaves get it */
-        if (c != -1 && (c & 0x7F000000) == 0x01000000) {
-            switch (c & 0xFF) {
-            case 1: return w ? biome_avg(w, x, y, z, biome_grass_color) : grass_color_default();
-            case 2: return w ? biome_avg(w, x, y, z, biome_foliage_color) : FOLIAGE_BASIC;
-            case 3: return w ? biome_avg(w, x, y, z, biome_water_color) : -1;
-            default: return -1;
-            }
-        }
-        return c;
-    }
+    default:
+        return mod_block_color(s, w, x, y, z, tint);
     }
 }
 
@@ -160,8 +171,28 @@ int block_color_multiplier(BState s, World *w, int x, int y, int z, int tint_ind
     return block_color_raw(s, w, x, y, z, tint_index, 0) & 0xFFFFFF;
 }
 
+/* BlockColors.colorMultiplier as a mod asks it: -1 where no handler answers */
+int block_color_multiplier_raw(BState s, World *w, int x, int y, int z, int tint_index) {
+    int c = block_color_raw(s, w, x, y, z, tint_index, 0);
+    return c == -1 ? -1 : c & 0xFFFFFF;
+}
+
 /* ItemColors.colorMultiplier for stacks without NBT (item_id/damage only). -1 -> 0xFFFFFF. */
 int item_color_multiplier(int item_id, int damage, int tint_index) {
+    return item_color_multiplier_raw(item_id, damage, tint_index) & 0xFFFFFF;
+}
+
+/* the same as a mod asks it: -1 where no handler answers */
+int item_color_multiplier_raw(int item_id, int damage, int tint_index) {
+    if (item_id > 0 && item_id < 32000 && g_mods_item_color_owner[item_id]) {   /* a mod's handler replaced vanilla's */
+        int c = g_mods_item_color_hook ? g_mods_item_color_hook(item_id, damage, tint_index) : -1;
+        return c == -1 ? -1 : c & 0xFFFFFF;
+    }
+    return item_color_vanilla_raw(item_id, damage, tint_index);
+}
+
+/* vanilla's own ItemColors.init handler of the item (id / damage only), whoever has the item now: -1 untinted */
+int item_color_vanilla_raw(int item_id, int damage, int tint_index) {
     int c = -1;
     switch (item_id) {
     case 298: case 299: case 300: case 301:          /* leather armour (no display.color tag) */
@@ -194,7 +225,7 @@ int item_color_multiplier(int item_id, int damage, int tint_index) {
         if (g_mods_item_color_hook) c = g_mods_item_color_hook(item_id, damage, tint_index);
         break;
     }
-    return c & 0xFFFFFF;
+    return c == -1 ? -1 : c & 0xFFFFFF;
 }
 
 /* ------------------------------------------------------------------ ItemColors with the stack's NBT */
@@ -226,19 +257,20 @@ static const Nbt *tag_child(const ItemStack *st, const char *name) {
 }
 
 /* ItemColors.colorMultiplier(stack, tintIndex): the NBT-driven handlers, falling back to the id/damage table */
-int item_stack_color_multiplier(const ItemStack *st, int tint_index) {
-    if (!st) return 0xFFFFFF;
+/* vanilla's ItemColors.init handlers that read the stack (dyed leather, firework stars, potions, tipped arrows, spawn
+ * eggs, maps): -1 untinted, -2 for an item they do not cover */
+static int stack_vanilla(const ItemStack *st, int tint_index) {
     int c;
     switch (st->id) {
     case 298: case 299: case 300: case 301: {       /* ItemArmor.getColor: display.color, default 10511680 */
-        if (tint_index > 0) return 0xFFFFFF;
+        if (tint_index > 0) return -1;
         const Nbt *d = tag_child(st, "display");
         const Nbt *col = d ? nbt_get(d, "color") : NULL;
         c = col && col->type == TAG_INT ? (int)col->v.i : 10511680;
         return c & 0xFFFFFF;
     }
     case 402: {                                      /* ItemFireworkCharge: Explosion.Colors, averaged */
-        if (tint_index != 1) return 0xFFFFFF;
+        if (tint_index != 1) return -1;
         const Nbt *ex = tag_child(st, "Explosion");
         const Nbt *cols = ex ? nbt_get(ex, "Colors") : NULL;
         if (!cols || cols->type != TAG_INT_ARRAY || cols->count <= 0) return 0x8A8A8A;
@@ -252,31 +284,54 @@ int item_stack_color_multiplier(const ItemStack *st, int tint_index) {
         return (r / cols->count) << 16 | (g / cols->count) << 8 | (b / cols->count);
     }
     case 373: case 438: case 441:                    /* potions: PotionUtils.getColor */
-        if (tint_index > 0) return 0xFFFFFF;
+        if (tint_index > 0) return -1;
         return (potion_color_from_stack ? potion_color_from_stack(st) : 0xF800F8) & 0xFFFFFF;
     case 440:                                        /* tipped arrow: layer 0 is the potion colour */
-        if (tint_index != 0) return 0xFFFFFF;
+        if (tint_index != 0) return -1;
         return (potion_color_from_stack ? potion_color_from_stack(st) : 0xF800F8) & 0xFFFFFF;
     case 383: {                                      /* spawn egg: EntityTag.id -> EntityEggInfo */
         const Nbt *et = tag_child(st, "EntityTag");
         const char *id = et ? nbt_string(et, "id", NULL) : NULL;
-        if (!id) return 0xFFFFFF;
+        if (!id) return -1;
         if (!strncmp(id, "minecraft:", 10)) id += 10;
         for (size_t i = 0; i < sizeof EGG_COLORS / sizeof EGG_COLORS[0]; i++)
             if (!strcmp(EGG_COLORS[i].id, id))
                 return (tint_index == 0 ? EGG_COLORS[i].primary : EGG_COLORS[i].secondary) & 0xFFFFFF;
-        return 0xFFFFFF;
+        return -1;
     }
     case 358: {                                      /* ItemMap.getColor: display.MapColor, default -12173266 */
-        if (tint_index == 0) return 0xFFFFFF;
+        if (tint_index == 0) return -1;
         const Nbt *d = tag_child(st, "display");
         const Nbt *mc = d ? nbt_get(d, "MapColor") : NULL;
         c = mc && mc->type == TAG_INT ? (int)mc->v.i : -12173266;
         return c & 0xFFFFFF;
     }
     default:
+        return -2;
+    }
+}
+
+int item_stack_color_multiplier(const ItemStack *st, int tint_index) {
+    if (!st) return 0xFFFFFF;
+    int c;
+    if (st->id > 0 && st->id < 32000 && g_mods_item_color_owner[st->id]) {   /* a mod's handler replaced vanilla's */
+        if (g_mods_item_stack_color_hook && g_mods_item_stack_color_hook(st, tint_index, &c)) return c & 0xFFFFFF;
         return item_color_multiplier(st->id, st->damage, tint_index);
     }
+    c = stack_vanilla(st, tint_index);
+    if (c == -2) {
+        if (g_mods_item_stack_color_hook && g_mods_item_stack_color_hook(st, tint_index, &c)) return c & 0xFFFFFF;
+        return item_color_multiplier(st->id, st->damage, tint_index);
+    }
+    return c == -1 ? 0xFFFFFF : c;
+}
+
+/* vanilla's own handler for the stack (ItemColors.init), whoever has the item now: -1 untinted (the Forge layer's
+ * ItemColors keeps these in its map, as vanilla's constructor registers them) */
+int item_stack_color_vanilla(const ItemStack *st, int tint_index) {
+    if (!st) return -1;
+    int c = stack_vanilla(st, tint_index);
+    return c == -2 ? item_color_vanilla_raw(st->id, st->damage, tint_index) : c;
 }
 
 /* The item currently being drawn: callers that only pass id/damage to blockrender_item_model (the GUI slot renderer)

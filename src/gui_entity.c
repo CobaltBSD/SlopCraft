@@ -11,16 +11,13 @@
 #include "entity.h"
 #include "world.h"
 #include "advancements.h"   /* advancements + statistics hooks */
+#include "entity_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
 /* mobs_misc.c / mobs_passive2.c accessors */
-ItemStack *minecart_inventory(Entity *e, int *count);
-ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);
-void horse_inventory_changed(Entity *e, const ItemStack *old_armor);
 Entity *villager_customer(Entity *e);
-void villager_verify_selling_item(Entity *e, const ItemStack *st);
 void render_mobs_init(void);
 int  nbt_equal(const Nbt *a, const Nbt *b);
 
@@ -322,9 +319,12 @@ static void merchant_layout(ContainerScreen *cs, Game *g) {
     button_init(&x->prev, 2, cs->left + 36 - 19, cs->top + 24 - 1, 12, 19, "");
     x->next.enabled = en;
     x->prev.enabled = ep;
+    screen_button_ref(&x->next);   /* [forgegui2] "this.addButton(new MerchantButton(...))": the buttonList */
+    screen_button_ref(&x->prev);
 }
 
 static void merchant_button_draw(Button *b, int forward, int mx, int my) {
+    if (!b->visible || b->removed) return;
     tex_bind("textures/gui/container/villager.png");
     glColor4f(1, 1, 1, 1);
     int hovered = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
@@ -397,23 +397,30 @@ static void merchant_select(ContainerScreen *cs, int idx) {
     merchant_reset(cs);
 }
 
+/* GuiMerchant.actionPerformed: it compares the button it gets with its own two ("button == this.nextButton"), so a
+ * mod's does nothing here (one whose Pre setButton picked one of these acts) */
+static void merchant_action(Screen *s, Game *g, Button *act) {
+    ContainerScreen *cs = s->data;
+    EntExt *x = ext(cs);
+    int count;
+    recipes(cs, &count);
+    if (act == &x->next) {
+        int n = x->selected + 1;
+        if (n >= count) n = count - 1;
+        if (n < 0) n = 0;
+        merchant_select(cs, n);
+    } else if (act == &x->prev) {
+        merchant_select(cs, x->selected - 1 < 0 ? 0 : x->selected - 1);
+    }
+}
+
 static void merchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     EntExt *x = ext(cs);
-    if (button == 0) {
-        int count;
-        recipes(cs, &count);
-        if (button_hit(&x->next, mx, my)) {
-            gui_play_click();
-            int n = x->selected + 1;
-            if (n >= count) n = count - 1;
-            if (n < 0) n = 0;
-            merchant_select(cs, n);
-        } else if (button_hit(&x->prev, mx, my)) {
-            gui_play_click();
-            merchant_select(cs, x->selected - 1 < 0 ? 0 : x->selected - 1);
-        }
-    }
+    /* [forgegui2] ActionPerformedEvent.Pre (cancelled: nothing, the loop ends) for its next and previous buttons, in
+     * buttonList's order, then [forgegui3] the mods' (game.c screen_buttons_click: [forgegui4] each the press is on) */
+    Button *own[2] = {&x->next, &x->prev};
+    if (button == 0 && screen_buttons_click(own, 2, mx, my, merchant_action) == 2) return;
     cs_mouse_down(s, g, mx, my, button);
 }
 
@@ -447,8 +454,7 @@ static void merchant_close(ContainerScreen *cs, Game *g) {
 static void cs_wheel_noop(Screen *s, Game *g, int delta) { (void)s; (void)g; (void)delta; }
 
 static const ScreenClass MERCHANT_SCREEN_CLASS = {
-    "GuiMerchant", cs_init, merchant_draw, cs_tick, cs_key, merchant_mouse_down, cs_mouse_up, cs_mouse_drag, cs_wheel_noop, cs_close, 0
-};
+    "GuiMerchant", cs_init, merchant_draw, cs_tick, cs_key, merchant_mouse_down, cs_mouse_up, cs_mouse_drag, cs_wheel_noop, cs_close, 0, cs_closed};
 
 static Screen *open_merchant(Game *g, Entity *v) {
     int count;

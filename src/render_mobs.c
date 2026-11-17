@@ -196,10 +196,7 @@ static void apply_transform_side(const BakedModel *m, int slot, int left) {
     glScalef(d[6], d[7], d[8]);
 }
 
-const BakedModel *item_model_for(const ItemStack *st, Entity *holder, World *world);   /* item_props.c */
 
-int  item_has_effect(const ItemStack *st);          /* render_glint.c */
-void render_item_glint(const BakedModel *m);
 
 void rm_render_item(Entity *holder, const ItemStack *st, int slot, int left) {
     if (stack_empty(st)) return;

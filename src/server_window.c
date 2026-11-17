@@ -67,12 +67,7 @@
 #include <string.h>
 
 int stack_tags_equal(const ItemStack *a, const ItemStack *b);        /* item.c */
-Nbt *tile_get(World *w, int x, int y, int z);                        /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 int  beacon_valid_effect(int id);                                    /* tile_tick.c: TileEntityBeacon.isBeaconEffect */
-ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
-void horse_inventory_changed(Entity *e, const ItemStack *old_armor);
-void villager_verify_selling_item(Entity *e, const ItemStack *st);
 Entity *villager_customer(Entity *e);
 
 /* GuiKind, as blocks_containers.c hands them to g_client_hooks.open_container */
@@ -1328,8 +1323,6 @@ void sv_window_open_block(ServerPlayer *sp, int x, int y, int z, int gui_kind) {
 /* EntityMinecartContainer: the cart's own ItemStack array is the inventory, so the container slots point straight
  * into it (mobs_misc.c keeps it alive for as long as the entity is, and the window closes the tick the entity
  * dies - canInteractWith, plus the check at the top of every click). */
-ItemStack *minecart_inventory(Entity *e, int *count);        /* mobs_misc.c */
-int minecart_loot_pending(Entity *e);
 
 /* EntityVillager.getDisplayName: the career name, or the custom name when it has one */
 static void merchant_title(Entity *v, SvWindow *w) {
@@ -1697,6 +1690,9 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
         send_all_contents(sp, w);
     } else if (stacks_equal(&claimed, &got)) {
         send_confirm(sp, window, action, 1);
+        /* processClickWindow's detectAndSendChanges is a mod Container's own: its window properties go now, not at
+         * the player's next onUpdate */
+        if (w->kind == GUI_FORGE) forge_reload(w, 1);
         sp->changing_quantity_only = 1;
         detect_and_send_changes(sp, w, 1);
         sp->changing_quantity_only = 0;
@@ -1732,7 +1728,9 @@ void sv_window_enchant(ServerPlayer *sp, int window, int button) {
         if (!w->can_craft || w->spectator || sp->p->game_type == 3) return;
         forge_reload(w, 0);
         w->fh->button(w->forge_handle, button);
-        forge_reload(w, 0);                  /* what the button changed */
+        /* what the button changed, with the container's detectAndSendChanges - its window properties too - at once,
+         * as processEnchantItem calls it right after enchantItem rather than at the player's next onUpdate */
+        forge_reload(w, 1);
         detect_and_send_changes(sp, w, 0);
         return;
     }

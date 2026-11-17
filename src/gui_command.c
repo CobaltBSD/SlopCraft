@@ -16,14 +16,13 @@
 #include "net.h"
 #include "commands.h"
 #include "entity.h"
+#include "tile_tick.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);              /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 void nbt_remove(Nbt *c, const char *name);                 /* nbt.c */
 
@@ -330,10 +329,14 @@ static void cmd_key(Screen *s, Game *g, int key, uint32_t chr) {
     else if (key == KEY_ESCAPE) cmd_action(s, g, 1);
 }
 
+static void cmd_button_action(Screen *s, Game *g, Button *b) { cmd_action(s, g, b->id); }
+
 static void cmd_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     CmdData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) { cmd_action(s, g, b->id); return; }
+    /* GuiCommandBlock / GuiEditCommandBlockMinecart.mouseClicked: super.mouseClicked, then the two fields' -
+     * [forgegui5] whatever the loop did (Done / Cancel close the screen; the fields of the old object still take the
+     * press and their focus, as vanilla's do) */
+    if (bl_press(&d->buttons, x, y, button, cmd_button_action) == 2) return;
     textfield_click(&d->command, x, y, button);
     textfield_click(&d->output, x, y, button);
 }
@@ -341,9 +344,9 @@ static void cmd_mouse_down(Screen *s, Game *g, int x, int y, int button) {
 static void generic_free(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
 static const ScreenClass COMMAND_BLOCK_CLASS = {"GuiCommandBlock", cmd_init, cmd_draw, cmd_tick, cmd_key, cmd_mouse_down,
-                                                NULL, NULL, NULL, generic_free, 1};
+                                                NULL, NULL, NULL, generic_free, 1, NULL};
 static const ScreenClass COMMAND_MINECART_CLASS = {"GuiEditCommandBlockMinecart", cmd_init, cmd_draw, cmd_tick, cmd_key,
-                                                   cmd_mouse_down, NULL, NULL, NULL, generic_free, 1};
+                                                   cmd_mouse_down, NULL, NULL, NULL, generic_free, 1, NULL};
 
 /* NetHandlerPlayClient.handleUpdateTileEntity: a command block's packet with GuiCommandBlock open runs updateGui */
 void gui_command_block_updated(Game *g, int x, int y, int z) {
@@ -783,11 +786,13 @@ static void struct_key(Screen *s, Game *g, int key, uint32_t chr) {
     else if (key == KEY_ESCAPE) struct_action(s, g, 1);
 }
 
+static void struct_button_action(Screen *s, Game *g, Button *b) { struct_action(s, g, b->id); }
+
 static void struct_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     StructData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) struct_action(s, g, b->id);
-    if (s != g->screen) return;   /* the action closed the screen */
+    /* GuiEditStructure.mouseClicked: super.mouseClicked, then each visible field's - [forgegui5] whatever the loop
+     * did, on this screen object (2 only outside a press: its data gone) */
+    if (bl_press(&d->buttons, x, y, button, struct_button_action) == 2) return;
     for (int i = 0; i < F_COUNT; i++) if (d->visible[i]) textfield_click(&d->f[i], x, y, button);
 }
 
@@ -834,7 +839,7 @@ static void struct_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 /* doesGuiPauseGame = false */
 static const ScreenClass STRUCTURE_CLASS = {"GuiEditStructure", struct_init, struct_draw, struct_tick, struct_key,
-                                            struct_mouse_down, NULL, NULL, NULL, generic_free, 0};
+                                            struct_mouse_down, NULL, NULL, NULL, generic_free, 0, NULL};
 
 Screen *screen_structure_block(int x, int y, int z) {
     Game *g = &g_game;

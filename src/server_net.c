@@ -70,7 +70,7 @@ void server_request_stop(void) { g_server.stopping = 1; }
 void (*g_sv_log_hook)(const char *line);
 static void sv_vlog_thread(const char *thread, const char *level, const char *fmt, va_list ap) {
     time_t t = time(NULL);
-    struct tm *lt = localtime(&t);
+    struct tm *lt = util_localtime(&t, &(struct tm){0});
     char stamp[16] = "00:00:00";
     if (lt) strftime(stamp, sizeof stamp, "%H:%M:%S", lt);
     char msg[1024];
@@ -1130,8 +1130,9 @@ void server_network_tick(void) {
  * client's own renderer listener wants), so the slot is baked into one thin function per slot instead - the three
  * vanilla dimensions and the mod dimensions after them (sv_dim_index). Whatever was installed on the world before
  * is chained in front, which for a world the server owns is nothing: no renderer is looking at it. Past the
- * SV_WORLDS_INITIAL slots that have a function of their own (a mod dimension beyond the 64th) the world is one the
- * server opened itself, with no listener and no context of its own: the context becomes the World (sv_bc_far). */
+ * SV_WORLDS_INITIAL slots that have a function of their own (a mod dimension beyond the 64th) the context is a record
+ * of the world's own (sv_bc_far): the World and whatever listener and context it had, chained in front the same way,
+ * so a world there is a WorldServer whoever opened it (DimensionManager has no limit, nor any such condition). */
 static BlockChangeListener sv_prev_block_change[SV_WORLDS_INITIAL];
 
 static void sv_block_change_at(int idx, void *ctx, int x, int y, int z, BState o, BState n, int flags) {
@@ -1161,11 +1162,18 @@ static const BlockChangeListener SV_BC[] = {
 /* one listener per static slot: a slot without one read past the table (SV_WORLDS_INITIAL grew and this did not) */
 typedef char sv_bc_covers_every_slot[sizeof SV_BC / sizeof SV_BC[0] == SV_WORLDS_INITIAL ? 1 : -1];
 
-/* a slot past the table's: the context is the World itself */
+/* a slot past the table's: the context is the world's record - the World, and the listener it had before */
+typedef struct SvFarListener { World *w; BlockChangeListener prev; LightChangeListener prev_light; void *prev_ctx; } SvFarListener;
 static void sv_bc_far(void *ctx, int x, int y, int z, BState o, BState n, int flags) {
-    World *w = ctx;
-    (void)o; (void)n;
-    if (g_server.running && (flags & SET_SEND_TO_CLIENT) && w) sv_chunkmap_block_changed(w, x, y, z);
+    SvFarListener *f = ctx;
+    if (!f) return;
+    if (f->prev) f->prev(f->prev_ctx, x, y, z, o, n, flags);
+    if (g_server.running && (flags & SET_SEND_TO_CLIENT) && f->w) sv_chunkmap_block_changed(f->w, x, y, z);
+}
+/* the light listener shares the context: the one the world had is handed its own */
+static void sv_light_far(void *ctx, int x, int y, int z) {
+    SvFarListener *f = ctx;
+    if (f && f->prev_light) f->prev_light(f->prev_ctx, x, y, z);
 }
 
 /* the whole of what makes a World a WorldServer here: the block-change listener the PlayerChunkMap needs, the
@@ -1178,9 +1186,16 @@ static void sv_install_world(int idx, World *w, int owned) {
      * advancements over the built-in ones, for as long as this server runs (a WorldServerMulti shares it) */
     if (idx == 0) advancements_server_open(w->dir, w->read_only);
     if (idx >= SV_WORLDS_INITIAL) {
-        if (w->on_block_change && w->on_block_change != sv_bc_far)
-            sv_warn("dimension %d already has a block listener: its players see no block changes", w->dimension);
-        else { w->on_block_change = sv_bc_far; w->listener_ctx = w; }
+        if (w->on_block_change != sv_bc_far) {
+            SvFarListener *f = xcalloc(1, sizeof *f);
+            f->w = w;
+            f->prev = w->on_block_change;
+            f->prev_ctx = w->listener_ctx;
+            f->prev_light = w->on_light_change;
+            w->on_block_change = sv_bc_far;
+            if (w->on_light_change) w->on_light_change = sv_light_far;
+            w->listener_ctx = f;
+        }
     } else if (w->on_block_change != SV_BC[idx]) {
         sv_prev_block_change[idx] = w->on_block_change;
         w->on_block_change = SV_BC[idx];
@@ -1220,7 +1235,13 @@ static void sv_uninstall_world(int idx) {
     sv_chunkmap_free(w);
     if (w->border.listener == sv_world_border_changed) w->border.listener = NULL;
     if (idx >= SV_WORLDS_INITIAL) {
-        if (w->on_block_change == sv_bc_far) { w->on_block_change = NULL; w->listener_ctx = NULL; }
+        if (w->on_block_change == sv_bc_far) {
+            SvFarListener *f = w->listener_ctx;
+            w->on_block_change = f ? f->prev : NULL;
+            if (w->on_light_change == sv_light_far) w->on_light_change = f ? f->prev_light : NULL;
+            w->listener_ctx = f ? f->prev_ctx : NULL;
+            free(f);
+        }
     } else {
         if (w->on_block_change == SV_BC[idx]) w->on_block_change = sv_prev_block_change[idx];
         sv_prev_block_change[idx] = NULL;
@@ -2065,6 +2086,7 @@ static void sv_tick_worlds_and_trackers(Game *g) {
  * is what an overloaded vanilla server does and what the "Can't keep up!" line reports. */
 /* the owner's permission level after the client turned cheats on or off (server_set_allow_commands) */
 static void sv_perm_refresh(void) {
+    sv_run_owner_commands();            /* --exec / script "cmd" lines the client queued (server_exec_as_owner) */
     if (!g_server.perm_refresh) return;
     g_server.perm_refresh = 0;
     for (int i = 0; i < g_server.player_count; i++) sv_update_permission_level(g_server.players[i]);

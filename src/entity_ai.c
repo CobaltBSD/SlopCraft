@@ -1265,7 +1265,6 @@ static int break_door_exec(Entity *e, AITask *t) {
     if (!gamerule_bool(e->world, "mobGriefing", 1)) return 0;
     return !door_is_open(e->world, t->bx, t->by, t->bz);
 }
-void world_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress);   /* render_entities.c */
 static void break_door_start(Entity *e, AITask *t) { door_interact_start(e, t); t->timer = 0; t->timer2 = -1; }
 /* EntityAIBreakDoor.resetTask: clear the cracks */
 static void break_door_reset(Entity *e, AITask *t) { world_send_block_break_progress(e->world, e->id, t->bx, t->by, t->bz, -1); }
@@ -1536,7 +1535,6 @@ static void lav_reset(Entity *e, AITask *t) { golem_set_holding_rose(e, 0); t->t
 static void lav_update(Entity *e, AITask *t) { if (t->target) living_look_at_entity(e, t->target, 30.0f, 30.0f); t->timer--; }
 const AITaskClass AI_LOOK_AT_VILLAGER = {"LookAtVillager", 3, lav_exec, lav_cont, NULL, lav_start, lav_reset, lav_update};
 
-Village *golem_village(Entity *e);   /* mobs_passive2.c: EntityIronGolem.getVillage */
 static int dv_exec(Entity *e, AITask *t) {
     t->b1 = 0; t->b2 = 1;   /* audit: super(golem, false, true) - no sight check, nearbyOnly (canEasilyReach) */
     Village *v = golem_village(e);

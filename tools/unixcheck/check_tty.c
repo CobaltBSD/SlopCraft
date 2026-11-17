@@ -31,4 +31,5 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old);
 #define CLOCK_MONOTONIC 1
 #endif
 #undef _WIN32
+#define SC_TTY 1   /* as every tty build passes it (Makefile): platform.h then declares tty_set_* */
 #include "../../src/platform_tty.c"

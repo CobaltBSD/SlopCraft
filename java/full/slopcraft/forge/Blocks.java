@@ -270,6 +270,12 @@ public final class Blocks {
             setLeavesGraphics(b, o == null || o.length < 4 || o[3] != 0);
             if (fancy >= 0) fluid |= (fancy + 1) << 4;
             if (fancy >= 0 && fast >= 0 && fancy != fast) fluid |= 1 << 8;
+            // a BlockFluidBase: its getPackedLightmapCoords is the brighter of it and the block past its surface,
+            // pos.down(densityDir) - bit 9, and bit 10 when that is below it (a gas: getDensity() <= 0)
+            if (b instanceof net.minecraftforge.fluids.BlockFluidBase) {
+                fluid |= 1 << 9;
+                if (((net.minecraftforge.fluids.BlockFluidBase) b).getDensity() <= 0) fluid |= 1 << 10;
+            }
             NativeBridge.blockExtra(id, ps.toString(), vs.toString(), flags, fluid);
         } catch (Throwable t) {
             Host.log(1, "forge: the states of " + b.getRegistryName() + ": " + t);
@@ -306,7 +312,9 @@ public final class Blocks {
     }
 
     /** A Forge fluid, as the engine's entities ask of it: op 0 IFluidBlock.getFilledPercentage (ForgeHooks.
-     *  isInsideOfMaterial), 1 Block.modifyAcceleration of a zero motion (World.handleMaterialAcceleration: its flow). */
+     *  isInsideOfMaterial), 1 Block.modifyAcceleration of a zero motion (World.handleMaterialAcceleration: its flow),
+     *  2 the view from inside a BlockFluidBase (its getFogColor and getStateAtViewpoint: getFluid().getColor() and
+     *  densityDir; null for any other block, whose material's fog the engine keeps). */
     static double[] fluid(int op, int block, int dim, boolean remote, int x, int y, int z) {
         Block blk = Block.getBlockById(block);
         if (blk == null) return null;
@@ -318,6 +326,12 @@ public final class Blocks {
             if (op == 0) {
                 if (!(blk instanceof net.minecraftforge.fluids.IFluidBlock)) return null;
                 return new double[] {((net.minecraftforge.fluids.IFluidBlock) blk).getFilledPercentage(w, pos)};
+            }
+            if (op == 2) {
+                if (!(blk instanceof net.minecraftforge.fluids.BlockFluidBase)) return null;
+                net.minecraftforge.fluids.Fluid f = ((net.minecraftforge.fluids.BlockFluidBase) blk).getFluid();
+                int density = net.minecraftforge.fluids.BlockFluidBase.getDensity(w, pos);
+                return new double[] {f != null ? f.getColor() & 0xFFFFFF : 0xFFFFFF, density > 0 ? -1 : 1};
             }
             net.minecraft.util.math.Vec3d v = blk.modifyAcceleration(w, pos, null, new net.minecraft.util.math.Vec3d(0, 0, 0));
             return v == null ? null : new double[] {v.x, v.y, v.z};
@@ -331,5 +345,83 @@ public final class Blocks {
         } finally {
             Host.setLogicalServer(saved);
         }
+    }
+
+    /** A Java mod's fluid block as the Lua API's handler asks it (FluidBlockWrapper over its IFluidBlock; forge_ext.c
+     *  bh_fluid_block): op 0 getFluid's name, 1 canDrain ("1"/"0"), 2 drain(doIt) as "name\tamount" ("" for none),
+     *  3 place(new FluidStack(fluid, amount, tag), doIt) as the amount, 4 a BlockFluidBase's own density and
+     *  temperature (BlockFluidBase.getDensity / getTemperature(world, pos): setDensity apart from its fluid's) as
+     *  "density\ttemperature", "" for an IFluidBlock of another kind; null when the block is no IFluidBlock. A drained
+     *  FluidStack's tag follows its amount (NBTTagCompound.toString). */
+    static String fluidBlock(int op, int block, int dim, int x, int y, int z, String fluid, int amount, byte[] tag, boolean doIt) {
+        Block blk = Block.getBlockById(block);
+        if (!(blk instanceof net.minecraftforge.fluids.IFluidBlock)) return null;
+        net.minecraftforge.fluids.IFluidBlock fb = (net.minecraftforge.fluids.IFluidBlock) blk;
+        if (op == 4) {
+            if (!(blk instanceof net.minecraftforge.fluids.BlockFluidBase)) return "";
+            net.minecraftforge.fluids.BlockFluidBase bf = (net.minecraftforge.fluids.BlockFluidBase) blk;
+            return bf.getDensity() + "\t" + bf.getTemperature();
+        }
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(true);
+        try {
+            World w = Peers.world(dim, false);
+            BlockPos pos = new BlockPos(x, y, z);
+            switch (op) {
+            case 0: return fb.getFluid() == null ? "" : fb.getFluid().getName();
+            case 1: return fb.canDrain(w, pos) ? "1" : "0";
+            case 2: {
+                net.minecraftforge.fluids.FluidStack st = fb.drain(w, pos, doIt);
+                if (st == null || st.getFluid() == null) return "";
+                return st.getFluid().getName() + "\t" + st.amount + (st.tag == null ? "" : "\t" + st.tag.toString());
+            }
+            case 3: {
+                net.minecraftforge.fluids.Fluid f = net.minecraftforge.fluids.FluidRegistry.getFluid(fluid);
+                if (f == null) return "0";
+                net.minecraftforge.fluids.FluidStack st = new net.minecraftforge.fluids.FluidStack(f, amount,
+                        tag == null ? null : Tiles.nbt(tag));
+                return Integer.toString(fb.place(w, pos, st, doIt));
+            }
+            default: return null;
+            }
+        } catch (Throwable t) {
+            String key = blk.getRegistryName() + ":fluidblock" + op;
+            if (FAILED.add(key)) {
+                Host.log(1, "forge: " + blk.getRegistryName() + " failed as a fluid block (" + op + "): " + t);
+                Host.logThrowable(t);
+            }
+            return null;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    /** FluidRegistry.getRegisteredFluids of the Forge side, for the Lua API's FluidRegistry: one line per fluid,
+     *  name, density, temperature, viscosity, luminosity, gaseous (0/1), its block's id (-1 none), its still texture,
+     *  whether it has a bucket (FluidRegistry.getBucketFluids: the universal bucket both front ends share) and
+     *  isLighterThanAir (ModelDynBucket's flipGas), and doesVaporize (its block's material: Fluid.doesVaporize of a
+     *  bucket's worth), tab separated */
+    private static boolean vaporizes(net.minecraftforge.fluids.Fluid f) {
+        try { return f.doesVaporize(new net.minecraftforge.fluids.FluidStack(f, net.minecraftforge.fluids.Fluid.BUCKET_VOLUME)); }
+        catch (Throwable t) { return false; }
+    }
+
+    static String fluids() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (net.minecraftforge.fluids.Fluid f : net.minecraftforge.fluids.FluidRegistry.getRegisteredFluids().values()) {
+                Block b = f.getBlock();
+                sb.append(f.getName()).append('\t').append(f.getDensity()).append('\t').append(f.getTemperature())
+                  .append('\t').append(f.getViscosity()).append('\t').append(f.getLuminosity()).append('\t')
+                  .append(f.isGaseous() ? 1 : 0).append('\t').append(b == null ? -1 : Block.getIdFromBlock(b))
+                  .append('\t').append(f.getStill() == null ? "" : f.getStill().toString())
+                  .append('\t').append(net.minecraftforge.fluids.FluidRegistry.getBucketFluids().contains(f) ? 1 : 0)
+                  .append('\t').append(f.isLighterThanAir() ? 1 : 0)
+                  .append('\t').append(vaporizes(f) ? 1 : 0).append('\n');
+            }
+        } catch (Throwable t) {
+            Host.log(1, "forge: FluidRegistry: " + t);
+        }
+        return sb.toString();
     }
 }

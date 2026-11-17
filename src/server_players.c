@@ -16,6 +16,7 @@
  * putting it in the chunk map would generate the same chunks a second time, outside the client's frame budget. */
 #include "server_internal.h"
 #include "maps.h"
+#include "commands.h"   /* commands_execute_remote: server_exec_as_owner */
 #include "scoreboard.h"
 #include "mods.h"
 #include "world.h"
@@ -674,7 +675,6 @@ static double border_clamp_z(World *to, double v) {
     return clampd(v, wb_min_z(b) + 16.0, wb_max_z(b) - 16.0);
 }
 
-int dimension_place_in_existing_portal(World *w, Entity *e, float yaw);   /* dimension.c */
 int sv_entity_change_dimension(Entity *e, int dim) {
     if (!g_server.running || !e || e->kind == ENT_PLAYER || e->isDead) return 0;
     World *from = e->world;
@@ -735,6 +735,53 @@ int sv_entity_change_dimension(Entity *e, int dim) {
     from->update_entity_tick = 0;
     to->update_entity_tick = 0;
     return 1;
+}
+
+/* --exec and the --script "cmd" op (developer tools that run with operator permission even in a world without
+ * cheats): the line is queued for the integrated server, which runs it as its owner at permission level 4 - on its
+ * own thread, between two ticks - and puts the owner's own level back at once. The client's flag on its WorldClient
+ * copy decides nothing in a split world, and raising the server's allow_commands instead would race the server
+ * thread and could end up saved in level.dat. A line waits until the owner has joined. */
+static NetMutex *g_owner_cmd_lock;
+static char **g_owner_cmds;
+static int g_owner_cmd_count, g_owner_cmd_cap;
+
+void server_exec_as_owner(const char *line) {
+    if (!line || !*line) return;
+    if (!g_owner_cmd_lock) g_owner_cmd_lock = net_mutex_new();
+    char *copy = xmalloc(strlen(line) + 2);
+    copy[0] = '/';
+    strcpy(copy + (line[0] == '/' ? 0 : 1), line);
+    net_mutex_lock(g_owner_cmd_lock);
+    if (g_owner_cmd_count == g_owner_cmd_cap) {
+        g_owner_cmd_cap = g_owner_cmd_cap ? g_owner_cmd_cap * 2 : 8;
+        g_owner_cmds = xrealloc(g_owner_cmds, sizeof *g_owner_cmds * (size_t)g_owner_cmd_cap);
+    }
+    g_owner_cmds[g_owner_cmd_count++] = copy;
+    net_mutex_unlock(g_owner_cmd_lock);
+    if (!server_has_thread()) sv_run_owner_commands();
+}
+
+void sv_run_owner_commands(void) {
+    if (!g_owner_cmd_lock || !g_server.owner[0]) return;
+    ServerPlayer *sp = sv_player_by_name(g_server.owner);
+    if (!sp || !sp->p) return;                   /* not joined yet: the lines wait */
+    net_mutex_lock(g_owner_cmd_lock);
+    char **lines = g_owner_cmds;
+    int n = g_owner_cmd_count;
+    g_owner_cmds = NULL;
+    g_owner_cmd_count = g_owner_cmd_cap = 0;
+    net_mutex_unlock(g_owner_cmd_lock);
+    for (int i = 0; i < n; i++) {
+        int level = sp->perm_level;
+        sp->perm_level = 4;
+        sv_log("%s issued server command: %s", sp->name, lines[i]);
+        commands_execute_remote(g_server.g, sp, lines[i]);
+        /* the command may have moved or removed the owner (a dimension change keeps the ServerPlayer) */
+        if (sv_player_by_name(g_server.owner) == sp) sp->perm_level = level;
+        free(lines[i]);
+    }
+    free(lines);
 }
 
 /* the --script "cheats" op and shareToLAN's Allow Cheats: WorldInfo.setAllowCommands on the server's overworld,

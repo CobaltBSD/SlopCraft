@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "fixtest",
+    "name": "FixTest",
+    "description": "The acceptance test for the layer's data fixer bridge: a ModFixs fix of chunks, level.dat, players and items run as old data loads, and ForgeDataVersion written.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "url": "",
+    "authorList": ["SlopCraft"],
+    "credits": ""
+  }
+]

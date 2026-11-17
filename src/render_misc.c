@@ -1055,7 +1055,6 @@ static void nothing_render(Entity *e, double d, double d2, double d3, float f, f
 }
 
 /* ================================================================== registration */
-void render_entities_register(void);   /* render_entities.c: items, falling blocks, primed TNT */
 
 void render_misc_register(void) {
     render_entities_register();

@@ -55,5 +55,11 @@ void datafix_write_versions(Nbt *root);
 typedef void (*DfModWalkFn)(void *ctx, DfType type, Nbt *tag);
 void datafix_mod_walker(DfType type, DfModWalkFn fn, void *ctx);
 int  datafix_process_nested(DfType type, Nbt *node);
+/* IDataFixerData.getVersion as CompoundDataFixer.process's holder answers it: the version the data being fixed gives
+ * mod (its ForgeDataVersion entry; "minecraft" its DataVersion), -1 when it names none or no fixing is under way */
+int  datafix_data_version(const char *mod);
+/* a mod's fix or walker threw: the exception leaves CompoundDataFixer.process (Forge catches nothing there), so the
+ * load fails as it does for vanilla's own fixes' exceptions - datafix_process returns 0 */
+void datafix_fail(void);
 
 #endif

@@ -1,0 +1,7 @@
+{
+    "id": "screenlua",
+    "name": "ScreenTest's Lua half",
+    "version": "1.0.0",
+    "description": "tests/run.sh screentest: a Lua mod's chunk ticket beside the Forge mod's (java/testmods/screentest), each one's ForceChunkEvent / UnforceChunkEvent seen by the other kind of mod.",
+    "entry": "init.lua"
+}

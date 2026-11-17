@@ -56,8 +56,7 @@ static void tick_world(World *w, Player *p) {
 }
 
 static void set_rule(World *w, const char *name, const char *value) {
-    if (!w->info.game_rules) w->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
-    nbt_set_string(w->info.game_rules, name, value);
+    gamerule_set(w, name, value);
 }
 
 static void kill_all_non_players(World *w) {
@@ -4693,6 +4692,62 @@ static int rm_snap(World *w, RmSnap *s, int max) {
     }
     return n;
 }
+/* entity_is_type's per-call-site cache (entity_types.c, entity_is_type_cached) against the plain compare: every
+ * registered type (with a few mod-style ones), a player, a type-less entity and an unknown-id entity, asked for every
+ * type's name with and without the namespace, its 1.10 name and some names nothing has - through one cache per name
+ * shared by all of them, so slots are filled, hit and taken over by other types, twice round. */
+static void test_is_type_cache(const char *root) {
+    (void)root;
+    static const EntityType MODS[] = {
+        {-1, "mymod:zombie", "MyZombie", 0.6f, 1.95f, 0, 0, CAT_MONSTER, ENT_OTHER, NULL, 0, NULL, ETF_LIVING},
+        {-1, "othermod:zombie_x", "ZombieX", 0.6f, 1.95f, 0, 0, CAT_MISC, ENT_OTHER, NULL, 0, NULL, 0},
+    };
+    for (size_t i = 0; i < sizeof MODS / sizeof MODS[0]; i++) entity_type_register_mod(&MODS[i], entity_type_by_name("zombie"));
+    int nt = entity_type_count();
+    enum { EXTRA = 3 };
+    Entity *ents = calloc((size_t)(nt + EXTRA), sizeof *ents);
+    for (int i = 0; i < nt; i++) { ents[i].type = entity_type_at(i); ents[i].kind = ents[i].type->kind; }
+    ents[nt].kind = ENT_PLAYER;                                 /* a player: "minecraft:player" whatever its type */
+    ents[nt].type = entity_type_by_name("zombie");
+    ents[nt + 1].kind = ENT_XP_ORB;                             /* type-less: the kind's name */
+    Nbt *raw = nbt_new(TAG_COMPOUND, "");
+    nbt_set_string(raw, "id", "somemod:thing");
+    for (int i = 0; i < nt; i++)
+        if (entity_type_at(i)->flags & ETF_UNKNOWN) { ents[nt + 2].type = entity_type_at(i); ents[nt + 2].kind = entity_type_at(i)->kind; }
+    ents[nt + 2].raw_nbt = raw;                                 /* an unknown id: the NBT's */
+    const char *names[600];
+    int nn = 0;
+    static const char *const EXTRA_NAMES[] = {"player", "minecraft:player", "xp_orb", "somemod:thing", "thing", "zombie",
+                                              "mymod:zombie", "minecraft:mymod:zombie", "", "minecraft:", "Zombie"};
+    for (size_t i = 0; i < sizeof EXTRA_NAMES / sizeof EXTRA_NAMES[0]; i++) names[nn++] = EXTRA_NAMES[i];
+    char stripped[300][64];
+    for (int i = 0; i < nt && nn < 590; i++) {
+        const EntityType *t = entity_type_at(i);
+        names[nn++] = t->name;
+        if (t->old_name) names[nn++] = t->old_name;
+        if (!strncmp(t->name, "minecraft:", 10) && i < 300) { snprintf(stripped[i], 64, "%s", t->name + 10); names[nn++] = stripped[i]; }
+    }
+    uintptr_t (*caches)[8] = calloc((size_t)nn, sizeof *caches);
+    int asked = 0, wrong = 0, yes = 0;
+    for (int round = 0; round < 2; round++)
+        for (int k = 0; k < nn; k++)
+            for (int i = 0; i < nt + EXTRA; i++) {
+                int want = (entity_is_type)(&ents[i], names[k]);
+                int got = entity_is_type_cached(&ents[i], names[k], caches[k]);
+                asked++;
+                yes += want;
+                if (got != want) wrong++;
+            }
+    CHECK("entity_is_type: the per-call-site cache answers as the compare does", wrong == 0 && yes > 2 * nt,
+          "%d of %d differ (%d types, %d names, %d matches)", wrong, asked, nt, nn, yes);
+    CHECK("entity_is_type: a literal goes through the cache with the same answers",
+          entity_is_type(&ents[nt], "player") && !entity_is_type(&ents[nt], "zombie") && entity_is_type(&ents[nt + 1], "minecraft:xp_orb")
+          && entity_is_type(&ents[nt + 2], "somemod:thing") && !entity_is_type(&ents[nt + 2], "thing"), "player, orb, unknown id");
+    free(caches);
+    nbt_free(raw);
+    free(ents);
+}
+
 static void test_removal_batch(const char *root) {
     Player *p;
     World *w = audit_open(root, &p);
@@ -4766,6 +4821,7 @@ int main(int argc, char **argv) {
     RUN_GROUP("parity_entities", test_parity_entities(root));
     RUN_GROUP("sweep_mobs", test_sweep_mobs(root));
     RUN_GROUP("removal_batch", test_removal_batch(root));
+    RUN_GROUP("is_type_cache", test_is_type_cache(root));
 #undef RUN_GROUP
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

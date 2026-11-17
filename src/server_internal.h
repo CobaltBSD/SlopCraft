@@ -5,18 +5,14 @@
 #include "server.h"
 #include "entity_internal.h"
 #include "events.h"
+#include "tile_tick.h"
 
 /* entry points of other modules without a public prototype (project convention: local prototypes) */
 Nbt *nbt_clone(const Nbt *t);                                  /* item.c */
 void nbt_remove(Nbt *c, const char *name);                     /* entity.c */
-Nbt *tile_get(World *w, int x, int y, int z);                  /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);        /* tileentity.c */
 void uuid_to_string(int64_t most, int64_t least, char *out);   /* entity.c */
 const char *i18n(const char *key);                             /* gui.c */
-void world_random_ticks(World *w, int pcx, int pcz, int radius);   /* world.c */
 void tile_entities_tick(World *w);
-void player_wake_up(Player *p);                                /* player.c / blocks */
-void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* glue.c: EntityPlayer.wakeUpPlayer */
 int  player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event);   /* glue.c: EntityPlayer.trySleep */
 
 /* ChatType */
@@ -258,5 +254,14 @@ void sv_console_command(const char *line);
 char *sv_allow_user_to_connect(const char *name, const char *uuid, const char *ip);
 /* kicks a player by name; 0 when nobody is called that (the host of a LAN world cannot be kicked) */
 int  sv_kick_player(const char *name, const char *json_reason);
+
+/* dimension.c */
+int dimension_place_in_existing_portal(World *w, Entity *e, float yaw);
+
+/* server_send.c */
+void sv_send_open_book(ServerPlayer *sp, int hand, int resolved_main);
+
+/* server_track.c */
+int sv_entity_collect(Entity *collector, Entity *item, int amount);
 
 #endif

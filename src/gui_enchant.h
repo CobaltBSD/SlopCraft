@@ -64,20 +64,27 @@ void player_remove_levels(Player *p, int n);
 /* ---- GuiBeacon's buttons (the tile's fields: levels, primary, secondary potion ids), drawn and clicked the same way
  * for a local tile and for a server window (net_gui.c) ---- */
 enum { BEACON_BTN_CONFIRM, BEACON_BTN_CANCEL, BEACON_BTN_POWER };
-typedef struct { int x, y, kind, effect, tier, enabled, selected, u, v; } BeaconButton;
+/* [forgegui3] each a GuiButton of the screen's buttonList, as vanilla's are (ConfirmButton -1, CancelButton -2, the
+ * PowerButtons 100 on, at the screen's guiLeft / guiTop): the mods see, move, hide and remove them (game.h
+ * screen_button_ref / screen_button_add) */
+typedef struct { Button b; int kind, effect, tier, selected, u, v; } BeaconButton;
 typedef struct {
     int levels, primary, secondary;   /* TileEntityBeacon fields 0, 1, 2 (-1 levels: not known yet) */
     BeaconButton btn[12];
     int nbtn, built;                  /* !buttonsNotDrawn */
+    int left, top;                    /* guiLeft, guiTop as initGui had them */
 } BeaconView;
 struct ContainerScreen;
-void beacon_view_init(BeaconView *v, int has_payment);                     /* initGui + updateScreen */
-void beacon_view_tick(BeaconView *v, int has_payment);                     /* updateScreen */
+void beacon_view_init(BeaconView *v, int left, int top);                   /* initGui: confirm and cancel */
+void beacon_view_tick(BeaconView *v, int has_payment);                     /* updateScreen: the powers, once */
 void beacon_view_draw_bg(const BeaconView *v, struct ContainerScreen *cs, int mx, int my);
 void beacon_view_draw_fg(const BeaconView *v, struct ContainerScreen *cs, Game *g, int mx, int my);
-/* actionPerformed for a left click: BEACON_BTN_CONFIRM / _CANCEL, BEACON_BTN_POWER after a power was chosen (the
- * fields are set and the buttons rebuilt), -1 for none */
-int  beacon_view_click(BeaconView *v, struct ContainerScreen *cs, int mx, int my, int has_payment);
+/* GuiScreen.mouseClicked's loop for a left click (ActionPerformedEvent, the mods' buttons after the beacon's) and
+ * actionPerformed with each button it leaves ([forgegui4] every one the press is on): BEACON_BTN_CONFIRM / _CANCEL (by
+ * id, -1 / -2), BEACON_BTN_POWER after a power was chosen (the fields are set and the buttons rebuilt:
+ * buttonList.clear(), initGui, updateScreen), each handed to acted (the screen's part of actionPerformed: closing,
+ * paying) as it happens. The last of them, -1 for none. */
+int  beacon_view_click(BeaconView *v, int mx, int my, int has_payment, void (*acted)(Screen *s, Game *g, int what));
 
 /* ---- GuiEnchantment's drawing (the container's levels, clues and xp seed; the book), shared by the local table and
  * the server's window (net_gui.c) ---- */

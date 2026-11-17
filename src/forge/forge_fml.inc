@@ -14,6 +14,8 @@
  *
  * Each part says which of Forge's classes it stands for. */
 
+void nbt_remove(Nbt *c, const char *name);   /* entity.c */
+
 /* ------------------------------------------------------------------ ChunkDataEvent (slopcraft.forge.ChunkData)
  * AnvilChunkLoader / ChunkIOProvider: Load after the chunk's entities are in, Save before the compound is written. A
  * chunk's compound is tens of kilobytes, so it crosses only while a handler listens for the event; a chunk whose view
@@ -85,7 +87,18 @@ static void forge_chunk_data(World *w, int cx, int cz, Nbt *root, int op) {
             uint8_t *d = nbt_serialize(caps, &n);
             Nbt *copy = d ? nbt_parse(d, n) : NULL;
             free(d);
-            if (copy) { free(copy->name); copy->name = xstrdup("ForgeCaps"); nbt_add(level, copy); }
+            /* [luasys] one ForgeCaps per chunk (Forge's one CapabilityDispatcher): the Java providers' entries join
+             * what is there already (the Lua mods' chunk capabilities), each replacing only its own name */
+            Nbt *have = nbt_get(level, "ForgeCaps");
+            if (copy && have && have->type == TAG_COMPOUND && copy->type == TAG_COMPOUND) {
+                for (int i = 0; i < copy->count; i++) {
+                    Nbt *e = copy->children[i];
+                    if (e->name) nbt_remove(have, e->name);
+                    nbt_add(have, e);
+                }
+                copy->count = 0;
+                nbt_free(copy);
+            } else if (copy) { free(copy->name); copy->name = xstrdup("ForgeCaps"); nbt_add(level, copy); }
         }
         nbt_free(back);
     }
@@ -620,8 +633,6 @@ static jstring JNICALL n_fml_shader_name(JNIEnv *env, jclass c) {
 
 /* ItemRenderer.resetEquippedProgress (op 0) / updateEquippedItem (op 1): the engine's ItemRenderer, both hands
  * (render_entities.c) */
-void item_renderer_update_equipped(Player *p);
-void item_renderer_reset_equipped(int hand);
 static void JNICALL n_fml_equip(JNIEnv *env, jclass c, jint op, jint hand) {
     (void)env; (void)c;
     Player *p = g_game.player;

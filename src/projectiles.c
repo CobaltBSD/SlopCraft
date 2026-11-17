@@ -7,8 +7,8 @@
 #include "advancements.h"
 #include "gen.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
+#include "server.h"
 
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 int end_gateway_teleport_entity(World *w, int x, int y, int z, Entity *e);   /* end_gateway.c */
 
 enum { I_ARROW = 262, I_BOW = 261, I_SNOWBALL = 332, I_EGG = 344, I_FISHING_ROD = 346, I_ENDER_PEARL = 368, I_ENDER_EYE = 381,
@@ -53,7 +53,6 @@ void arrow_after_move(Entity *e) {
     PD(e)->z_tile = floor_i(e->posZ);
 }
 
-void server_player_game_state(Entity *e, int reason, float value);   /* server_players.c (SPacketChangeGameState) */
 
 /* EnchantmentHelper.applyArthropodEnchantments(shooter, target): every Bane of Arthropods on the shooter's
  * equipment (main hand, off hand, then the armour, getEquipmentAndArmor's order) slows an arthropod it hit for
@@ -2126,7 +2125,6 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
 /* ================================================================== eye of ender (ItemEnderEye.onItemRightClick)
  * EntityEnderEye is registered and ticked by mobs_misc.c (next to the end crystal); only the launch is here.
  * Returns 1 when an eye was spawned (i.e. a stronghold was found within 100 chunks). */
-void ender_eye_move_towards(Entity *e, int x, int y, int z);   /* mobs_misc.c */
 
 int ender_eye_launch(World *w, Entity *player) {
     if (!w || !player || w->is_remote || !w->generator) return 0;

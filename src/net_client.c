@@ -16,6 +16,8 @@
 #include "assets.h"         /* SPacketResourcePackSend: the server pack stacks over the selected ones */
 #include "render_tile.h"    /* SPacketBlockAction: chest and shulker lids */
 #include "sound.h"          /* Minecraft.loadWorld: SoundHandler.stopSounds */
+#include "gui_container.h"
+#include "tile_tick.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -29,11 +31,6 @@ NetHooks g_net_hooks;
 /* provided elsewhere in the game */
 void section_recalc_refs(ChunkSection *s);                 /* region.c */
 void tutorial_handle_set_slot(const ItemStack *st);         /* tutorial.c */
-ItemStack *inventory_craft_slot(int slot);                  /* gui_inventory.c: the ContainerPlayer's result and 2x2 grid */
-void inventory_craft_reset(void);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);    /* tileentity.c */
-void tile_client_lock(World *w);                          /* tileentity.c: edits of the client world's tile entities */
-void tile_client_unlock(World *w);
 Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 
 #define NET_ENTITIES 1   /* multiplayer entity synchronisation (entity_net.c) */
@@ -42,7 +39,6 @@ Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 /* entity system (entity*.c); the multiplayer entry points are declared in entity.h (entity_net.c) */
 Entity *entity_create_by_name(World *w, const char *name);   /* entity_internal.h */
 void    projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az);   /* projectiles.c */
-void    player_wake_up_ex(Player *p, int immediately, int set_spawn); /* glue.c: EntityPlayer.wakeUpPlayer */
 void    world_set_entity_state(Entity *e, int state);         /* entity_internal.h */
 #endif
 

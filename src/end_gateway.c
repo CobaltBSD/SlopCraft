@@ -7,10 +7,10 @@
  * creates (the return gateway teleports straight back to its partner). */
 #include "entity_internal.h"
 #include "dragon_fight.h"
+#include "tile_tick.h"
+#include "server.h"
 #include <math.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 int nbt_has(const Nbt *c, const char *name);
 
 /* WorldGenerator.setBlockAndNotifyAdequately for the generators built with new WorldGenEndGateway() /
@@ -157,7 +157,6 @@ static int any_entity(Entity *o, void *ctx) {
     (void)ctx;
     return !o->isDead && !(o->kind == ENT_PLAYER && entity_is_spectator(o));
 }
-void server_sync_player_position(Entity *e);   /* server_players.c: EntityPlayerMP.setPositionAndUpdate */
 
 int *tile_gateway_cooldown(World *w, int x, int y, int z);   /* tile_tick.c: TileEntityEndGateway.teleportCooldown */
 static int teleport_entity(World *w, int x, int y, int z, Entity *e, int *cooldown);

@@ -3,6 +3,7 @@
 #include "mods.h"
 #include "world.h"
 #include "util.h"
+#include "blocks_internal.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -518,10 +519,6 @@ Block *block_register(int id, const char *name, const BlockClass *cls, const Mat
     if (!mat->blocks_light) b->flags |= BF_TRANSLUCENT;
     return b;
 }
-
-/* Families register their blocks here (blocks_*.c). Each sets fields after block_register
- * the same way vanilla chains setHardness()/setLightLevel()/... */
-void blocks_register_all(void);
 
 void block_set_properties(Block *b, int n, const Property *const *props) {
     if (n > MAX_BLOCK_PROPS) fatal("too many props on %s", b->name);

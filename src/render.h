@@ -105,12 +105,20 @@ void chunks_timing(ChunkTiming *out);
 int  block_color_multiplier(BState s, World *w, int x, int y, int z, int tint_index);
 /* Item tint (ItemColors) for GUI/item rendering, from id/damage only (no NBT). */
 int  item_color_multiplier(int item_id, int damage, int tint_index);
+/* [luasys] BlockColors / ItemColors.colorMultiplier as a mod asks them: 0xRRGGBB, or -1 where no handler answers */
+int  block_color_multiplier_raw(BState s, World *w, int x, int y, int z, int tint_index);
+int  item_color_multiplier_raw(int item_id, int damage, int tint_index);
+/* vanilla's own ItemColors handlers, whoever has the item now: 0xRRGGBB, or -1 untinted (the Forge layer's map) */
+int  item_color_vanilla_raw(int item_id, int damage, int tint_index);
+int  item_stack_color_vanilla(const ItemStack *st, int tint_index);
 /* ItemColors with the stack's NBT: dyed leather, potion/tipped arrow colours, spawn eggs, firework stars, map colour. */
 int  item_stack_color_multiplier(const ItemStack *st, int tint_index);
 /* Stash the stack about to be drawn so blockrender_item_model (which only receives id/damage) applies its NBT tints;
  * models_get_item_overridden calls this for every stack whose model it resolves. */
 void render_item_tint_context(const ItemStack *st);
 int  render_item_tint_lookup(int item_id, int damage, int tint_index);
+/* [luasys] a mod's IItemColor asked with the whole stack as it is drawn (render_colors.c): 1 and *out when it answers */
+extern int (*g_mods_item_stack_color_hook)(const struct ItemStack *st, int tint, int *out);
 
 /* Renders a single block model immediately at the origin with a uniform brightness (item rendering, falling blocks,
  * block breaking overlay uses override sprite). light = packed lightmap coords (sky<<20|block<<4) or -1 for full bright. */
@@ -123,5 +131,29 @@ void render_bind_glint_squared(void);
 /* binds the glint and sets its blend: GL_SRC_COLOR, GL_ONE where the driver has it (returns 0), else the squared
  * texture with GL_ONE, GL_ONE (returns 1: the caller squares its colour) */
 int  render_glint_begin(void);
+
+/* item_props.c */
+const BakedModel *item_model_for(const ItemStack *st, Entity *holder, World *world);
+
+/* render_chunks.c */
+int chunks_debug_group(int layer, int face, int *start, int *count, float *plane_min, float *plane_max);
+int chunks_debug_rendered_sections(const int *layers, int n);
+int chunks_debug_settle(double cam_x, double cam_y, double cam_z, int max_passes);
+int chunks_debug_walk_reach(double cam_x, double cam_y, double cam_z, int spectator, int max_passes);
+int chunks_debug_resort(int cx, int sy, int cz, double cam_x, double cam_y, double cam_z);
+int chunks_debug_group_faces_away(int layer, int face, float rx, float ry_eye, float rz);
+
+/* render_entities.c */
+void render_entities_register(void);   /* items, falling blocks, primed TNT */
+void render_particle_entity(Entity *e, double x, double y, double z, float yaw, float partial, int packed_light, int shadow);
+void render_particle_mob_appearance(World *w, Entity *view, float partial, float f8);
+void item_renderer_reset_equipped(int hand);   /* ItemRenderer.resetEquippedProgress */
+float item_renderer_equipped(int hand, float *prev);
+void render_damage_tick(void);   /* RenderGlobal.updateClouds (damaged block cleanup) */
+int render_damaged_list(int (*out)[4], int max);   /* RenderGlobal.damagedBlocks */
+
+/* render_glint.c */
+int item_has_effect(const ItemStack *st);
+void render_item_glint(const BakedModel *m);
 
 #endif

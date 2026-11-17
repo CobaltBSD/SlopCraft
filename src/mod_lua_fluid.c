@@ -22,10 +22,16 @@
 #ifdef SC_HAVE_LUA
 
 #include "block.h"
+#include "commands.h"
+#include "dispense.h"
+#include "mathx.h"
 #include "entity.h"
 #include "entity_internal.h"
 #include "game.h"
+#include "gui.h"
 #include "item.h"
+#include "model.h"
+#include "assets.h"
 #include "player.h"
 #include "server.h"
 #include "stats.h"
@@ -40,7 +46,6 @@
 
 World *sv_world(int dim);                  /* server_net.c */
 int server_is_running(void);
-RayHit player_ray_trace_liquid(Entity *player, int stop_on_liquid);   /* glue.c */
 void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s, int fortune);   /* blocks_terrain.c */
 int  block_is_exception_for_attaching(const Block *b);
 float liquid_height_percent(int level);    /* blocks_liquids.c: BlockLiquid.getLiquidHeightPercent */
@@ -62,6 +67,7 @@ typedef struct {
     float quanta_f, fraction;   /* quantaPerBlockFloat, quantaFraction = quanta / (quanta + 1) */
     int density, dir;           /* density and densityDir: -1 for a fluid that flows down, 1 for one that rises */
     int light;                  /* maxScaledLight */
+    int color;                  /* getFluid().getColor(), 0xRRGGBB (the fog's from within it) */
     BlockClass *cls;
     const BlockClass *orig;
 } FluidBlk;
@@ -173,6 +179,7 @@ static int fluid_hook(int op, const Block *b, World *w, int x, int y, int z, dou
     const FluidBlk *f = fb_of(b);
     if (!f || !w) return g_prev_hook ? g_prev_hook(op, b, w, x, y, z, out) : 0;
     if (op == 0) { out[0] = filled_percentage(f, b->id, w, x, y, z); return 1; }
+    if (op == 2) { out[0] = (double)(f->color & 0xFFFFFF); out[1] = (double)f->dir; return 1; }   /* the view from it */
     /* modifyAcceleration of a zero motion: densityDir > 0 ? vec : vec.add(getFlowVector) */
     if (f->dir > 0) { out[0] = out[1] = out[2] = 0.0; return 1; }
     flow_vector(f, b->id, w, x, y, z, out);
@@ -236,6 +243,7 @@ static int l_fl_block(lua_State *ls) {
     if (f->density == 0) f->density = 1;                 /* setDensity */
     f->dir = f->density > 0 ? -1 : 1;
     f->light = ci(ls, 5);
+    f->color = (int)((int64_t)luaL_optnumber(ls, 6, 4294967295.0) & 0xFFFFFF);
     hook_check();
     return 0;
 }
@@ -457,6 +465,14 @@ static int l_fl_sound(lua_State *ls) {
 
 /* __sys.fl_f32(v): v as a Java float (the arithmetic BlockFluidFinite.place does in floats) */
 static int l_fl_f32(lua_State *ls) { lua_pushnumber(ls, (float)luaL_checknumber(ls, 1)); return 1; }
+/* __sys.fl_flow_cs(flow, scale) -> MathHelper.cos(flow) * scale, MathHelper.sin(flow) * scale in float, flow
+ * (float)Math.toRadians(flowRound): BakedFluid.buildQuads' c and s, from vanilla's 65536-entry sine table */
+static int l_fl_flow_cs(lua_State *ls) {
+    float flow = (float)luaL_checknumber(ls, 1), scale = (float)luaL_checknumber(ls, 2);
+    lua_pushnumber(ls, (float)(mh_cos(flow) * scale));
+    lua_pushnumber(ls, (float)(mh_sin(flow) * scale));
+    return 2;
+}
 
 /* __sys.fl_vaporize(x, y, z [, player]): Fluid.vaporize - the hiss and the smoke of water poured in the Nether */
 static int l_fl_vaporize(lua_State *ls) {
@@ -659,7 +675,469 @@ static int l_fl_bucket(lua_State *ls) {
     return 0;
 }
 
+/* UniversalBucket (forge:bucketfilled): one item, its fluid in the stack's tag ({FluidName, Amount [, Tag]} at the
+ * root, FluidStack.writeToNBT). Its name, as getItemStackDisplayName gives it: "item.forge.bucketFilled.<fluid>"
+ * when the language has it, else "item.forge.bucketFilled.name" ("%s Bucket", Forge's en_US) with the fluid's
+ * localized name (Fluid.getLocalizedName: its unlocalized name translated, which a Lua fluid's display_name stands
+ * in for when the language does not have it); with no fluid in it, the item's own name ("item.forge.bucketFilled"). */
+typedef struct { char name[64], key[96], display[96]; } UbFluid;
+static UbFluid *g_ub_fluids;
+static int g_ub_fluid_count, g_ub_id = -1;
+
+static int ub_name(const ItemStack *s, char *out, int len) {
+    if (g_ub_id < 0 || s->id != g_ub_id) return 0;
+    const Nbt *fn = s->tag ? nbt_get(s->tag, "FluidName") : NULL;
+    const UbFluid *f = NULL;
+    for (int i = 0; fn && fn->type == TAG_STRING && fn->str && i < g_ub_fluid_count; i++)
+        if (!strcmp(g_ub_fluids[i].name, fn->str)) f = &g_ub_fluids[i];
+    if (!f) {   /* loadFluidStackFromNBT is null: Item.getItemStackDisplayName */
+        snprintf(out, (size_t)len, "%s", i18n_has("item.forge.bucketFilled.name") ? i18n("item.forge.bucketFilled.name") : "item.forge.bucketFilled.name");
+        return 1;
+    }
+    char k[192];
+    snprintf(k, sizeof k, "item.forge.bucketFilled.%s", f->name);
+    if (i18n_has(k)) { snprintf(out, (size_t)len, "%s", i18n(k)); return 1; }
+    const char *local = i18n_has(f->key) ? i18n(f->key) : f->display[0] ? f->display : f->key;
+    if (i18n_has("item.forge.bucketFilled.name")) snprintf(out, (size_t)len, "%s", i18n_fmt("item.forge.bucketFilled.name", local));
+    else snprintf(out, (size_t)len, "%s Bucket", local);
+    return 1;
+}
+
+/* __sys.fl_ubucket(item, { {name, unlocalized key, display, tag}, ... }): the bucket's id, its fluids' names, and its
+ * creative stacks (getSubItems: a filled bucket of each fluid it takes, in the registry's order) */
+static int l_fl_ubucket(lua_State *ls) {
+    const Item *it = item_by_name(luaL_checkstring(ls, 1));
+    luaL_checktype(ls, 2, LUA_TTABLE);
+    if (!it) return 0;
+    int n = (int)lua_objlen(ls, 2);
+    free(g_ub_fluids);
+    g_ub_fluids = xcalloc((size_t)(n ? n : 1), sizeof *g_ub_fluids);
+    g_ub_fluid_count = 0;
+    int *damages = xcalloc((size_t)(n ? n : 1), sizeof *damages);
+    Nbt **tags = xcalloc((size_t)(n ? n : 1), sizeof *tags);
+    int nt = 0;
+    for (int i = 1; i <= n; i++) {
+        lua_rawgeti(ls, 2, i);
+        if (lua_istable(ls, -1)) {
+            UbFluid *f = &g_ub_fluids[g_ub_fluid_count++];
+            lua_rawgeti(ls, -1, 1); snprintf(f->name, sizeof f->name, "%s", lua_tostring(ls, -1) ? lua_tostring(ls, -1) : ""); lua_pop(ls, 1);
+            lua_rawgeti(ls, -1, 2); snprintf(f->key, sizeof f->key, "%s", lua_tostring(ls, -1) ? lua_tostring(ls, -1) : ""); lua_pop(ls, 1);
+            lua_rawgeti(ls, -1, 3); snprintf(f->display, sizeof f->display, "%s", lua_tostring(ls, -1) ? lua_tostring(ls, -1) : ""); lua_pop(ls, 1);
+            lua_rawgeti(ls, -1, 4);
+            if (lua_istable(ls, -1)) tags[nt++] = modlua_to_nbt(ls, lua_gettop(ls), "tag");
+            lua_pop(ls, 1);
+        }
+        lua_pop(ls, 1);
+    }
+    g_ub_id = it->id;
+    g_item_lua_name_hook = ub_name;
+    mods_creative_subtypes(it->id, nt, damages, tags);
+    for (int i = 0; i < nt; i++) nbt_free(tags[i]);
+    free(tags);
+    free(damages);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ the universal bucket's model
+ * ModelDynBucket as forge:dynbucket#inventory bakes it (Forge's blockstates/dynbucket.json: forge:forgebucket with
+ * base forge:items/bucket_base, fluid forge:items/bucket_fluid, cover forge:items/bucket_cover, the
+ * forge:default-item transforms, fluid water, flipGas true, applyTint false), one model per fluid, made the first
+ * time BakedDynBucketOverrideHandler.handleItemState meets a stack of it (the engine's item_model_for through
+ * mods.h's ModModelHooks.item_stack): the base (ItemLayerModel of bucket_base), the fluid's still texture through the
+ * fluid mask (ItemTextureQuadConverter.convertTexture, north at 7.498 / 16 and south at 8.502 / 16, tint index 1,
+ * untinted), the cover (genQuad over the whole item at 7.496 / 8.504, tint index 2), all turned upside down about
+ * the block's centre for a fluid lighter than air. A stack whose FluidStack is not one of the registry's
+ * (FluidUtil.getFluidContained null) draws the model's own fluid, water.
+ *
+ * The sprites are LoaderDynBucket.register's: bucket_base is the vanilla empty bucket's image (BucketBaseSprite) and
+ * bucket_cover is that image under forge:items/vanilla_bucket_cover_mask (BucketCoverSprite) - each only when no
+ * resource pack has a texture of the name, which then is the sprite. BucketCoverSprite masks only when the bucket
+ * and the mask come from the same pack (IResource.getResourcePackName): Forge's own mask is in Forge's jar, the
+ * bucket in the game's, so without a pack carrying both the cover is blank, as in Forge. The fluid mask's pixels are
+ * Forge's bucket_fluid.png (a pack's, when one has it). ItemLayerModel's base is the vanilla empty bucket's
+ * item/generated model with its quads moved onto the bucket_base sprite: the same pixels, so the same faces. */
+/* Forge's assets/forge/textures/items/bucket_fluid.png: the opaque pixels, bit x of row y */
+static const uint16_t UB_FLUID_MASK[16] = {0, 0, 0, 0x07E0, 0x1FF8, 0x0FF0, 0x03C0, 0x0C00, 0x0440, 0x0400, 0, 0x0400, 0, 0, 0, 0};
+typedef struct { char fluid[64]; BakedModel *m; } UbModel;
+static UbModel *g_ub_models;
+static int g_ub_model_count, g_ub_model_item = -1, g_ub_models_hooked;
+static uint8_t *g_ub_mask;            /* the fluid mask's visibility (alpha > 0.1), mask_w x mask_h */
+static int g_ub_mask_w, g_ub_mask_h;
+
+/* the fluids the model knows (__sys.fl_ubucket_models): name, still texture, lighter than air */
+typedef struct { char name[64], still[128]; int gas; } UbModelFluid;
+static UbModelFluid *g_ubm_fluids;
+static int g_ubm_fluid_count;
+
+static void ub_put_vertex(float *q, int v, float x, float y, float z, float u, float vv, int flip) {
+    if (flip) { x = 1.0f - x; y = 1.0f - y; }   /* blockCenterToCorner(rotation 180 about z) */
+    q[v * 3] = x; q[v * 3 + 1] = y; q[v * 3 + 2] = z;
+    q[12 + v * 2] = u; q[12 + v * 2 + 1] = vv;
+}
+
+/* ItemTextureQuadConverter.genQuad / putQuad: x and y in the template's 0..16, the sprite's UVs at them */
+static void ub_gen_quad(float *q, float x1, float y1, float x2, float y2, float z, const Sprite *sp, int sprite, Facing side,
+                        int tint, int flip) {
+    float du = sp->u1 - sp->u0, dv = sp->v1 - sp->v0;
+    float u1 = sp->u0 + du * x1 / 16.0f, v1 = sp->v0 + dv * y1 / 16.0f;
+    float u2 = sp->u0 + du * x2 / 16.0f, v2 = sp->v0 + dv * y2 / 16.0f;
+    x1 /= 16.0f; y1 /= 16.0f; x2 /= 16.0f; y2 /= 16.0f;
+    float tmp = y1;
+    y1 = 1.0f - y2;
+    y2 = 1.0f - tmp;
+    if (side == FACE_SOUTH) {
+        ub_put_vertex(q, 0, x1, y1, z, u1, v2, flip);
+        ub_put_vertex(q, 1, x2, y1, z, u2, v2, flip);
+        ub_put_vertex(q, 2, x2, y2, z, u2, v1, flip);
+        ub_put_vertex(q, 3, x1, y2, z, u1, v1, flip);
+    } else {
+        ub_put_vertex(q, 0, x1, y1, z, u1, v2, flip);
+        ub_put_vertex(q, 1, x1, y2, z, u1, v1, flip);
+        ub_put_vertex(q, 2, x2, y2, z, u2, v1, flip);
+        ub_put_vertex(q, 3, x2, y1, z, u2, v2, flip);
+    }
+    q[20] = (float)side;
+    q[21] = (float)tint;
+    q[22] = 1.0f;     /* UnpackedBakedQuad's applyDiffuseLighting */
+    q[23] = -1.0f;
+    q[24] = (float)sprite;
+}
+
+static int ub_vis(int x, int y) { return g_ub_mask[y * g_ub_mask_w + x]; }
+
+/* convertTextureHorizontal (vertical = 0) / convertTextureVertical (1): strips of the mask, grown over the rows (the
+ * columns) that match; -> the number of quads, written to out when it is not NULL. Forge's own loop, its quirks
+ * kept: a strip running to the template's edge is never closed, and the outer index jumps past merged rows. */
+static int ub_strips(int vertical, float z, const Sprite *sp, int sprite, Facing side, int flip, float *out) {
+    int w = g_ub_mask_w, h = g_ub_mask_h, n = 0, start = -1;
+    float ws = 16.0f / (float)w, hs = 16.0f / (float)h;
+    int outer_n = vertical ? w : h, inner_n = vertical ? h : w;
+    for (int a = 0; a < outer_n; a++) {
+        for (int b = 0; b < inner_n; b++) {
+            int x = vertical ? a : b, y = vertical ? b : a;
+            int pixel = ub_vis(x, y);
+            if (start < 0 && pixel) start = b;
+            if (start >= 0 && !pixel) {
+                int end = a + 1, same = 1;
+                while (same && end < outer_n) {
+                    for (int i = 0; i < inner_n; i++) {
+                        int p1 = vertical ? ub_vis(a, i) : ub_vis(i, a), p2 = vertical ? ub_vis(end, i) : ub_vis(i, end);
+                        if (p1 != p2) { same = 0; break; }
+                    }
+                    if (same) end++;
+                }
+                if (out) {
+                    if (vertical) ub_gen_quad(out + n * MODS_QUAD_FLOATS, (float)a * ws, (float)start * hs, (float)end * ws, (float)b * hs, z, sp, sprite, side, 1, flip);
+                    else ub_gen_quad(out + n * MODS_QUAD_FLOATS, (float)start * ws, (float)a * hs, (float)b * ws, (float)end * hs, z, sp, sprite, side, 1, flip);
+                }
+                n++;
+                if (end - a > 1) a = end - 1;
+                start = -1;
+            }
+        }
+    }
+    return n;
+}
+
+/* ModelDynBucket.bake for one fluid */
+static BakedModel *ub_bake(const UbModelFluid *f) {
+    const Item *bucket = item_by_name("minecraft:bucket");
+    const BakedModel *vb = bucket ? models_get_item(bucket->id, 0) : NULL;
+    int base_sprite = models_find_sprite("forge:items/bucket_base"), empty_sprite = models_find_sprite("minecraft:items/bucket_empty");
+    int cover_sprite = models_find_sprite("forge:items/bucket_cover");
+    int fluid_sprite = f ? models_find_sprite(f->still) : -1;
+    const Sprite *bs = models_sprite(base_sprite), *es = models_sprite(empty_sprite);
+    const Sprite *fs = models_sprite(fluid_sprite), *cs = models_sprite(cover_sprite);
+    int flip = f && f->gas;
+    int nh = 0, nv = 0, nf = 0, nb = vb ? vb->quad_count : 0;
+    if (fs && g_ub_mask) {
+        nh = ub_strips(0, 7.498f / 16.0f, fs, fluid_sprite, FACE_NORTH, flip, NULL);
+        nv = ub_strips(1, 7.498f / 16.0f, fs, fluid_sprite, FACE_NORTH, flip, NULL);
+        nf = nh <= nv ? nh : nv;
+    }
+    int total = nb + 2 * nf + (cs ? 2 : 0), k = 0;
+    float *q = xcalloc((size_t)(total ? total : 1), MODS_QUAD_FLOATS * sizeof(float));
+    for (int i = 0; i < nb; i++, k++) {   /* the base: the empty bucket's layer, on bucket_base */
+        const BakedQuad *b = &vb->quads[i];
+        float *o = q + k * MODS_QUAD_FLOATS;
+        for (int v = 0; v < 4; v++) {
+            float u = b->uv[v][0], vv = b->uv[v][1];
+            if (bs && es && es->u1 != es->u0 && es->v1 != es->v0) {
+                u = bs->u0 + (u - es->u0) * (bs->u1 - bs->u0) / (es->u1 - es->u0);
+                vv = bs->v0 + (vv - es->v0) * (bs->v1 - bs->v0) / (es->v1 - es->v0);
+            }
+            ub_put_vertex(o, v, b->pos[v][0], b->pos[v][1], b->pos[v][2], u, vv, flip);
+        }
+        o[20] = (float)b->face; o[21] = (float)b->tint_index; o[22] = (float)b->shade; o[23] = -1.0f;
+        o[24] = (float)(bs ? base_sprite : b->sprite);
+    }
+    if (nf) {   /* the liquid, north then south, by whichever of the two scans gives fewer quads */
+        int vertical = nh <= nv ? 0 : 1;
+        k += ub_strips(vertical, 7.498f / 16.0f, fs, fluid_sprite, FACE_NORTH, flip, q + k * MODS_QUAD_FLOATS);
+        k += ub_strips(vertical, 8.502f / 16.0f, fs, fluid_sprite, FACE_SOUTH, flip, q + k * MODS_QUAD_FLOATS);
+    }
+    if (cs) {
+        ub_gen_quad(q + k++ * MODS_QUAD_FLOATS, 0, 0, 16, 16, 7.496f / 16.0f, cs, cover_sprite, FACE_NORTH, 2, flip);
+        ub_gen_quad(q + k++ * MODS_QUAD_FLOATS, 0, 0, 16, 16, 8.504f / 16.0f, cs, cover_sprite, FACE_SOUTH, 2, flip);
+    }
+    /* the particle: the fluid's sprite, else the base's (else the cover's) */
+    int particle = fs ? fluid_sprite : bs ? base_sprite : cs ? cover_sprite : 0;
+    BakedModel *m = mods_models_new(q, k, 0, 0, particle);
+    if (vb) { memcpy(m->display, vb->display, sizeof m->display); memcpy(m->has_display, vb->has_display, sizeof m->has_display); }
+    free(q);
+    return m;
+}
+
+/* BakedDynBucketOverrideHandler.handleItemState: the model of the stack's fluid, baked once per fluid name */
+static const BakedModel *ub_item_stack(void *ctx, const ItemStack *st) {
+    (void)ctx;
+    if (g_ub_model_item < 0 || !st || st->id != g_ub_model_item) return NULL;
+    const Nbt *fn = st->tag ? nbt_get(st->tag, "FluidName") : NULL;
+    const UbModelFluid *f = NULL, *water = NULL;
+    for (int i = 0; i < g_ubm_fluid_count; i++) {
+        if (!strcmp(g_ubm_fluids[i].name, "water")) water = &g_ubm_fluids[i];
+        if (fn && fn->type == TAG_STRING && fn->str && !strcmp(g_ubm_fluids[i].name, fn->str)) f = &g_ubm_fluids[i];
+    }
+    if (!f) f = water;
+    const char *key = f ? f->name : "water";
+    for (int i = 0; i < g_ub_model_count; i++) if (!strcmp(g_ub_models[i].fluid, key)) return g_ub_models[i].m;
+    g_ub_models = xrealloc(g_ub_models, sizeof *g_ub_models * (size_t)(g_ub_model_count + 1));
+    UbModel *u = &g_ub_models[g_ub_model_count++];
+    snprintf(u->fluid, sizeof u->fluid, "%s", key);
+    u->m = ub_bake(f);
+    return u->m;
+}
+
+/* LoaderDynBucket.register: the base and cover sprites, before the atlas is stitched */
+static void ub_sprites(void *ctx) {
+    (void)ctx;
+    const Item *ub = item_by_name("forge:bucketfilled");
+    if (!ub) return;
+    int w = 0, h = 0, pw = 0, ph = 0;
+    /* the atlas's names for forge:items/... (model.c norm_loc) */
+    uint8_t *px = assets_load_png("forge", "textures/items/bucket_base.png", &pw, &ph);
+    if (px && pw > 0 && ph > 0) mods_models_sprite("items/forge/bucket_base", pw, ph, 1, 1, px);   /* a pack's */
+    else {
+        uint8_t *empty = assets_load_png("minecraft", "textures/items/bucket_empty.png", &w, &h);
+        if (empty) mods_models_sprite("items/forge/bucket_base", w, h, 1, 1, empty);
+        free(empty);
+    }
+    free(px);
+    px = assets_load_png("forge", "textures/items/bucket_cover.png", &pw, &ph);
+    if (px && pw > 0 && ph > 0) mods_models_sprite("items/forge/bucket_cover", pw, ph, 1, 1, px);
+    else {
+        /* BucketCoverSprite: the empty bucket's size, blank unless the bucket and the mask share a pack */
+        uint8_t *empty = assets_load_png("minecraft", "textures/items/bucket_empty.png", &w, &h);
+        const AssetPack *mask_pack = assets_pack_holding("forge", "textures/items/vanilla_bucket_cover_mask.png");
+        int same = mask_pack && mask_pack == assets_pack_holding("minecraft", "textures/items/bucket_empty.png");
+        uint8_t *mask = same ? assets_load_png("forge", "textures/items/vanilla_bucket_cover_mask.png", &pw, &ph) : NULL;
+        if (empty && w > 0 && h > 0) {
+            uint8_t *cover = xcalloc((size_t)w * (size_t)h, 4);
+            if (mask && pw == w && ph == h) {
+                for (int p = 0; p < w * h; p++) {
+                    memcpy(cover + p * 4, empty + p * 4, 3);
+                    cover[p * 4 + 3] = (uint8_t)(empty[p * 4 + 3] * mask[p * 4 + 3] / 255);
+                }
+            }
+            mods_models_sprite("items/forge/bucket_cover", w, h, 1, 1, cover);
+            free(cover);
+        }
+        free(empty);
+        free(mask);
+    }
+    free(px);
+    /* the fluid mask's pixels: a pack's bucket_fluid.png, else Forge's */
+    free(g_ub_mask);
+    px = assets_load_png("forge", "textures/items/bucket_fluid.png", &pw, &ph);
+    if (px && pw > 0 && ph > 0) {
+        g_ub_mask_w = pw; g_ub_mask_h = ph;
+        g_ub_mask = xmalloc((size_t)pw * (size_t)ph);
+        for (int p = 0; p < pw * ph; p++) g_ub_mask[p] = px[p * 4 + 3] / 255.0f > 0.1f;
+    } else {
+        g_ub_mask_w = g_ub_mask_h = 16;
+        g_ub_mask = xmalloc(256);
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) g_ub_mask[y * 16 + x] = (UB_FLUID_MASK[y] >> x) & 1;
+    }
+    free(px);
+}
+
+/* a new atlas: the models are baked again as stacks meet them */
+static void ub_bake_hook(void *ctx) {
+    (void)ctx;
+    for (int i = 0; i < g_ub_model_count; i++) mods_models_release(g_ub_models[i].m);
+    free(g_ub_models);
+    g_ub_models = NULL;
+    g_ub_model_count = 0;
+    const Item *ub = item_by_name("forge:bucketfilled");
+    g_ub_model_item = ub ? ub->id : -1;
+}
+
+/* the hooks, once: from the Lua state's start, so that a universal bucket the Forge layer registered (none of the
+ * Lua mods' own) draws per fluid too */
+static void ub_models_hook(void) {
+    if (g_ub_models_hooked) return;
+    ModModelHooks h;
+    memset(&h, 0, sizeof h);
+    h.sprites = ub_sprites;
+    h.bake = ub_bake_hook;
+    h.item_stack = ub_item_stack;
+    mods_models_hooks(&h);
+    g_ub_models_hooked = 1;
+}
+
+/* __sys.fl_item_exists(name): an item of the name is registered (the Forge layer's universal bucket) */
+static int l_fl_item_exists(lua_State *ls) { lua_pushboolean(ls, item_by_name(luaL_checkstring(ls, 1)) != NULL); return 1; }
+
+/* __sys.fl_ubucket_models({ {name, still, lighter than air}, ... }): the fluids the bucket's model draws */
+static int l_fl_ubucket_models(lua_State *ls) {
+    luaL_checktype(ls, 1, LUA_TTABLE);
+    int n = (int)lua_objlen(ls, 1);
+    free(g_ubm_fluids);
+    g_ubm_fluids = xcalloc((size_t)(n ? n : 1), sizeof *g_ubm_fluids);
+    g_ubm_fluid_count = 0;
+    for (int i = 1; i <= n; i++) {
+        lua_rawgeti(ls, 1, i);
+        if (lua_istable(ls, -1)) {
+            UbModelFluid *f = &g_ubm_fluids[g_ubm_fluid_count++];
+            lua_rawgeti(ls, -1, 1); snprintf(f->name, sizeof f->name, "%s", lua_tostring(ls, -1) ? lua_tostring(ls, -1) : ""); lua_pop(ls, 1);
+            lua_rawgeti(ls, -1, 2); snprintf(f->still, sizeof f->still, "%s", lua_tostring(ls, -1) ? lua_tostring(ls, -1) : ""); lua_pop(ls, 1);
+            lua_rawgeti(ls, -1, 3); f->gas = lua_toboolean(ls, -1); lua_pop(ls, 1);
+        }
+        lua_pop(ls, 1);
+    }
+    /* models already made for an older list are made again */
+    for (int i = 0; i < g_ub_model_count; i++) mods_models_release(g_ub_models[i].m);
+    g_ub_model_count = 0;
+    const Item *ub = item_by_name("forge:bucketfilled");
+    g_ub_model_item = ub ? ub->id : -1;
+    return 0;
+}
+
+/* __sys.fl_fill_event(player, stack, hit, x, y, z) -> ForgeEventFactory.onBucketUse's FillBucketEvent: -1 cancelled,
+ * 1 ALLOW and the filled bucket, 0 no answer */
+static int l_fl_fill_event(lua_State *ls) {
+    Player *p = player_named(ls, 1);
+    ItemStack st = modlua_to_stack(ls, 2), filled = {0};
+    int r = mods_event_fill_bucket(&p->e, &st, (int)luaL_optinteger(ls, 3, 0), ci(ls, 4), ci(ls, 5), ci(ls, 6), &filled);
+    stack_free(&st);
+    lua_pushinteger(ls, r);
+    if (r == 1) { modlua_push_stack(ls, &filled); stack_free(&filled); return 2; }
+    return 1;
+}
+
+/* DispenseFluidContainer (dispense.h g_dispense_mod_hook): the items the Lua side registered it for -
+ * mod_lua_fluid.lua's dispense_fluid_container, with the block in front of the dispenser and the side facing it */
+static int dispense_hook(World *w, int x, int y, int z, int facing, const ItemStack *st, ItemStack *result, ItemStack *extra) {
+    static const char *const FACES[6] = {"down", "up", "north", "south", "west", "east"};
+    int r = 0;
+    if (!L || facing < 0 || facing > 5) return 0;
+    mods_lock();
+    if (modlua_glue_fn("dispense_fluid_container")) {
+        World *saved = g_cur_world;
+        g_cur_world = w;
+        modlua_push_stack(L, st);
+        lua_pushinteger(L, x + FACE_DX[facing]);
+        lua_pushinteger(L, y + FACE_DY[facing]);
+        lua_pushinteger(L, z + FACE_DZ[facing]);
+        lua_pushstring(L, FACES[FACE_OPPOSITE[facing]]);
+        modlua_glue_call(5, 3);
+        g_cur_world = saved;
+        r = (int)lua_tointeger(L, -3);
+        if (r == 1) {
+            *result = lua_istable(L, -2) ? modlua_to_stack(L, -2) : stack_make(0, 0, 0);
+            if (lua_istable(L, -1)) *extra = modlua_to_stack(L, -1);
+        }
+        lua_pop(L, 3);
+    }
+    mods_unlock();
+    return r;
+}
+
+/* __sys.fl_dispense(): the dispensers ask the Lua side for the items registered with DispenseFluidContainer */
+static int l_fl_dispense(lua_State *ls) {
+    (void)ls;
+    g_dispense_mod_hook = dispense_hook;
+    return 0;
+}
+
 /* __sys.fl_count() -> how many fluid blocks C knows (the tests ask) */
+/* __sys.fl_forge(op, block id, x, y, z [, fluid, amount, doit, tag]) -> a Java mod's fluid block (the Forge layer's
+ * IFluidBlock, mods.h g_forge_fluid_block_hook) as FluidBlockWrapper asks it: op -1 getFilledPercentage (a number),
+ * 0 getFluid's name, 1 canDrain, 2 drain ("name\tamount" or "", and the drained FluidStack's tag as a second value),
+ * 3 place (the amount; the FluidStack's tag from the 9th argument), 4 a BlockFluidBase's own density and temperature
+ * ("density\ttemperature", "" for an IFluidBlock of another kind); nil when it is none */
+static int l_fl_forge(lua_State *ls) {
+    World *w = cur(ls);
+    int op = ci(ls, 1), id = ci(ls, 2), x = ci(ls, 3), y = ci(ls, 4), z = ci(ls, 5);
+    const Block *b = id > 0 && id < 4096 ? block_by_id(id) : NULL;
+    if (!b || !(b->flags & BF_MOD_FLUID)) return 0;
+    if (op < 0) {
+        double out[3] = {0, 0, 0};
+        if (!g_forge_fluid_hook || !g_forge_fluid_hook(0, b, w, x, y, z, out)) return 0;
+        lua_pushnumber(ls, out[0]);
+        return 1;
+    }
+    char r[8192];
+    Nbt *tag = op == 3 && lua_istable(ls, 9) ? modlua_to_nbt(ls, 9, NULL) : NULL;
+    int ok = g_forge_fluid_block_hook &&
+             g_forge_fluid_block_hook(op, b, w, x, y, z, luaL_optstring(ls, 6, NULL), (int)luaL_optnumber(ls, 7, 0), tag,
+                                      lua_toboolean(ls, 8), r, (int)sizeof r);
+    nbt_free(tag);
+    if (!ok) return 0;
+    char *t2 = op == 2 ? strchr(r, '\t') : NULL;
+    char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
+    if (t3) {   /* the drained FluidStack's tag, as NBTTagCompound.toString wrote it */
+        *t3 = 0;
+        Nbt *dt = nbt_parse_snbt(t3 + 1);
+        lua_pushstring(ls, r);
+        if (dt) { modlua_push_nbt(ls, dt); nbt_free(dt); } else lua_pushnil(ls);
+        return 2;
+    }
+    lua_pushstring(ls, r);
+    return 1;
+}
+
+/* __sys.fl_forge_fluids() -> the Forge layer's FluidRegistry as text (mods.h g_forge_fluids_hook), or nil */
+/* FluidEvent.fireEvent (kind 0 motion, 1 filling, 2 draining, 3 spilled, dimension, x, y, z, fluid, amount, tag,
+ * tank, getAmount): posted on the bus every mod shares (mods.h MOD_EV_FLUID_*) - the Lua handlers and the Forge
+ * layer's (GameEvents) */
+static int l_fl_event(lua_State *ls) {
+    int kind = (int)luaL_checkinteger(ls, 1);
+    char snbt[8192];
+    if (kind < 0 || kind > 3 || !mods_listened(MOD_EV_FLUID_MOTION + kind)) return 0;
+    int dim = (int)luaL_optinteger(ls, 2, 0);
+    ModEvent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = MOD_EV_FLUID_MOTION + kind;
+    ev.w = g_cur_world && g_cur_world->dimension == dim ? g_cur_world : modlua_server_world(dim);
+    ev.x = (int)luaL_optinteger(ls, 3, 0);
+    ev.y = (int)luaL_optinteger(ls, 4, 0);
+    ev.z = (int)luaL_optinteger(ls, 5, 0);
+    ev.s0 = lua_tostring(ls, 6);
+    ev.i0 = (int)luaL_optinteger(ls, 7, 0);
+    Nbt *tag = lua_istable(ls, 8) ? modlua_to_nbt(ls, 8, NULL) : NULL;
+    ev.data = tag;
+    if (tag && tag->count > 0) ev.s1 = commands_nbt_to_string(tag, snbt, sizeof snbt);   /* the Forge layer's copy */
+    ev.i2 = LUA_NOREF;
+    if (!lua_isnoneornil(ls, 9)) { lua_pushvalue(ls, 9); ev.i2 = luaL_ref(ls, LUA_REGISTRYINDEX); }
+    ev.i1 = (int)luaL_optinteger(ls, 10, 0);
+    mods_fire(&ev);
+    if (ev.i2 != LUA_NOREF) luaL_unref(ls, LUA_REGISTRYINDEX, ev.i2);
+    nbt_free(tag);
+    return 0;
+}
+
+/* TileFluidHandler: the tile type's record keeps its tank at the root (mod_lua_ext.c tile_root_save / _load) */
+static int l_fl_tile_root(lua_State *ls) { modlua_tile_root_fields(luaL_checkstring(ls, 1)); return 0; }
+
+static int l_fl_forge_fluids(lua_State *ls) {
+    char *t = g_forge_fluids_hook ? g_forge_fluids_hook() : NULL;
+    if (!t) return 0;
+    lua_pushstring(ls, t);
+    free(t);
+    return 1;
+}
+
 static int l_fl_count(lua_State *ls) { lua_pushinteger(ls, g_fb_count); return 1; }
 
 /* __sys.fl_block_id(name) -> id or nil */
@@ -670,6 +1148,66 @@ static int l_fl_block_id(lua_State *ls) {
     return 1;
 }
 
+void nbt_remove(Nbt *c, const char *name);   /* entity.c */
+
+/* mods.h g_lua_fluids_hook: the Lua mods' fluids for the Forge layer's FluidRegistry, as the glue writes them */
+static char *lua_fluids_text(void) {
+    char *t = NULL;
+    if (!L) return NULL;
+    mods_lock();
+    if (modlua_glue_fn("fluids_for_forge")) {
+        modlua_glue_call(0, 1);
+        if (lua_isstring(L, -1) && lua_objlen(L, -1) > 0) t = xstrdup(lua_tostring(L, -1));
+        lua_pop(L, 1);
+    }
+    mods_unlock();
+    return t;
+}
+
+/* ForgeModContainer.readData -> FluidRegistry.loadFluidDefaults(tag): the world's DefaultFluidList (each "mod:name",
+ * the fluid that was the default of its name when the world was saved), or nil for a world without one - the
+ * registry then goes back to the defaults of this installation */
+static void fluid_defaults_load(const Nbt *forge) {
+    const Nbt *list = forge ? nbt_get(forge, "DefaultFluidList") : NULL;
+    if (!L) return;
+    mods_lock();
+    if (modlua_glue_fn("fluid_defaults_load")) {
+        if (list && list->type == TAG_LIST && (list->list_type == TAG_STRING || !list->count)) {
+            lua_createtable(L, list->count, 0);
+            for (int i = 0; i < list->count; i++) {
+                lua_pushstring(L, list->children[i]->str ? list->children[i]->str : "");
+                lua_rawseti(L, -2, i + 1);
+            }
+        } else lua_pushnil(L);
+        modlua_glue_call(1, 0);
+    }
+    mods_unlock();
+}
+
+/* getDataForWriting -> FluidRegistry.writeDefaultFluidList: DefaultFluidList, the default fluid of every name */
+static void fluid_defaults_save(Nbt *forge) {
+    if (!L || !forge) return;
+    mods_lock();
+    if (modlua_glue_fn("fluid_defaults_save")) {
+        modlua_glue_call(0, 1);
+        if (lua_istable(L, -1)) {
+            nbt_remove(forge, "DefaultFluidList");
+            Nbt *list = nbt_add(forge, nbt_new(TAG_LIST, "DefaultFluidList"));
+            list->list_type = TAG_STRING;
+            for (int i = 1; i <= (int)lua_objlen(L, -1); i++) {
+                lua_rawgeti(L, -1, i);
+                if (lua_isstring(L, -1)) {
+                    Nbt *e = nbt_add(list, nbt_new(TAG_STRING, NULL));
+                    e->str = xstrdup(lua_tostring(L, -1));
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+    }
+    mods_unlock();
+}
+
 void modlua_fluid_sys(lua_State *ls) {
     static const luaL_Reg F[] = {
         {"fl_block", l_fl_block}, {"fl_hook", l_fl_hook}, {"fl_at", l_fl_at}, {"fl_set", l_fl_set},
@@ -678,9 +1216,16 @@ void modlua_fluid_sys(lua_State *ls) {
         {"fl_flow", l_fl_flow}, {"fl_extended", l_fl_extended}, {"fl_sound", l_fl_sound}, {"fl_vaporize", l_fl_vaporize},
         {"fl_player", l_fl_player}, {"fl_hand", l_fl_hand}, {"fl_set_hand", l_fl_set_hand}, {"fl_insert", l_fl_insert},
         {"fl_give", l_fl_give}, {"fl_ray", l_fl_ray}, {"fl_can_edit", l_fl_can_edit}, {"fl_stat", l_fl_stat},
-        {"fl_bucket", l_fl_bucket}, {"fl_count", l_fl_count}, {"fl_block_id", l_fl_block_id}, {"fl_f32", l_fl_f32},
-        {"fl_modifiable", l_fl_modifiable}, {NULL, NULL}};
+        {"fl_bucket", l_fl_bucket}, {"fl_count", l_fl_count}, {"fl_block_id", l_fl_block_id}, {"fl_f32", l_fl_f32}, {"fl_flow_cs", l_fl_flow_cs},
+        {"fl_modifiable", l_fl_modifiable}, {"fl_forge", l_fl_forge}, {"fl_forge_fluids", l_fl_forge_fluids},
+        {"fl_tile_root", l_fl_tile_root}, {"fl_event", l_fl_event},
+        {"fl_dispense", l_fl_dispense}, {"fl_ubucket", l_fl_ubucket}, {"fl_fill_event", l_fl_fill_event},
+        {"fl_ubucket_models", l_fl_ubucket_models}, {"fl_item_exists", l_fl_item_exists}, {NULL, NULL}};
     for (const luaL_Reg *r = F; r->name; r++) { lua_pushcfunction(ls, r->func); lua_setfield(ls, -2, r->name); }
+    ub_models_hook();
+    g_mods_forge_data_load_hook = fluid_defaults_load;
+    g_lua_fluids_hook = lua_fluids_text;
+    g_mods_forge_data_save_hook = fluid_defaults_save;
 }
 
 /* the mods are going: the blocks get their classes back, the hook goes (unless someone chained over it, whose
@@ -698,8 +1243,26 @@ void modlua_fluid_close(void) {
     }
     g_fb_count = 0;
     if (g_forge_fluid_hook == fluid_hook) { g_forge_fluid_hook = g_prev_hook; g_prev_hook = NULL; }
+    if (g_mods_forge_data_load_hook == fluid_defaults_load) g_mods_forge_data_load_hook = NULL;
+    if (g_lua_fluids_hook == lua_fluids_text) g_lua_fluids_hook = NULL;
+    if (g_mods_forge_data_save_hook == fluid_defaults_save) g_mods_forge_data_save_hook = NULL;
     g_bucket_on = 0;
     g_bucket_listening = 0;   /* mods_shutdown clears the listeners after this */
+    if (g_dispense_mod_hook == dispense_hook) g_dispense_mod_hook = NULL;
+    if (g_item_lua_name_hook == ub_name) g_item_lua_name_hook = NULL;
+    free(g_ub_fluids);
+    g_ub_fluids = NULL;
+    g_ub_fluid_count = 0;
+    g_ub_id = -1;
+    /* the bucket's models stay where a frame may still hold them (mods_models_release); the hook answers nothing */
+    for (int i = 0; i < g_ub_model_count; i++) mods_models_release(g_ub_models[i].m);
+    free(g_ub_models);
+    g_ub_models = NULL;
+    g_ub_model_count = 0;
+    g_ub_model_item = -1;
+    free(g_ubm_fluids);
+    g_ubm_fluids = NULL;
+    g_ubm_fluid_count = 0;
 }
 
 #endif /* SC_HAVE_LUA */

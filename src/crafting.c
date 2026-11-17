@@ -6,11 +6,10 @@
 #include "assets.h"
 #include "util.h"
 #include "blocks_internal.h"
+#include "tile_tick.h"
 #include <stdlib.h>
 #include <string.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 void furnace_set_lit(World *w, int x, int y, int z, int lit);
 void tile_put_back(World *w, int x, int y, int z, Nbt *t);   /* tileentity.c */
 Nbt *nbt_clone(const Nbt *t);

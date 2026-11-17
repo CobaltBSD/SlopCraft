@@ -12,15 +12,12 @@
 #include "assets.h"
 #include "gen.h"
 #include "datafix.h"
+#include "tile_tick.h"
 #include <ctype.h>
 #include <time.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);                 /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
 extern int (*g_structure_block_action)(World *w, int x, int y, int z, int action);   /* gui_command.c (gui.h) */
-int player_can_use_command_block(Entity *player);             /* glue.c */
-void player_open_container(Entity *player, World *w, int x, int y, int z, int gui_kind);   /* glue.c */
 
 enum { SM_SAVE, SM_LOAD, SM_CORNER, SM_DATA };
 enum { ID_STRUCTURE_VOID_ = 217, ID_STRUCTURE_BLOCK_ = 255 };

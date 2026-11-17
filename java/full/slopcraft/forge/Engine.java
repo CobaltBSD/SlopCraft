@@ -136,6 +136,9 @@ public final class Engine {
     static native void nForceChunk(int dim, int cx, int cz, boolean on);
     /** ForgeChunkManager's forced chunks: kept loaded and ticking by the engine (slopcraft.forge.ChunkLoading) */
     public static void forceChunk(net.minecraft.world.World w, int cx, int cz, boolean on) { if (on(w) && !w.isRemote) nForceChunk(w.sc_dim, cx, cz, on); }
+    static native void nForcedMerge(int dim);
+    /** forcedchunks.dat as ForgeChunkManager.saveWorld wrote it gets the Lua mods' tickets back (vanilla's IO thread) */
+    public static void forcedMerge(net.minecraft.world.World w) { if (on(w) && !w.isRemote) nForcedMerge(w.sc_dim); }
     static native String[] nChatGui(int op, String text, int id);
     /** the client's chat (GuiNewChat): forge_ext.c n_chat_gui */
     public static String[] chatGui(int op, String text, int id) { return wired ? nChatGui(op, text, id) : null; }
@@ -147,6 +150,22 @@ public final class Engine {
     static native byte[] nScreenSlot(int slot);
     /** what slot n of the engine's open container screen holds (its NBT, empty for nothing); null: no such slot */
     public static byte[] screenSlot(int slot) { return wired ? nScreenSlot(slot) : null; }
+    static native Object[] nScreenButtons();
+    static native void nSetScreenButtons(int[] data, String[] labels);
+    /** [forgegui] the engine screen's own buttons (GuiScreen.buttonList's vanilla part): {int[] (serial, id, x, y,
+     *  width, height, enabled, visible) each, String[] labels}; null without a screen */
+    public static Object[] screenButtons() { return wired ? nScreenButtons() : null; }
+    /** ... and set back as a mod left them: the buttons given, by serial, in that order; the others removed */
+    public static void setScreenButtons(int[] data, String[] labels) { if (wired) nSetScreenButtons(data, labels); }
+    static native Object[] nBossBars();
+    /** [forgegui] the boss bars the engine's HUD drew in its last frame (GuiBossOverlay.mapBossInfos):
+     *  {long[] uuid (most, least) each, String[] names, float[] percents, int[] (colour, overlay, flags) each} */
+    public static Object[] bossBars() { return wired ? nBossBars() : null; }
+    static native void nTicketEvent(boolean force, int dim, int cx, int cz, String mod, int type);
+    /** [forgegui] a Forge mod's ticket forced or unforced a chunk: the Lua mods' ForceChunkEvent / UnforceChunkEvent */
+    public static void ticketEvent(boolean force, int dim, int cx, int cz, String mod, int type) {
+        if (wired) nTicketEvent(force, dim, cx, cz, mod, type);
+    }
     /** the server's PlayerChunkMap entry of a chunk: {sent to its players (0/1), their entity ids...}; null: none */
     public static int[] chunkEntry(net.minecraft.world.World w, int cx, int cz) { return on(w) && !w.isRemote ? nChunkEntry(w.sc_dim, cx, cz) : null; }
     public static long chunkInhabited(net.minecraft.world.World w, int cx, int cz) { return on(w) ? nChunkInhabited(w.sc_dim, w.isRemote, cx, cz) : 0L; }

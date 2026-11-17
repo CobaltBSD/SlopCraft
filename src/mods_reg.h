@@ -264,4 +264,19 @@ void mods_reg_lang(void);        /* the display names into the language table (m
  * "U\tid\tname" */
 int  mods_reg_lua_registry_line(int i, char *buf, size_t n);
 
+/* the Lua front end's behaviour (mod_lua_reg.c; stubs without LuaJIT) */
+int modlua_reg_potion_ready(const char *full, int duration, int amplifier);
+void modlua_reg_potion_perform(const char *full, struct Entity *e, int amplifier);
+void modlua_reg_potion_affect(const char *full, struct Entity *source, struct Entity *indirect, struct Entity *target, int amplifier, double health);
+int modlua_reg_ench_level_fn(const char *full, const char *which, int level, int dflt);
+int modlua_reg_ench_stack_fn(const char *full, const char *which, const struct ItemStack *st, int dflt);
+int modlua_reg_ench_other_fn(const char *full, const char *other, int dflt);
+int modlua_reg_ench_item_fn(const char *full, const char *item, int dflt);
+float modlua_reg_ench_damage_fn(const char *full, int level, int attr, float dflt);
+int modlua_reg_ench_protection_fn(const char *full, int level, const struct DamageSource *s, int dflt);
+void modlua_reg_ench_effect_fn(const char *full, const char *which, struct Entity *a, struct Entity *b, int level);
+void modlua_reg_trade_fn(int handle, struct Entity *villager, JRandom *r);
+int modlua_reg_biome_decorate(const char *full, struct World *w, JRandom *r, int bx, int bz);
+int modlua_reg_biome_tree(const char *full, JRandom *r);
+
 #endif

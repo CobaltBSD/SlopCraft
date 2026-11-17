@@ -9,10 +9,10 @@
 #include "net.h"
 #include "textures.h"
 #include "blocks_internal.h"
+#include "tile_tick.h"
 #include <stdlib.h>
 #include <string.h>
 
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 
 typedef struct {
     ButtonList buttons;
@@ -176,20 +176,28 @@ static void sign_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) sign_done(s, g);
 }
 
+static void sign_action(Screen *s, Game *g, Button *b) {   /* GuiEditSign.actionPerformed */
+    if (b->id == 0) sign_done(s, g);
+}
+
 static void sign_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     SignData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b && b->id == 0) sign_done(s, g);
+    bl_press(&d->buttons, x, y, button, sign_action);
+}
+
+static void sign_closed(Screen *s, Game *g) {
+    SignData *d = s->data;
+    if (d) sign_save(d, g);
 }
 
 static void sign_close(Screen *s, Game *g) {
     SignData *d = s->data;
-    if (d) sign_save(d, g);
+    (void)g;
     free(d);
     s->data = NULL;
 }
 
-static const ScreenClass SIGN_CLASS = {"GuiEditSign", sign_init, sign_draw, sign_tick, sign_key, sign_mouse_down, NULL, NULL, NULL, sign_close, 1};
+static const ScreenClass SIGN_CLASS = {"GuiEditSign", sign_init, sign_draw, sign_tick, sign_key, sign_mouse_down, NULL, NULL, NULL, sign_close, 1, sign_closed};
 
 Screen *screen_sign_editor(int x, int y, int z) {
     SignData *d = xcalloc(1, sizeof *d);

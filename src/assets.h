@@ -78,6 +78,7 @@ void assets_set_active_packs(AssetPack *const *packs, int n);   /* bottom first;
 int  assets_set_server_pack(const char *path);
 void assets_clear_server_pack(void);
 AssetPack *assets_server_pack(void);                 /* NULL when no server pack is applied */
+const AssetPack *assets_pack_holding(const char *ns, const char *path);   /* the selected pack a file is from, or NULL */
 int  assets_generation(void);                        /* changes whenever the pack stack changes (caches compare it) */
 const struct JVal *assets_pack_description(const AssetPack *pk);  /* pack.description or NULL */
 uint8_t *assets_pack_icon(AssetPack *pk, int *w, int *h);       /* pack.png decoded, NULL when missing */

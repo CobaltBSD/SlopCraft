@@ -46,7 +46,10 @@ view-entity test in \texttt{particles\_spawn}.
 
 A suite whose prerequisite is missing says so and is counted as skipped rather than failed: \texttt{mods} and
 \texttt{luareg} when the build has no LuaJIT, \texttt{forge} when there is no JDK, \texttt{png} without
-\src{build/deps} (\texttt{make fastlibs}). None of them is specific to Windows. Not every file in the table below
+\src{build/deps} (\texttt{make fastlibs}), \texttt{forgefix}, \texttt{screentest} and \texttt{fluidmix} without the
+Forge layer's full shim and its test mods (\texttt{make forge}), \texttt{screentest} and \texttt{fluidmix} also without
+LuaJIT. None of them is specific to
+Windows. Not every file in the table below
 is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl}, \src{test\_models\_entity},
 \src{test\_vorbis} and \src{test\_sound\_play} are still built and run by hand, from the commands in their headers.
 
@@ -101,6 +104,23 @@ is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl
                                 the test's own process, a Forge-style mod jar discovered and loaded out of a game
                                 directory, and FML's whole lifecycle delivered to it in order. Needs
                                 \flag{make -C java} first and skips itself, successfully, when there is no JDK \\
+\texttt{screentest} (\src{tests/run.sh}) & the client run headless (\flag{--no-show}) over a new world with the
+                                Forge test mod \src{screentest} and the Lua mod \src{tests/screentest/screenlua} in
+                                one game directory, driven by \src{tests/screentest/script.txt}: the lines of
+                                \src{config/screentest.txt} below and the Lua mod's in the run's log, each checked
+                                --- the pause menu's and the options screen's \java{buttonList} (its sliders and
+                                option buttons among them), \java{ActionPerformedEvent} with \java{setButton} to a
+                                mod's button (the screen acting on that button's id), a mod's button pressed on
+                                the pause menu its button above in the list closed (its \emph{Pre} with the old
+                                screen and its list, no \emph{Post}), and each mod's chunk ticket
+                                seen by the other kind of mod's \java{ForceChunkEvent} handler \\
+\texttt{fluidmix} (\src{tests/run.sh}) & the client run headless over a new world with the Forge test mod
+                                \src{fluidmix} and the Lua mod \src{tests/fluidmix/fluidmixlua} in one game
+                                directory: each one's tank's \java{FluidEvent} heard by the other, one universal
+                                bucket (the registry's \texttt{forge:bucketfilled} the Forge layer's
+                                \java{UniversalBucket}) filled with either one's fluid from either side, and each
+                                one's fluid seen by the other's code; \src{config/fluidmix.txt} and the Lua mod's
+                                lines in the run's log, each checked \\
 \bottomrule
 \end{longtable}
 
@@ -267,6 +287,20 @@ make -f java/Makefile ROOT=. full full-mods  the full shim and the mods that nee
 \src{guitest}     & a screen or the HUD drawing with the fog, the light map and texture units past 0, vanilla's
   \java{GuiCrafting} with no server window, a loading-screen frame, the chat's line lists;
   \src{config/guitest.txt} and a screenshot \\
+\src{screentest}  & the engine's own screens and HUD as Forge mods see them: \java{InitGuiEvent.Pre} before the pause
+  menu is laid out and \emph{Post} after with vanilla's buttons in \java{buttonList} (relabelled, moved, one
+  removed, one added), \java{ActionPerformedEvent} for vanilla's buttons (Options' \emph{Pre} cancelled once),
+  the options screen's buttons with its FOV slider among them, a \emph{Pre}'s \java{setButton} to a button of the
+  mod's (the screen acts on its id: one of Done's takes it back to the pause menu),
+  \java{RenderGameOverlayEvent.BossInfo} per bar, \java{WorldEvent.PotentialSpawns} in a vanilla world and every
+  ticket's \java{ForceChunkEvent}, its own and the Lua mod's, and a mod's button under the one that closes the
+  pause menu: its \emph{Pre} for the closed screen object and its list, no \emph{Post}; \src{config/screentest.txt},
+  checked by \texttt{sh tests/run.sh screentest} \\
+\src{fluidmix}    & the Forge half of the two front ends' one \java{FluidRegistry}, universal bucket and event bus:
+  a \java{FluidTank} of its own tied to a tile entity, the Lua mod's tank's \java{FluidEvent} heard with no tank,
+  \java{FluidRegistry.enableUniversalBucket} in its static initialiser, the Lua mod's fluid through
+  \java{FluidRegistry}, \java{FluidUtil} and a tank; \src{config/fluidmix.txt}, checked by
+  \texttt{sh tests/run.sh fluidmix} \\
 \src{stubtest}    & engine members that once answered a constant, each called from the server player's 40th tick
   and on the client; a \texttt{PASS} or \texttt{FAIL} line each in \src{config/stubtest.txt} \\
 \bottomrule

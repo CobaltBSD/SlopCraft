@@ -505,6 +505,10 @@ static AssetPack *pack_for(const char *ns, const char *path, int below) {
     return NULL;
 }
 
+/* assets.h: the selected pack a file comes from, NULL for the default resources (IResource.getResourcePackName's
+ * question) */
+const AssetPack *assets_pack_holding(const char *ns, const char *path) { return pack_for(ns ? ns : "minecraft", path, -1); }
+
 static uint8_t *pack_load(AssetPack *pk, const char *ns, const char *path, size_t *len) {
     char name[1100];
     pack_name_for(pk, ns, path, name, sizeof name);

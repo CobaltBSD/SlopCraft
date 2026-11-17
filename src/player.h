@@ -186,4 +186,25 @@ extern ClientHooks g_client_hooks;
 /* defined in player.c and used elsewhere (they had no prototype) */
 void player_try_pickup(Player *p, Entity *it);
 
+/* glue.c */
+ItemStack *player_held_item(Entity *e, int hand);   /* never NULL */
+void player_set_held_item(Entity *e, int hand, ItemStack st);   /* takes ownership of st */
+int player_add_item_to_inventory(Entity *e, ItemStack *st);   /* 1 if fully added (takes ownership) */
+int player_inventory_add(Entity *e, ItemStack *st);   /* InventoryPlayer.addItemStackToInventory: 1 if all stored */
+int player_can_eat(Entity *e, int ignore_hunger);
+void player_open_container(Entity *e, World *w, int x, int y, int z, int kind);
+void player_open_sign_editor(Entity *e, int x, int y, int z);
+Entity *world_player_in_bed(World *w, int x, int y, int z);   /* sleeping player whose bedLocation == pos */
+int player_can_use_command_block(Entity *player);   /* creative + permission level 2 */
+int player_try_sleep(Entity *e, int x, int y, int z);   /* EntityPlayer.SleepResult ordinal */
+void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* EntityPlayer.wakeUpPlayer */
+void player_wake_up(Player *p);
+
+/* item_use.c */
+int player_is_hand_active(Player *p);
+int player_active_hand(Player *p);
+void player_set_active_hand(Entity *e, int hand);
+void player_update_active_hand(Player *p);
+void player_stop_active_hand(Player *p);
+
 #endif

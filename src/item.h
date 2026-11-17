@@ -108,6 +108,9 @@ typedef struct ItemModHooks {
     int (*entity_lifespan)(const ItemStack *s, World *w, int *out);
 } ItemModHooks;
 extern const ItemModHooks *g_item_mod_hooks;
+/* [luasys] the Lua API's items whose name follows the stack (Forge's UniversalBucket.getItemStackDisplayName): 1 when
+ * it answered. NULL without such an item. */
+extern int (*g_item_lua_name_hook)(const ItemStack *s, char *out, int len);
 /* [fgmisc] Forge's EntityItem(world, x, y, z, stack): lifespan = stack.getItem().getEntityLifespan(stack, world) -
  * 6000 for every item but a front end's that answers otherwise */
 int item_entity_lifespan(const ItemStack *s, World *w);

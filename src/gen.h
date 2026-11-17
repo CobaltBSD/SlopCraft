@@ -150,4 +150,14 @@ const struct Nbt *gen_templates_get(struct World *w, const char *name);
 void  gen_templates_put(struct World *w, const char *name, struct Nbt *root);
 void  gen_templates_remove(struct World *w, const char *name);
 
+/* [luastruct] MapGenStructure.structureMap's order for a mod's structure (gen_structures.c): fastutil's
+ * Long2ObjectOpenHashMap(1024) of ChunkPos.asLong keys, as the vanilla structures' maps are emulated; the starts put
+ * in recursiveGenerate's order, listed (x, z pairs, max of them) in values()' order */
+typedef struct GenStructOrder GenStructOrder;
+GenStructOrder *gen_struct_order_new(void);
+void gen_struct_order_put(GenStructOrder *o, int cx, int cz);
+int  gen_struct_order_size(const GenStructOrder *o);
+int  gen_struct_order_list(const GenStructOrder *o, int *xz, int max);
+void gen_struct_order_free(GenStructOrder *o);
+
 #endif

@@ -68,10 +68,7 @@ static void apply_display(const BakedModel *m, int slot, int left) {
     glScalef(d[6], d[7], d[8]);
 }
 
-const BakedModel *item_model_for(const ItemStack *st, Entity *holder, World *world);   /* item_props.c */
 
-int  item_has_effect(const ItemStack *st);          /* render_glint.c */
-void render_item_glint(const BakedModel *m);
 
 /* RenderItem.isThereOneNegativeScale */
 static int one_negative_scale(const float *d) { return (d[6] < 0.0f) ^ (d[7] < 0.0f) ^ (d[8] < 0.0f); }
@@ -111,8 +108,6 @@ static void render_item_model(const ItemStack *st, Entity *holder, World *w, int
 
 int  item_use_action(const ItemStack *s);        /* item.c: 0 none 1 eat 2 drink 3 block 4 bow */
 int  item_use_duration(const ItemStack *s);
-int  player_is_hand_active(Player *p);           /* item_use.c */
-int  player_active_hand(Player *p);
 
 /* ItemRenderer.renderItemInFirstPerson(player, partial, pitch, hand, swing, stack, equip) for a non-empty stack */
 static void render_held_item_first_person(Game *g, Player *p, float partial, int hand, float swing, const ItemStack *st, float equip) {

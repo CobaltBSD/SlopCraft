@@ -1,0 +1,7 @@
+{
+    "id": "fluidmixlua",
+    "name": "FluidMix's Lua half",
+    "version": "1.0.0",
+    "description": "tests/run.sh fluidmix: a Lua mod's fluid and tank beside a Forge mod's (java/testmods/fluidmix): FluidEvent both ways, the one universal bucket, each front end's fluids seen by the other.",
+    "entry": "init.lua"
+}

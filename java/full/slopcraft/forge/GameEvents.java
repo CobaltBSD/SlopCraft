@@ -55,7 +55,10 @@ public final class GameEvents {
         // ADVANCEMENT (105): Advancements posts AdvancementEvent itself - never gated open
         POTION_BREW_PRE = 106, POTION_BREW_POST = 107,
         // CHUNK_DATA_LOAD / SAVE (108, 109), MISSING_MAPPINGS (110): ChunkData and Missing post them on their own path
-        LAST = 110;
+        // 111 .. 172: the layer posts those events itself at the engine's call sites (never gated open)
+        // [luasys] a Lua mod's FluidEvent (mods.h MOD_EV_FLUID_*; forge_ext.c checks the numbers): FluidEvents.post
+        FLUID_MOTION = 173, FLUID_FILLING = 174, FLUID_DRAINING = 175, FLUID_SPILLED = 176,
+        LAST = 176;
 
     /** what the handlers left: read back by forge_ext.c after Events.fireEx */
     static int outI0, outI1, outI2;
@@ -153,6 +156,10 @@ public final class GameEvents {
         set(SPECIAL_SPAWN, net.minecraftforge.event.entity.living.LivingSpawnEvent.SpecialSpawn.class);
         set(POTION_BREW_PRE, net.minecraftforge.event.brewing.PotionBrewEvent.Pre.class);
         set(POTION_BREW_POST, net.minecraftforge.event.brewing.PotionBrewEvent.Post.class);
+        set(FLUID_MOTION, net.minecraftforge.fluids.FluidEvent.FluidMotionEvent.class);
+        set(FLUID_FILLING, net.minecraftforge.fluids.FluidEvent.FluidFillingEvent.class);
+        set(FLUID_DRAINING, net.minecraftforge.fluids.FluidEvent.FluidDrainingEvent.class);
+        set(FLUID_SPILLED, net.minecraftforge.fluids.FluidEvent.FluidSpilledEvent.class);
     }
     private static void set(int type, Class<?>... c) { CLASSES[type - LIVING_UPDATE] = c; }
 
@@ -788,6 +795,11 @@ public final class GameEvents {
         case FLYABLE_FALL:
             if (!(e instanceof EntityPlayer)) return false;
             Events.post(new net.minecraftforge.event.entity.player.PlayerFlyableFallEvent((EntityPlayer) e, f0, f1));
+            return false;
+        case FLUID_MOTION: case FLUID_FILLING: case FLUID_DRAINING: case FLUID_SPILLED:
+            // [luasys] f0 = 1: a Java mod's FluidTank posted it on this bus already (FluidEvents.Listener)
+            if (f0 != 0 || w == null) return false;
+            FluidEvents.post(type - FLUID_MOTION, w, x, y, z, s0, i0, s1, i1);
             return false;
         case POTION_BREW_PRE: case POTION_BREW_POST: {
             // [r4] TileEntityBrewingStand.brewPotions: ForgeEventFactory.onPotionAttemptBrew(brewingItemStacks) before

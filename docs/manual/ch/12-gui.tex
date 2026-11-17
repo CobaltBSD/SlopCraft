@@ -70,13 +70,16 @@ scaled width and height, and an opaque data pointer --- and a class is a table o
   \texttt{key} 0 with the code point, so text fields see both kinds of event. \\
 \texttt{mouse\_down}, \texttt{mouse\_up}, \texttt{mouse\_drag}, \texttt{wheel} & \java{mouseClicked},
   \java{mouseReleased}, \java{mouseClickMove} and the wheel part of \java{handleMouseInput}. \\
-\texttt{close} & \java{onGuiClosed}; also frees the data. \\
+\texttt{close} & Frees the data; for a class without \texttt{closed} it is the whole of \java{onGuiClosed}. \\
 \texttt{pauses\_game} & \java{doesGuiPauseGame}. \\
+\texttt{closed} & What \java{onGuiClosed} does beyond freeing: a container's close, a sign's update, the direct connect
+  screen's last server, the advancements screen's packet. Run when the screen goes; \texttt{close} then frees. \\
 \bottomrule
 \end{longtable}
 
 \texttt{game\_display\_screen} (\src{game.c}) is \java{Minecraft.displayGuiScreen}. It closes and frees the current
-screen, substitutes the title screen when asked to close with no world loaded and the death screen when the player is
+screen (\texttt{closed}, then \texttt{close}; a screen whose mouse press is still being handled is closed but freed only
+once that press is over, below), substitutes the title screen when asked to close with no world loaded and the death screen when the player is
 dead, releases every key binding, sets the new screen's size, runs its \texttt{init}, and releases or grabs the mouse
 (\java{setIngameNotInFocus} / \java{setIngameFocus}; grabbing sets the left-click counter to 10000 as vanilla does).
 
@@ -92,6 +95,24 @@ quotients, not the rounded sizes) with depth $1000 \ldots 3000$, and the model v
 Mouse positions are window pixels divided by the factor. A resize event recomputes the resolution and runs the open
 screen's \texttt{init} again; the video settings screen and the language screen recompute it themselves after a GUI
 scale or unicode font change.
+
+\subsection{A press on a screen}
+
+A screen's \texttt{mouse\_down} does what its vanilla \java{mouseClicked} does, in the same order: the loop over the
+button list (\java{super.mouseClicked}) first or last as the vanilla class has it, then its text fields, its lists and
+the rest, whatever the loop did. A press on a button that a mod moved over a text field both acts and focuses the field;
+the anvil's name field takes a press after the container's buttons and slots; the chat's input field before the
+buttons; the preset screens' export field, then the buttons, then the list. A container screen goes on to its slot
+code after a button was pressed, as vanilla's does (it records the click for the next double click; the inventory's
+recipe button, which moves the window, leaves the release to itself).
+
+Vanilla's loop does not stop when a button's action puts another screen up: it goes on over the old screen object ---
+every further button under the press is pressed and handed to the old screen's \java{actionPerformed} --- and so does
+the rest of its \java{mouseClicked} (its fields and lists). \texttt{game\_screen\_mouse\_down} keeps the screen a press
+went to until the press is over: replaced, it is closed then (\texttt{closed}), and freed (\texttt{close}) afterwards,
+so the loop and the code after it go on over it. The one place the engine stops is a container's slot code after an
+action closed the container (the beacon's confirm and cancel): vanilla's would click its closed window there, which for
+those buttons --- inside the window, over no slot --- does nothing.
 
 \subsection{Routing input}
 
@@ -738,7 +759,8 @@ Wheel & Scrolls seven lines, or one with Shift. \\
 A left click on a chat component runs its click event (\java{handleComponentClick}): \texttt{run\_command} sends the
 command, \texttt{suggest\_command} puts the text into the input line, and \texttt{open\_url}, with Web Links on and for
 an \texttt{http} or \texttt{https} address only, opens the browser --- after \java{GuiConfirmOpenLink} (Copy to
-Clipboard, Yes, No) when Prompt on Links is on. Hovering shows the hover text as a tooltip.
+Clipboard, Yes, No) when Prompt on Links is on. Hovering shows the hover text as a tooltip. A written book's page
+handles its components' click and hover events the same way (Section~\ref{sec:items-books}).
 
 Tab completion follows \java{TabCompleter}. In single player the candidates come from the integrated command system
 (\texttt{commands\_tab\_complete}); on a server a tab-complete packet is sent and the answer is used on the next Tab.
@@ -1333,7 +1355,10 @@ text (vanilla's recipe search tree also matches the other tooltip lines and the 
 emptied into the inventory outside creative; with the ingredients at hand the grid is emptied and the recipe laid out
 --- once, one more time when it is already there, or with Shift as often as the ingredients allow, capped by the
 stack sizes --- and without them the grid is emptied and the recipe comes back as translucent ghost items over the grid
-(\java{GhostRecipe}) until a slot is clicked. A right click
+(\java{GhostRecipe}) until a slot numbered up to 9 is clicked (\java{GuiRecipeBook.slotClicked}, which every click
+of a slot reaches --- by the mouse, a hotbar key, the drop key, a drag; in the inventory the grid, its result, the armour
+and the first main slot, at the crafting table the grid and its result); a press on no slot, outside the window or on
+another slot keeps it. A right click
 on a list with several recipes opens \java{GuiRecipeOverlay}: small buttons with the ingredients at 0.42 scale,
 craftable ones first, in four columns for up to 16 entries and five beyond, kept near the book's centre; a left click on
 an entry uses it and any other click closes the overlay.
@@ -1419,7 +1444,8 @@ destroy sound), otherwise the use sound plays. Closing returns the inputs.
 buttons: Speed and Haste for one level of pyramid, Resistance and Jump Boost for two, Strength for three, and on the
 right Regeneration and the primary effect at level II for four; buttons above the pyramid's level are disabled. The
 confirm button needs a payment and a primary effect; it consumes one payment item and stores \texttt{Primary} and
-\texttt{Secondary} in the tile entity. The buttons appear once the tile reports its \texttt{Levels}. The payment is
+\texttt{Secondary} in the tile entity. The power buttons appear at the screen's first update once the tile reports
+its \texttt{Levels}. The payment is
 dropped when the screen closes.
 
 \subsection{Villager trading}

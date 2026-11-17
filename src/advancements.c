@@ -1876,7 +1876,7 @@ static int64_t tm_as_utc(const struct tm *t) {
 
 int adv_format_date(int64_t t, char *out, int n) {
     time_t tt = (time_t)t;
-    struct tm *lt = localtime(&tt);
+    struct tm *lt = util_localtime(&tt, &(struct tm){0});
     if (!lt) return snprintf(out, (size_t)n, "1970-01-01 00:00:00 +0000");
     struct tm l = *lt;
     long off = (long)((tm_as_utc(&l) - t) / 60);

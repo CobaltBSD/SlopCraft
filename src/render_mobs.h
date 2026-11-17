@@ -172,4 +172,11 @@ void render_tile_skull(float x, float y, float z, int facing, float rotation, in
 /* defined in render_mobs.c and used elsewhere (they had no prototype) */
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
 
+/* render_entities.c */
+void render_entities(World *w, Player *p, float partial, const Frustum *f);
+void item_renderer_update_equipped(Player *p);   /* ItemRenderer.updateEquippedItem */
+
+/* render_player.c */
+void render_player_inventory_preview(Player *p, int x, int y, int scale, float mouse_x, float mouse_y);
+
 #endif

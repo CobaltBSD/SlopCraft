@@ -2,10 +2,11 @@
  * half, which does the bookkeeping): Forge's MapGenStructure family for a Lua mod.
  *
  *   own structures   sc.structures.register: canSpawnStructureAtCoords, getStructureStart and addComponentParts in
- *                    Lua. A chunk's share of them is made and built once it and its eight neighbours are populated -
- *                    the rule the Lua ores keep (mods.c mods_settle_listener), so nothing vanilla's or a Forge mod's
- *                    generation sees is changed - and the starts are kept in <world>/data/<Name>.dat as
- *                    MapGenStructureData keeps them; /locate answers for them (commands.c g_cmd_locate_hook)
+ *                    Lua. Each is an IWorldGenerator of its mod: a chunk's share of them is made and built at the end
+ *                    of the chunk's populate, where Chunk.populate calls GameRegistry.generateWorld, in one list with
+ *                    the Forge mods' generators sorted by weight (mods.c mods_lua_generators) - and the starts are
+ *                    kept in <world>/data/<Name>.dat as MapGenStructureData keeps them; /locate answers for them
+ *                    (commands.c g_cmd_locate_hook)
  *   replacements     sc.structures.replace: InitMapGenEvent's newGen. A cave, ravine or nether cave carver is the
  *                    mod's function on the chunk primer; one of vanilla's MapGenStructures is answered by the mod -
  *                    generate, generateStructure, getNearestStructurePos, isInsideStructure, isPositionInStructure -
@@ -84,6 +85,22 @@ static int l_r_double(lua_State *ls) { lua_pushnumber(ls, jr_next_double(check_s
 static int l_r_bool(lua_State *ls) { lua_pushboolean(ls, jr_next_bool(check_srand(ls, 1))); return 1; }
 static int l_r_long(lua_State *ls) { lua_pushnumber(ls, (lua_Number)jr_next_long(check_srand(ls, 1))); return 1; }
 static int l_r_gaussian(lua_State *ls) { lua_pushnumber(ls, jr_next_gaussian(check_srand(ls, 1))); return 1; }
+/* a Java long as Lua has it: a number is a double, exact only to 2^53, so a long that must stay exact (a world seed,
+ * a nextLong a mod seeds with) crosses as its two halves - hi signed, lo the unsigned low 32 bits */
+static void push_long_parts(lua_State *ls, int64_t v) {
+    lua_pushnumber(ls, (lua_Number)(int32_t)(uint32_t)((uint64_t)v >> 32));
+    lua_pushnumber(ls, (lua_Number)(uint32_t)(uint64_t)v);
+}
+static int64_t long_arg(lua_State *ls, int idx) {
+    if (lua_isnumber(ls, idx + 1))
+        return (int64_t)(((uint64_t)(uint32_t)(int32_t)(int64_t)luaL_checknumber(ls, idx) << 32)
+                         | (uint32_t)(int64_t)luaL_checknumber(ls, idx + 1));
+    return (int64_t)luaL_checknumber(ls, idx);
+}
+/* random:long_parts(): nextLong() exactly, as hi, lo */
+static int l_r_long_parts(lua_State *ls) { push_long_parts(ls, jr_next_long(check_srand(ls, 1))); return 2; }
+/* random:set_seed(seed | hi, lo): Random.setSeed */
+static int l_r_set_seed(lua_State *ls) { jr_seed(check_srand(ls, 1), long_arg(ls, 2)); return 0; }
 
 static SRand *new_srand(lua_State *ls) {
     SRand *u = lua_newuserdata(ls, sizeof *u);
@@ -130,8 +147,13 @@ static int l_random_seed(lua_State *ls) {
     jr_seed(check_srand(ls, 1), seed_of((int)luaL_checknumber(ls, 2)));
     return 0;
 }
-/* __sys.seed(dim): World.getSeed (a double: exact up to 2^53) */
-static int l_seed(lua_State *ls) { lua_pushnumber(ls, (lua_Number)seed_of((int)luaL_checknumber(ls, 1))); return 1; }
+/* __sys.seed(dim) -> World.getSeed as a number (exact up to 2^53), then exactly, as hi, lo */
+static int l_seed(lua_State *ls) {
+    int64_t seed = seed_of((int)luaL_checknumber(ls, 1));
+    lua_pushnumber(ls, (lua_Number)seed);
+    push_long_parts(ls, seed);
+    return 3;
+}
 /* World.setRandomSeed(x, z, salt) */
 static void world_random_seed(JRandom *r, int64_t seed, int x, int z, int salt) {
     jr_seed(r, (int64_t)((uint64_t)(int64_t)x * 341873128712ULL + (uint64_t)(int64_t)z * 132897987541ULL + (uint64_t)seed
@@ -697,15 +719,18 @@ static int l_view_done(lua_State *ls) {
     return 1;
 }
 
-/* ================================================================== MapGenStructureData: <world>/data/<Name>.dat */
+/* ================================================================== MapGenStructureData: <dimension>/data/<Name>.dat */
 
-/* __sys.data_path(dim, name) -> <world>/data/<name>.dat and whether the world is read-only, or nil for a world that
- * has no directory */
+/* __sys.data_path(dim, name) -> the dimension's data/<name>.dat and whether the world is read-only, or nil for a world
+ * that has no directory. Forge's MapGenStructure.initializeStructureData keeps the data in World.getPerWorldStorage,
+ * whose WorldSpecificSaveHandler puts it under the dimension's own folder (getChunkSaveLocation()/data: <world>/data
+ * for the overworld, <world>/DIM<n>/data for another) - not vanilla's world.loadData, shared by every dimension */
 static int l_data_path(lua_State *ls) {
     World *w = world_of((int)luaL_checknumber(ls, 1));
     const char *name = luaL_checkstring(ls, 2);
     if (!w || !w->dir[0]) return 0;
-    lua_pushfstring(ls, "%s/data/%s.dat", w->dir, name);
+    if (w->dimension == 0) lua_pushfstring(ls, "%s/data/%s.dat", w->dir, name);
+    else lua_pushfstring(ls, "%s/DIM%d/data/%s.dat", w->dir, w->dimension, name);
     lua_pushboolean(ls, w->read_only);
     return 2;
 }
@@ -840,9 +865,18 @@ static int l_struct_read(lua_State *ls) {
     Nbt *data = nbt_get(root, "data");
     Nbt *features = data ? nbt_get(data, "Features") : NULL;
     lua_newtable(ls);
-    int n = 0;
-    for (int i = 0; features && features->type == TAG_COMPOUND && i < features->count; i++) {
-        const Nbt *t = features->children[i];
+    int n = 0, count = features && features->type == TAG_COMPOUND ? features->count : 0;
+    /* initializeStructureData walks Features' keySet: the NBTTagCompound's HashMap, filled in the file's order */
+    int32_t *hash = xmalloc(sizeof(int32_t) * (size_t)(count + 1));
+    const char **keys = xmalloc(sizeof(char *) * (size_t)(count + 1));
+    int *perm = xmalloc(sizeof(int) * (size_t)(count + 1));
+    for (int i = 0; i < count; i++) {
+        keys[i] = features->children[i] && features->children[i]->name ? features->children[i]->name : "";
+        hash[i] = java_string_hash(keys[i]);
+    }
+    if (count) java_hashmap_order_keys(hash, keys, count, perm);
+    for (int pi = 0; pi < count; pi++) {
+        const Nbt *t = features->children[perm[pi]];
         if (!t || t->type != TAG_COMPOUND || !nbt_get(t, "ChunkX") || !nbt_get(t, "ChunkZ")) continue;
         lua_createtable(ls, 0, 6);
         lua_pushstring(ls, nbt_string(t, "id", "")); lua_setfield(ls, -2, "id");
@@ -867,32 +901,82 @@ static int l_struct_read(lua_State *ls) {
         push_rest(ls, t, START_KEYS); lua_setfield(ls, -2, "data");
         lua_rawseti(ls, -2, ++n);
     }
+    free(hash);
+    free(keys);
+    free(perm);
     nbt_free(root);
     return 1;
 }
 
-/* ================================================================== the engine's way in */
-
-/* the own structures' dimensions (mods.c settles their chunks) */
-#define MAX_DIMS 64
-static int g_own_dims[MAX_DIMS], g_own_ndims;
-
-static int settle_wants(const World *w) {
-    if (!w || w->is_remote) return 0;
-    for (int i = 0; i < g_own_ndims; i++) if (g_own_dims[i] == w->dimension) return 1;
+/* ================================================================== structureMap's order */
+/* __sys.order_new() -> the structure map's key order (gen.h GenStructOrder, fastutil's Long2ObjectOpenHashMap as the
+ * vanilla structures' maps are emulated); :put(x, z) as recursiveGenerate / initializeStructureData put a start,
+ * :list() -> {x1, z1, x2, z2, ...} in structureMap.values()' order */
+#define ORDER_MT "sc.struct.order"
+static GenStructOrder **order_check(lua_State *ls) { return (GenStructOrder **)luaL_checkudata(ls, 1, ORDER_MT); }
+static int l_order_new(lua_State *ls) {
+    GenStructOrder **o = lua_newuserdata(ls, sizeof *o);
+    *o = gen_struct_order_new();
+    luaL_getmetatable(ls, ORDER_MT);
+    lua_setmetatable(ls, -2);
+    return 1;
+}
+static int l_order_put(lua_State *ls) {
+    gen_struct_order_put(*order_check(ls), (int)luaL_checknumber(ls, 2), (int)luaL_checknumber(ls, 3));
     return 0;
 }
-/* a chunk's share of the own structures, once it and its neighbours are populated */
-static void settle(World *w, int cx, int cz) {
+static int l_order_list(lua_State *ls) {
+    GenStructOrder *o = *order_check(ls);
+    int n = gen_struct_order_size(o);
+    int *xz = xmalloc(sizeof(int) * 2 * (size_t)(n > 0 ? n : 1));
+    n = gen_struct_order_list(o, xz, n);
+    lua_createtable(ls, n * 2, 0);
+    for (int i = 0; i < n * 2; i++) { lua_pushinteger(ls, xz[i]); lua_rawseti(ls, -2, i + 1); }
+    free(xz);
+    return 1;
+}
+static int l_order_gc(lua_State *ls) {
+    GenStructOrder **o = order_check(ls);
+    gen_struct_order_free(*o);
+    *o = NULL;
+    return 0;
+}
+
+/* ================================================================== the engine's way in */
+
+/* the own structures' dimensions, and their weights in each (registerWorldGenerator's modGenerationWeight) */
+#define MAX_DIMS 64
+#define MAX_WEIGHTS 64
+static int g_own_dims[MAX_DIMS], g_own_ndims;
+static struct { int dim, weight; } g_own_w[MAX_WEIGHTS];
+static int g_own_nw;
+
+/* mods.c: the distinct weights of the own structures in w's dimension, lightest first */
+static int gen_weights(const World *w, int *out, int max) {
+    int n = 0;
+    if (!w || w->is_remote) return 0;
+    for (int i = 0; i < g_own_nw; i++) {
+        if (g_own_w[i].dim != w->dimension) continue;
+        int wt = g_own_w[i].weight, at = n;
+        if (n >= max) break;
+        while (at > 0 && out[at - 1] > wt) { out[at] = out[at - 1]; at--; }
+        out[at] = wt;
+        n++;
+    }
+    return n;
+}
+/* GameRegistry.generateWorld reaching the own structures of one weight: the chunk's share of them */
+static void gen_run(World *w, int cx, int cz, int weight) {
     if (!L || !w) return;
     mods_lock();
     World *prev = g_hook_world;
     g_hook_world = w;
-    if (modlua_glue_fn("struct_settle")) {
+    if (modlua_glue_fn("struct_generate")) {
         lua_pushinteger(L, w->dimension);
         lua_pushinteger(L, cx);
         lua_pushinteger(L, cz);
-        modlua_glue_call(3, 0);
+        lua_pushinteger(L, weight);
+        modlua_glue_call(4, 0);
     }
     g_hook_world = prev;
     mods_unlock();
@@ -920,14 +1004,20 @@ static int locate(World *w, const char *name, int x, int z, int *ox, int *oz) {
     return r;
 }
 
-/* __sys.struct_own(dim): the dimension has an own structure */
+/* __sys.struct_own(dim, weight): the dimension has an own structure of that weight */
 static int l_struct_own(lua_State *ls) {
-    int dim = (int)luaL_checknumber(ls, 1);
+    int dim = (int)luaL_checknumber(ls, 1), weight = (int)luaL_optnumber(ls, 2, 0), have = 0;
+    for (int i = 0; i < g_own_nw; i++) if (g_own_w[i].dim == dim && g_own_w[i].weight == weight) have = 1;
+    if (!have) {
+        if (g_own_nw >= MAX_WEIGHTS) return luaL_error(ls, "structures of too many weights");
+        g_own_w[g_own_nw].dim = dim;
+        g_own_w[g_own_nw++].weight = weight;
+    }
+    mods_lua_generators(gen_weights, gen_run);
+    g_cmd_locate_hook = locate;
     for (int i = 0; i < g_own_ndims; i++) if (g_own_dims[i] == dim) return 0;
     if (g_own_ndims >= MAX_DIMS) return luaL_error(ls, "structures in too many dimensions");
     g_own_dims[g_own_ndims++] = dim;
-    mods_settle_listener(settle_wants, settle);
-    g_cmd_locate_hook = locate;
     return 0;
 }
 
@@ -1069,10 +1159,11 @@ void modlua_struct_sys(lua_State *ls) {
         {"chunk_generated", l_chunk_generated}, {"view", l_view}, {"view_done", l_view_done},
         {"data_path", l_data_path}, {"struct_write", l_struct_write}, {"struct_read", l_struct_read},
         {"struct_own", l_struct_own}, {"struct_replace", l_struct_replace}, {"struct_chain", l_struct_chain},
-        {NULL, NULL}};
+        {"order_new", l_order_new}, {NULL, NULL}};
+    static const luaL_Reg ORDER_M[] = {{"put", l_order_put}, {"list", l_order_list}, {NULL, NULL}};
     static const luaL_Reg RAND_M[] = {
         {"int", l_r_int}, {"float", l_r_float}, {"double", l_r_double}, {"bool", l_r_bool}, {"long", l_r_long},
-        {"gaussian", l_r_gaussian}, {NULL, NULL}};
+        {"gaussian", l_r_gaussian}, {"long_parts", l_r_long_parts}, {"set_seed", l_r_set_seed}, {NULL, NULL}};
     static const luaL_Reg VIEW_M[] = {
         {"set", l_v_set}, {"get", l_v_get}, {"fill", l_v_fill}, {"fill_air", l_v_fill_air},
         {"random_fill", l_v_random_fill}, {"random_place", l_v_random_place}, {"rare_fill", l_v_rare_fill},
@@ -1093,6 +1184,10 @@ void modlua_struct_sys(lua_State *ls) {
     lua_pop(ls, 1);
     luaL_newmetatable(ls, CHUNK_MT);
     lua_newtable(ls); set_fns(ls, CHUNK_M); lua_setfield(ls, -2, "__index");
+    lua_pop(ls, 1);
+    luaL_newmetatable(ls, ORDER_MT);
+    lua_newtable(ls); set_fns(ls, ORDER_M); lua_setfield(ls, -2, "__index");
+    lua_pushcfunction(ls, l_order_gc); lua_setfield(ls, -2, "__gc");
     lua_pop(ls, 1);
 
     set_fns(ls, SYS);
@@ -1122,10 +1217,11 @@ void modlua_struct_close(void) {
     memset(g_rep, 0, sizeof g_rep);
     g_hooked = 0;
     if (g_own_ndims) {
-        mods_settle_listener(NULL, NULL);
+        mods_lua_generators(NULL, NULL);
         if (g_cmd_locate_hook == locate) g_cmd_locate_hook = NULL;
     }
     g_own_ndims = 0;
+    g_own_nw = 0;
     g_hook_world = NULL;
     g_primer = NULL;
     memset(g_cache, 0, sizeof g_cache);

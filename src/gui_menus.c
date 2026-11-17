@@ -101,9 +101,10 @@ void gui_save_options(Game *g) {
 
 void gui_draw_string(const char *s, int x, int y, uint32_t color) { font_draw_shadow(s, (float)x, (float)y, color); }
 
-void bl_clear(ButtonList *l) { l->n = 0; l->selected = -1; }
+void bl_clear(ButtonList *l) { l->n = 0; l->selected = -1; screen_buttons_seen(l); }
 
 Button *bl_add(ButtonList *l, int id, int x, int y, int w, int h, const char *label) {
+    screen_buttons_seen(l);   /* [forgegui] the screen's buttonList, which the mods see (game.c) */
     if (l->n >= MAX_BUTTONS) return &l->b[MAX_BUTTONS - 1];
     Button *b = &l->b[l->n++];
     button_init(b, id, x, y, w, h, label);
@@ -119,15 +120,34 @@ void bl_draw(ButtonList *l, int mx, int my) {
     for (int i = 0; i < l->n; i++) button_draw(&l->b[i], mx, my);
 }
 
-Button *bl_press(ButtonList *l, int mx, int my, int button) {
-    if (button != 0) return NULL;
+int bl_press(ButtonList *l, int mx, int my, int button, ScreenAction act) {
+    unsigned shown = screen_shown();
+    int pressed = 0;
+    if (button != 0) return 0;
     for (int i = 0; i < l->n; i++) {
         if (!button_hit(&l->b[i], mx, my)) continue;
-        l->selected = i;
+        /* [forgegui] Forge's mouseClicked: ActionPerformedEvent.Pre first - cancelled, the loop ends; setButton, the
+         * screen acts on that one (game.c screen_button_pre), and .Post once it has */
+        int k = screen_button_pre(l, i);
+        if (screen_shown() != shown) return 2;
+        if (k == -1) return pressed;
         gui_play_click();
-        return &l->b[i];
+        /* [forgegui2] actionPerformed(event.getButton()): one of the screen's buttons kept elsewhere, or a mod's
+         * (its stand-in, by whose id the screen acts as vanilla's actionPerformed would) */
+        Button *b = k >= 0 ? &l->b[k] : g_screen_action_button;
+        if (k >= 0) l->selected = k;
+        pressed |= b != NULL;
+        /* [forgegui4] then on to the next button the press is on, as Forge's loop goes on past the one acted on */
+        if (!screen_button_done(act, b)) return 2;
     }
-    return NULL;
+    /* [forgegui3] then the mods' buttons in the list, when it is the screen's (and the screen keeps none elsewhere,
+     * which come before them): actionPerformed gets each one pressed, as for its own (game.c screen_mods_press) */
+    Screen *ls = screen_loop_screen();   /* [forgegui5] the press's, replaced or not */
+    if (ls && ls->buttons == l && !ls->nrefs) {
+        int r = screen_mods_press(mx, my, act);
+        return r == 2 ? 2 : pressed | r;
+    }
+    return pressed;
 }
 
 /* ---- GuiSlot ---- */
@@ -318,16 +338,19 @@ static void yesno_tick(Screen *s, Game *g) {
         for (int i = 0; i < d->buttons.n; i++) d->buttons.b[i].enabled = 1;
 }
 
-static void yesno_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void yesno_action(Screen *s, Game *g, Button *b) {   /* GuiYesNo.actionPerformed */
     YesNoData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
     YesNoCallback cb = d->cb;
     int yes = b->id == 0, id = d->id;
     char arg[512];
     snprintf(arg, sizeof arg, "%s", d->arg);
     if (d->link && b->id == 2) plat_clipboard_set(d->line2);   /* GuiConfirmOpenLink.copyLinkToClipboard */
     cb(g, yes, id, arg);   /* may replace this screen: do not touch d afterwards */
+}
+
+static void yesno_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    YesNoData *d = s->data;
+    bl_press(&d->buttons, x, y, button, yesno_action);
 }
 
 static void yesno_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -337,7 +360,7 @@ static void yesno_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void generic_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass YESNO_CLASS = {"GuiYesNo", yesno_init, yesno_draw, yesno_tick, yesno_key, yesno_mouse_down, NULL, NULL, NULL, generic_close, 1};
+static const ScreenClass YESNO_CLASS = {"GuiYesNo", yesno_init, yesno_draw, yesno_tick, yesno_key, yesno_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
 
 Screen *screen_yes_no(YesNoCallback cb, const char *line1, const char *line2, const char *yes, const char *no, int id, const char *arg, int delay) {
     YesNoData *d = xcalloc(1, sizeof *d);
@@ -593,7 +616,7 @@ static void main_menu_init(Screen *s, Game *g) {
         snprintf(d->gl_warning2, sizeof d->gl_warning2, "%s", i18n("title.oldgl2"));
     }
     time_t t = time(NULL);
-    struct tm *lt = localtime(&t);
+    struct tm *lt = util_localtime(&t, &(struct tm){0});
     if (lt) {
         if (lt->tm_mon + 1 == 12 && lt->tm_mday == 24) snprintf(d->splash, sizeof d->splash, "Merry X-mas!");
         else if (lt->tm_mon + 1 == 1 && lt->tm_mday == 1) snprintf(d->splash, sizeof d->splash, "Happy new year!");
@@ -695,19 +718,7 @@ static void oldgl_link_confirmed(Game *g, int yes, int id, const char *arg) {
     game_display_screen(g, screen_main_menu_resume());
 }
 
-static void main_menu_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    MainMenuData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b && d->gl_warning1[0] && x >= d->gl_x1 && x <= d->gl_x2 && y >= d->gl_y1 && y <= d->gl_y2) {
-        game_display_screen(g, screen_confirm_open_link(oldgl_link_confirmed, OLDGL_LINK, 13, "", 1));
-        return;
-    }
-    if (!b) {
-        /* clicking the copyright line shows the credits without the poem (GuiWinGame(false, doNothing)) */
-        if (x > d->copyright_x && x < d->copyright_x + d->copyright_w && y > s->height - 10 && y < s->height)
-            game_display_screen(g, screen_win_game(0, NULL));
-        return;
-    }
+static void main_menu_action(Screen *s, Game *g, Button *b) {   /* GuiMainMenu.actionPerformed */
     switch (b->id) {
     case 0: game_display_screen(g, screen_options(s)); return;
     case 1: game_display_screen(g, screen_world_select()); return;
@@ -729,6 +740,18 @@ static void main_menu_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
     default: return;
     }
+}
+
+static void main_menu_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    MainMenuData *d = s->data;
+    /* GuiMainMenu.mouseClicked: super.mouseClicked, then - [forgegui5] whatever the loop did, on this screen object
+     * (game.h screen_press_keeps) - the OpenGL warning's link and the copyright line, any mouse button */
+    bl_press(&d->buttons, x, y, button, main_menu_action);
+    if (d->gl_warning1[0] && x >= d->gl_x1 && x <= d->gl_x2 && y >= d->gl_y1 && y <= d->gl_y2)
+        game_display_screen(g, screen_confirm_open_link(oldgl_link_confirmed, OLDGL_LINK, 13, "", 1));
+    /* clicking the copyright line shows the credits without the poem (GuiWinGame(false, doNothing)) */
+    if (x > d->copyright_x && x < d->copyright_x + d->copyright_w && y > s->height - 10 && y < s->height)
+        game_display_screen(g, screen_win_game(0, NULL));
 }
 
 /* ================================================================== GuiMemoryErrorScreen
@@ -762,18 +785,20 @@ static void memerr_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
-static void memerr_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    MemErrData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
+static void memerr_action(Screen *s, Game *g, Button *b) {   /* GuiMemoryErrorScreen.actionPerformed */
     if (b->id == 0) game_display_screen(g, screen_main_menu());
     else if (b->id == 1) g->running = 0;   /* Minecraft.shutdown */
+}
+
+static void memerr_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    MemErrData *d = s->data;
+    bl_press(&d->buttons, x, y, button, memerr_action);
 }
 
 static void memerr_key(Screen *s, Game *g, int key, uint32_t chr) { (void)s; (void)g; (void)key; (void)chr; }   /* keyTyped: nothing */
 
 static const ScreenClass MEMORY_ERROR_CLASS = {"GuiMemoryErrorScreen", memerr_init, memerr_draw, NULL, memerr_key,
-                                               memerr_mouse_down, NULL, NULL, NULL, generic_close, 1};
+                                               memerr_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
 
 Screen *screen_memory_error(void) { return screen_new(&MEMORY_ERROR_CLASS, xcalloc(1, sizeof(MemErrData))); }
 
@@ -815,15 +840,17 @@ static void demo_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
-static void demo_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    DemoData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
+static void demo_action(Screen *s, Game *g, Button *b) {   /* GuiScreenDemo.actionPerformed */
     if (b->id == 2) { game_display_screen(g, NULL); return; }   /* displayGuiScreen(null) + setIngameFocus */
     if (b->id == 1) {
         b->enabled = 0;
         if (!plat_open_url("http://www.minecraft.net/store?source=demo")) log_warn("Couldn't open link");
     }
+}
+
+static void demo_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    DemoData *d = s->data;
+    bl_press(&d->buttons, x, y, button, demo_action);
 }
 
 static void demo_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -832,13 +859,13 @@ static void demo_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 static const ScreenClass DEMO_CLASS = {"GuiScreenDemo", demo_init, demo_draw, NULL, demo_key, demo_mouse_down, NULL, NULL,
-                                       NULL, generic_close, 1};
+                                       NULL, generic_close, 1, NULL};
 
 Screen *screen_demo(void) { return screen_new(&DEMO_CLASS, xcalloc(1, sizeof(DemoData))); }
 
 static void noop_key(Screen *s, Game *g, int key, uint32_t chr) { (void)s; (void)g; (void)key; (void)chr; }
 
-const ScreenClass MAIN_MENU_CLASS = {"GuiMainMenu", main_menu_init, main_menu_draw, NULL, noop_key, main_menu_mouse_down, NULL, NULL, NULL, generic_close, 0};
+const ScreenClass MAIN_MENU_CLASS = {"GuiMainMenu", main_menu_init, main_menu_draw, NULL, noop_key, main_menu_mouse_down, NULL, NULL, NULL, generic_close, 0, NULL};
 
 /* Minecraft.displayGuiScreen(GuiMainMenu / GuiMultiplayer): debug info off, chat lines and sent history cleared */
 void gui_menu_displayed(Game *g) {
@@ -1617,15 +1644,8 @@ static void mod_list_draw(Screen *s, Game *g, int mx, int my, float partial) {
     textfield_draw(&d->search);
 }
 
-static void mod_list_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void mod_list_action(Screen *s, Game *g, Button *b) {   /* GuiModList.actionPerformed */
     ModListData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    textfield_click(&d->search, x, y, button);
-    /* a right click in the search field empties it */
-    if (button == 1 && x >= d->search.x && x < d->search.x + d->search.w && y >= d->search.y && y < d->search.y + d->search.h)
-        textfield_set(&d->search, "");
-    d->search.focused = 1;
-    if (!b) return;
     if (b->id >= 30 && b->id <= 32) {        /* SortType */
         d->sort = b->id - 30;
         for (int i = 0; i < 3; i++) { Button *o = bl_find(&d->buttons, 30 + i); if (o) o->enabled = d->sort != i; }
@@ -1645,6 +1665,17 @@ static void mod_list_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         dir_create_all(dir);          /* the point of the button is that it exists afterwards */
         plat_open_url(dir);
     }
+}
+
+/* GuiModList.mouseClicked: super.mouseClicked (the buttons), then the search field */
+static void mod_list_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    ModListData *d = s->data;
+    /* GuiModList.mouseClicked: super.mouseClicked, then - [forgegui5] whatever the loop did - search.mouseClicked
+     * (setCanLoseFocus(true): a press outside it takes its focus) and a right click in it empties it */
+    if (bl_press(&d->buttons, x, y, button, mod_list_action) == 2) return;
+    textfield_click(&d->search, x, y, button);
+    if (button == 1 && x >= d->search.x && x < d->search.x + d->search.w && y >= d->search.y && y < d->search.y + d->search.h)
+        textfield_set(&d->search, "");
 }
 
 static void mod_list_wheel(Screen *s, Game *g, int delta) {
@@ -1667,7 +1698,7 @@ static void mod_list_close(Screen *s, Game *g) {
 }
 
 const ScreenClass MOD_LIST_CLASS = {"GuiModList", mod_list_init, mod_list_draw, mod_list_tick, mod_list_key,
-                                    mod_list_mouse_down, NULL, NULL, mod_list_wheel, mod_list_close, 0};
+                                    mod_list_mouse_down, NULL, NULL, mod_list_wheel, mod_list_close, 0, NULL};
 
 Screen *screen_mod_list(void) {
     ModListData *d = xcalloc(1, sizeof(ModListData));
@@ -1853,7 +1884,7 @@ static void format_date(int64_t millis, char *out, size_t n) {
         if (country[0]) for (int i = 0; i < count; i++) if (!strcmp(JAVA_DATE_FORMATS[i].locale, key)) pick = i;
     }
     time_t t = (time_t)(millis / 1000);
-    struct tm *lt = localtime(&t);
+    struct tm *lt = util_localtime(&t, &(struct tm){0});
     if (!lt) { snprintf(out, n, "?"); return; }
     const char *p = JAVA_DATE_FORMATS[pick].pattern;
     size_t o = 0;
@@ -2037,30 +2068,32 @@ static void world_select_draw(Screen *s, Game *g, int mx, int my, float partial)
     }
 }
 
+static void world_select_action(Screen *s, Game *g, Button *b) {   /* GuiWorldSelection.actionPerformed */
+    WorldSelectData *d = s->data;
+    const WorldEntry *e = d->list.selected >= 0 && d->list.selected < d->count ? &d->entries[d->list.selected] : NULL;
+    switch (b->id) {
+    case 0: game_display_screen(g, screen_main_menu_resume()); return;   /* prevScreen */
+    case 1: if (e) world_select_join(g, e); return;
+    case 3: game_display_screen(g, screen_create_world()); return;
+    case 2:
+        if (e) {
+            char line2[512];
+            snprintf(line2, sizeof line2, "'%s' %s", e->name, i18n("selectWorld.deleteWarning"));
+            game_display_screen(g, screen_yes_no(world_delete_confirm, i18n("selectWorld.deleteQuestion"), line2,
+                                                 i18n("selectWorld.deleteButton"), i18n("gui.cancel"), 0, e->folder, 0));
+        }
+        return;
+    case 4: if (e) game_display_screen(g, screen_world_edit(e->folder)); return;
+    case 5: if (e) game_display_screen(g, screen_create_world_copy(e->folder)); return;
+    default: return;
+    }
+}
+
 static void world_select_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     WorldSelectData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        const WorldEntry *e = d->list.selected >= 0 && d->list.selected < d->count ? &d->entries[d->list.selected] : NULL;
-        switch (b->id) {
-        case 0: game_display_screen(g, screen_main_menu_resume()); return;   /* prevScreen */
-        case 1: if (e) world_select_join(g, e); return;
-        case 3: game_display_screen(g, screen_create_world()); return;
-        case 2:
-            if (e) {
-                char line2[512];
-                snprintf(line2, sizeof line2, "'%s' %s", e->name, i18n("selectWorld.deleteWarning"));
-                game_display_screen(g, screen_yes_no(world_delete_confirm, i18n("selectWorld.deleteQuestion"), line2,
-                                                     i18n("selectWorld.deleteButton"), i18n("gui.cancel"), 0, e->folder, 0));
-            }
-            return;
-        case 4: if (e) game_display_screen(g, screen_world_edit(e->folder)); return;
-        case 5: if (e) game_display_screen(g, screen_create_world_copy(e->folder)); return;
-        default: return;
-        }
-    }
-    /* GuiListExtended.mouseClicked -> GuiListWorldSelectionEntry.mousePressed */
-    if (button != 0) return;
+    /* GuiWorldSelection.mouseClicked: super.mouseClicked, then - [forgegui5] whatever the loop did -
+     * GuiListExtended.mouseClicked -> GuiListWorldSelectionEntry.mousePressed, for any mouse button */
+    if (bl_press(&d->buttons, x, y, button, world_select_action) == 2) return;
     ScrollList *l = &d->list;
     l->mouse_x = x;
     if (sl_mouse_in_bounds(l, y)) {
@@ -2111,7 +2144,7 @@ static void world_select_close(Screen *s, Game *g) {
 }
 
 const ScreenClass WORLD_SELECT_CLASS = {"GuiWorldSelection", world_select_init, world_select_draw, NULL, world_select_key,
-                                        world_select_mouse_down, world_select_mouse_up, NULL, world_select_wheel, world_select_close, 1};
+                                        world_select_mouse_down, world_select_mouse_up, NULL, world_select_wheel, world_select_close, 1, NULL};
 
 Screen *screen_world_select(void) {
     WorldSelectData *d = xcalloc(1, sizeof *d);
@@ -2176,25 +2209,28 @@ static void world_edit_save(Game *g, WorldEditData *d) {
     nbt_free(root);
 }
 
+static void world_edit_action(Screen *s, Game *g, Button *b) {   /* GuiWorldEdit.actionPerformed */
+    WorldEditData *d = s->data;
+    if (b->id == 1) { game_display_screen(g, screen_world_select()); return; }
+    if (b->id == 0) { world_edit_save(g, d); game_display_screen(g, screen_world_select()); return; }
+    if (b->id == 3) {
+        char icon[1500];
+        snprintf(icon, sizeof icon, "%s/saves/%s/icon.png", g->game_dir, d->folder);
+        remove(icon);
+        b->enabled = 0;
+    }
+    if (b->id == 4) {   /* OpenGlHelper.openFile(the world folder) */
+        char dir[1400];
+        snprintf(dir, sizeof dir, "%s/saves/%s", g->game_dir, d->folder);
+        plat_open_url(dir);
+    }
+    return;
+}
+
 static void world_edit_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     WorldEditData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        if (b->id == 1) { game_display_screen(g, screen_world_select()); return; }
-        if (b->id == 0) { world_edit_save(g, d); game_display_screen(g, screen_world_select()); return; }
-        if (b->id == 3) {
-            char icon[1500];
-            snprintf(icon, sizeof icon, "%s/saves/%s/icon.png", g->game_dir, d->folder);
-            remove(icon);
-            b->enabled = 0;
-        }
-        if (b->id == 4) {   /* OpenGlHelper.openFile(the world folder) */
-            char dir[1400];
-            snprintf(dir, sizeof dir, "%s/saves/%s", g->game_dir, d->folder);
-            plat_open_url(dir);
-        }
-        return;
-    }
+    /* GuiWorldEdit.mouseClicked: super.mouseClicked, then nameEdit.mouseClicked ([forgegui5] whatever the loop did) */
+    if (bl_press(&d->buttons, x, y, button, world_edit_action) == 2) return;
     textfield_click(&d->name, x, y, button);
 }
 
@@ -2211,7 +2247,7 @@ static void world_edit_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 static const ScreenClass WORLD_EDIT_CLASS = {"GuiWorldEdit", world_edit_init, world_edit_draw, world_edit_tick, world_edit_key,
-                                             world_edit_mouse_down, NULL, NULL, NULL, generic_close, 1};
+                                             world_edit_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
 
 Screen *screen_world_edit(const char *folder) {
     WorldEditData *d = xcalloc(1, sizeof *d);
@@ -2421,55 +2457,60 @@ static void create_world_go(Screen *s, Game *g) {
     }
 }
 
+static void create_world_action(Screen *s, Game *g, Button *b) {   /* GuiCreateWorld.actionPerformed */
+    CreateWorldData *d = s->data;
+    switch (b->id) {
+    case 1: game_display_screen(g, screen_world_select()); return;
+    case 0: create_world_go(s, g); return;
+    case 3: cw_show_more(d, !d->more_options); return;
+    case 2:
+        if (!strcmp(d->game_mode, "survival")) {
+            if (!d->cheats_set_by_user) d->allow_cheats = 0;
+            snprintf(d->game_mode, sizeof d->game_mode, "hardcore");
+            d->hardcore = 1;
+            bl_find(&d->buttons, 6)->enabled = 0;
+            bl_find(&d->buttons, 7)->enabled = 0;
+        } else if (!strcmp(d->game_mode, "hardcore")) {
+            if (!d->cheats_set_by_user) d->allow_cheats = 1;
+            d->hardcore = 0;
+            snprintf(d->game_mode, sizeof d->game_mode, "creative");
+            bl_find(&d->buttons, 6)->enabled = 1;
+            bl_find(&d->buttons, 7)->enabled = 1;
+        } else {
+            if (!d->cheats_set_by_user) d->allow_cheats = 0;
+            snprintf(d->game_mode, sizeof d->game_mode, "survival");
+            bl_find(&d->buttons, 6)->enabled = 1;
+            bl_find(&d->buttons, 7)->enabled = 1;
+            d->hardcore = 0;
+        }
+        cw_update_display(d);
+        return;
+    case 4: d->structures = !d->structures; cw_update_display(d); return;
+    case 7: d->bonus_chest = !d->bonus_chest; cw_update_display(d); return;
+    case 5:
+        /* GuiCreateWorld: skip world types that cannot be selected (debug needs shift) */
+        d->type_index = (d->type_index + 1) % N_WORLD_TYPES;
+        while (d->type_index == WT_IDX_DEBUG && !(plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT)))
+            d->type_index = (d->type_index + 1) % N_WORLD_TYPES;
+        d->generator_options[0] = 0;
+        cw_update_display(d);
+        cw_show_more(d, d->more_options);
+        return;
+    case 8:
+        if (d->type_index == WT_IDX_FLAT) game_display_screen(g, screen_create_flat_world(d->generator_options));
+        else if (d->type_index == WT_IDX_CUSTOMIZED) game_display_screen(g, screen_customize_world(d->generator_options));
+        return;
+    case 6: d->cheats_set_by_user = 1; d->allow_cheats = !d->allow_cheats; cw_update_display(d); return;
+    default: return;
+    }
+}
+
 static void create_world_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     CreateWorldData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        switch (b->id) {
-        case 1: game_display_screen(g, screen_world_select()); return;
-        case 0: create_world_go(s, g); return;
-        case 3: cw_show_more(d, !d->more_options); return;
-        case 2:
-            if (!strcmp(d->game_mode, "survival")) {
-                if (!d->cheats_set_by_user) d->allow_cheats = 0;
-                snprintf(d->game_mode, sizeof d->game_mode, "hardcore");
-                d->hardcore = 1;
-                bl_find(&d->buttons, 6)->enabled = 0;
-                bl_find(&d->buttons, 7)->enabled = 0;
-            } else if (!strcmp(d->game_mode, "hardcore")) {
-                if (!d->cheats_set_by_user) d->allow_cheats = 1;
-                d->hardcore = 0;
-                snprintf(d->game_mode, sizeof d->game_mode, "creative");
-                bl_find(&d->buttons, 6)->enabled = 1;
-                bl_find(&d->buttons, 7)->enabled = 1;
-            } else {
-                if (!d->cheats_set_by_user) d->allow_cheats = 0;
-                snprintf(d->game_mode, sizeof d->game_mode, "survival");
-                bl_find(&d->buttons, 6)->enabled = 1;
-                bl_find(&d->buttons, 7)->enabled = 1;
-                d->hardcore = 0;
-            }
-            cw_update_display(d);
-            return;
-        case 4: d->structures = !d->structures; cw_update_display(d); return;
-        case 7: d->bonus_chest = !d->bonus_chest; cw_update_display(d); return;
-        case 5:
-            /* GuiCreateWorld: skip world types that cannot be selected (debug needs shift) */
-            d->type_index = (d->type_index + 1) % N_WORLD_TYPES;
-            while (d->type_index == WT_IDX_DEBUG && !(plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT)))
-                d->type_index = (d->type_index + 1) % N_WORLD_TYPES;
-            d->generator_options[0] = 0;
-            cw_update_display(d);
-            cw_show_more(d, d->more_options);
-            return;
-        case 8:
-            if (d->type_index == WT_IDX_FLAT) game_display_screen(g, screen_create_flat_world(d->generator_options));
-            else if (d->type_index == WT_IDX_CUSTOMIZED) game_display_screen(g, screen_customize_world(d->generator_options));
-            return;
-        case 6: d->cheats_set_by_user = 1; d->allow_cheats = !d->allow_cheats; cw_update_display(d); return;
-        default: return;
-        }
-    }
+    /* GuiCreateWorld.mouseClicked: super.mouseClicked, then the field of the page the screen is on - [forgegui5]
+     * whatever the loop did (More World Options switches the page first; the state lives on in g_create_world for a
+     * trip to Customize and back, as the parent screen object does in vanilla) */
+    if (bl_press(&d->buttons, x, y, button, create_world_action) == 2) return;
     if (d->more_options) textfield_click(&d->seed_field, x, y, button);
     else textfield_click(&d->name_field, x, y, button);
 }
@@ -2535,7 +2576,7 @@ static void create_world_draw(Screen *s, Game *g, int mx, int my, float partial)
 static void create_world_close(Screen *s, Game *g) { (void)g; s->data = NULL; }
 
 const ScreenClass CREATE_WORLD_CLASS = {"GuiCreateWorld", create_world_init, create_world_draw, create_world_tick, create_world_key,
-                                        create_world_mouse_down, NULL, NULL, NULL, create_world_close, 1};
+                                        create_world_mouse_down, NULL, NULL, NULL, create_world_close, 1, NULL};
 
 static CreateWorldData *create_world_data(void) {
     CreateWorldData *d = &g_create_world;
@@ -2606,10 +2647,7 @@ static void pause_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 static void pause_tick(Screen *s, Game *g) { (void)g; ((PauseData *)s->data)->visible_time++; }
 
-static void pause_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    PauseData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
+static void pause_action(Screen *s, Game *g, Button *b) {   /* GuiIngameMenu.actionPerformed */
     switch (b->id) {
     case 0: game_display_screen(g, screen_options(s)); return;
     case 1:
@@ -2627,12 +2665,17 @@ static void pause_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
+static void pause_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    PauseData *d = s->data;
+    bl_press(&d->buttons, x, y, button, pause_action);
+}
+
 static void escape_to_game(Screen *s, Game *g, int key, uint32_t chr) {
     (void)s; (void)chr;
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);
 }
 
-const ScreenClass PAUSE_CLASS = {"GuiIngameMenu", pause_init, pause_draw, pause_tick, escape_to_game, pause_mouse_down, NULL, NULL, NULL, generic_close, 1};
+const ScreenClass PAUSE_CLASS = {"GuiIngameMenu", pause_init, pause_draw, pause_tick, escape_to_game, pause_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
 
 Screen *screen_pause(void) { return screen_new(&PAUSE_CLASS, xcalloc(1, sizeof(PauseData))); }
 
@@ -2696,10 +2739,7 @@ static void game_over_confirm(Game *g, int yes, int id, const char *arg) {
     else respawn(g);
 }
 
-static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    GameOverData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
+static void game_over_action(Screen *s, Game *g, Button *b) {   /* GuiGameOver.actionPerformed */
     int hardcore = g->world && g->world->info.hardcore;
     if (b->id == 0) {
         if (hardcore && g->player && !net_active()) {
@@ -2707,7 +2747,7 @@ static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
              * spectatorsGenerateChunks false, then the normal respawn (a served client just asks, respawn below) */
             game_respawn_player(g);
             player_set_game_type(g->player, 3);
-            if (g->world->info.game_rules) nbt_set_string(g->world->info.game_rules, "spectatorsGenerateChunks", "false");
+            gamerule_set(g->world, "spectatorsGenerateChunks", "false");
             game_display_screen(g, NULL);
         } else {
             respawn(g);
@@ -2725,7 +2765,12 @@ static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
-const ScreenClass GAME_OVER_CLASS = {"GuiGameOver", game_over_init, game_over_draw, game_over_tick, noop_key, game_over_mouse_down, NULL, NULL, NULL, generic_close, 0};
+static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    GameOverData *d = s->data;
+    bl_press(&d->buttons, x, y, button, game_over_action);
+}
+
+const ScreenClass GAME_OVER_CLASS = {"GuiGameOver", game_over_init, game_over_draw, game_over_tick, noop_key, game_over_mouse_down, NULL, NULL, NULL, generic_close, 0, NULL};
 
 Screen *screen_game_over(void) {
     GameOverData *d = xcalloc(1, sizeof *d);
@@ -2746,7 +2791,7 @@ static void loading_draw(Screen *s, Game *g, int mx, int my, float partial) {
     font_draw_centered(d->title, s->width / 2, s->height / 2 - 50, 0xFFFFFF);
 }
 
-static const ScreenClass LOADING_CLASS = {"GuiDownloadTerrain", NULL, loading_draw, NULL, noop_key, NULL, NULL, NULL, NULL, generic_close, 0};
+static const ScreenClass LOADING_CLASS = {"GuiDownloadTerrain", NULL, loading_draw, NULL, noop_key, NULL, NULL, NULL, NULL, generic_close, 0, NULL};
 
 Screen *screen_loading(const char *title) {
     LoadingData *d = xcalloc(1, sizeof *d);
@@ -2797,14 +2842,16 @@ static void error_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
+static void error_action(Screen *s, Game *g, Button *b) { game_display_screen(g, NULL); }   /* actionPerformed: any button */
+
 static void error_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     ErrorData *d = s->data;
-    if (bl_press(&d->buttons, x, y, button)) game_display_screen(g, NULL);   /* actionPerformed: any button */
+    bl_press(&d->buttons, x, y, button, error_action);
 }
 
 /* keyTyped is empty: ESC does not close it */
 static const ScreenClass ERROR_CLASS = {"GuiErrorScreen", error_init, error_draw, NULL, noop_key, error_mouse_down, NULL,
-                                        NULL, NULL, generic_close, 1};
+                                        NULL, NULL, generic_close, 1, NULL};
 
 Screen *screen_error(const char *title, const char *message) {
     ErrorData *d = xcalloc(1, sizeof *d);
@@ -2863,14 +2910,16 @@ static void mod_error_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
-static void mod_error_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    ModErrorData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
+static void mod_error_action(Screen *s, Game *g, Button *b) {
     char path[1200];
-    if (!b) return;
     if (b->id == 10) snprintf(path, sizeof path, "%s/mods", g->game_dir);
     else snprintf(path, sizeof path, "%s/logs/latest.log", g->game_dir);
     plat_open_url(path);   /* GuiErrorBase: Desktop.open */
+}
+
+static void mod_error_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    ModErrorData *d = s->data;
+    bl_press(&d->buttons, x, y, button, mod_error_action);
 }
 
 static void mod_error_close(Screen *s, Game *g) {
@@ -2882,7 +2931,7 @@ static void mod_error_close(Screen *s, Game *g) {
 }
 
 static const ScreenClass MOD_ERROR_CLASS = {"GuiModsMissing", mod_error_init, mod_error_draw, NULL, noop_key, mod_error_mouse_down,
-                                            NULL, NULL, NULL, mod_error_close, 1};
+                                            NULL, NULL, NULL, mod_error_close, 1, NULL};
 
 Screen *screen_mod_loading_error(int severe, const char *const *lines, int count) {
     ModErrorData *d = xcalloc(1, sizeof *d);
@@ -2937,14 +2986,17 @@ static void query_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
-static void query_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void query_action(Screen *s, Game *g, Button *b) {   /* GuiYesNo.actionPerformed */
     QueryData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
     YesNoCallback cb = d->cb;
     char arg[512];
     snprintf(arg, sizeof arg, "%s", d->arg);
     cb(g, b->id == 0, 0, arg);   /* replaces this screen: d is gone afterwards */
+}
+
+static void query_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    QueryData *d = s->data;
+    bl_press(&d->buttons, x, y, button, query_action);
 }
 
 static void query_close(Screen *s, Game *g) {
@@ -2954,7 +3006,7 @@ static void query_close(Screen *s, Game *g) {
 }
 
 static const ScreenClass QUERY_CLASS = {"GuiConfirmation", query_init, query_draw, NULL, noop_key, query_mouse_down,
-                                        NULL, NULL, NULL, query_close, 1};
+                                        NULL, NULL, NULL, query_close, 1, NULL};
 
 Screen *screen_startup_query(YesNoCallback cb, const char *text, const char *arg) {
     QueryData *d = xcalloc(1, sizeof *d);

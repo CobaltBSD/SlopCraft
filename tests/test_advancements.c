@@ -355,7 +355,7 @@ int main(int argc, char **argv) {
         grid[1] = stack_make(1, 1, 0);                     /* two stone side by side: stone_pressure_plate */
         int had = adv_player_recipe_unlocked(p, "minecraft:stone_pressure_plate");
         int off = crafting_result_allowed(grid, 3, 3, w, p);
-        nbt_set_string(w->info.game_rules, "doLimitedCrafting", "true");
+        gamerule_set(w, "doLimitedCrafting", "true");
         int locked = crafting_result_allowed(grid, 3, 3, w, p);
         adv_trigger_recipe_unlocked(p, "minecraft:stone_pressure_plate");
         int unlocked = crafting_result_allowed(grid, 3, 3, w, p);
@@ -363,7 +363,7 @@ int main(int argc, char **argv) {
         grid[0] = stack_make(257, 1, 200);
         grid[1] = stack_make(257, 1, 200);                 /* RecipeRepairItem */
         int repair = crafting_result_allowed(grid, 3, 3, w, p);
-        nbt_set_string(w->info.game_rules, "doLimitedCrafting", "false");
+        gamerule_set(w, "doLimitedCrafting", "false");
         stack_free(&grid[0]); stack_free(&grid[1]);
         CHECK("doLimitedCrafting: rule off / locked / unlocked / dynamic", !had && off == 1 && locked == 0 && unlocked == 1 && repair == 1,
               "had %d off %d locked %d unlocked %d repair %d", had, off, locked, unlocked, repair);

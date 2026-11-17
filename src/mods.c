@@ -35,6 +35,7 @@
 #include "render_mobs.h"    /* [luaevents] g_rm_render_event_hook */
 #include "server.h"        /* [luaevents] the server's players */
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -368,8 +369,10 @@ static int read_manifest(Mod *m, const char *display) {
     if (strstr(m->entry, "..")) { fail(m->id, "\"entry\" may not contain .."); json_free(j); return 0; }
     snprintf(m->coremod, sizeof m->coremod, "%s", json_str(j, "coremod", ""));
     if (strstr(m->coremod, "..")) { fail(m->id, "\"coremod\" may not contain .."); json_free(j); return 0; }
-    /* [luaent] @Mod(acceptableRemoteVersions, clientSideOnly, serverSideOnly) */
-    snprintf(m->remote_versions, sizeof m->remote_versions, "%s", json_str(j, "acceptable_remote_versions", ""));
+    /* [luaent] @Mod(acceptableRemoteVersions, clientSideOnly, serverSideOnly); the snake_case spelling or, as read
+     * above, @Mod's own (it used to be overwritten here by an absent snake_case key: "*" never let a vanilla peer in) */
+    if (json_get(j, "acceptable_remote_versions"))
+        snprintf(m->remote_versions, sizeof m->remote_versions, "%s", json_str(j, "acceptable_remote_versions", ""));
     m->client_side_only = json_bool(j, "client_side_only", 0);
     m->server_side_only = json_bool(j, "server_side_only", 0);
 
@@ -859,6 +862,17 @@ static uint8_t *mod_asset_load(void *ctx, const char *ns, const char *path, size
         }
         return generated_json(m, rel + 7 /* skip "assets/" */, len);
     }
+    /* [luasys] Forge's own domain without the Forge layer: the Lua API's universal bucket (forge:bucketfilled) has
+     * Forge's item model, models/item/bucket.json - forge:items/bucket_base, the vanilla empty bucket's image */
+    if (ns && !strcmp(ns, "forge") && !strcmp(path, "models/item/bucketfilled.json")) {
+        const ModItemDef *ub = item_def("forge", "bucketfilled");
+        if ((d = pack_read(ns, path, len)) != NULL) return d;
+        if (ub && ub->java <= 0) {
+            static const char J[] = "{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"minecraft:items/bucket_empty\"}}";
+            return dup_text(J, len);
+        }
+        return NULL;
+    }
     /* a domain no mod has: only a pack can */
     return pack_read(ns, path, len);
 }
@@ -1323,8 +1337,15 @@ int mods_dimension_id_of(const char *full) {
  * dimensions by name, {K: "mod:name", V: number} (which Forge ignores) */
 #define DIMDATA_LUA "SlopCraftLuaDimensions"
 
+/* [luasys] level.dat's Forge compound to the Lua fluid registry as the world opens (ForgeModContainer.readData ->
+ * FluidRegistry.loadFluidDefaults: NULL for a world without one) and as it is written (getDataForWriting ->
+ * writeDefaultFluidList) - mod_lua_fluid.c */
+void (*g_mods_forge_data_load_hook)(const Nbt *forge);
+void (*g_mods_forge_data_save_hook)(Nbt *forge);
+
 void mods_dimensions_world_open(const Nbt *root) {
     const Nbt *forge = root ? nbt_get(root, "Forge") : NULL;
+    if (g_mods_forge_data_load_hook) g_mods_forge_data_load_hook(forge && forge->type == TAG_COMPOUND ? forge : NULL);
     const Nbt *dd = forge ? nbt_get(forge, "DimensionData") : NULL;
     const Nbt *list = dd ? nbt_get(dd, DIMDATA_LUA) : NULL;
     if (!list || list->type != TAG_LIST || !g_dim_def_count) return;
@@ -1377,6 +1398,7 @@ static void dimensions_world_save(Nbt *root) {
     if (!g_active || !root) return;
     Nbt *forge = nbt_get(root, "Forge");
     if (!forge || forge->type != TAG_COMPOUND) { nbt_drop(root, "Forge"); forge = nbt_add(root, nbt_new(TAG_COMPOUND, "Forge")); }
+    if (g_mods_forge_data_save_hook) g_mods_forge_data_save_hook(forge);   /* [luasys] DefaultFluidList */
     Nbt *dd = nbt_get(forge, "DimensionData");
     if (!dd || dd->type != TAG_COMPOUND) { nbt_drop(forge, "DimensionData"); dd = nbt_add(forge, nbt_new(TAG_COMPOUND, "DimensionData")); }
     /* UsedIDs: every number >= 0 a dimension is registered at, the overworld's and the end's included */
@@ -2078,7 +2100,6 @@ static int mod_is_opaque_cube(const Block *b, BState s) {
 }
 
 /* BlockLeaves.shouldSideBeRendered: with fast graphics the faces between two of the same leaves are not drawn */
-int liquid_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side);   /* blocks_liquids.c */
 
 static int mod_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
     const ModBlockDef *d = (const ModBlockDef *)b->data;
@@ -2152,6 +2173,11 @@ static int mod_foreign_prop(const Block *b, BState s, const Property *p) {
 static void settle_mod_block_extra(Block *b, const ModBlockDef *d);
 
 int (*g_forge_fluid_hook)(int op, const struct Block *b, struct World *w, int x, int y, int z, double *out);
+void (*g_mods_forced_merge_hook)(struct World *w);
+int (*g_forge_fluid_block_hook)(int op, const struct Block *b, struct World *w, int x, int y, int z, const char *fluid,
+                                int amount, const struct Nbt *tag, int doit, char *out, int out_n);
+char *(*g_forge_fluids_hook)(void);
+char *(*g_lua_fluids_hook)(void);   /* [luasys] mods.h */
 
 void mods_block_extra(int want_id, const char *props, const char *values, const int *flags, int fluid) {
     ModBlockDef *d = NULL;
@@ -2164,6 +2190,7 @@ void mods_block_extra(int want_id, const char *props, const char *values, const 
     d->fluid = fluid & 15;
     d->render_layer = (fluid >> 4) & 15;   /* the Java block's BlockRenderLayer + 1 (Blocks.pushExtra) */
     d->leaves_layer = (fluid >> 8) & 1;    /* ... which follows the graphics setting, as leaves' does */
+    d->fluid_light = (fluid >> 9) & 3;     /* [luasys] a BlockFluidBase, and whether it is lighter than air */
     if (props && props[0]) {
         ForeignProps *f = xcalloc(1, sizeof *f);
         const char *p = props;
@@ -2212,6 +2239,7 @@ static void settle_mod_block_extra(Block *b, const ModBlockDef *d) {
     if (d->foreign) b->flags |= BF_FOREIGN_PROPS;
     if (d->fluid == MOD_FLUID_LIQUID) b->flags |= BF_MOD_LIQUID;
     if (d->fluid == MOD_FLUID_FORGE) b->flags |= BF_MOD_FLUID;
+    if (d->fluid_light & 1) b->flags |= BF_FLUID_LIGHT | (d->fluid_light & 2 ? BF_FLUID_LIGHT_DOWN : 0);
     /* the layer the Java block says it is drawn in (getRenderLayer / canRenderInLayer), rather than the guess from its
      * opacity: an ore whose model is a stone and an ore overlay with holes in it is a full, opaque cube drawn
      * CUTOUT_MIPPED, and drawn solid the overlay's see-through texels hide the stone (Underground Biomes' ores looked
@@ -4556,16 +4584,76 @@ static int rm_hand(int hand, float partial, float pitch, float swing, float equi
 unsigned g_forge_hud_cancel_mask;
 
 int mods_event_render_overlay(int element, int phase, float partial, int width, int height) {
+    return mods_event_render_overlay_ex(element, phase, partial, width, height, NULL);
+}
+
+/* [luagui] the same with a subclass's fields: RenderGameOverlayEvent.Text (TEXT's Pre: the line lists), .Chat (CHAT's
+ * Pre: the corner) and .BossInfo (BOSSINFO's Pre: one bar, its increment) */
+#define BOSS_MAX 16
+static ModBossBar g_boss[BOSS_MAX];
+static int g_boss_n;
+static struct { uint8_t uuid[16]; int cancelled, increment; } g_boss_forge[BOSS_MAX];
+static int g_boss_forge_n;
+
+int mods_boss_bars(ModBossBar *out, int max) {
+    int n = g_boss_n < max ? g_boss_n : max;
+    memcpy(out, g_boss, sizeof *out * (size_t)(n > 0 ? n : 0));
+    return n;
+}
+
+void mods_boss_answers(const int *cancel_increment, int n) {
+    g_boss_forge_n = 0;
+    for (int i = 0; i < n && i < g_boss_n; i++) {
+        memcpy(g_boss_forge[i].uuid, g_boss[i].uuid, 16);
+        g_boss_forge[i].cancelled = cancel_increment[i * 2] != 0;
+        g_boss_forge[i].increment = cancel_increment[i * 2 + 1];
+        g_boss_forge_n = i + 1;
+    }
+}
+
+/* the bar the HUD is at: one of this frame's, and the Forge layer's answer for it (1 = cancelled) */
+static int boss_seen(ModHudInfo *info) {
+    if (g_boss_n < BOSS_MAX) {
+        ModBossBar *b = &g_boss[g_boss_n++];
+        memcpy(b->uuid, info->boss_uuid, 16);
+        snprintf(b->name, sizeof b->name, "%s", info->boss_name ? info->boss_name : "");
+        b->percent = info->boss_percent;
+        b->color = info->boss_color;
+        b->overlay = info->boss_overlay;
+        b->flags = (info->boss_darken ? 1 : 0) | (info->boss_music ? 2 : 0) | (info->boss_fog ? 4 : 0);
+    }
+    for (int i = 0; i < g_boss_forge_n; i++) {
+        if (memcmp(g_boss_forge[i].uuid, info->boss_uuid, 16)) continue;
+        info->boss_increment = g_boss_forge[i].increment;
+        return g_boss_forge[i].cancelled;
+    }
+    return 0;
+}
+
+int mods_event_render_overlay_ex(int element, int phase, float partial, int width, int height, ModHudInfo *info) {
     ModEvent ev;
     int type = phase ? MOD_EV_RENDER_OVERLAY_POST : MOD_EV_RENDER_OVERLAY_PRE;
     int forge_cancel = !phase && element >= 0 && element < 32 && (g_forge_hud_cancel_mask >> element & 1u);
+    if (element == HUD_EL_BOSSHEALTH && !phase) g_boss_n = 0;   /* [forgegui] the frame's bars from the first */
+    if (element == HUD_EL_BOSSINFO && !phase && info && boss_seen(info)) forge_cancel = 1;
     if (!mods_listened(type)) return !forge_cancel;
     ev_init(&ev, type, !phase, NULL, NULL, NULL);
     if (forge_cancel) ev.cancelled = 1;   /* the Lua handlers see the Forge layer's answer, as with the other events */
     ev.i0 = element;
     ev.f0 = partial;
     ev.x = width; ev.y = height;
+    ev.data = phase ? NULL : info;
     return mods_fire(&ev) || phase;
+}
+
+void mods_hud_info_free(ModHudInfo *info) {
+    if (!info) return;
+    for (int i = 0; i < info->nleft; i++) free(info->left[i]);
+    for (int i = 0; i < info->nright; i++) free(info->right[i]);
+    free(info->left);
+    free(info->right);
+    info->left = info->right = NULL;
+    info->nleft = info->nright = 0;
 }
 
 /* mods_draw.c's EntityViewRenderEvent.FogColors / FogDensity / RenderFogEvent, after the Forge layer's */
@@ -4606,8 +4694,12 @@ int mods_event_render_fog(int mode, float far_dist, float partial, float *start,
     return 1;
 }
 
+void  (*g_mods_forge_camera)(float partial, float *yaw, float *pitch, float *roll);
+float (*g_mods_forge_fov)(float partial, float fov);
+
 static void rw_camera(float partial, float *yaw, float *pitch, float *roll) {
     ModEvent ev;
+    if (g_mods_forge_camera) g_mods_forge_camera(partial, yaw, pitch, roll);   /* [luagui] the Forge mods' first */
     if (!mods_listened(MOD_EV_CAMERA_SETUP)) return;
     ev_init(&ev, MOD_EV_CAMERA_SETUP, 0, NULL, NULL, NULL);
     ev.f0 = partial;
@@ -4618,6 +4710,7 @@ static void rw_camera(float partial, float *yaw, float *pitch, float *roll) {
 
 static float rw_fov_event(float partial, float fov) {
     ModEvent ev;
+    if (g_mods_forge_fov) fov = g_mods_forge_fov(partial, fov);   /* [luagui] the Forge mods' first */
     if (!mods_listened(MOD_EV_FOV_MODIFIER)) return fov;
     ev_init(&ev, MOD_EV_FOV_MODIFIER, 0, NULL, NULL, NULL);
     ev.f0 = partial;
@@ -4640,15 +4733,223 @@ static int gui_fire(int type, int cancellable, const char *screen, int x, int y,
     return cancellable ? !mods_fire(&ev) : (mods_fire(&ev), cancelled);
 }
 
+/* [luagui] the Lua mods' buttons on the engine's screen that is up (GuiScreen.buttonList: [forgegui] the screen's own
+ * buttons first, then the mods'), and a count of the screens closed: whether the one a button was pressed on is still
+ * up (GuiScreen.mouseClicked's this.equals(mc.currentScreen)) */
+static ModGuiButtons g_gui_buttons;
+static unsigned g_gui_closed;
+/* [forgegui5] the mods' buttons on the screen a press was under way on when another replaced it (GSE_CLOSE's a 1):
+ * Forge's mouseClicked goes on over that old screen's buttonList, so the events of its loop (game.h screen_event_old)
+ * hand this list. gl(): the list of the screen the events are for. */
+static ModGuiButtons g_gui_buttons_old;
+static ModGuiButtons *gl(void) { return screen_event_old() ? &g_gui_buttons_old : &g_gui_buttons; }
+/* [forgegui3] the mod's button an ActionPerformedEvent is for (pressed, or picked by a Pre's setButton), for its Post:
+ * its place among the mods' buttons (-1 none); and the screen's buttonList.clear()s followed (game.h) */
+static int g_gui_action_mod = -1;
+static unsigned g_gui_clears_seen;
+
+/* "this.buttonList.clear()" by the screen's actionPerformed (GuiBeacon's power buttons): the mods' buttons go */
+static void gui_buttons_follow_clears(void) {
+    if (g_gui_clears_seen == g_screen_list_clears) return;
+    g_gui_clears_seen = g_screen_list_clears;
+    gl()->n = 0;
+}
+
+static void gui_buttons_room(int n) {
+    if (gl()->cap >= n) return;
+    gl()->cap = n + 16;
+    gl()->b = xrealloc(gl()->b, sizeof *gl()->b * (size_t)gl()->cap);
+}
+
+/* [forgegui] the list a handler is handed: the screen's own buttons as they are now (game.h screen_buttons_get), then
+ * the mods' */
+static void gui_buttons_pull(void) {
+    ScreenButton own[MAX_SCREEN_BUTTONS];
+    /* [forgegui5] the screen the event is for: the press's old one while its loop goes on over it (game.h) */
+    int n = screen_buttons_get(screen_event_screen(), own, MAX_SCREEN_BUTTONS), k = 0;
+    gui_buttons_follow_clears();
+    for (int i = 0; i < gl()->n; i++) if (!gl()->b[i].serial) gl()->b[k++] = gl()->b[i];
+    gui_buttons_room(k + n);
+    memmove(gl()->b + n, gl()->b, sizeof *gl()->b * (size_t)k);
+    for (int i = 0; i < n; i++) {
+        ModGuiButton *m = &gl()->b[i];
+        m->id = own[i].id; m->x = own[i].x; m->y = own[i].y; m->w = own[i].w; m->h = own[i].h;
+        m->enabled = own[i].enabled; m->visible = own[i].visible;
+        m->serial = own[i].serial;
+        snprintf(m->label, sizeof m->label, "%s", own[i].label);
+    }
+    gl()->n = k + n;
+}
+
+/* ... and the screen's own buttons as the handlers left them in it (game.h screen_buttons_set) */
+static void gui_buttons_push(void) {
+    ScreenButton own[MAX_SCREEN_BUTTONS];
+    int n = 0;
+    /* [forgegui3] a screen whose buttons are all kept outside a ButtonList (GuiBeacon's, the options screens') too */
+    Screen *es = screen_event_screen();
+    if (!es || (!es->buttons && !es->nrefs)) return;
+    for (int i = 0; i < gl()->n && n < MAX_SCREEN_BUTTONS; i++) {
+        const ModGuiButton *m = &gl()->b[i];
+        if (!m->serial) continue;
+        ScreenButton *o = &own[n++];
+        o->serial = m->serial;
+        o->id = m->id; o->x = m->x; o->y = m->y; o->w = m->w; o->h = m->h;
+        o->enabled = m->enabled; o->visible = m->visible;
+        snprintf(o->label, sizeof o->label, "%s", m->label);
+    }
+    screen_buttons_set(es, own, n);
+}
+
+int mods_event_gui_init(const char *screen, int phase, int width, int height) {
+    return mods_event_gui_init_ex(screen, phase, width, height, 0);
+}
+
+int mods_event_gui_init_ex(const char *screen, int phase, int width, int height, int cancelled) {
+    ModEvent ev;
+    int type = phase ? MOD_EV_GUI_INIT_POST : MOD_EV_GUI_INIT_PRE, go = !cancelled;
+    if (!g_active) return go || phase;
+    if (mods_listened(type)) {
+        gui_buttons_pull();
+        ev_init(&ev, type, !phase, NULL, NULL, NULL);
+        ev.cancelled = !phase && cancelled;
+        ev.s0 = screen;
+        ev.x = width; ev.y = height;
+        ev.data = &g_gui_buttons;
+        go = mods_fire(&ev);
+        gui_buttons_push();
+    }
+    /* setWorldAndResolution: Pre, then (not cancelled) this.buttonList.clear() - the mods' buttons too - and initGui */
+    if (!phase && go) g_gui_buttons.n = 0;
+    return go || phase;
+}
+
+/* GuiScreen.drawScreen's "for (GuiButton b : buttonList) b.drawButton(mc, mouseX, mouseY, partialTicks)": the mods'
+ * (the screen draws its own) */
+static void gui_buttons_draw(int mx, int my) {
+    gui_buttons_follow_clears();
+    for (int i = 0; i < g_gui_buttons.n; i++) {
+        const ModGuiButton *m = &g_gui_buttons.b[i];
+        if (m->serial) continue;
+        Button b;
+        button_init(&b, m->id, m->x, m->y, m->w, m->h, m->label);
+        b.enabled = m->enabled;
+        b.visible = m->visible;
+        button_draw(&b, mx, my);
+    }
+}
+
+/* ActionPerformedEvent with the list pulled and pushed around it; i0 the pressed button's index in the list.
+ * [forgegui5] The handlers get a copy, which becomes the list of the screen the event is for - the old one's when a
+ * handler put another screen up (gl() after them), the list of the screen it put up left as its InitGuiEvent left it */
+static int gui_action_fire(int type, const char *screen, int *index) {
+    ModEvent ev;
+    ModGuiButtons copy = {NULL, 0, 0}, *dst;
+    unsigned closed = g_gui_closed;
+    int ok;
+    dst = gl();
+    copy.cap = copy.n = dst->n;
+    copy.b = xmalloc(sizeof *copy.b * (size_t)(copy.n > 0 ? copy.n : 1));
+    if (copy.n) memcpy(copy.b, dst->b, sizeof *copy.b * (size_t)copy.n);
+    ev_init(&ev, type, type == MOD_EV_GUI_ACTION_PRE, NULL, NULL, NULL);
+    ev.s0 = screen;
+    ev.data = &copy;
+    ev.i0 = *index;
+    ok = mods_fire(&ev);
+    *index = ev.i0;
+    if (closed != g_gui_closed && !screen_event_old()) { free(copy.b); return ok; }   /* its screen is gone */
+    dst = gl();
+    free(dst->b);
+    *dst = copy;
+    return ok;
+}
+
+/* the j-th of the mods' buttons in the list (after the screen's own), -1 past the last */
+static int gui_mod_button(int j) {
+    gui_buttons_follow_clears();
+    for (int i = 0; i < gl()->n; i++) if (!gl()->b[i].serial && j-- == 0) return i;
+    return -1;
+}
+
+/* [forgegui3] the button Pre left (index at in the list, as pulled): the screen's own (*serial), or a mod's - the
+ * stand-in the screen's actionPerformed gets (game.h), and the one Post is for */
+static void gui_action_picked(int at, unsigned *serial) {
+    *serial = 0;
+    g_gui_action_mod = -1;
+    if (at < 0 || at >= gl()->n) return;
+    const ModGuiButton *m = &gl()->b[at];
+    if (m->serial) { *serial = m->serial; return; }
+    g_gui_action_mod = 0;
+    for (int i = 0; i < at; i++) g_gui_action_mod += !gl()->b[i].serial;
+    screen_action_mod_button(m->id, m->x, m->y, m->w, m->h, m->enabled, m->visible, m->label);
+}
+
+int mods_gui_buttons_press(const char *screen, int x, int y, unsigned *serial) {
+    int from = 0;
+    return mods_gui_buttons_press_from(screen, x, y, serial, &from);
+}
+
+int mods_gui_buttons_press_from(const char *screen, int x, int y, unsigned *serial, int *from) {
+    unsigned closed = g_gui_closed;
+    *serial = 0;
+    if (!g_active) return -1;
+    /* GuiScreen.mouseClicked: the next button of the list the press is on (GuiButton.mousePressed), in its order -
+     * the mods' here, after the screen's own (gui_screens.h bl_press, game.c screen_mods_press) - [forgegui4] from
+     * *from on, which becomes the place after it: the loop goes on past it to the next */
+    for (int j = *from, i; (i = gui_mod_button(j)) >= 0; j++) {
+        const ModGuiButton *m = &gl()->b[i];
+        if (!m->enabled || !m->visible || x < m->x || y < m->y || x >= m->x + m->w || y >= m->y + m->h) continue;
+        gui_buttons_pull();
+        i = gui_mod_button(j);
+        if (mods_listened(MOD_EV_GUI_ACTION_PRE)) {
+            int ok = gui_action_fire(MOD_EV_GUI_ACTION_PRE, screen, &i);
+            /* [forgegui5] a handler that put another screen up does not end the loop: it goes on over the old one's
+             * list (gl()); outside a press that screen is gone */
+            if (!ok || (closed != g_gui_closed && !screen_event_old())) { gui_buttons_push(); return 0; }   /* "if (post(event)) break;" */
+        }
+        gui_action_picked(i, serial);
+        gui_buttons_push();
+        gui_play_click();   /* guibutton = event.getButton(); guibutton.playPressSound(mc.getSoundHandler()) */
+        *from = j + 1;
+        return 1;
+    }
+    return -1;
+}
+
+/* [forgegui] the screen's own button, pressed: its place in the list, -1 when it is not in it */
+static int gui_button_at(unsigned serial) {
+    for (int i = 0; i < gl()->n; i++) if (gl()->b[i].serial == serial) return i;
+    return -1;
+}
+
+int mods_event_gui_action(const char *screen, int phase, unsigned *serial) {
+    int type = phase ? MOD_EV_GUI_ACTION_POST : MOD_EV_GUI_ACTION_PRE, at, ok;
+    if (!g_active || !mods_listened(type)) return 1;
+    gui_buttons_pull();
+    at = *serial ? gui_button_at(*serial) : phase && g_gui_action_mod >= 0 ? gui_mod_button(g_gui_action_mod) : -1;
+    ok = gui_action_fire(type, screen, &at);
+    /* [forgegui2] Pre: a mod's button setButton picked is what the screen's actionPerformed gets (game.c) */
+    if (!phase) gui_action_picked(at, serial);
+    gui_buttons_push();
+    return ok || phase;
+}
+
 int mods_event_gui_screen(const char *screen, int what, int a, int b, int c, float partial, int width, int height, int taken) {
     if (!g_active) return taken;
     switch (what) {
-    case GSE_OPEN:
-        gui_fire(MOD_EV_GUI_INIT_PRE, 1, screen, width, height, 0, 0, 0, 0.0f, 0);
-        gui_fire(MOD_EV_GUI_INIT_POST, 0, screen, width, height, 0, 0, 0, 0.0f, 0);
+    case GSE_OPEN: return taken;   /* [luagui] InitGuiEvent is mods_event_gui_init's, around initGui (game.c) */
+    case GSE_CLOSE:
+        /* [forgegui5] a 1: the press's screen, whose loop goes on over it - its buttons kept for that */
+        if (a) {
+            ModGuiButtons t = g_gui_buttons_old;
+            g_gui_buttons_old = g_gui_buttons;
+            g_gui_buttons = t;
+        }
+        g_gui_buttons.n = 0;
+        g_gui_closed++;
         return taken;
     case GSE_DRAW:
         gui_fire(MOD_EV_GUI_BACKGROUND_DRAWN, 0, screen, a, b, 0, 0, 0, partial, 0);
+        gui_buttons_draw(a, b);
         gui_fire(MOD_EV_GUI_DRAW_POST, 0, screen, a, b, 0, 0, 0, partial, 0);
         return taken;
     case GSE_KEY: return gui_fire(MOD_EV_GUI_KEY_PRE, 1, screen, 0, 0, a, b, 0, 0.0f, taken);
@@ -4818,6 +5119,11 @@ static void sound_source(const char *event, int category, double x, double y, do
 
 /* ScreenShotHelper.saveScreenshot's ForgeHooksClient.onScreenshot */
 int mods_event_screenshot(const char *path, char **file, char **message) {
+    return mods_event_screenshot_image(path, NULL, 0, 0, file, message);
+}
+
+/* [luagui] with the image (ScreenshotEvent.getImage: the BufferedImage about to be written) */
+int mods_event_screenshot_image(const char *path, uint8_t *rgba, int w, int h, char **file, char **message) {
     ModEvent ev;
     int ok;
     *file = NULL;
@@ -4825,10 +5131,46 @@ int mods_event_screenshot(const char *path, char **file, char **message) {
     if (!mods_listened(MOD_EV_SCREENSHOT)) return 1;
     ev_init(&ev, MOD_EV_SCREENSHOT, 1, NULL, NULL, NULL);
     ev.s0 = path;
+    ev.data = rgba;
+    ev.x = rgba ? w : 0;
+    ev.y = rgba ? h : 0;
     ok = mods_fire(&ev);
     *file = ev.replacement;
     *message = ev.component;
     return ok;
+}
+
+void (*g_forge_ticket_event_hook)(int force, int dim, int cx, int cz, const char *mod, int type);   /* [forgegui] */
+
+/* [luagui] ForgeChunkManager.forceChunk / unforceChunk: ForceChunkEvent / UnforceChunkEvent, once per ticket and call */
+void mods_event_chunk_force(int force, struct World *w, int dim, int cx, int cz, const char *mod, int ticket_ref, int type) {
+    ModEvent ev;
+    int t = force ? MOD_EV_FORCE_CHUNK : MOD_EV_UNFORCE_CHUNK;
+    if (!mods_listened(t)) return;
+    ev_init(&ev, t, 0, w, NULL, NULL);
+    ev.x = cx; ev.z = cz;
+    ev.i0 = dim;
+    ev.i1 = type;
+    ev.i2 = ticket_ref;
+    ev.s0 = mod;
+    mods_fire(&ev);
+}
+
+/* [luagui] gen.c's InitMapGenEvent: one for each map generator the generator's constructor makes, in Forge's order
+ * (ChunkGeneratorOverworld's, ChunkGeneratorHell's, ChunkGeneratorEnd's) */
+static void init_map_gen(struct World *w, int kind) {
+    static const int OVERWORLD[] = {EVM_CAVE, EVM_STRONGHOLD, EVM_VILLAGE, EVM_MINESHAFT, EVM_SCATTERED_FEATURE,
+                                    EVM_RAVINE, EVM_OCEAN_MONUMENT, EVM_WOODLAND_MANSION, -1};
+    static const int HELL[] = {EVM_NETHER_BRIDGE, EVM_NETHER_CAVE, -1};
+    static const int END[] = {EVM_END_CITY, -1};
+    const int *types = kind == GEN_OVERWORLD ? OVERWORLD : kind == GEN_HELL ? HELL : kind == GEN_END ? END : NULL;
+    if (!types || !w || !mods_listened(MOD_EV_INIT_MAP_GEN)) return;
+    for (int i = 0; types[i] >= 0; i++) {
+        ModEvent ev;
+        ev_init(&ev, MOD_EV_INIT_MAP_GEN, 0, w, NULL, NULL);
+        ev.i0 = types[i];
+        mods_fire(&ev);
+    }
 }
 
 /* mods_models.c: TextureStitchEvent.Pre / .Post, and ModelBakeEvent - the first one after ColorHandlerEvent.Block and
@@ -4868,6 +5210,7 @@ void mods_install_event_hooks(void) {
     g_rw_camera_hook = rw_camera;
     g_rw_fov_hook = rw_fov_event;
     g_hud_overlay_hook = mods_event_render_overlay;
+    g_mods_init_map_gen_hook = init_map_gen;   /* [luagui] */
 }
 
 /* a dispatch that holds the bus lock alone, for a thread that is neither the client's nor the server's */
@@ -5114,29 +5457,29 @@ int mods_worldgen_ore_add(const ModOreDef *def, const char **err) {
 /* GameRegistry.generateWorld: one Random per chunk, seeded from the world seed and the chunk position exactly as
  * Forge seeds it (note Java's precedence: nextLong() >> 2 + 1 is a shift by three), then every generator in turn. */
 #define MAX_POPULATE_LISTENERS 4
-static void (*g_populate_listeners[MAX_POPULATE_LISTENERS])(World *w, int cx, int cz);
+static void (*g_populate_listeners[MAX_POPULATE_LISTENERS])(World *w, int cx, int cz, int lo, int hi);
 static int g_populate_listener_count;
 
-void mods_populate_listener(void (*fn)(World *w, int cx, int cz)) {
+void mods_populate_listener(void (*fn)(World *w, int cx, int cz, int lo, int hi)) {
     for (int i = 0; i < g_populate_listener_count; i++) if (g_populate_listeners[i] == fn) return;
     if (g_populate_listener_count < MAX_POPULATE_LISTENERS) g_populate_listeners[g_populate_listener_count++] = fn;
 }
 
-static void mods_populate_ores(World *w, int cx, int cz);
+/* [luastruct] the Lua mods' IWorldGenerators (their own structures, mod_lua_struct.c): weights gives the distinct
+ * weights they have in a world, lightest first, fn runs those of one weight */
+static int (*g_lua_gen_weights)(const World *w, int *out, int max);
+static void (*g_lua_gen_fn)(World *w, int cx, int cz, int weight);
 
-/* [luastruct] what settles with the ores: the Lua mods' structures (mod_lua_struct.c), whose blocks take the same
- * rule for the same reason - wants says whether a world has any, fn builds a chunk's share of them */
-static int (*g_settle_wants)(const World *w);
-static void (*g_settle_fn)(World *w, int cx, int cz);
-
-void mods_settle_listener(int (*wants)(const World *w), void (*fn)(World *w, int cx, int cz)) {
-    g_settle_wants = wants;
-    g_settle_fn = fn;
+void mods_lua_generators(int (*weights)(const World *w, int *out, int max), void (*fn)(World *w, int cx, int cz, int weight)) {
+    g_lua_gen_weights = weights;
+    g_lua_gen_fn = fn;
 }
+
+static void mods_populate_ores(World *w, int cx, int cz);
 
 static int mods_ores_in(const World *w) {
     for (int i = 0; i < g_ore_def_count; i++) if (g_ores_def[i].dimension == w->dimension) return 1;
-    return g_settle_wants && g_settle_wants(w);
+    return 0;
 }
 
 /* Whether chunk (cx, cz) and the eight around it have all been populated, and none of them is still being: then
@@ -5160,21 +5503,36 @@ static void mods_ores_settle(World *w, int cx, int cz, int r) {
             c->mod_ores_pending = 0;
             c->is_modified = 1;
             mods_populate_ores(w, cx + dx, cz + dz);
-            if (g_settle_fn) g_settle_fn(w, cx + dx, cz + dz);
         }
 }
 
-/* The end of Chunk.populate: GameRegistry.generateWorld (the Forge mods' IWorldGenerators, through the listeners),
- * then the Lua mods' ores. A Lua mod has no place in a Forge installation, so its ores must not change a block any
- * Forge mod's generator would have seen: a vein placed now could take the stone a later neighbour's IndustrialCraft
- * vein is placed into, and a world with Lua mods would differ from one generated by Forge with the same Forge mods
+/* GameRegistry.generateWorld's loop over sortedGeneratorList: every front end's generators as one list, sorted by
+ * weight (registerWorldGenerator's modGenerationWeight, lightest first). Forge orders the generators of one weight
+ * as its HashSet of them happens to, which is no order a mod can count on; here the Forge mods' come first, then the
+ * Lua mods' in the order they were registered. */
+static void mods_generate_world(World *w, int cx, int cz) {
+    int wts[64], n = g_lua_gen_weights && g_lua_gen_fn ? g_lua_gen_weights(w, wts, 64) : 0;
+    long long lo = INT_MIN;
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < g_populate_listener_count; k++) g_populate_listeners[k](w, cx, cz, (int)lo, wts[i]);
+        g_lua_gen_fn(w, cx, cz, wts[i]);
+        lo = (long long)wts[i] + 1;
+    }
+    if (lo <= INT_MAX)
+        for (int k = 0; k < g_populate_listener_count; k++) g_populate_listeners[k](w, cx, cz, (int)lo, INT_MAX);
+}
+
+/* The end of Chunk.populate: GameRegistry.generateWorld (the Forge mods' IWorldGenerators, through the listeners,
+ * and the Lua mods' structures, which are IWorldGenerators in Forge's terms), then the Lua mods' ores. A Lua mod has
+ * no place in a Forge installation, so its ores must not change a block any Forge mod's generator would have seen: a
+ * vein placed now could take the stone a later neighbour's IndustrialCraft vein is placed into, and a world with Lua mods would differ from one generated by Forge with the same Forge mods
  * everywhere the two overlap. So a chunk's Lua ores wait (Chunk.mod_ores_pending, saved with it) until it and the
  * eight chunks around it have been populated, which no later populate can reach into; they then take only what
  * every generator left, the same whatever order the chunks were generated in. */
 static void mods_populate(World *w, int cx, int cz) {
     if (!w || w->is_remote) return;
-    for (int i = 0; i < g_populate_listener_count; i++) g_populate_listeners[i](w, cx, cz);
-    if ((g_ore_def_count || g_settle_wants) && mods_ores_in(w)) {
+    mods_generate_world(w, cx, cz);
+    if (g_ore_def_count && mods_ores_in(w)) {
         Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
         if (c) c->mod_ores_pending = 1;
         mods_ores_settle(w, cx, cz, 1);
@@ -5185,7 +5543,7 @@ static void mods_populate(World *w, int cx, int cz) {
  * it may be the last of a neighbourhood that was never loaded all at once until now. Its load populated chunks up to
  * one to the north-west of it, which completes the neighbourhoods of chunks up to two away. */
 static void mods_chunk_loaded(World *w, int cx, int cz) {
-    if (!w || w->is_remote || (!g_ore_def_count && !g_settle_wants) || !mods_ores_in(w)) return;
+    if (!w || w->is_remote || !g_ore_def_count || !mods_ores_in(w)) return;
     mods_ores_settle(w, cx, cz, 2);
 }
 

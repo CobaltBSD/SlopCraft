@@ -6,12 +6,10 @@
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "stats.h"          /* stat.damageTaken */
 #include "scoreboard.h"     /* scoreboard teams and criteria (commands agent) */
+#include "server.h"
 #include <time.h>
 
-void server_player_died(Entity *e);   /* server_players.c: SPacketCombatEvent + the death message in chat */
-int server_player_changing_dimension(const Entity *e);   /* server_players.c: isInvulnerableDimensionChange */
 
-void player_wake_up(Player *p);   /* glue.c */
 
 /* ------------------------------------------------------------------ attributes */
 static const struct { const char *name; double def, lo, hi; } ATTRS[ATTR_COUNT] = {
@@ -307,7 +305,6 @@ float difficulty_clamped_at(World *w, int x, int y, int z) {
     return (a - 2.0f) / 2.0f;
 }
 
-int world_check_no_entity_collision(World *w, AABB box, Entity *except);
 
 int living_is_valid_light_level(Entity *e) {
     World *w = e->world;

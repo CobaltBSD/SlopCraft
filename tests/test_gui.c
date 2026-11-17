@@ -17,7 +17,7 @@
  * Usage: test_gui [root]   (root = directory containing assets; default "..")
  * Build (Git Bash, project root, after make):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_gui.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_gui.c $(ls src/[a-z]*.o src/forge/[a-z]*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_gui.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
  *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_gui.exe ..) */
 #include "../src/gui_container.h"
@@ -30,6 +30,8 @@
 #include "../src/advancements.h"
 #include "../src/textures.h"
 #include "../src/platform.h"
+#include "../src/maps.h"         /* [forgegui5] screen_book */
+#include "../src/gui_enchant.h"  /* screen_anvil, AnvilLogic */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -403,6 +405,7 @@ static void test_creative_screen(void) {
     /* closing with a stack on the cursor: Container.onContainerClosed's dropItem is a no-op on the client too */
     s->cls->mouse_down(s, &g_game, cx, cy, 0);
     s->cls->mouse_up(s, &g_game, cx, cy, 0);
+    s->cls->closed(s, &g_game);   /* [forgegui5] onGuiClosed's effects, then the memory */
     s->cls->close(s, &g_game);
     free(s);
     creative_drain(&srv);
@@ -980,6 +983,335 @@ static void test_texture_cache(void) {
                                              (255u * 30 + 128 * 70) / 100 << 8 | (255u * 30 + 64 * 70) / 100), "%08X", c);
 }
 
+/* [forgegui4] GuiChat.mouseClicked returns before super.mouseClicked when it handled the chat component under the
+ * pointer: the loop over buttonList does not run, so no mod's button under it is pressed (the Forge layer is not asked
+ * for its mods' buttons, GSE_MOD_PRESS - nor are the Lua mods'); a press off the components runs the loop */
+static int chat_mod_presses;
+static int chat_screen_hook(Game *g, int what, int a, int b, int c, float partial) {
+    (void)g; (void)a; (void)b; (void)c; (void)partial;
+    if (what == GSE_MOD_PRESS) chat_mod_presses++;
+    return 0;
+}
+
+static void test_chat_component_press(void) {
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    int (*hook)(Game *, int, int, int, int, float) = g_forge_screen_event_hook;
+    NetTextEvent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.start = 0;
+    ev.end = 8;
+    ev.click = NET_CLICK_SUGGEST_COMMAND;
+    snprintf(ev.value, sizeof ev.value, "/chatcmd");
+    g_forge_screen_event_hook = chat_screen_hook;
+    Screen *s = screen_chat("");
+    g->screen = s;
+    game_resize(g, 640, 480);
+    chat_add_events("clickme!", &ev, 1);
+    game_chat(g, "%s", "clickme!");
+    int sf = g->scale_factor;
+    /* GuiNewChat.getChatComponent: Mouse.getX / sf - 2, (Mouse.getY from the bottom) / sf - 40 into the newest line */
+    plat_set_mouse(4 * sf, g->display_height - 1 - 42 * sf);
+    chat_mod_presses = 0;
+    game_screen_mouse_down(g, 2, s->height - 42, MOUSE_LEFT);
+    const TextField *tf = (const TextField *)s->data;   /* ChatData's first member */
+    CHECK("chat: a component's click handled", !strcmp(tf->text, "/chatcmd"), "'%s'", tf->text);
+    CHECK("chat: no mod's button pressed past a handled component", chat_mod_presses == 0, "%d", chat_mod_presses);
+    plat_set_mouse(4 * sf, 0);
+    game_screen_mouse_down(g, 2, 2, MOUSE_LEFT);
+    CHECK("chat: the mods' buttons asked for a press off the components", chat_mod_presses == 1, "%d", chat_mod_presses);
+    s->cls->close(s, g);
+    free(s);
+    g->screen = was;
+    g_forge_screen_event_hook = hook;
+}
+
+/* [forgegui5] the press order of vanilla's / Forge's mouseClicked. A hook in the Forge layer's place records the
+ * GuiScreenEvents of the presses: each ActionPerformedEvent.Pre with the screen it is for (game.h
+ * screen_event_screen: the old one, once an action replaced it, as Forge's loop goes on over the old screen object)
+ * and each Post, GSE_CLOSE's keep flag, and - at the loop's GSE_MOD_PRESS - a field's focus then */
+static int po_pres, po_old_pres, po_posts, po_close_keep, po_mod_presses, po_focus_in_loop;
+static unsigned po_pre_serial[8];
+static const Screen *po_pre_screen[8];
+static const TextField *po_field;
+static int press_order_hook(Game *g, int what, int a, int b, int c, float partial) {
+    (void)g; (void)b; (void)c; (void)partial;
+    if (what == GSE_ACTION_PRE && po_pres < 8) {
+        po_pre_serial[po_pres] = (unsigned)a;
+        po_pre_screen[po_pres] = screen_event_screen();
+        po_old_pres += screen_event_old();
+        po_pres++;
+    }
+    if (what == GSE_ACTION_POST) po_posts++;
+    if (what == GSE_CLOSE) po_close_keep += a;
+    if (what == GSE_MOD_PRESS) { po_mod_presses++; if (po_field) po_focus_in_loop = po_field->focused; }
+    return 0;
+}
+static void po_reset(void) {
+    po_pres = po_old_pres = po_posts = po_close_keep = po_mod_presses = 0;
+    po_focus_in_loop = -1;
+}
+
+/* the screen's buttonList as the mods see it; the place of the one of id `id` (-1 none) */
+static int po_find(const ScreenButton *sb, int n, int id) {
+    for (int i = 0; i < n; i++) if (sb[i].id == id) return i;
+    return -1;
+}
+
+static void test_book_buttons(void) {
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    ScreenButton sb[MAX_SCREEN_BUTTONS];
+    stack_free(&P->main[P->current_item]);
+    P->main[P->current_item] = stack_make(ITEM_WRITABLE_BOOK, 1, 0);
+    Screen *s = screen_book(P, 0, 1);
+    g->screen = s;
+    game_resize(g, 640, 480);
+    int n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    /* GuiScreenBook.initGui: sign 3, done 0, finalize 5, cancel 4, then the NextPageButtons 1 and 2 (23 x 13);
+     * updateButtons: page 0 of an unsigned book - next shown (a page can be added), previous not */
+    int ids_ok = n == 6 && sb[0].id == 3 && sb[1].id == 0 && sb[2].id == 5 && sb[3].id == 4 && sb[4].id == 1 && sb[5].id == 2;
+    CHECK("book: buttonList is sign, done, finalize, cancel, next, previous", ids_ok, "%d buttons, ids %d %d %d %d %d %d", n,
+          sb[0].id, sb[1].id, sb[2].id, sb[3].id, sb[4].id, sb[5].id);
+    if (!ids_ok) { s->cls->close(s, g); free(s); g->screen = was; return; }
+    int wo = (s->width - 192) / 2;
+    CHECK("book: the page buttons at vanilla's places and size", sb[4].x == wo + 120 && sb[4].y == 156 && sb[4].w == 23 && sb[4].h == 13 &&
+          sb[5].x == wo + 38 && sb[5].y == 156, "next %d,%d %dx%d prev %d,%d", sb[4].x, sb[4].y, sb[4].w, sb[4].h, sb[5].x, sb[5].y);
+    CHECK("book: updateButtons' visibility (sign, done, next shown)", sb[0].visible && sb[1].visible && !sb[2].visible && !sb[3].visible &&
+          sb[4].visible && !sb[5].visible, "%d %d %d %d %d %d", sb[0].visible, sb[1].visible, sb[2].visible, sb[3].visible, sb[4].visible, sb[5].visible);
+    /* the next page button pressed through the common loop: its Pre, actionPerformed (a page added, turned to),
+     * Post; then the previous page button shows */
+    unsigned next_serial = sb[4].serial;
+    po_reset();
+    game_screen_mouse_down(g, sb[4].x + 3, sb[4].y + 3, MOUSE_LEFT);
+    n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    CHECK("book: next page's ActionPerformedEvent Pre and Post", po_pres == 1 && po_pre_serial[0] == next_serial && po_posts == 1,
+          "%d pre (serial %u, want %u), %d post", po_pres, po_pre_serial[0], next_serial, po_posts);
+    CHECK("book: the page turned (previous now shown)", n == 6 && sb[5].visible, "previous visible %d", sb[5].visible);
+    /* a mod moves the previous page button over the next one: one press, both in the list's order - next (to page 2,
+     * a third page added) then previous (back to page 1), as vanilla's loop does */
+    sb[5].x = sb[4].x; sb[5].y = sb[4].y;
+    screen_buttons_set(s, sb, n);
+    po_reset();
+    game_screen_mouse_down(g, sb[4].x + 3, sb[4].y + 3, MOUSE_LEFT);
+    CHECK("book: a press on two page buttons acts on both, in order", po_pres == 2 && po_posts == 2, "%d pre, %d post", po_pres, po_posts);
+    /* Sign, a title, Cancel - then Sign again: vanilla's loop finds Finalize (now shown and enabled, after Sign in
+     * the list) under the same press and signs the book */
+    n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    int si = po_find(sb, n, 3);
+    game_screen_mouse_down(g, sb[si].x + 3, sb[si].y + 3, MOUSE_LEFT);
+    s->cls->key(s, g, 0, 'T');
+    n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    int ci = po_find(sb, n, 4), fi = po_find(sb, n, 5);
+    CHECK("book: signing shows finalize (enabled with a title) and cancel", fi >= 0 && ci >= 0 && sb[fi].visible && sb[fi].enabled &&
+          sb[ci].visible && !sb[po_find(sb, n, 3)].visible, "finalize %d/%d cancel %d", fi >= 0 && sb[fi].visible, fi >= 0 && sb[fi].enabled,
+          ci >= 0 && sb[ci].visible);
+    game_screen_mouse_down(g, sb[ci].x + 3, sb[ci].y + 3, MOUSE_LEFT);
+    po_reset();
+    game_screen_mouse_down(g, sb[si].x + 3, sb[si].y + 3, MOUSE_LEFT);
+    CHECK("book: Sign then Finalize under one press - the book signed", P->main[P->current_item].id == ITEM_WRITTEN_BOOK,
+          "item %d", P->main[P->current_item].id);
+    CHECK("book: ... the screen closed, freed once the press was over (Finalize's Post not posted)", g->screen != s && po_pres == 2 &&
+          po_posts == 1 && po_close_keep == 1, "%d pre, %d post, keep %d", po_pres, po_posts, po_close_keep);
+    if (g->screen && g->screen != was) { Screen *t = g->screen; g->screen = NULL; if (t->cls->closed) t->cls->closed(t, g); t->cls->close(t, g); free(t); }
+    else if (g->screen == s) { s->cls->close(s, g); free(s); }
+    stack_free(&P->main[P->current_item]);
+    g->screen = was;
+}
+
+/* GuiScreenBook on a signed book: the page's components (splitText(component, 116, font, true, true)), a click on one
+ * (handleComponentClick: CHANGE_PAGE, RUN_COMMAND) returning before super.mouseClicked, and the hover's event */
+static void test_book_components(void) {
+    static const char *const PAGES[2] = {
+        "[\"\",{\"text\":\"Two\",\"clickEvent\":{\"action\":\"change_page\",\"value\":\"2\"}},"
+        "{\"text\":\" hover\",\"hoverEvent\":{\"action\":\"show_text\",\"value\":{\"text\":\"Tip\",\"color\":\"red\"}}}]",
+        "[\"\",{\"text\":\"Run it\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"book says hi\"}},"
+        "{\"text\":\" Nine\",\"clickEvent\":{\"action\":\"change_page\",\"value\":\"9\"}},"
+        "{\"text\":\" alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima\"}]"};
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    World *old_world = g->world, *w = calloc(1, sizeof *w);
+    w->is_remote = 1;
+    g->world = w;   /* displayGuiScreen(null) back to the game, not the main menu */
+    ScreenButton sb[MAX_SCREEN_BUTTONS];
+    stack_free(&P->main[P->current_item]);
+    ItemStack book = stack_make(ITEM_WRITTEN_BOOK, 1, 0);
+    book.tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_string(book.tag, "title", "Links");
+    nbt_set_string(book.tag, "author", "Tester");
+    Nbt *l = nbt_new(TAG_LIST, "pages");
+    l->list_type = TAG_STRING;
+    for (int i = 0; i < 2; i++) {
+        Nbt *pg = nbt_new(TAG_STRING, NULL);
+        free(pg->str);
+        pg->str = xstrdup(PAGES[i]);
+        nbt_add(l, pg);
+    }
+    nbt_add(book.tag, l);
+    P->main[P->current_item] = book;
+    Screen *s = screen_book(P, 0, 0);
+    g->screen = s;
+    game_resize(g, 640, 480);
+    const NetTextEvent *ev = NULL;
+    int x0 = (s->width - 192) / 2 + 36, y0 = 34;
+    CHECK("book: no component before drawScreen cached the page", book_component_at(s, x0 + 2, y0 + 2, &ev) == NULL, "-");
+    book_cache(s, g);
+    const char *t = book_component_at(s, x0 + 2, y0 + 2, &ev);
+    CHECK("book: getClickedComponentAt finds the CHANGE_PAGE component", t && !strcmp(t, "Two") && ev && ev->click == NET_CLICK_CHANGE_PAGE &&
+          !strcmp(ev->value, "2"), "'%s' click %d", t ? t : "(none)", ev ? ev->click : -1);
+    t = book_component_at(s, x0 + font_width("Two") + 2, y0 + 2, &ev);
+    CHECK("book: the hover component's show_text found", t && !strcmp(t, " hover") && ev && ev->hover_action == NET_HOVER_TEXT &&
+          strstr(ev->hover, "Tip") != NULL, "'%s' hover %d '%s'", t ? t : "(none)", ev ? ev->hover_action : -1, ev ? ev->hover : "");
+    CHECK("book: nothing past the line's components", book_component_at(s, x0 + 110, y0 + 2, &ev) == NULL, "-");
+    /* the CHANGE_PAGE component pressed: page 2, the previous page button shown, no button of the list pressed */
+    po_reset();
+    game_screen_mouse_down(g, x0 + 2, y0 + 2, MOUSE_LEFT);
+    int n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS), prev = po_find(sb, n, 2);
+    book_cache(s, g);
+    t = book_component_at(s, x0 + 2, y0 + 2, &ev);
+    CHECK("book: CHANGE_PAGE turned to page 2", t && !strcmp(t, "Run it") && prev >= 0 && sb[prev].visible, "'%s' previous %d",
+          t ? t : "(none)", prev >= 0 && sb[prev].visible);
+    CHECK("book: ... a used click returns before super.mouseClicked (no mod's button pressed)", po_mod_presses == 0 && po_pres == 0,
+          "%d loops, %d pre", po_mod_presses, po_pres);
+    /* splitText's trimSpace: the space a line was cut at is not at the start of the next */
+    const char *l2 = book_component_at(s, x0 + 1, y0 + FONT_HEIGHT + 2, &ev);
+    CHECK("book: a long component wraps, the next line without the space it was cut at", l2 && l2[0] != ' ' && strlen(l2) > 3,
+          "'%s'", l2 ? l2 : "(none)");
+    /* CHANGE_PAGE to a page the book does not have: not used, so the press goes on to super.mouseClicked */
+    po_reset();
+    game_screen_mouse_down(g, x0 + font_width("Run it") + 3, y0 + 2, MOUSE_LEFT);
+    t = book_component_at(s, x0 + 2, y0 + 2, &ev);
+    CHECK("book: CHANGE_PAGE to page 9 of 2 not used (the buttons' loop runs)", po_mod_presses == 1 && t && !strcmp(t, "Run it"),
+          "%d loops, '%s'", po_mod_presses, t ? t : "(none)");
+    /* RUN_COMMAND: sent as chat, then the book closed - freed once the press is over */
+    int chats = g->chat_count;
+    po_reset();
+    game_screen_mouse_down(g, x0 + 2, y0 + 2, MOUSE_LEFT);
+    CHECK("book: RUN_COMMAND sends its value as chat", g->chat_count == chats + 1 && strstr(g->chat[g->chat_count - 1].text, "book says hi"),
+          "%d -> %d '%s'", chats, g->chat_count, g->chat_count ? g->chat[g->chat_count - 1].text : "");
+    CHECK("book: ... and closes the book (no mod's button pressed)", g->screen != s && po_mod_presses == 0, "screen %s, %d loops",
+          g->screen ? g->screen->cls->name : "(none)", po_mod_presses);
+    if (g->screen == s) { g->screen = NULL; s->cls->close(s, g); free(s); }
+    else if (g->screen && g->screen != was) { Screen *o = g->screen; g->screen = NULL; if (o->cls->closed) o->cls->closed(o, g); o->cls->close(o, g); free(o); }
+    stack_free(&P->main[P->current_item]);
+    g->screen = was;
+    g->world = old_world;
+    free(w->entities);
+    free(w);
+}
+
+/* GuiInventory.handleMouseClick -> GuiRecipeBook.slotClicked: the ghost recipe goes for a click on a slot numbered up
+ * to 9 only - not for a press on no slot, nor on a slot past 9 */
+static void test_ghost_recipe_slot_click(void) {
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    World *old_world = g->world, *w = calloc(1, sizeof *w);
+    g->world = w;
+    Screen *s = screen_inventory();
+    g->screen = s;
+    game_resize(g, 640, 480);
+    ContainerScreen *cs = s->data;
+    recipe_book_server_ghost(1);
+    CHECK("recipe book: a ghost recipe set", recipe_book_ghost() == 1, "%d", recipe_book_ghost());
+    /* a press inside the window on no slot (GuiContainer.mouseClicked: no handleMouseClick) */
+    game_screen_mouse_down(g, cs->left + 3, cs->top + 3, MOUSE_LEFT);
+    CHECK("recipe book: a press on no slot keeps the ghost recipe", recipe_book_ghost() == 1, "%d", recipe_book_ghost());
+    cs->handle_click(cs, g, 20, 0, CT_PICKUP);   /* a main inventory slot */
+    CHECK("recipe book: a click on slot 20 keeps it", recipe_book_ghost() == 1, "%d", recipe_book_ghost());
+    cs->handle_click(cs, g, -999, 0, CT_PICKUP);   /* outside the window: slot null */
+    CHECK("recipe book: a click outside the window keeps it", recipe_book_ghost() == 1, "%d", recipe_book_ghost());
+    cs->handle_click(cs, g, 3, 0, CT_PICKUP);   /* the crafting grid */
+    CHECK("recipe book: a click on grid slot 3 drops it", recipe_book_ghost() == -1, "%d", recipe_book_ghost());
+    g->screen = NULL;
+    if (s->cls->closed) s->cls->closed(s, g);
+    s->cls->close(s, g);
+    free(s);
+    g->screen = was;
+    g->world = old_world;
+    free(w->entities);
+    free(w);
+}
+
+/* GuiCreateWorld's data up to its fields and game mode (gui_menus.c CreateWorldData) */
+typedef struct { ButtonList buttons; TextField name_field, seed_field; char save_dir[256]; char game_mode[16]; } CwPrefix;
+
+static void test_press_over_field(void) {
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    ScreenButton sb[MAX_SCREEN_BUTTONS];
+    Screen *s = screen_create_world();
+    CwPrefix *d = s->data;
+    g->screen = s;
+    game_resize(g, 640, 480);
+    int n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    int mode = po_find(sb, n, 2), cancel = po_find(sb, n, 1);
+    CHECK("create world: Game Mode and Cancel in the list", mode >= 0 && cancel >= 0 && cancel < mode, "mode %d cancel %d", mode, cancel);
+    if (mode < 0 || cancel < 0) { s->cls->close(s, g); free(s); g->screen = was; return; }
+    /* a mod moves Game Mode over the world name field: one press both cycles the mode and focuses the field, as
+     * vanilla's super.mouseClicked then worldNameField.mouseClicked */
+    int fx = d->name_field.x + 4, fy = d->name_field.y + 4;
+    sb[mode].x = d->name_field.x; sb[mode].y = d->name_field.y;
+    screen_buttons_set(s, sb, n);
+    d->name_field.focused = 0;
+    po_reset();
+    po_field = &d->name_field;
+    game_screen_mouse_down(g, fx, fy, MOUSE_LEFT);
+    CHECK("create world: a press on a button over the field - the action", !strcmp(d->game_mode, "hardcore"), "'%s'", d->game_mode);
+    CHECK("create world: ... and the field's click after the loop (focus)", d->name_field.focused && po_focus_in_loop == 0,
+          "focused %d, in the loop %d", d->name_field.focused, po_focus_in_loop);
+    /* Cancel moved there too (before Game Mode in the list): its action puts GuiWorldSelection up; the loop goes on
+     * over the old screen object - Game Mode's Pre for the old screen, its action on the old data, no Post - and its
+     * field still takes the press; the old screen is freed once the press is over */
+    n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    sb[cancel].x = d->name_field.x; sb[cancel].y = d->name_field.y;
+    screen_buttons_set(s, sb, n);
+    d->name_field.focused = 0;
+    po_reset();
+    game_screen_mouse_down(g, fx, fy, MOUSE_LEFT);
+    CHECK("create world: Cancel put the world list up", g->screen && g->screen != s && !strcmp(g->screen->cls->name, "GuiWorldSelection"),
+          "%s", g->screen ? g->screen->cls->name : "(none)");
+    CHECK("create world: the loop went on over the old screen (Pre for it, old, no Post)", po_pres == 2 && po_pre_screen[0] == s &&
+          po_pre_screen[1] == s && po_old_pres == 1 && po_posts == 0 && po_close_keep == 1,
+          "%d pre (old %d), %d post, keep %d", po_pres, po_old_pres, po_posts, po_close_keep);
+    CHECK("create world: the old screen's Game Mode acted, its field took the press", !strcmp(d->game_mode, "creative") &&
+          d->name_field.focused, "'%s' focused %d", d->game_mode, d->name_field.focused);
+    po_field = NULL;
+    if (g->screen && g->screen != s) { Screen *t = g->screen; g->screen = NULL; if (t->cls->closed) t->cls->closed(t, g); t->cls->close(t, g); free(t); }
+    g->screen = was;
+}
+
+/* GuiRepair.mouseClicked: super.mouseClicked (GuiContainer's: the loop, the slots) before nameField.mouseClicked */
+typedef struct { int x, y, z; ItemStack slots[3]; AnvilLogic logic; TextField field; } AnvilPrefix;
+
+static void test_anvil_field_order(void) {
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    World *old_world = g->world, *w = calloc(1, sizeof *w);
+    w->is_remote = 1;
+    g->world = w;
+    Screen *s = screen_anvil(g, 0, 64, 0);
+    CHECK("anvil: the screen made", s != NULL, "%p", (void *)s);
+    if (!s) { g->world = old_world; free(w); return; }
+    g->screen = s;
+    game_resize(g, 640, 480);
+    ContainerScreen *cs = s->data;
+    AnvilPrefix *a = cs->ext;
+    a->field.focused = 0;
+    po_reset();
+    po_field = &a->field;
+    game_screen_mouse_down(g, a->field.x + 4, a->field.y + 4, MOUSE_LEFT);
+    CHECK("anvil: the loop ran before the name field took the press", po_mod_presses == 1 && po_focus_in_loop == 0 && a->field.focused,
+          "%d loops, focus in it %d, after %d", po_mod_presses, po_focus_in_loop, a->field.focused);
+    po_field = NULL;
+    g->screen = NULL;
+    s->cls->close(s, g);
+    free(s);
+    g->screen = was;
+    g->world = old_world;
+    free(w->entities);
+    free(w);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -1016,6 +1348,17 @@ int main(int argc, char **argv) {
         test_textfield_utf16();
         test_key_conflicts();
         test_texture_cache();
+        test_chat_component_press();
+        test_ghost_recipe_slot_click();
+        {
+            int (*hook)(Game *, int, int, int, int, float) = g_forge_screen_event_hook;
+            g_forge_screen_event_hook = press_order_hook;
+            test_book_buttons();
+            test_book_components();
+            test_press_over_field();
+            test_anvil_field_order();
+            g_forge_screen_event_hook = hook;
+        }
     }
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

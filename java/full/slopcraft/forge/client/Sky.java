@@ -164,6 +164,42 @@ public final class Sky {
         }
     }
 
+    /** [luagui] EntityRenderer.orientCamera's EntityViewRenderEvent.CameraSetup: {yaw, pitch, roll} as the handlers
+     *  leave them, or null when they are unchanged */
+    static float[] cameraSetup(float partial, float yaw, float pitch, float roll) {
+        Minecraft mc = Minecraft.getMinecraft();
+        World w = mc.world;
+        Entity e = mc.getRenderViewEntity();
+        if (w == null || e == null) return null;
+        try {
+            net.minecraftforge.client.event.EntityViewRenderEvent.CameraSetup ev = new net.minecraftforge.client.event.EntityViewRenderEvent.CameraSetup(
+                mc.entityRenderer, e, viewState(w, e, partial), partial, yaw, pitch, roll);
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(ev);
+            if (ev.getYaw() == yaw && ev.getPitch() == pitch && ev.getRoll() == roll) return null;
+            return new float[] {ev.getYaw(), ev.getPitch(), ev.getRoll()};
+        } catch (Throwable t) {
+            failed("EntityViewRenderEvent.CameraSetup", t);
+            return null;
+        }
+    }
+
+    /** [luagui] EntityRenderer.getFOVModifier's ForgeHooksClient.getFOVModifier: EntityViewRenderEvent.FOVModifier */
+    static float fovModifier(float partial, float fov) {
+        Minecraft mc = Minecraft.getMinecraft();
+        World w = mc.world;
+        Entity e = mc.getRenderViewEntity();
+        if (w == null || e == null) return fov;
+        try {
+            net.minecraftforge.client.event.EntityViewRenderEvent.FOVModifier ev = new net.minecraftforge.client.event.EntityViewRenderEvent.FOVModifier(
+                mc.entityRenderer, e, viewState(w, e, partial), partial, fov);
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(ev);
+            return ev.getFOV();
+        } catch (Throwable t) {
+            failed("EntityViewRenderEvent.FOVModifier", t);
+            return fov;
+        }
+    }
+
     /** ForgeHooksClient.getFogDensity: a handler's EXP fog density, or -1 */
     static float fogDensity(float partial) {
         Minecraft mc = Minecraft.getMinecraft();

@@ -58,4 +58,7 @@ int  village_is_mating_season(const Village *v);
 void village_end_mating_season(Village *v);
 void villages_forget_entity(World *w, Entity *gone);
 
+/* mobs_passive2.c */
+Village *golem_village(Entity *e);   /* EntityIronGolem.getVillage */
+
 #endif

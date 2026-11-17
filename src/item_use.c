@@ -6,6 +6,8 @@
 #include "events.h"
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "mods.h"           /* Forge's LivingEntityUseItemEvent (mods agent) */
+#include "entity_internal.h"
+#include "server.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,7 +53,6 @@ static void reset_active_hand(Player *p) {
 }
 
 double java_math_random(void);   /* entity.c: the one shared Random behind java.lang.Math.random() */
-void server_player_item_use_finished(Entity *e);   /* server_players.c: EntityPlayerMP.onItemUseFinish's status 9 */
 
 /* EntityPlayer.playSound: world.playSound(this, ...) - the player hears its own client's copy and the server's goes
  * to everyone else (NULL here sent it back to the player as well: every sip and bite twice); another player's copy

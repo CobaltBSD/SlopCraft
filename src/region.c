@@ -121,7 +121,7 @@ void region_close_all(void) {
     region_flush();
     mutex_lock(&files_lock);
     for (int i = 0; i < MAX_OPEN_REGIONS; i++) { region_free(regions[i]); regions[i] = NULL; }
-    missing_count = 0;
+    missing_count = missing_next = 0;
     mutex_unlock(&files_lock);
 }
 
@@ -191,7 +191,9 @@ static RegionFile *region_get(const char *dir, int rx, int rz, int for_write, ch
         } else {
             f = fopen(path, "w+b");
             if (!f && why) snprintf(why, whyn, "cannot create %s: %s", path, strerror(errno));
-            missing_count = 0;
+            /* a file that now exists may be in the cache of missing ones: empty it - the write position too, or
+             * the entries after a reset are looked for from slot 0 while the old ones are still there */
+            missing_count = missing_next = 0;
         }
     }
     if (!f) return NULL;
@@ -241,8 +243,80 @@ typedef struct PendingSave {
     uint8_t *z;
     size_t zlen;
     struct PendingSave *next;
+    /* the chunk index: (dir, cx, cz) -> its entries, at most two - the one the writer has taken (always queue_head)
+     * and the one waiting after it, since a newer save replaces a waiting entry's bytes instead of queueing another.
+     * Entries join it when queued and leave it when written, nowhere else. seq is the queue order (oldest lowest). */
+    uint32_t dhash;
+    uint64_t seq;
+    struct PendingSave *hnext;
 } PendingSave;
 static PendingSave *queue_head, *queue_tail;
+/* All under queue_lock, kept so nothing walks the whole queue (an autosave queues every loaded chunk, and each save
+ * and each chunk load or prefetch used to scan all of them, with a strcmp each):
+ *   queue_n            entries in the queue, chunks and jobs (region_pending_saves)
+ *   idle_n             chunks a compressor may take (!job, !in_flight, zstate Z_NONE): an idle compressor waits for
+ *                      this to be nonzero instead of rescanning the queue at every broadcast
+ *   zscan              no entry before it is one a compressor may take (NULL: none at all), so a compressor's
+ *                      search for the oldest such entry starts there instead of at queue_head
+ *   hbuckets/hmask     the chunk index's hash table, hcount chunk entries in it */
+static int queue_n, idle_n;
+static PendingSave *zscan;
+static PendingSave **hbuckets;
+static unsigned hmask, hcount;
+static uint64_t queue_seq;
+
+static uint32_t dir_hash(const char *d) {
+    uint32_t h = 2166136261u;                       /* FNV-1a */
+    for (; *d; d++) h = (h ^ (uint8_t)*d) * 16777619u;
+    return h;
+}
+static unsigned key_slot(uint32_t dh, int cx, int cz) {
+    uint32_t h = dh ^ ((uint32_t)cx * 0x9E3779B1u) ^ ((uint32_t)cz * 0x85EBCA77u);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return h & hmask;
+}
+static void index_add(PendingSave *e) {
+    if (!hbuckets || hcount + 1 > (hmask + 1) / 2) {      /* load factor 1/2: grow, rehashing from the queue */
+        unsigned n = hbuckets ? (hmask + 1) * 2 : 256;
+        free(hbuckets);
+        hbuckets = xcalloc(n, sizeof *hbuckets);
+        hmask = n - 1;
+        for (PendingSave *q = queue_head; q; q = q->next)
+            if (!q->job && q != e) {
+                unsigned k = key_slot(q->dhash, q->cx, q->cz);
+                q->hnext = hbuckets[k];
+                hbuckets[k] = q;
+            }
+    }
+    unsigned k = key_slot(e->dhash, e->cx, e->cz);
+    e->hnext = hbuckets[k];
+    hbuckets[k] = e;
+    hcount++;
+}
+static void index_remove(PendingSave *e) {
+    for (PendingSave **pp = &hbuckets[key_slot(e->dhash, e->cx, e->cz)]; *pp; pp = &(*pp)->hnext)
+        if (*pp == e) { *pp = e->hnext; hcount--; return; }
+}
+/* The newest queued entry of a chunk (the last of its entries in queue order), or with waiting_only the one the
+ * writer has not taken; NULL if none. */
+static PendingSave *index_find(const char *dir, int cx, int cz, int waiting_only) {
+    if (!hbuckets) return NULL;
+    uint32_t dh = dir_hash(dir);
+    PendingSave *found = NULL;
+    for (PendingSave *e = hbuckets[key_slot(dh, cx, cz)]; e; e = e->hnext)
+        if (e->cx == cx && e->cz == cz && e->dhash == dh && (!waiting_only || !e->in_flight) && !strcmp(e->dir, dir)
+            && (!found || e->seq > found->seq)) found = e;
+    return found;
+}
+/* e can be taken by a compressor (again: its bytes were replaced, or what it compressed was older bytes) */
+static void compress_again(PendingSave *e) {
+    e->zstate = Z_NONE;
+    if (e->in_flight) return;
+    idle_n++;
+    if (!zscan || e->seq < zscan->seq) zscan = e;
+}
 static int compressors_started;
 #ifdef _WIN32
 static HANDLE compressor_handles[8];
@@ -268,6 +342,7 @@ static void *writer_main(void *arg)
             for (e = queue_head; e && e->in_flight; e = e->next) {}
         }
         e->in_flight = 1;
+        if (!e->job && e->zstate == Z_NONE) idle_n--;
         mutex_unlock(&queue_lock);
 
         if (e->job) {
@@ -298,6 +373,9 @@ static void *writer_main(void *arg)
         if (*pp) {
             *pp = e->next;
             if (queue_tail == e) queue_tail = prev;
+            queue_n--;
+            if (zscan == e) zscan = e->next;
+            if (!e->job) index_remove(e);
         }
         free(e->raw);                       /* (a compressor works from its own copy) */
         e->raw = NULL;
@@ -329,12 +407,11 @@ static void *compressor_main(void *arg)
     for (;;) {
         mutex_lock(&queue_lock);
         PendingSave *e;
-        for (;;) {
-            for (e = queue_head; e; e = e->next)
-                if (!e->job && !e->in_flight && e->zstate == Z_NONE) break;
-            if (e) break;
-            cond_wait(&queue_cond, &queue_lock);
-        }
+        while (!idle_n) cond_wait(&queue_cond, &queue_lock);
+        for (e = zscan; e; e = e->next)
+            if (!e->job && !e->in_flight && e->zstate == Z_NONE) break;
+        zscan = e;                          /* (one is there, as idle_n says) */
+        idle_n--;
         e->zstate = Z_BUSY;
         unsigned ver = e->version;
         size_t len = e->len;
@@ -349,7 +426,7 @@ static void *compressor_main(void *arg)
         mutex_lock(&queue_lock);
         if (e->orphan) { free(z); free(e->z); free(e); }      /* written meanwhile by the writer, which left it to us */
         else if (z && e->version == ver) { free(e->z); e->z = z; e->zlen = zlen; e->zver = ver; e->zstate = Z_DONE; }
-        else { free(z); e->zstate = Z_NONE; }
+        else { free(z); compress_again(e); }
         cond_broadcast(&queue_cond);
         mutex_unlock(&queue_lock);
     }
@@ -421,8 +498,10 @@ void region_submit_job(void (*fn)(void *arg), void *arg) {
     e->job = fn;
     e->job_arg = arg;
     mutex_lock(&queue_lock);
+    e->seq = ++queue_seq;
     if (queue_tail) queue_tail->next = e; else queue_head = e;
     queue_tail = e;
+    queue_n++;
     writer_start();
     cond_broadcast(&queue_cond);
     mutex_unlock(&queue_lock);
@@ -448,8 +527,7 @@ void region_flush(void) {
 int region_pending_saves(void) {
     locks_init();
     mutex_lock(&queue_lock);
-    int n = 0;
-    for (PendingSave *e = queue_head; e; e = e->next) n++;
+    int n = queue_n;
     mutex_unlock(&queue_lock);
     return n;
 }
@@ -457,9 +535,7 @@ int region_pending_saves(void) {
 /* the newest queued copy of a chunk (malloc'd), or NULL */
 static uint8_t *queued_copy(const char *region_dir, int cx, int cz, size_t *len) {
     mutex_lock(&queue_lock);
-    PendingSave *found = NULL;
-    for (PendingSave *e = queue_head; e; e = e->next)
-        if (!e->job && e->cx == cx && e->cz == cz && !strcmp(e->dir, region_dir)) found = e;
+    PendingSave *found = index_find(region_dir, cx, cz, 0);
     uint8_t *copy = NULL;
     if (found) {
         copy = xmalloc(found->len + 1);
@@ -478,8 +554,7 @@ int region_chunk_exists(const char *region_dir, int cx, int cz) {
     locks_init();
     int found = 0;
     mutex_lock(&queue_lock);
-    for (PendingSave *e = queue_head; e && !found; e = e->next)
-        found = !e->job && e->cx == cx && e->cz == cz && !strcmp(e->dir, region_dir);
+    found = index_find(region_dir, cx, cz, 0) != NULL;
     mutex_unlock(&queue_lock);
     if (found) return 1;
     char path[1100];
@@ -559,25 +634,30 @@ int region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk)
     uint8_t *raw = nbt_serialize(chunk, &rawlen);
     if (!raw) return 0;
     mutex_lock(&queue_lock);
-    for (PendingSave *e = queue_head; e; e = e->next)
-        if (!e->in_flight && !e->job && e->cx == cx && e->cz == cz && !strcmp(e->dir, region_dir)) {
-            free(e->raw);
-            e->raw = raw;
-            e->len = rawlen;
-            e->version++;                   /* what a compressor made (or is making) is for the old bytes */
-            if (e->zstate == Z_DONE) { free(e->z); e->z = NULL; e->zstate = Z_NONE; }
-            cond_broadcast(&queue_cond);
-            mutex_unlock(&queue_lock);
-            return 1;
-        }
-    PendingSave *e = xcalloc(1, sizeof *e);
+    PendingSave *e = index_find(region_dir, cx, cz, 1);
+    if (e) {
+        free(e->raw);
+        e->raw = raw;
+        e->len = rawlen;
+        e->version++;                       /* what a compressor made (or is making) is for the old bytes */
+        if (e->zstate == Z_DONE) { free(e->z); e->z = NULL; compress_again(e); }
+        cond_broadcast(&queue_cond);
+        mutex_unlock(&queue_lock);
+        return 1;
+    }
+    e = xcalloc(1, sizeof *e);
     snprintf(e->dir, sizeof e->dir, "%s", region_dir);
     e->cx = cx;
     e->cz = cz;
     e->raw = raw;
     e->len = rawlen;
+    e->dhash = dir_hash(e->dir);
+    e->seq = ++queue_seq;
     if (queue_tail) queue_tail->next = e; else queue_head = e;
     queue_tail = e;
+    queue_n++;
+    index_add(e);
+    compress_again(e);                      /* (new: Z_NONE, for a compressor to take) */
     writer_start();
     compressors_start();
     cond_broadcast(&queue_cond);
@@ -926,7 +1006,6 @@ static Nbt *clone_nbt(const Nbt *src, const char *name) {
     return t;
 }
 
-int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list);  /* world.c */
 
 Nbt *chunk_to_nbt(World *w, const Chunk *c) {
     Nbt *root = nbt_new(TAG_COMPOUND, "");

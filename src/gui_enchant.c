@@ -29,8 +29,6 @@
 #include <string.h>
 #include <ctype.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
 int  item_enchantability(const Item *it);
 Nbt *nbt_clone(const Nbt *t);
@@ -1237,8 +1235,7 @@ static void enchant_close(ContainerScreen *cs, Game *g) {
 }
 
 static const ScreenClass ENCHANT_SCREEN_CLASS = {
-    "GuiEnchantment", cs_init, enchant_draw, cs_tick, cs_key, enchant_mouse_down, cs_mouse_up, cs_mouse_drag, wheel_noop, cs_close, 0
-};
+    "GuiEnchantment", cs_init, enchant_draw, cs_tick, cs_key, enchant_mouse_down, cs_mouse_up, cs_mouse_drag, wheel_noop, cs_close, 0, cs_closed};
 
 Screen *screen_enchanting(Game *g, int x, int y, int z) {
     if (!g->player || !g->world) return NULL;
@@ -1494,7 +1491,8 @@ static void anvil_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void anvil_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     cs_mouse_down(s, g, mx, my, button);
-    if (!s->data || g->screen != s) return;
+    /* then nameField.mouseClicked - [forgegui5] on this screen object whatever the loop did (2 only outside a press) */
+    if (!s->data) return;
     textfield_click(&((AnvilExt *)cs->ext)->field, mx, my, button);
 }
 
@@ -1517,8 +1515,7 @@ static void anvil_close(ContainerScreen *cs, Game *g) {
 }
 
 static const ScreenClass ANVIL_SCREEN_CLASS = {
-    "GuiRepair", cs_init, anvil_draw, cs_tick, anvil_key, anvil_mouse_down, cs_mouse_up, cs_mouse_drag, wheel_noop, cs_close, 0
-};
+    "GuiRepair", cs_init, anvil_draw, cs_tick, anvil_key, anvil_mouse_down, cs_mouse_up, cs_mouse_drag, wheel_noop, cs_close, 0, cs_closed};
 
 Screen *screen_anvil(Game *g, int x, int y, int z) {
     if (!g->player || !g->world) return NULL;
@@ -1573,63 +1570,70 @@ static int potion_icon_index(int id) {   /* Potion.getStatusIconIndex */
     }
 }
 
-static BeaconButton *beacon_add_button(BeaconView *b, int kind, int x, int y, int u, int v) {
-    BeaconButton *bt = &b->btn[b->nbtn++];
+/* GuiBeacon.Button(id, x, y, iconTexture, iconX, iconY): a GuiButton of 22 by 22 with no label, added to the
+ * buttonList ([forgegui3] the screen's buttons kept elsewhere: game.h) */
+static BeaconButton *beacon_add_button(BeaconView *b, int kind, int id, int x, int y, int u, int v) {
+    BeaconButton *bt = &b->btn[b->nbtn < (int)(sizeof b->btn / sizeof b->btn[0]) ? b->nbtn++ : b->nbtn - 1];
     memset(bt, 0, sizeof *bt);
-    bt->kind = kind; bt->x = x; bt->y = y; bt->u = u; bt->v = v; bt->enabled = 1;
+    button_init(&bt->b, id, b->left + x, b->top + y, 22, 22, "");
+    bt->kind = kind; bt->u = u; bt->v = v;
+    screen_button_add(&bt->b);
     return bt;
 }
 
-static BeaconButton *beacon_add_power(BeaconView *b, int x, int y, int effect, int tier) {
+static BeaconButton *beacon_add_power(BeaconView *b, int id, int x, int y, int effect, int tier) {
     int icon = potion_icon_index(effect);
-    BeaconButton *bt = beacon_add_button(b, BEACON_BTN_POWER, x, y, icon % 8 * 18, 198 + icon / 8 * 18);
+    BeaconButton *bt = beacon_add_button(b, BEACON_BTN_POWER, id, x, y, icon % 8 * 18, 198 + icon / 8 * 18);
     bt->effect = effect;
     bt->tier = tier;
     return bt;
 }
 
-/* GuiBeacon.updateScreen: the confirm button follows the payment and the primary power; the first time the levels
- * are known (buttonsNotDrawn) the power buttons are made, each tier's centred over its row */
+/* GuiBeacon.updateScreen: the confirm button follows the payment and the primary power; the first time after initGui
+ * (buttonsNotDrawn, the levels known) the power buttons are made - ids from 100, each tier's centred over its row -
+ * and added to the buttonList */
 void beacon_view_tick(BeaconView *b, int has_payment) {
-    int primary = beacon_valid_effect(b->primary);
+    int primary = beacon_valid_effect(b->primary), id = 100;
     if (!b->built && b->levels >= 0) {
         b->built = 1;
         for (int tier = 0; tier <= 2; tier++) {
             int count = BEACON_EFFECT_COUNT[tier], width = count * 22 + (count - 1) * 2;
             for (int j = 0; j < count; j++) {
                 int effect = BEACON_EFFECTS[tier][j];
-                BeaconButton *bt = beacon_add_power(b, 76 + j * 24 - width / 2, 22 + tier * 25, effect, tier);
-                if (tier >= b->levels) bt->enabled = 0;
+                BeaconButton *bt = beacon_add_power(b, id++, 76 + j * 24 - width / 2, 22 + tier * 25, effect, tier);
+                if (tier >= b->levels) bt->b.enabled = 0;
                 else if (effect == primary) bt->selected = 1;
             }
         }
         int count = BEACON_EFFECT_COUNT[3] + 1, width = count * 22 + (count - 1) * 2;
         for (int j = 0; j < count - 1; j++) {
-            BeaconButton *bt = beacon_add_power(b, 167 + j * 24 - width / 2, 47, BEACON_EFFECTS[3][j], 3);
-            if (3 >= b->levels) bt->enabled = 0;
+            BeaconButton *bt = beacon_add_power(b, id++, 167 + j * 24 - width / 2, 47, BEACON_EFFECTS[3][j], 3);
+            if (3 >= b->levels) bt->b.enabled = 0;
             else if (BEACON_EFFECTS[3][j] == beacon_valid_effect(b->secondary)) bt->selected = 1;
         }
         if (primary) {
-            BeaconButton *bt = beacon_add_power(b, 167 + (count - 1) * 24 - width / 2, 47, primary, 3);
-            if (3 >= b->levels) bt->enabled = 0;
+            BeaconButton *bt = beacon_add_power(b, id++, 167 + (count - 1) * 24 - width / 2, 47, primary, 3);
+            if (3 >= b->levels) bt->b.enabled = 0;
             else if (primary == beacon_valid_effect(b->secondary)) bt->selected = 1;
         }
     }
-    b->btn[0].enabled = has_payment && primary != 0;
+    if (b->nbtn > 0) b->btn[0].b.enabled = has_payment && primary != 0;   /* beaconConfirmButton.enabled */
 }
 
-/* GuiBeacon.initGui (the confirm and cancel buttons, buttonsNotDrawn), then updateScreen */
-void beacon_view_init(BeaconView *b, int has_payment) {
+/* GuiBeacon.initGui: the confirm (-1) and cancel (-2) buttons, the confirm disabled, buttonsNotDrawn */
+void beacon_view_init(BeaconView *b, int left, int top) {
     b->nbtn = 0;
     b->built = 0;
-    beacon_add_button(b, BEACON_BTN_CONFIRM, 164, 107, 90, 220);
-    beacon_add_button(b, BEACON_BTN_CANCEL, 190, 107, 112, 220);
-    beacon_view_tick(b, has_payment);
+    b->left = left;
+    b->top = top;
+    beacon_add_button(b, BEACON_BTN_CONFIRM, -1, 164, 107, 90, 220)->b.enabled = 0;
+    beacon_add_button(b, BEACON_BTN_CANCEL, -2, 190, 107, 112, 220);
 }
 
-static int beacon_button_hovered(struct ContainerScreen *cs, const BeaconButton *bt, int mx, int my) {
-    int x = cs->left + bt->x, y = cs->top + bt->y;
-    return mx >= x && my >= y && mx < x + 22 && my < y + 22;
+/* GuiButton.hovered as drawButton sets it (a hidden or removed button is not drawn) */
+static int beacon_button_hovered(const BeaconButton *bt, int mx, int my) {
+    const Button *b = &bt->b;
+    return b->visible && !b->removed && mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
 }
 
 /* drawGuiContainerBackgroundLayer (the window, the four payment items) and the buttons */
@@ -1642,16 +1646,17 @@ void beacon_view_draw_bg(const BeaconView *b, struct ContainerScreen *cs, int mx
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_LIGHTING);
     glEnable(GL_TEXTURE_2D);
-    for (int i = 0; i < b->nbtn; i++) {   /* GuiScreen.drawScreen: buttons */
+    for (int i = 0; i < b->nbtn; i++) {   /* GuiScreen.drawScreen: buttons (GuiBeacon.Button.drawButton) */
         const BeaconButton *bt = &b->btn[i];
-        int x = cs->left + bt->x, y = cs->top + bt->y;
+        int x = bt->b.x, y = bt->b.y, w = bt->b.w;
+        if (!bt->b.visible || bt->b.removed) continue;
         tex_bind(BEACON_TEX);
         glColor4f(1, 1, 1, 1);
         int u = 0;
-        if (!bt->enabled) u += 44;
-        else if (bt->selected) u += 22;
-        else if (beacon_button_hovered(cs, bt, mx, my)) u += 66;
-        gui_draw_tex(x, y, u, 219, 22, 22);
+        if (!bt->b.enabled) u += w * 2;
+        else if (bt->selected) u += w;
+        else if (beacon_button_hovered(bt, mx, my)) u += w * 3;
+        gui_draw_tex(x, y, u, 219, w, bt->b.h);
         if (bt->kind == BEACON_BTN_POWER) tex_bind("textures/gui/container/inventory.png");
         gui_draw_tex(x + 2, y + 2, bt->u, bt->v, 18, 18);
     }
@@ -1663,7 +1668,7 @@ void beacon_view_draw_fg(const BeaconView *b, struct ContainerScreen *cs, Game *
     font_draw_centered(i18n("tile.beacon.secondary"), 169, 10, 0xE0E0E0);
     for (int i = 0; i < b->nbtn; i++) {
         const BeaconButton *bt = &b->btn[i];
-        if (!beacon_button_hovered(cs, bt, mx, my)) continue;
+        if (!beacon_button_hovered(bt, mx, my)) continue;
         char text[128];
         if (bt->kind == BEACON_BTN_CONFIRM) snprintf(text, sizeof text, "%s", i18n("gui.done"));
         else if (bt->kind == BEACON_BTN_CANCEL) snprintf(text, sizeof text, "%s", i18n("gui.cancel"));
@@ -1674,19 +1679,59 @@ void beacon_view_draw_fg(const BeaconView *b, struct ContainerScreen *cs, Game *
     }
 }
 
-int beacon_view_click(BeaconView *b, struct ContainerScreen *cs, int mx, int my, int has_payment) {
+/* GuiBeacon.actionPerformed: by the id for confirm and cancel (a mod's button of id -1 or -2 too), a PowerButton's
+ * choice otherwise */
+static int beacon_view_action(BeaconView *b, const Button *act, int has_payment) {
+    if (!act) return -1;
+    if (act->id == -2) return BEACON_BTN_CANCEL;
+    if (act->id == -1) return BEACON_BTN_CONFIRM;
     for (int i = 0; i < b->nbtn; i++) {
-        BeaconButton bt = b->btn[i];
-        if (!bt.enabled || !beacon_button_hovered(cs, &bt, mx, my)) continue;
-        gui_play_click();
-        if (bt.kind != BEACON_BTN_POWER) return bt.kind;
-        if (bt.selected) return -1;
-        if (bt.tier < 3) b->primary = bt.effect;   /* tileBeacon.setField(1 / 2, Potion.getIdFromPotion(effect)) */
-        else b->secondary = bt.effect;
-        beacon_view_init(b, has_payment);         /* buttonList.clear(); initGui(); updateScreen() */
+        const BeaconButton *bt = &b->btn[i];
+        if (&bt->b != act || bt->kind != BEACON_BTN_POWER) continue;
+        if (bt->selected) return -1;
+        if (bt->tier < 3) b->primary = bt->effect;   /* tileBeacon.setField(1 / 2, Potion.getIdFromPotion(effect)) */
+        else b->secondary = bt->effect;
+        screen_buttons_clear();                      /* this.buttonList.clear(): the mods' buttons with them */
+        beacon_view_init(b, b->left, b->top);        /* this.initGui() */
+        beacon_view_tick(b, has_payment);            /* this.updateScreen() */
         return BEACON_BTN_POWER;
     }
     return -1;
+}
+
+/* [forgegui4] the beacon a press is on, for its actionPerformed (game.c ScreenAction) */
+static BeaconView *beacon_pressing;
+static int beacon_pressing_payment, beacon_last;
+static void (*beacon_on_acted)(Screen *s, Game *g, int what);
+
+static void beacon_view_act(Screen *s, Game *g, Button *act) {
+    int r = beacon_view_action(beacon_pressing, act, beacon_pressing_payment);
+    if (r == -1) return;
+    beacon_last = r;
+    if (beacon_on_acted) beacon_on_acted(s, g, r);
+}
+
+/* GuiScreen.mouseClicked: [forgegui4] every button the press is on, in buttonList's order - ActionPerformedEvent.Pre
+ * (game.c screen_button_act; cancelled, the loop ends), the click, actionPerformed with the button it left (a power
+ * chosen makes the buttons again: the loop goes on over the new ones, as Forge's index over buttonList does), Post -
+ * then [forgegui3] the mods' after them */
+int beacon_view_click(BeaconView *b, int mx, int my, int has_payment, void (*acted)(Screen *s, Game *g, int what)) {
+    unsigned shown = screen_shown();
+    beacon_pressing = b;
+    beacon_pressing_payment = has_payment;
+    beacon_on_acted = acted;
+    beacon_last = -1;
+    for (int i = 0; i < b->nbtn; i++) {
+        Button *bt = &b->btn[i].b, *act;
+        if (!button_hit(bt, mx, my)) continue;
+        int go = screen_button_act(bt, &act);
+        if (screen_shown() != shown) return beacon_last;
+        if (!go) return beacon_last;
+        gui_play_click();
+        if (!screen_button_done(beacon_view_act, act)) return beacon_last;
+    }
+    screen_mods_press(mx, my, beacon_view_act);
+    return beacon_last;
 }
 
 /* [blocks] TileEntityBeacon.payment, which the container's slot is */
@@ -1713,6 +1758,13 @@ static void beacon_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     beacon_view_draw_fg(&b->v, cs, g, mx, my);
 }
 
+/* GuiBeacon.initGui after GuiContainer's (guiLeft, guiTop) */
+static void beacon_layout(ContainerScreen *cs, Game *g) {
+    BeaconExt *b = cs->ext;
+    (void)g;
+    beacon_view_init(&b->v, cs->left, cs->top);
+}
+
 static int beacon_tick(ContainerScreen *cs, Game *g) {
     BeaconExt *b = cs->ext;
     Nbt *t = g->world ? tile_get(g->world, b->x, b->y, b->z) : NULL;
@@ -1726,32 +1778,36 @@ static int beacon_tick(ContainerScreen *cs, Game *g) {
     return 0;
 }
 
+/* GuiBeacon.actionPerformed's cancel and confirm */
+static void beacon_acted(Screen *s, Game *g, int r) {
+    ContainerScreen *cs = s->data;
+    BeaconExt *b = cs->ext;
+    if (r == BEACON_BTN_CANCEL) { game_display_screen(g, NULL); return; }
+    if (r == BEACON_BTN_CONFIRM) {
+        /* NetHandlerPlayServer "MC|Beacon": consume one payment item, store the powers */
+        beacon_payment_load(b, g);
+        if (!stack_empty(&b->payment)) {
+            b->payment.count--;
+            st_normalize(&b->payment);
+            beacon_payment_store(b, g);
+            Nbt *t = tile_get_or_create(g->world, b->x, b->y, b->z);
+            if (t) {
+                nbt_set_int(t, TAG_INT, "Primary", beacon_valid_effect(b->v.primary));
+                nbt_set_int(t, TAG_INT, "Secondary", beacon_valid_effect(b->v.secondary));
+                Chunk *ch = world_get_chunk_if_loaded(g->world, b->x >> 4, b->z >> 4);
+                if (ch) ch->is_modified = 1;
+            }
+        }
+        game_display_screen(g, NULL);
+    }
+}
+
 static void beacon_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     BeaconExt *b = cs->ext;
-    if (button == 0) {
-        int r = beacon_view_click(&b->v, cs, mx, my, !stack_empty(&b->payment));
-        if (r == BEACON_BTN_CANCEL) { game_display_screen(g, NULL); return; }
-        if (r == BEACON_BTN_CONFIRM) {
-            /* NetHandlerPlayServer "MC|Beacon": consume one payment item, store the powers */
-            beacon_payment_load(b, g);
-            if (!stack_empty(&b->payment)) {
-                b->payment.count--;
-                st_normalize(&b->payment);
-                beacon_payment_store(b, g);
-                Nbt *t = tile_get_or_create(g->world, b->x, b->y, b->z);
-                if (t) {
-                    nbt_set_int(t, TAG_INT, "Primary", beacon_valid_effect(b->v.primary));
-                    nbt_set_int(t, TAG_INT, "Secondary", beacon_valid_effect(b->v.secondary));
-                    Chunk *ch = world_get_chunk_if_loaded(g->world, b->x >> 4, b->z >> 4);
-                    if (ch) ch->is_modified = 1;
-                }
-            }
-            game_display_screen(g, NULL);
-            return;
-        }
-        if (r == BEACON_BTN_POWER) return;
-    }
+    /* GuiContainer.mouseClicked: the loop, then - [forgegui5] whatever it did - the slot code (cs_mouse_down; not over
+     * the container confirm / cancel closed) */
+    if (button == 0) beacon_view_click(&b->v, mx, my, !stack_empty(&b->payment), beacon_acted);
     cs_mouse_down(s, g, mx, my, button);
 }
 
@@ -1790,8 +1846,7 @@ static void beacon_close(ContainerScreen *cs, Game *g) {
 }
 
 static const ScreenClass BEACON_SCREEN_CLASS = {
-    "GuiBeacon", cs_init, cs_draw, cs_tick, cs_key, beacon_mouse_down, cs_mouse_up, cs_mouse_drag, wheel_noop, cs_close, 0
-};
+    "GuiBeacon", cs_init, cs_draw, cs_tick, cs_key, beacon_mouse_down, cs_mouse_up, cs_mouse_drag, wheel_noop, cs_close, 0, cs_closed};
 
 Screen *screen_beacon(Game *g, int x, int y, int z) {
     if (!g->player || !g->world) return NULL;
@@ -1807,7 +1862,6 @@ Screen *screen_beacon(Game *g, int x, int y, int z) {
     b->v.primary = t ? beacon_valid_effect((int)nbt_int(t, "Primary", 0)) : 0;
     b->v.secondary = t ? beacon_valid_effect((int)nbt_int(t, "Secondary", 0)) : 0;
     beacon_payment_load(b, g);
-    beacon_view_init(&b->v, 0);
     Container *c = &cs->c;
     container_add(c, &b->payment, INV_OTHER, 0, 136, 110, SK_BEACON_PAYMENT);
     container_add_player_inventory(c, g->player, 36, 137);
@@ -1815,6 +1869,7 @@ Screen *screen_beacon(Game *g, int x, int y, int z) {
     c->transfer = gui_transfer_beacon;
     cs->draw_bg = beacon_bg;
     cs->draw_fg = beacon_fg;
+    cs->layout = beacon_layout;
     cs->on_tick = beacon_tick;
     cs->on_close = beacon_close;
     cs->after_click = beacon_after_click;

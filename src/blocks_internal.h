@@ -97,4 +97,48 @@ int    block_plants_drop_with_chance(const Block *b, World *w, int x, int y, int
 int    block_plants_harvest(const Block *b, World *w, Entity *player, int x, int y, int z, BState s, const ItemStack *tool);
 int    treegen_generate(World *w, JRandom *rand, int x, int y, int z, int kind, int wood_variant, int notify, int param1, int param2);
 
+/* block_patterns.c */
+int block_pumpkin_can_dispenser_place(World *w, int x, int y, int z);
+int block_skull_can_dispenser_place(World *w, int x, int y, int z, int skull_meta);
+int block_end_portal_try_create(World *w, int x, int y, int z);   /* BlockPattern portalShape */
+void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z);
+void block_skull_check_wither_spawn(World *w, int x, int y, int z);
+
+/* blocks_all.c: the families register their blocks here (blocks_*.c). Each sets fields after block_register
+ * the same way vanilla chains setHardness()/setLightLevel()/... */
+void blocks_register_all(void);
+
+/* blocks_containers.c */
+int block_spectator_open_container(World *w, int x, int y, int z, Entity *player);
+void block_bed_drop(World *w, int x, int y, int z, BState s);
+
+/* blocks_liquids.c */
+int liquid_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side);
+
+/* blocks_plants.c */
+void block_farmland_turn_to_dirt(World *w, int x, int y, int z);
+
+/* blocks_redstone.c */
+void daylight_detector_update_power(World *w, int x, int y, int z);
+void block_piston_moving_drop(World *w, int x, int y, int z);
+
+/* blocks_terrain.c */
+void block_beacon_update_color(World *w, int x, int y, int z);
+
+/* explosion.c */
+void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
+int explosion_affected_blocks(World *w, Entity *exploder, double x, double y, double z, float size, int **xyz);
+int explosion_victims(World *w, Entity *exploder, double x, double y, double z, float size, Entity ***out);
+int explosion_hit_entities(World *w, Entity *exploder, double x, double y, double z, float size, Entity **hit, int nhit,
+                           Entity ***players, double **knockback);
+void explosion_destroy(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int damages_terrain,
+                       int particles, const int *xyz, int n);
+void world_explode(World *w, Entity *source, double x, double y, double z, float strength, int fire, int smoke);
+
+/* structure_block.c */
+void structure_block_install(void);
+int structure_block_used_by(World *w, int x, int y, int z, Entity *player);
+void structure_block_created_by(World *w, int x, int y, int z, Entity *placer);
+void structure_block_neighbor_changed(World *w, int x, int y, int z);
+
 #endif

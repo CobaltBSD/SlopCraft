@@ -6,6 +6,7 @@
 #include "player.h"
 #include "blocks_internal.h"
 #include "events.h"
+#include "entity_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -85,7 +86,6 @@ static float exploder_resistance(World *w, Entity *exploder, int x, int y, int z
 }
 
 /* [entities] Explosion.getExplosivePlacedBy: a primed TNT's placer, a living exploder itself, else nobody */
-Entity *entity_tnt_placer(Entity *tnt);   /* entity.c */
 static Entity *explosive_placed_by(Entity *exploder) {
     if (!exploder) return NULL;
     if (exploder->kind == ENT_TNT) return entity_tnt_placer(exploder);

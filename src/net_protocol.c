@@ -1299,8 +1299,9 @@ const char *(*net_translate_fallback)(const char *key);
 const char *(*net_keybind_name)(const char *keybind_id);
 const char *(*net_score_lookup)(const char *entry, const char *objective);
 
-/* clickEvent / hoverEvent collection (only used by net_text_format_events; evc is NULL otherwise) */
-typedef struct EvCtx { NetTextEvent *events; int max, count; } EvCtx;
+/* clickEvent / hoverEvent collection (only used by net_text_format_events; evc is NULL otherwise), and - for
+ * net_text_components - the components as the iterator yields them (comps NULL otherwise) */
+typedef struct EvCtx { NetTextEvent *events; int max, count; Buf *comps; } EvCtx;
 
 typedef struct {
     int color;
@@ -1356,6 +1357,26 @@ static void emit_text(const TStyle *st, const char *text, size_t n, Buf *out) {
         if (e->start < 0) e->start = (int)begin;
         e->end = (int)out->len;
     }
+}
+
+/* net_text_components: one component ITextComponent's iterator yields - a TextComponentString (empty or not), a
+ * score / selector / keybind component, or a piece of a TextComponentTranslation's children - with its
+ * Style.getFormattingCode and the span of its events. Then its text as emit_text writes it. */
+static void emit_comp(const TStyle *st, const char *text, size_t n, Buf *out) {
+    if (st->evc && st->evc->comps) {
+        NetTextComp c;
+        Buf code = {0};
+        memset(&c, 0, sizeof c);
+        style_code(st, &code);
+        if (code.len && code.len < sizeof c.code) memcpy(c.code, code.data, code.len);
+        buf_free(&code);
+        c.text = xmalloc(n + 1);
+        memcpy(c.text, text, n);
+        c.text[n] = 0;
+        c.ev = st->ev;
+        buf_push(st->evc->comps, &c, sizeof c);
+    }
+    emit_text(st, text, n, out);
 }
 
 static void format_component(const JVal *v, const TStyle *parent, Buf *out, int depth);
@@ -1451,9 +1472,9 @@ static void format_translation(const char *fmt, const JVal *with, const TStyle *
         while (d < len && fmt[d] >= '0' && fmt[d] <= '9') d++;
         if (d > j && d < len && fmt[d] == '$') { explicit_idx = atoi(fmt + j) - 1; j = d + 1; }
         char conv = j < len ? fmt[j] : 0;
-        emit_text(st, fmt + lit, i - lit, out);
+        if (i > lit) emit_comp(st, fmt + lit, i - lit, out);   /* "if (n3 > n2)": a child for a stretch of text */
         if (conv == '%') {
-            emit_text(st, "%", 1, out);
+            emit_comp(st, "%", 1, out);
         } else if (conv == 's') {
             int idx = explicit_idx >= 0 ? explicit_idx : next_arg++;
             const JVal *arg = with && with->type == J_ARR && idx >= 0 && idx < with->count ? with->items[idx] : NULL;
@@ -1462,13 +1483,13 @@ static void format_translation(const char *fmt, const JVal *with, const TStyle *
             } else if (arg) {
                 char tmp[1024];
                 primitive_text(arg, tmp, sizeof tmp);
-                emit_text(st, tmp, strlen(tmp), out);
+                emit_comp(st, tmp, strlen(tmp), out);
             }
         }
         j = conv ? j + 1 : j;
         i = lit = j;
     }
-    emit_text(st, fmt + lit, len - lit, out);
+    if (len > lit) emit_comp(st, fmt + lit, len - lit, out);
 }
 
 static void format_component(const JVal *v, const TStyle *parent, Buf *out, int depth) {
@@ -1476,7 +1497,7 @@ static void format_component(const JVal *v, const TStyle *parent, Buf *out, int 
     if (v->type == J_STR || v->type == J_NUM || v->type == J_BOOL) {
         char tmp[4096];
         primitive_text(v, tmp, sizeof tmp);
-        emit_text(parent, tmp, strlen(tmp), out);
+        emit_comp(parent, tmp, strlen(tmp), out);
         return;
     }
     if (v->type == J_ARR) {
@@ -1497,7 +1518,7 @@ static void format_component(const JVal *v, const TStyle *parent, Buf *out, int 
     if ((t = json_get(v, "text"))) {
         char tmp[4096];
         primitive_text(t, tmp, sizeof tmp);
-        emit_text(&st, tmp, strlen(tmp), out);
+        emit_comp(&st, tmp, strlen(tmp), out);
     } else if ((t = json_get(v, "translate")) && t->type == J_STR) {
         /* TextComponentTranslation.ensureInitialized: the current language's string; when that throws
          * "Unsupported format", I18n.translateToFallback's (en_us) instead; when that throws too, the exception
@@ -1513,7 +1534,7 @@ static void format_component(const JVal *v, const TStyle *parent, Buf *out, int 
         if (rc == 0) format_translation(fmt, json_get(v, "with"), &st, out, depth);
         else {
             if (st.failed) *st.failed = 1;
-            emit_text(&st, t->str, strlen(t->str), out);
+            emit_comp(&st, t->str, strlen(t->str), out);
         }
     } else if ((t = json_get(v, "score")) && t->type == J_OBJ) {
         /* TextComponentScore.getUnformattedComponentText: the resolved value, else the scoreboard lookup */
@@ -1521,15 +1542,15 @@ static void format_component(const JVal *v, const TStyle *parent, Buf *out, int 
         const char *s = val && val->type == J_STR ? val->str : NULL;
         if (!s && net_score_lookup) s = net_score_lookup(json_str(t, "name", ""), json_str(t, "objective", ""));
         if (!s) s = "";
-        emit_text(&st, s, strlen(s), out);
+        emit_comp(&st, s, strlen(s), out);
     } else if ((t = json_get(v, "selector")) && t->type == J_STR) {
         /* TextComponentSelector: the server resolves selectors, the client shows the pattern verbatim */
-        emit_text(&st, t->str, strlen(t->str), out);
+        emit_comp(&st, t->str, strlen(t->str), out);
     } else if ((t = json_get(v, "keybind")) && t->type == J_STR) {
         /* TextComponentKeybind.getUnformattedComponentText: GameSettings.getKeyDisplayString */
         const char *s = net_keybind_name ? net_keybind_name(t->str) : NULL;
         if (!s) s = t->str;
-        emit_text(&st, s, strlen(s), out);
+        emit_comp(&st, s, strlen(s), out);
     }
     const JVal *extra = json_get(v, "extra");
     if (extra && extra->type == J_ARR)
@@ -1558,7 +1579,7 @@ char *net_text_format_events_ex(const char *json, NetTextEvent *events, int max,
     if (*p != '{' && *p != '[' && *p != '"') return xstrdup(json);
     JVal *v = json_parse(json);
     if (!v) return xstrdup(json);
-    EvCtx c = {events, max, 0};
+    EvCtx c = {events, max, 0, NULL};
     Buf out = {0};
     TStyle st = {-1, -1, -1, -1, -1, -1, &c, -1, failed};
     format_component(v, &st, &out, 0);
@@ -1572,6 +1593,32 @@ char *net_text_format_events_ex(const char *json, NetTextEvent *events, int max,
     }
     if (count) *count = k;
     return (char *)out.data;
+}
+
+NetTextComp *net_text_components(const char *json, int *n, NetTextEvent *events, int max, int *nevents) {
+    *n = 0;
+    if (nevents) *nevents = 0;
+    if (!json) return NULL;
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{' && *p != '[' && *p != '"') return NULL;
+    JVal *v = json_parse(json);
+    if (!v) return NULL;
+    Buf comps = {0}, out = {0};
+    EvCtx c = {events, events ? max : 0, 0, &comps};
+    TStyle st = {-1, -1, -1, -1, -1, -1, &c, -1, NULL};
+    format_component(v, &st, &out, 0);
+    json_free(v);
+    buf_free(&out);
+    if (nevents) *nevents = c.count;
+    *n = (int)(comps.len / sizeof(NetTextComp));
+    if (!*n) { buf_free(&comps); return xcalloc(1, sizeof(NetTextComp)); }   /* a component with nothing to iterate */
+    return (NetTextComp *)comps.data;
+}
+
+void net_text_components_free(NetTextComp *c, int n) {
+    for (int i = 0; c && i < n; i++) free(c[i].text);
+    free(c);
 }
 
 char *net_text_format_json(const char *json) {

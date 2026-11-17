@@ -45,7 +45,7 @@ static const char *join_args(int argc, char **argv, int from) {
 /* SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z") */
 static void now_stamp(char *out, size_t n) {
     time_t t = time(NULL);
-    struct tm *tm = localtime(&t);
+    struct tm *tm = util_localtime(&t, &(struct tm){0});
     if (!tm || !strftime(out, n, "%Y-%m-%d %H:%M:%S %z", tm)) snprintf(out, n, "1970-01-01 00:00:00 +0000");
 }
 

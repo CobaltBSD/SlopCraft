@@ -132,6 +132,13 @@ int  book_resolve(ItemStack *st, Entity *player);
 void book_json_text(const char *text, char *out, size_t n);/* ITextComponent.Serializer.componentToJson(TextComponentString) */
 void book_open(Player *p, int hand, int is_unsigned);      /* EntityPlayerSP.openBook -> GuiScreenBook */
 Screen *screen_book(Player *p, int hand, int is_unsigned);
+/* GuiScreenBook.getClickedComponentAt on a signed book's page drawn (its components cached): the text of the
+ * component at x, y and its click / hover events in *ev (NULL: none); NULL for no component there */
+struct NetTextEvent;
+const char *book_component_at(Screen *s, int x, int y, const struct NetTextEvent **ev);
+/* GuiScreenBook.drawScreen's cache of a signed book's page (cachedComponents), made again when the page turned:
+ * drawScreen does it before drawing (a test without a display calls it alone) */
+void book_cache(Screen *s, Game *g);
 
 /* ---- rendering (render_map.c) ---- */
 void render_map_first_person(Player *p, float partial, float pitch, float equip, float swing, const ItemStack *map);

@@ -644,7 +644,7 @@ static void watchdog_main(void *arg) {
             char dir[1200], path[1300], stamp[64] = "", when[64] = "";
             snprintf(dir, sizeof dir, "%s/crash-reports", g_server.data_dir[0] ? g_server.data_dir : ".");
             time_t now = time(NULL);
-            struct tm *lt = localtime(&now);
+            struct tm *lt = util_localtime(&now, &(struct tm){0});
             if (lt) {
                 strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", lt);
                 /* new SimpleDateFormat().format(date) in the en_US locale: "M/d/yy h:mm a" */

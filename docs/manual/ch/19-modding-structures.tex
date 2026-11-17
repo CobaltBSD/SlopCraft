@@ -46,33 +46,40 @@ false}, is not \java{isSizeableStructure}: it is remembered and never built. Eac
 \java{addComponentParts}; returning \texttt{false} drops the piece from its start, as vanilla's does.
 
 \texttt{ctx} is what vanilla's methods read: \texttt{ctx.x}, \texttt{ctx.z} (the chunk), \texttt{ctx.dimension},
-\texttt{ctx.seed}, \texttt{ctx.random} --- \java{MapGenBase.rand}, seeded for the chunk as
+\texttt{ctx.seed} (a Lua number: exact to $2^{53}$, the seed exactly as \texttt{ctx.seed\_hi} and \texttt{ctx.seed\_lo},
+its signed high and unsigned low 32 bits), \texttt{ctx.random} --- \java{MapGenBase.rand}, seeded for the chunk as
 \java{MapGenStructure.recursiveGenerate} seeds it and with its first \texttt{nextInt()} drawn, so a structure's
 decisions are the same for a seed whoever asks --- and \texttt{ctx:biome(x, z)} (id and registry name, from the
 generator: no chunk is read), \texttt{ctx:biomes\_viable(x, z, radius, biomes)}, \texttt{ctx:spaced(spacing,
 separation, salt [, averaged])}, \texttt{ctx:random\_for(x, z, salt)} (\java{World.setRandomSeed}) and
 \texttt{ctx:sea\_level()}. A Random here has \texttt{:int([n])}, \texttt{:float()}, \texttt{:double()},
-\texttt{:bool()}, \texttt{:long()} and \texttt{:gaussian()}.
+\texttt{:bool()}, \texttt{:long()} and \texttt{:gaussian()}, and \texttt{:long\_parts()} (\java{nextLong} exactly, as
+its two halves) and \texttt{:set\_seed(seed | hi, lo)}; \texttt{sc.random(seed | hi, lo)} is a \java{new Random(seed)}
+of the mod's own.
 
 \paragraph{When it generates.} A Forge mod with no chunk generator of its own builds its \java{MapGenStructure} from
-an \java{IWorldGenerator}; so does the engine, with the rule the Lua ores keep (\emph{The rest of the API}, above):
-once a chunk and its eight neighbours are populated, the starts within \texttt{range} chunks of it are made
-(\java{generate}) and every start whose box reaches the chunk's blocks \texttt{16x + 8} to \texttt{16x + 23} is built there
-(\java{generateStructure}), with \java{GameRegistry.generateWorld}'s Random for the chunk, the structures in the order
-they were registered. No later populate can then reach the blocks a piece takes, so neither vanilla's generation nor
-a Forge mod's sees a Lua structure, and a world comes out the same whatever order its chunks were generated in. A
+an \java{IWorldGenerator}; so does the engine, and runs it where Forge runs one: at the end of the chunk's own
+populate (\java{Chunk.populate}: the generator's \java{populate}, then \java{GameRegistry.generateWorld}), the starts
+within \texttt{range} chunks of it made (\java{generate}) and every start whose box reaches the chunk's blocks
+\texttt{16x + 8} to \texttt{16x + 23} built there (\java{generateStructure}), with \java{GameRegistry.generateWorld}'s
+Random for the chunk. The Lua structures and the Forge mods' generators are one list, sorted by \texttt{weight}
+(\java{registerWorldGenerator}'s \texttt{modGenerationWeight}, lightest first): a Lua structure of weight 5 runs after
+a Forge mod's generator of weight 0 and before one of weight 10, and of one weight the Forge mods' come first, then the
+Lua structures in the order they were registered (Forge leaves equal weights in its \java{HashSet}'s order). A
 piece is built only inside the chunk's box, a slice per chunk, and is whole once the chunks around it are there; a
 structure should keep within \texttt{range} chunks of its start, as vanilla's do. Making the starts at populate
 rather than as each chunk generates changes nothing a world shows --- \java{canSpawnStructureAtCoords} and
 \java{getStructureStart} are functions of the seed and the chunk --- and keeps the mods' code off the threads that
 generate terrain.
 
-\paragraph{Saved.} The starts are kept in \src{<world>/data/<Name>.dat} as \java{MapGenStructureData} keeps them:
+\paragraph{Saved.} The starts are kept in the dimension's \src{data/<Name>.dat} as \java{MapGenStructureData} keeps them:
 \texttt{\{data: \{Features: \{"[x,z]": ...\}\}\}}, each start's \java{writeStructureComponentsToNBT} --- \texttt{id},
 \texttt{ChunkX}, \texttt{ChunkZ}, \texttt{BB}, \texttt{Children} (each piece's \texttt{id}, \texttt{BB}, \texttt{O},
 \texttt{GD} and its \texttt{data}) and the start's \texttt{data} --- written with the world and read back the first time
-the structure is used, so a piece changed or dropped stays so. A structure in more than one dimension keeps each
-other dimension's in \src{<Name>\_DIM<n>.dat}.
+the structure is used, so a piece changed or dropped stays so. The file is Forge's per-world storage
+(\java{World.getPerWorldStorage}, which Forge's \java{MapGenStructure.initializeStructureData} uses in place of
+vanilla's shared \java{world.loadData}): \src{<world>/data/<Name>.dat} for the overworld, \src{<world>/DIM<n>/data/<Name>.dat}
+for another dimension, one file per dimension. (Vanilla's own structures keep vanilla's single \src{data/<Name>.dat}.)
 
 \paragraph{Finding one.} \texttt{/locate <Name>} answers for the mod's structure: \texttt{nearest(ctx, x, z)} when
 the structure has one (\java{getNearestStructurePos}), else \java{findNearestStructurePosBySpacing} over a hundred
@@ -80,7 +87,11 @@ rings of the spacing grid, else an outward scan over chunks (\texttt{locate\_ran
 \texttt{can\_spawn}. \texttt{sc.structures.nearest(name, x, z [, dim])} is the same for the mod;
 \texttt{.is\_inside(name, x, y, z [, dim])} is \java{isInsideStructure} (a piece's box holds the position),
 \texttt{.in\_bounds} is \java{isPositionInStructure} (the start's box), \texttt{.at} gives the start
-(\java{getStructureAt}), \texttt{.starts(name [, dim])} the structure map, \texttt{.list()} the names.
+(\java{getStructureAt}), \texttt{.starts(name [, dim])} the structure map, \texttt{.list()} the names. The structure
+map is in the order of vanilla's, fastutil's \java{Long2ObjectOpenHashMap} (the engine emulates it for vanilla's
+structures too, \src{gen\_structures.c}): the starts as \java{recursiveGenerate} put them, or as the data file's
+\texttt{Features} compound gives them back, listed as \java{values()} iterates. Overlapping starts are built in that
+order, \texttt{.at} finds the first of them, and \texttt{.starts} lists them so.
 \texttt{sc.structures.box}, \texttt{.component\_box(x, y, z, ox, oy, oz, sx, sy, sz, facing)}
 (\java{getComponentToAddBoundingBox}), \texttt{.intersects(a, b)}, \texttt{.inside(box, x, y, z)} and
 \texttt{.random\_facing(random)} help with the boxes.

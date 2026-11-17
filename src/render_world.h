@@ -9,6 +9,8 @@ void rw_init(void);
 void rw_set_nether_brightness(int dimension);     /* WorldProvider.generateLightBrightnessTable */
 void rw_tick(World *w, Player *p);                /* per client tick: torch flicker, fog brightness, clouds */
 void rw_update_fov(Player *p);                    /* per client tick */
+/* [luasys] Block.getFogColor of a mod fluid at the viewpoint: its colour 0xRRGGBB, -1 none (*m: the block past it) */
+int rw_mod_fluid_fog(World *w, double ex, double ey, double ez, const struct Material **m);
 const uint8_t *rw_update_lightmap(World *w, Player *p, float partial);   /* 256*3 RGB, index sky*16+block */
 uint32_t rw_lightmap_argb(int packed_light);
 Vec3d rw_sky_color(World *w, Entity *e, float partial);

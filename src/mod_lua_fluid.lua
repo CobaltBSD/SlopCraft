@@ -47,8 +47,9 @@ local Fluid = {}
 Fluid.__index = Fluid
 local fluids, fluid_ids, max_id = {}, {}, 0      -- name -> the default fluid; fluid -> its number
 local masters = {}                               -- "mod:name" -> fluid (masterFluidReference: every one registered)
-local bucket_items = {}                          -- fluid name -> its bucket item ("mod:name_bucket")
-local bucket_of_item = {}                        -- bucket item -> fluid name
+local bucket_items = {}                          -- FluidRegistry.bucketFluids: fluid name -> true (hasBucket)
+local UB = "forge:bucketfilled"                  -- ForgeModContainer.universalBucket's registry name
+local ub_enabled = false                         -- FluidRegistry.isUniversalBucketEnabled
 local fluid_of_block_id                          -- block id -> fluid (lookupFluidForBlock), built when ids exist
 local RARITIES = { common = true, uncommon = true, rare = true, epic = true }
 
@@ -77,13 +78,16 @@ function Fluid:empty_sound()
     if self.empty_sound_name then return self.empty_sound_name end
     return self.block_material == "lava" and "item.bucket.empty_lava" or "item.bucket.empty"
 end
-function Fluid:placeable() return self.block ~= nil end                  -- canBePlacedInWorld
+function Fluid:placeable() return self.block ~= nil or self.block_id ~= nil end   -- canBePlacedInWorld
 function Fluid:lighter_than_air()                                         -- isLighterThanAir
     local b = self.block and G._fluid_blocks[self.block]
     return (b and b.density or self.density) <= 0
 end
 -- doesVaporize: a fluid whose block is of water's material boils away in the Nether
-function Fluid:does_vaporize(stack) return self.block ~= nil and self.block_material == "water" end
+function Fluid:does_vaporize(stack)
+    if self.forge then return self.forge_vaporizes == true end   -- a Java mod's: as the layer's Fluid answers
+    return self.block ~= nil and self.block_material == "water"
+end
 function Fluid:vaporize(player, x, y, z, stack) S.fl_vaporize(x, y, z, player) end
 function Fluid:id() return fluid_ids[self] end
 -- setBlock: the first block linked stays (Forge warns of the second)
@@ -99,15 +103,94 @@ function Fluid:set_block(name, material)
 end
 Fluid.__tostring = function(f) return "Fluid(" .. f.name .. ")" end
 
+local local_defaults = {}                        -- FluidRegistry.defaultFluidName: name -> "mod:name" registered first
 -- FluidRegistry.registerFluid: false when the name is taken (the first fluid of a name is its default)
 local function register_fluid(f, mod)
-    masters[(mod or "minecraft") .. ":" .. f.name] = f
+    -- masterFluidReference: one fluid per mod and name - a mod registering a name twice keeps its first here (Forge's
+    -- BiMap would lose the default's entry and throw "The fluid registry is corrupted" as the world saves)
+    local key = (mod or "minecraft") .. ":" .. f.name
+    if masters[key] == nil then masters[key] = f end
     if fluids[f.name] then return false end
     fluids[f.name] = f
     max_id = max_id + 1
     fluid_ids[f] = max_id
+    local_defaults[f.name] = (mod or "minecraft") .. ":" .. f.name
     fluid_of_block_id = nil
     return true
+end
+local function master_name(f) for k, v in pairs(masters) do if v == f then return k end end end
+
+-- FluidRegistry.loadFluidDefaults(tag), as ForgeModContainer.readData calls it when a world opens: the world's
+-- DefaultFluidList names, for each fluid name, which mod's fluid is its default there; that fluid takes the number
+-- of the one it displaces. A name whose fluid is not here falls back to this installation's default of the name
+-- (Forge logs an error), one with no fluid of the name at all is dropped; a world without the list (nil) goes back to
+-- this installation's defaults, as an empty set of names does in Forge.
+function G.fluid_defaults_load(list)
+    local names = {}
+    if type(list) == "table" and #list > 0 then
+        for _, n in ipairs(list) do names[#names + 1] = n end
+    else
+        for _, n in ipairs(sorted_keys(local_defaults)) do names[#names + 1] = local_defaults[n] end
+    end
+    for _, default in ipairs(names) do
+        local f = masters[default]
+        if f == nil then
+            local derived = default:match("^[^:]*:(.*)$")
+            local here = derived and local_defaults[derived]
+            if here == nil then
+                S.warn(("The fluid %s (specified as %s) is missing from this instance - it will be removed"):format(tostring(derived), default))
+            else
+                f = masters[here]
+                S.warn(("The fluid %s specified as default is not present - it will be reverted to default %s"):format(default, here))
+            end
+        end
+        if f ~= nil then
+            local old = fluids[f.name]
+            if old ~= f then
+                local id = old and fluid_ids[old]
+                if old then fluid_ids[old] = nil end
+                fluids[f.name] = f
+                fluid_ids[f] = id or fluid_ids[f]
+            end
+        end
+    end
+    fluid_of_block_id = nil
+end
+-- FluidRegistry.writeDefaultFluidList: every name's default fluid as "mod:name" (getDefaultFluidName)
+function G.fluid_defaults_save()
+    local r = {}
+    for _, n in ipairs(sorted_keys(fluids)) do r[#r + 1] = master_name(fluids[n]) end
+    return r
+end
+
+-- the Forge layer's FluidRegistry: one registry in Forge, so a Java mod's fluids are the Lua side's too (looked up by
+-- name, by block, their density and temperature), registered after the Lua mods' in the layer's order; a name both
+-- front ends registered is the first one's, as registerFluid keeps the first (mods.h g_forge_fluids_hook)
+local forge_imported = false
+local function import_forge_fluids()
+    if forge_imported then return end
+    local text = S.fl_forge_fluids()
+    if not text then return end
+    forge_imported = true
+    for line in text:gmatch("[^\n]+") do
+        -- name, density, temperature, viscosity, luminosity, gaseous, block id, then (a newer layer) the still
+        -- texture, whether FluidRegistry.addBucketForFluid named it, isLighterThanAir
+        local name, density, temp, visc, lum, gas, bid, rest = line:match("^([^\t]+)\t(-?%d+)\t(-?%d+)\t(-?%d+)\t(-?%d+)\t(%d)\t(-?%d+)(.*)$")
+        -- and doesVaporize (its block's material, Fluid.doesVaporize of a bucket's worth)
+        local still, bucket, lighter, vap = (rest or ""):match("^\t([^\t]*)\t(%d)\t(%d)\t?(%d?)$")
+        if name and not fluids[name] then
+            local f = setmetatable({
+                name = name, unlocalized = name, mod = "forge", forge = true,   -- Fluid's unlocalizedName, its name
+                luminosity = tonumber(lum), density = tonumber(density), temperature = tonumber(temp),
+                viscosity = tonumber(visc), gaseous = gas == "1", rarity = "common", color = 0xFFFFFFFF,
+                block_id = tonumber(bid) >= 0 and tonumber(bid) or nil, still = still ~= "" and still or nil,
+                forge_lighter = lighter == "1", forge_vaporizes = vap == "1",
+            }, Fluid)
+            register_fluid(f, "forge")
+        end
+        -- one FluidRegistry: a Java mod's bucket fluid is the universal bucket's too (bucketFluids is a set of names)
+        if name and bucket == "1" then bucket_items[name] = true end
+    end
 end
 
 -- FluidRegistry.WATER and LAVA, the first two, as Forge registers them
@@ -179,13 +262,12 @@ end
 ------------------------------------------------------------------------------------------------------------------------
 -- FluidEvent: the filling and draining a tank tied to a tile tells
 ------------------------------------------------------------------------------------------------------------------------
-local fluid_listeners = { filling = {}, draining = {}, spilled = {}, motion = {} }
+-- FluidEvent.fireEvent: on the event bus every mod shares (sc.on "fluid_filling" ..., and the Forge layer's
+-- MinecraftForge.EVENT_BUS), mod_lua_fluid.c l_fl_event
+local FLUID_EVENT_KINDS = { motion = 0, filling = 1, draining = 2, spilled = 3 }
 local function fire_fluid_event(kind, fluid, tile, tank, amount)
-    local l = fluid_listeners[kind]
-    if not l[1] then return end
-    local e = { fluid = fluid and fluid:copy(), x = tile.x, y = tile.y, z = tile.z, dimension = tile.dimension,
-                tank = tank, amount = amount }
-    for _, h in ipairs(l) do call(h.mod, tile.dimension, h.fn, e) end
+    S.fl_event(FLUID_EVENT_KINDS[kind], tile.dimension or cur_dim(), tile.x or 0, tile.y or 0, tile.z or 0,
+               fluid and fluid.fluid.name, fluid and fluid.amount or 0, fluid and fluid.tag, tank, amount or 0)
 end
 
 ------------------------------------------------------------------------------------------------------------------------
@@ -306,6 +388,46 @@ function handlers.void()
     return { properties = function() return { props(nil, INT_MAX, true, false) } end,
              fill = function(_, r) return r and r.amount or 0 end, drain = function() return nil end }
 end
+-- FluidHandlerFluidMap: a handler per fluid, kept in the order they were added (Forge's LinkedHashMap); fill and
+-- drain(stack) go to the resource's fluid's handler, drain(amount) to the first that gives something.
+-- handlers.fluid_map([{ {fluid, handler}, ... }]) and :add(fluid, handler) (addHandler; a fluid added again keeps its
+-- place and takes the new handler, as Map.put does)
+function handlers.fluid_map(list)
+    local order, by = {}, {}
+    local h = {}
+    function h:add(fluid, handler)
+        local f = fluid_arg(fluid)
+        if not f then error("handlers.fluid_map: no fluid \"" .. tostring(fluid) .. "\"", 2) end
+        if by[f] == nil then order[#order + 1] = f end
+        by[f] = handler
+        return self
+    end
+    function h:properties()
+        local out = {}
+        for _, f in ipairs(order) do for _, p in ipairs(by[f]:properties()) do out[#out + 1] = p end end
+        return out
+    end
+    function h:fill(resource, do_fill)
+        if not is_fstack(resource) then return 0 end
+        local s = by[resource.fluid]
+        return s and s:fill(resource, do_fill) or 0
+    end
+    function h:drain(what, do_drain)
+        if type(what) == "number" then
+            for _, f in ipairs(order) do
+                local d = by[f]:drain(what, do_drain)
+                if d ~= nil then return d end
+            end
+            return nil
+        end
+        if not is_fstack(what) then return nil end
+        local s = by[what.fluid]
+        if not s then return nil end
+        return s:drain(what, do_drain)
+    end
+    if type(list) == "table" then for _, e in ipairs(list) do h:add(e[1], e[2]) end end
+    return h
+end
 -- FluidHandlerConcatenate: the handlers in turn
 function handlers.concatenate(...)
     local subs = { ... }
@@ -391,7 +513,7 @@ local function settle()
         if id then
             b.id = id
             by_id[id] = b
-            S.fl_block(id, b.finite, b.quanta, b.density, b.light)
+            S.fl_block(id, b.finite, b.quanta, b.density, b.light, b.fluid and b.fluid.color or 0xFFFFFFFF)
             b.disp = {}
             for _, n in ipairs(DEFAULT_DISPLACEMENTS) do
                 local did = S.fl_block_id("minecraft:" .. n)
@@ -414,12 +536,26 @@ local function fluid_for_id(id)
     if not fluid_of_block_id then
         fluid_of_block_id = {}
         for _, f in pairs(fluids) do
-            local bid = f.block and S.fl_block_id(f.block)
+            local bid = f.block_id or (f.block and S.fl_block_id(f.block))
             if bid then fluid_of_block_id[bid] = f end
         end
         fluid_of_block_id[8], fluid_of_block_id[10] = fluid_of_block_id[9], fluid_of_block_id[11]
     end
     return fluid_of_block_id[id]
+end
+
+-- a Java mod's BlockFluidBase: its own density and temperature (setDensity / setTemperature, apart from its fluid's),
+-- asked of the Forge layer once per block; nil for another IFluidBlock, whose fluid's count
+local forge_block_dt = {}
+local function forge_block_own(id)
+    local v = forge_block_dt[id]
+    if v == nil then
+        local r = S.fl_forge(4, id, 0, 0, 0)
+        local d, t = (r or ""):match("^(-?%d+)\t(-?%d+)$")
+        v = d and { tonumber(d), tonumber(t) } or false
+        if r then forge_block_dt[id] = v end   -- no answer at all (no layer yet): asked again
+    end
+    return v or nil
 end
 
 -- BlockFluidBase.getDensity(world, pos): a fluid block's own, a fluid's, else Integer.MAX_VALUE
@@ -428,8 +564,10 @@ local function density_at(x, y, z)
     local b = by_id[id]
     if b then return b.density end
     if has(bits, FLUID_BLOCK) then
+        local own = forge_block_own(id)
+        if own then return own[1] end         -- a Java mod's BlockFluidBase: its own
         local f = fluid_for_id(id)
-        return f and f.density or 1000        -- another front end's IFluidBlock: a Fluid's default density
+        return f and f.density or 1000        -- another IFluidBlock: its fluid's (the layer's FluidRegistry)
     end
     if has(bits, BLOCK_LIQUID) then
         if has(bits, WATER_MAT) then return WATER.density end
@@ -441,7 +579,12 @@ local function temperature_at(x, y, z)
     local id, _, bits = at(x, y, z)
     local b = by_id[id]
     if b then return b.temperature end
-    if has(bits, FLUID_BLOCK) then local f = fluid_for_id(id); return f and f.temperature or 300 end
+    if has(bits, FLUID_BLOCK) then
+        local own = forge_block_own(id)
+        if own then return own[2] end
+        local f = fluid_for_id(id)
+        return f and f.temperature or 300
+    end
     if has(bits, BLOCK_LIQUID) then
         if has(bits, WATER_MAT) then return WATER.temperature end
         if has(bits, LAVA_MAT) then return LAVA.temperature end
@@ -779,11 +922,26 @@ local function build_quad(side, sprite, flip, offset, xs, ys, zs, us, vs)
     return { sprite = sprite, face = side, cull = side, tint = 0, vertices = v }
 end
 
--- BakedFluid.buildQuads: corners quantised to 1/864, the flow to a degree, as ModelFluid's cache key keeps them
+-- BakedFluid.buildQuads: corners quantised to 1/864, the flow to a degree, as ModelFluid's cache key keeps them.
+-- Without an extended state (the model asked with no position: ModelFluid.bake's own) it is Forge's inventory quad,
+-- the still sprite upright in the z = 0 plane, kept under SOUTH. Every vertex has the fluid's colour, its alpha too
+-- (putVertex's COLOR element: an UnpackedBakedQuad's vertex colour, which tint 0 and the shading multiply)
+local fluid_quads_uncoloured
 local function fluid_quads(fluid, ext)
-    local corners = ext and ext.corners or { 8 / 9, 8 / 9, 8 / 9, 8 / 9 }
-    local flow = ext and ext.flow or -1000
-    local overlays = ext and ext.overlays or {}
+    local quads = fluid_quads_uncoloured(fluid, ext)
+    for _, q in ipairs(quads) do q.color = fluid.color end
+    return quads
+end
+fluid_quads_uncoloured = function(fluid, ext)
+    if not ext then
+        local q = build_quad("up", fluid.still, false, false, function(i) return Z4[i] end, function(i) return X4[i] end,
+                             function() return 0 end, function(i) return Z4[i] * 16 end, function(i) return X4[i] * 16 end)
+        q.cull = "south"
+        return { q }
+    end
+    local corners = ext.corners
+    local flow = ext.flow
+    local overlays = ext.overlays or {}
     local gas = fluid.gaseous
     local still, flowing, overlay = fluid.still, fluid.flowing, fluid.overlay
     local y, full = {}, true
@@ -792,12 +950,12 @@ local function fluid_quads(fluid, ext)
         if value < 1 then full = false end
         y[i] = gas and 1 - value or value
     end
-    local flow_round = max(-1000, min(1000, floor(math.deg(flow) + 0.5)))
+    local flow_round = max(-1000, min(1000, floor(flow * 180.0 / math.pi + 0.5)))
     local flowing_now = flow_round > -1000
-    local fl = flowing_now and math.rad(flow_round) or 0
+    local fl = flowing_now and flow_round / 180.0 * math.pi or 0   -- (float) Math.toRadians(flowRound)
     local top_sprite = flowing_now and flowing or still
     local scale = flowing_now and 4 or 8
-    local c, s = math.cos(fl) * scale, math.sin(fl) * scale
+    local c, s = S.fl_flow_cs(fl, scale)                          -- MathHelper.cos / sin, vanilla's table
     local quads = {}
     local top = gas and "down" or "up"
     local function uv(i) return c * (X4[i] * 2 - 1) + s * (Z4[i] * 2 - 1) end
@@ -871,6 +1029,7 @@ local function fluid_block(def)
     d.properties = { level = 16 }
     d.default = { level = b:max_render_height_meta() }
     d.fluid_block = kind
+    d.fluid_density = density
     d.render_layer = def.render_layer or "translucent"
     d.drops, d.drop_count = "minecraft:air", 0
     d.hardness = def.hardness or 100
@@ -893,21 +1052,39 @@ local function fluid_block(def)
     fluid_block_order[#fluid_block_order + 1] = name
     sc.blocks.register(d)
     f:set_block(name, material)
-    -- its model, built per position as ModelFluid builds it, with the fluid's colour as the tint
+    -- its model, built per position as ModelFluid builds it, the fluid's colour in its vertices (no IBlockColor of
+    -- its own: tint 0 is white unless a mod gives the block one, as in Forge)
     local tex = {}
     for _, t in ipairs({ f.still, f.flowing, f.overlay }) do if t then tex[#tex + 1] = t end end
     sc.models.block(name, function(state, pos, ext) return fluid_quads(f, ext) end, { dynamic = true, textures = tex })
-    if bit.band(f.color, 0xFFFFFF) ~= 0xFFFFFF then
-        local color = bit.band(f.color, 0xFFFFFF)
-        sc.colors.block(name, function(state, ctx, tint) return tint == 0 and color or -1 end)
-    end
     return name
 end
 
 ------------------------------------------------------------------------------------------------------------------------
 -- the world's handlers: FluidBlockWrapper, BlockLiquidWrapper, BlockWrapper, a tile's capability
 ------------------------------------------------------------------------------------------------------------------------
--- FluidBlockWrapper: a Lua fluid block in the world
+-- a Java mod's IFluidBlock (the Forge layer's, mod_lua_fluid.c fl_forge) in the shape block_wrapper asks of a Lua one
+local function forge_block(id)
+    import_forge_fluids()
+    local fname = S.fl_forge(0, id, 0, 0, 0)
+    if not fname then return nil end
+    local jb = { fluid = fluids[fname] }
+    function jb:filled_percentage(x, y, z) return S.fl_forge(-1, id, x, y, z) or 0 end
+    function jb:can_drain(x, y, z) return S.fl_forge(1, id, x, y, z) == "1" end
+    function jb:drain(x, y, z, do_drain)
+        local r, tag = S.fl_forge(2, id, x, y, z, nil, 0, do_drain)
+        local n, amount
+        if r then n, amount = r:match("^([^\t]+)\t(-?%d+)$") end
+        return n and fstack(n, tonumber(amount), tag) or nil   -- the FluidStack's tag with it
+    end
+    function jb:place(x, y, z, fs, do_place)
+        if not is_fstack(fs) then return 0 end
+        return tonumber(S.fl_forge(3, id, x, y, z, fs.fluid.name, fs.amount, do_place, fs.tag)) or 0
+    end
+    return jb
+end
+
+-- FluidBlockWrapper: a Lua fluid block in the world (and, through forge_block, a Java mod's)
 local function block_wrapper(b, x, y, z)
     local h = {}
     function h:properties()
@@ -993,11 +1170,40 @@ end
 
 -- the tile types' definitions (sc.tiles.register is wrapped to keep them): a tile's fluid_handler(tile, side)
 local tile_defs = {}
+-- TileFluidHandler: the handlers sc.fluids.tile_handler made (-> their capacity), and the tile types using one (id ->
+-- capacity), whose tank is kept on the tile (tile.fluid_tank_nbt) and saved at the root of its record
+local tile_handler_caps = setmetatable({}, { __mode = "k" })
+local tile_roots = {}
+local function tile_tank(tile, capacity)
+    local st = rawget(tile, "fluid_tank_nbt")
+    if type(st) ~= "table" then st = {}; rawset(tile, "fluid_tank_nbt", st) end
+    return new_tank(capacity, st)
+end
+-- TileFluidHandler.writeToNBT: super's (id, x, y, z, LuaData) and then tank.writeToNBT(tag) - FluidName, Amount and
+-- Tag, or Empty "" - at the root
+function G.tile_root_save(tile)
+    local cap = tile_roots[tile.id]
+    if not cap then return nil end
+    return tile_tank(tile, cap):write({})
+end
+-- readFromNBT: tank.readFromNBT(tag) from the record's root
+function G.tile_root_load(tile, tag)
+    local cap = tile_roots[tile.id]
+    if not cap then return end
+    rawset(tile, "fluid_tank_nbt", {})
+    tile_tank(tile, cap):read(tag)
+end
 do
     local orig = sc.tiles.register
     sc.tiles.register = function(def)
         local id = orig(def)
-        if type(id) == "string" then tile_defs[id] = { def = def, mod = S.cur_mod() } end
+        if type(id) == "string" then
+            tile_defs[id] = { def = def, mod = S.cur_mod() }
+            if tile_handler_caps[def.fluid_handler] then
+                tile_roots[id] = tile_handler_caps[def.fluid_handler]
+                S.fl_tile_root(id)
+            end
+        end
         return id
     end
 end
@@ -1019,6 +1225,10 @@ local function world_handler(x, y, z, side)
     local id, _, bits = at(x, y, z)
     local b = by_id[id]
     if b then return block_wrapper(b, x, y, z) end
+    if has(bits, FLUID_BLOCK) then
+        local jb = forge_block(id)
+        if jb then return block_wrapper(jb, x, y, z) end
+    end
     if has(bits, BLOCK_LIQUID) and (has(bits, WATER_MAT) or has(bits, LAVA_MAT)) then
         return liquid_wrapper(id, has(bits, WATER_MAT), x, y, z)
     end
@@ -1030,6 +1240,11 @@ local function fluid_block_handler(f, x, y, z)
     settle()
     local b = fluid_blocks[f.block]
     if b and b.id then return block_wrapper(b, x, y, z) end
+    if f.forge then
+        local jb = f.block_id and forge_block(f.block_id)
+        if jb then return block_wrapper(jb, x, y, z) end
+        return handlers.void()                -- getFluidBlockHandler of a fluid with no block: a VoidFluidHandler
+    end
     if f.block == "minecraft:water" or f.block == "minecraft:flowing_water" then return liquid_wrapper(8, true, x, y, z) end
     if f.block == "minecraft:lava" or f.block == "minecraft:flowing_lava" then return liquid_wrapper(10, false, x, y, z) end
     return plain_wrapper(f.block, x, y, z)
@@ -1064,7 +1279,11 @@ local function filled_bucket(fs)
         if f == LAVA then return { item = "minecraft:lava_bucket", count = 1, damage = 0 } end
         if f.name == "milk" then return { item = "minecraft:milk_bucket", count = 1, damage = 0 } end
     end
-    if bucket_items[f.name] then return { item = bucket_items[f.name], count = 1, damage = 0 } end
+    -- the universal bucket, its contents (a bucket's worth, the stack's tag kept) written at the tag's root
+    if ub_enabled and bucket_items[f.name] then
+        local c = fstack(f, BUCKET_VOLUME, fs.tag)
+        return { item = UB, count = 1, damage = 0, tag = c:write({}) }
+    end
     return EMPTY()
 end
 
@@ -1077,13 +1296,13 @@ local function bucket_wrapper(stack)
         if n == "minecraft:water_bucket" then return fstack(WATER, BUCKET_VOLUME) end
         if n == "minecraft:lava_bucket" then return fstack(LAVA, BUCKET_VOLUME) end
         if n == "minecraft:milk_bucket" then return fstack("milk", BUCKET_VOLUME) end
-        local fname = bucket_of_item[n]
-        return fname and fstack(fname, BUCKET_VOLUME) or nil
+        if n == UB then return load_stack(self.stack.tag) end   -- UniversalBucket.getFluid
+        return nil
     end
     function h:can_fill_type(fs)
         local f = fs.fluid
         if f == WATER or f == LAVA or f.name == "milk" then return true end
-        return bucket_items[f.name] ~= nil
+        return ub_enabled and bucket_items[f.name] ~= nil
     end
     function h:set_fluid(fs)
         if fs == nil then self.stack = { item = "minecraft:bucket", count = 1, damage = 0 }
@@ -1185,13 +1404,27 @@ local function itemstack_handler(stack, def)
     return h
 end
 
--- FluidUtil.getFluidHandler(stack): the stack's IFluidHandlerItem, or nil
+-- AttachCapabilitiesEvent<ItemStack>: the providers mods attach to an item's stacks (sc.fluids.item_handler), in the
+-- order they were attached; "*" those on every stack
+local attached = {}
+
+-- FluidUtil.getFluidHandler(stack): the stack's IFluidHandlerItem, or nil - CapabilityDispatcher.getCapability: the
+-- item's own provider first (Item.initCapabilities: a bucket's FluidBucketWrapper, a mod's container), then the
+-- attached ones in order, the first that has the capability for this stack answering
 local function item_handler(stack)
     stack = stack_of(stack)
     if stack_empty(stack) then return nil end
-    local fn = item_handlers[item_name(stack)]
-    if not fn then return nil end
-    local h = fn(stack)
+    local name = item_name(stack)
+    local h
+    local fn = item_handlers[name]
+    if fn then h = fn(stack) end
+    for _, list in ipairs({ attached[name] or {}, attached["*"] or {} }) do
+        for _, a in ipairs(list) do
+            if h then break end
+            local ok, r = call(a.mod, nil, a.fn, stack)
+            if ok then h = r end
+        end
+    end
     if h and not h.container then h.container = function(self) return self.stack or stack end end
     return h
 end
@@ -1379,37 +1612,132 @@ end
 U.destroy_block_on_fluid_placement = destroy_on_placement
 U.get_filled_bucket = filled_bucket
 
+-- DispenseFluidContainer: the items BlockDispenser.DISPENSE_BEHAVIOR_REGISTRY maps to it (the universal bucket, and
+-- what a mod registers with sc.fluids.dispense_container); mod_lua_fluid.c dispense_hook asks with the stack, the
+-- block in front of the dispenser and dispenserFacing.getOpposite(). -> 0 not ours; 1, the slot's stack, the stack
+-- for TileEntityDispenser.addItemStack; 2 super.dispenseStack; 3 dispenseBehavior.dispense(source, stack)
+local dispense_items = {}
+function G.dispense_fluid_container(stack, x, y, z, side)
+    if not dispense_items[item_name(stack)] then return 0 end
+    if U.get_fluid_contained(stack) ~= nil then
+        -- dumpContainer
+        local h = item_handler(copy_size(stack, 1))
+        if not h then return 2 end
+        local fs = h:drain(BUCKET_VOLUME, false)
+        local drained = fs and U.try_place_fluid(nil, x, y, z, stack, fs)
+        if not drained then return 3 end
+        if (drained.count or 1) == 1 then return 1, drained end
+        local extra = not stack_empty(drained) and copy(drained) or nil
+        local c = copy(drained)
+        c.count = (c.count or 1) - 1
+        return 1, c, extra
+    end
+    -- fillContainer
+    local filled = U.try_pick_up_fluid(stack, nil, x, y, z, side)
+    if not filled or stack_empty(filled) then return 2 end
+    if (stack.count or 1) == 1 then return 1, filled end
+    local c = copy(stack)
+    c.count = c.count - 1
+    return 1, c, filled
+end
+local function dispense_container(item)
+    dispense_items[item] = true
+    S.fl_dispense()
+end
+
 -- the vanilla bucket against a Lua fluid's source (mod_lua_fluid.c bucket_listener: UniversalBucket.onFillBucket)
 function G.fluid_fill_bucket(player, x, y, z)
     return U.try_pick_up_fluid({ item = "minecraft:bucket", count = 1, damage = 0 }, player, x, y, z, nil)
 end
 
--- a Lua fluid's bucket in the hand: UniversalBucket.onItemRightClick - the fluid poured where the player looks
-local function bucket_use(fname, item)
-    return function(e)
-        local fs = fstack(fname, BUCKET_VOLUME)
-        if not fs or not e.player then return false end
-        local x, y, z, face = S.fl_ray(e.player, false)
-        if not x then return false end
-        local held = S.fl_hand(e.player, e.hand)
-        if S.fl_modifiable(x, z) then
-            local n = NORMAL[face]
-            local tx, ty, tz = x + n[1], y + n[2], z + n[3]
-            if S.fl_can_edit(e.player, tx, ty, tz, face, held) then
-                local result = U.try_place_fluid(e.player, tx, ty, tz, held, fs)
-                if result and not S.fl_player(e.player) then
-                    S.fl_stat(e.player, item)
-                    held.count = held.count - 1
-                    local empty = not stack_empty(result) and copy(result) or { item = item, count = 1, damage = 0 }
-                    if held.count <= 0 then S.fl_set_hand(e.player, e.hand, empty)
-                    else S.fl_give(e.player, empty); S.fl_set_hand(e.player, e.hand, held) end
-                    return true
-                end
-                return result ~= nil
-            end
+-- the universal bucket in the hand: UniversalBucket.onItemRightClick - its FillBucketEvent first
+-- (ForgeEventFactory.onBucketUse), then the fluid poured where the player looks
+local function bucket_use(e)
+    if not e.player then return false end
+    local held = S.fl_hand(e.player, e.hand)
+    local fs = load_stack(held and held.tag)
+    if not fs then return false end                                     -- PASS
+    local x, y, z, face = S.fl_ray(e.player, false)
+    local r, filled = S.fl_fill_event(e.player, held, x and 1 or 0, x or 0, y or 0, z or 0)
+    if r == -1 then return false end                                    -- cancelled: FAIL
+    if r == 1 then                                                      -- ALLOW
+        if not S.fl_player(e.player) then
+            held.count = held.count - 1
+            if held.count <= 0 then S.fl_set_hand(e.player, e.hand, filled)
+            else S.fl_give(e.player, filled); S.fl_set_hand(e.player, e.hand, held) end
         end
-        return false
+        return true
     end
+    if not x then return false end
+    if S.fl_modifiable(x, z) then
+        local n = NORMAL[face]
+        local tx, ty, tz = x + n[1], y + n[2], z + n[3]
+        if S.fl_can_edit(e.player, tx, ty, tz, face, held) then
+            local result = U.try_place_fluid(e.player, tx, ty, tz, held, fs)
+            if result and not S.fl_player(e.player) then
+                S.fl_stat(e.player, UB)
+                held.count = held.count - 1
+                -- the drained container, or a new ItemStack(this): the universal bucket with no tag
+                local empty = not stack_empty(result) and copy(result) or { item = UB, count = 1, damage = 0 }
+                if held.count <= 0 then S.fl_set_hand(e.player, e.hand, empty)
+                else S.fl_give(e.player, empty); S.fl_set_hand(e.player, e.hand, held) end
+                return true
+            end
+            return result ~= nil
+        end
+    end
+    return false
+end
+
+-- FluidRegistry.enableUniversalBucket and ForgeModContainer.registerItems: the one universal bucket, forge:bucketfilled
+-- (max stack 1, the misc tab, DispenseFluidContainer its dispenser behaviour, FluidBucketWrapper its capability)
+local function enable_universal_bucket()
+    if ub_enabled then return end
+    ub_enabled = true
+    sc.items.register { __namespace = "forge", name = "bucketfilled", max_stack = 1, creative_tab = "misc",
+                        on_use = bucket_use }
+    item_handlers[UB] = bucket_wrapper
+    dispense_container(UB)
+    S.fl_bucket()
+end
+-- ModelDynBucket's fluids (mod_lua_fluid.c ub_item_stack: the bucket's model per stack): every fluid of the
+-- registry by name, its still texture and isLighterThanAir (flipGas)
+local function universal_bucket_models()
+    local list = {}
+    for f in pairs(fluid_ids) do
+        local lighter = f.forge and f.forge_lighter or (not f.forge and f:lighter_than_air())
+        if f.still then list[#list + 1] = { f.name, f.still, lighter and true or false } end
+    end
+    S.fl_ubucket_models(list)
+end
+-- UniversalBucket.getSubItems: a filled bucket of each registered fluid it takes but water, lava and milk, in the
+-- registry's order (FluidRegistry.getRegisteredFluids), and the names the bucket's display name needs. The Forge
+-- layer's universal bucket (FluidRegistry.enableUniversalBucket from a Java mod, no Lua fluid with a bucket) is the
+-- same single item: the Lua side takes it as its own - FluidBucketWrapper its handler, isUniversalBucketEnabled -
+-- and leaves its name, uses and creative stacks to its Java side
+local function universal_bucket_settle()
+    universal_bucket_models()
+    if not ub_enabled and S.fl_item_exists(UB) then
+        ub_enabled = true
+        item_handlers[UB] = bucket_wrapper
+        return
+    end
+    if not ub_enabled then return end
+    local list = {}
+    local ordered = {}
+    for f, id in pairs(fluid_ids) do ordered[#ordered + 1] = { f, id } end
+    table.sort(ordered, function(a, b) return a[2] < b[2] end)
+    for _, p in ipairs(ordered) do
+        local f = p[1]
+        local entry = { f.name, f:unlocalized_name(), f.display_name or "" }
+        if f ~= WATER and f ~= LAVA and f.name ~= "milk" then
+            local h = bucket_wrapper({ item = UB, count = 1, damage = 0 })
+            local fs = fstack(f, BUCKET_VOLUME)
+            if fs and h:fill(fs, true) == fs.amount then entry[4] = h:container().tag end
+        end
+        list[#list + 1] = entry
+    end
+    S.fl_ubucket(UB, list)
 end
 
 ------------------------------------------------------------------------------------------------------------------------
@@ -1446,21 +1774,9 @@ function F.register(def)
             f:set_block(full(def.block))
         end
         if def.bucket then
-            -- FluidRegistry.addBucketForFluid: this fluid's own bucket item (UniversalBucket's, one item per fluid)
-            local bname = type(def.bucket) == "table" and def.bucket.name or (n .. "_bucket")
-            local bdef = type(def.bucket) == "table" and copy(def.bucket) or {}
-            bdef.name = bname
-            bdef.display_name = bdef.display_name or ((def.display_name or n) .. " Bucket")
-            bdef.texture = bdef.texture or bname
-            bdef.max_stack = 1
-            bdef.creative_tab = bdef.creative_tab or "misc"
-            local item = mod .. ":" .. bname
-            bdef.on_use = bucket_use(f.name, item)
-            sc.items.register(bdef)
-            bucket_items[f.name] = item
-            bucket_of_item[item] = f.name
-            item_handlers[item] = bucket_wrapper
-            S.fl_bucket()
+            -- FluidRegistry.addBucketForFluid: enableUniversalBucket, and the fluid among the bucket's
+            enable_universal_bucket()
+            bucket_items[f.name] = true
         end
     end
     return reg, is_default
@@ -1479,7 +1795,8 @@ function F.registered()
 end
 function F.id(f) f = fluid_arg(f); return f and fluid_ids[f] or -1 end
 function F.max_id() return max_id end
-function F.default_name(f) for k, v in pairs(masters) do if v == f then return k end end end
+function F.default_name(f) return master_name(f) end
+function F.is_default(f) return getmetatable(f) == Fluid and fluids[f.name] == f end   -- isFluidDefault
 function F.for_block(name)
     local id = S.fl_block_id(name)
     return id and fluid_for_id(id) or nil
@@ -1487,12 +1804,33 @@ end
 function F.stack(f, amount, tag) return fstack(f, amount, tag) end
 F.load_stack = load_stack
 function F.has_bucket(f) f = fluid_arg(f); return f ~= nil and bucket_items[f.name] ~= nil end
+-- FluidRegistry.addBucketForFluid(fluid): the fluid registered when it is not, the universal bucket enabled and the
+-- fluid among its fluids; false for a fluid that is not its name's default (Forge: a non-default fluid has no bucket)
+function F.add_bucket_for_fluid(f)
+    need_loading("sc.fluids.add_bucket_for_fluid")
+    if getmetatable(f) ~= Fluid then f = fluids[tostring(f):lower()] end
+    if f == nil then error("sc.fluids.add_bucket_for_fluid: a fluid expected", 2) end
+    if not masters[(f.mod or "minecraft") .. ":" .. f.name] then register_fluid(f, f.mod) end
+    if fluids[f.name] ~= f then return false end
+    enable_universal_bucket()
+    bucket_items[f.name] = true
+    return true
+end
+-- FluidRegistry.enableUniversalBucket (a mod that wants the bucket without a fluid of its own with one)
+function F.enable_universal_bucket() need_loading("sc.fluids.enable_universal_bucket"); enable_universal_bucket() end
+function F.universal_bucket_enabled() return ub_enabled end
 function F.bucket_fluids()
     local r = {}
     for _, n in ipairs(sorted_keys(bucket_items)) do r[#r + 1] = fluids[n] end
     return r
 end
-function F.bucket_item(f) f = fluid_arg(f); return f and bucket_items[f.name] end
+-- FluidUtil.getFilledBucket(new FluidStack(f, 1000)): the stack, or nil when the fluid has no bucket
+function F.bucket_item(f)
+    f = fluid_arg(f)
+    local fs = f and fstack(f, BUCKET_VOLUME)
+    local b = fs and filled_bucket(fs)
+    return b and not stack_empty(b) and b or nil
+end
 F.tank = new_tank
 F.density = function(x, y, z) return density_at(x, y, z) end           -- BlockFluidBase.getDensity(world, pos)
 F.temperature = function(x, y, z) return temperature_at(x, y, z) end   -- getTemperature(world, pos)
@@ -1508,26 +1846,81 @@ function F.container(def)
     if type(d.empty) == "string" and d.empty ~= "consume" then d.empty = full(d.empty) end
     item_handlers[full(def.item)] = function(stack) return itemstack_handler(stack, d) end
 end
--- sc.fluids.item_handler(items, fn(stack) -> handler): a mod's own IFluidHandlerItem for its items
+-- ItemFluidContainer: an item whose capability is a FluidHandlerItemStack of the capacity (initCapabilities)
+function F.item_container(item, capacity)
+    need_loading("sc.fluids.item_container")
+    if type(item) ~= "string" or type(capacity) ~= "number" then error("sc.fluids.item_container(item, capacity)", 2) end
+    F.container { item = item, capacity = capacity }
+end
+-- TileFluidHandler: a tile type's fluid_handler giving, from every side, one FluidTank of the capacity (a bucket's
+-- worth by default), written into the tile's record at its root as Forge's writeToNBT does (G.tile_root_save) -
+-- sc.tiles.register{..., fluid_handler = sc.fluids.tile_handler()}
+function F.tile_handler(capacity)
+    capacity = floor(capacity or BUCKET_VOLUME)
+    local fn = function(tile, side) return tile_tank(tile, capacity) end
+    tile_handler_caps[fn] = capacity
+    return fn
+end
+-- BlockDispenser.DISPENSE_BEHAVIOR_REGISTRY.putObject(item, DispenseFluidContainer.getInstance())
+function F.dispense_container(item)
+    need_loading("sc.fluids.dispense_container")
+    if type(item) ~= "string" then error("sc.fluids.dispense_container(item)", 2) end
+    dispense_container(full(item))
+end
+-- sc.fluids.item_handler(items, fn(stack) -> handler | nil): AttachCapabilitiesEvent<ItemStack> with a provider of
+-- FLUID_HANDLER_ITEM_CAPABILITY for those items' stacks ("*": every stack), any item's, a vanilla one's too; asked
+-- after the item's own (a bucket's wrapper) and the providers attached before it, nil for a stack it has none for
 function F.item_handler(items, fn)
     if type(items) == "string" then items = { items } end
     if type(fn) ~= "function" then error("sc.fluids.item_handler(items, function(stack) -> handler)", 2) end
-    for _, i in ipairs(items) do item_handlers[full(i)] = fn end
+    local mod = S.cur_mod()
+    for _, i in ipairs(items) do
+        local k = i == "*" and "*" or full(i)
+        attached[k] = attached[k] or {}
+        attached[k][#attached[k] + 1] = { fn = fn, mod = mod }
+    end
 end
--- FluidEvent: sc.fluids.on("filling" | "draining" | "spilled" | "motion", fn(e))
-function F.on(kind, fn)
-    if not fluid_listeners[kind] then error("a fluid event is filling, draining, spilled or motion", 2) end
-    table.insert(fluid_listeners[kind], { fn = fn, mod = S.cur_mod() })
+-- FluidEvent: sc.fluids.on("filling" | "draining" | "spilled" | "motion", fn(e [, priority])) is sc.on("fluid_<kind>", ...)
+function F.on(kind, fn, ...)
+    if not FLUID_EVENT_KINDS[kind] then error("a fluid event is filling, draining, spilled or motion", 2) end
+    return sc.on("fluid_" .. kind, fn, ...)
 end
--- FluidEvent.fireEvent for a mod's own spills and motions
-function F.fire(kind, fluid, x, y, z, amount)
-    if not fluid_listeners[kind] then error("a fluid event is filling, draining, spilled or motion", 2) end
-    fire_fluid_event(kind, fluid, { x = x, y = y, z = z, dimension = cur_dim() }, nil, amount)
+-- FluidEvent.fireEvent for a mod's own spills and motions (and fills and drains of a tank of its own)
+function F.fire(kind, fluid, x, y, z, amount, tank)
+    if not FLUID_EVENT_KINDS[kind] then error("a fluid event is filling, draining, spilled or motion", 2) end
+    fire_fluid_event(kind, fluid, { x = x, y = y, z = z, dimension = cur_dim() }, tank, amount)
+end
+-- the Lua mods' fluids for the Forge layer's FluidRegistry (mods.h g_lua_fluids_hook; slopcraft.forge.Registrar
+-- luaFluid registers each before any Forge mod's preInit): every default fluid of a Lua mod, by number, and "U" when a
+-- Lua mod enabled the universal bucket
+function G.fluids_for_forge()
+    local ordered = {}
+    for f, id in pairs(fluid_ids) do
+        if not f.forge and f ~= WATER and f ~= LAVA then ordered[#ordered + 1] = { f, id } end
+    end
+    table.sort(ordered, function(a, b) return a[2] < b[2] end)
+    local out = {}
+    for _, p in ipairs(ordered) do
+        local f = p[1]
+        local function s(v) return (tostring(v or ""):gsub("[\t\n]", " ")) end
+        out[#out + 1] = table.concat({ s(f.name), s(f.mod), s(f.still), s(f.flowing), s(f.overlay), s(f.density),
+            s(f.temperature), s(f.viscosity), s(f.luminosity), f.gaseous and "1" or "0", s(f.color), s(f.block),
+            bucket_items[f.name] and "1" or "0", s(f.unlocalized) }, "\t")
+    end
+    if ub_enabled then out[#out + 1] = "U" end
+    return table.concat(out, "\n")
+end
+
+-- the event's getFluid, for mod_lua.c's event table
+function G.fluid_event_stack(name, amount, tag)
+    local s = fstack(name, amount)
+    if s and type(tag) == "table" and next(tag) ~= nil then s.tag = tag end
+    return s
 end
 
 on("lifecycle", function(phase)
-    if phase == "ready" then settle(); S.fl_hook() end
+    if phase == "ready" then settle(); import_forge_fluids(); S.fl_hook(); universal_bucket_settle() end
 end)
 on("world", function(dim, op)
-    if op == "load" then settle(); S.fl_hook() end
+    if op == "load" then settle(); import_forge_fluids(); S.fl_hook() end
 end)

@@ -273,11 +273,15 @@ static void win_close(Screen *s, Game *g) {
     free(d->lines);
     free(d);
     s->data = NULL;
-    sound_set_music_context(0, 0);
+}
+
+static void win_closed(Screen *s, Game *g) {
+    (void)g;
+    if (s->data) sound_set_music_context(0, 0);
 }
 
 static const ScreenClass WIN_GAME_CLASS = {"GuiWinGame", win_init, win_draw, win_tick, win_key, NULL, NULL, NULL, NULL,
-                                           win_close, 1};
+                                           win_close, 1, win_closed};
 
 Screen *screen_win_game(int poem, void (*on_finished)(Game *g)) {
     WinGame *d = xcalloc(1, sizeof *d);

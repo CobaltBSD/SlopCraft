@@ -464,6 +464,51 @@ static void c_wheel(int handle, int x, int y, int notches) {
     mods_unlock();
 }
 static int c_pauses(int handle) { return slot_question("gui_pauses", handle, 0, NULL, 1); }
+/* GuiScreen.mouseClickMove */
+static void c_drag(int handle, int x, int y, int button) {
+    mods_lock();
+    if (modlua_glue_fn("gui_drag")) {
+        lua_pushinteger(L, handle); lua_pushinteger(L, x); lua_pushinteger(L, y); lua_pushinteger(L, button);
+        modlua_glue_call(4, 0);
+    }
+    mods_unlock();
+}
+
+/* GuiContainer.renderHoveredToolTip of the mod's container (def.tooltip): true - it drew its own through the draw
+ * object (replayed now) or none; a list of lines - renderToolTip with those (getItemToolTip's answer); nil - vanilla's */
+static int c_tooltip(int handle, int index, const ItemStack *st, int mx, int my) {
+    LuaScreen *s = screen_of(handle);
+    int r = 0;
+    const char *lines[32];
+    int n = 0;
+    if (!s) return 0;
+    mods_draw_clear(&s->list);
+    mods_lock();
+    if (modlua_glue_fn("gui_tooltip")) {
+        lua_pushinteger(L, handle);
+        lua_pushinteger(L, index);
+        if (st && !stack_empty(st)) modlua_push_stack(L, st); else lua_pushnil(L);
+        lua_pushinteger(L, mx);
+        lua_pushinteger(L, my);
+        ModDrawList *prev = modlua_draw_begin(&s->list, 0.0f, g_game.scaled_width, g_game.scaled_height);
+        modlua_glue_call(6, 1);
+        modlua_draw_end(prev);
+        if (lua_istable(L, -1)) {
+            static char keep[32][256];
+            for (int i = 1; i <= (int)lua_objlen(L, -1) && n < 32; i++) {
+                lua_rawgeti(L, -1, i);
+                if (lua_isstring(L, -1)) { snprintf(keep[n], sizeof keep[n], "%s", lua_tostring(L, -1)); lines[n] = keep[n]; n++; }
+                lua_pop(L, 1);
+            }
+            r = 1;
+        } else r = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+    }
+    mods_unlock();
+    if (s->list.nops) mods_draw_replay(&s->list);
+    if (n) gui_draw_tooltip(&g_game, lines, n, mx, my);
+    return r;
+}
 
 /* the client's prediction of a click, by the server's rules (Slot.isItemValid / getSlotStackLimit / canTakeStack) */
 static int c_slot_rule(int handle, int index, int op, const ItemStack *st) {
@@ -474,7 +519,8 @@ static int c_slot_rule(int handle, int index, int op, const ItemStack *st) {
 
 static const NetForgeGuiHooks LUA_SCREEN_HOOKS = {
     .draw = c_draw, .mouse = c_mouse, .key = c_key, .tick = c_tick, .resize = c_resize, .closed = c_closed,
-    .wheel = c_wheel, .pauses = c_pauses, .slot_rule = c_slot_rule, .transfer = transfer_by_glue,
+    .wheel = c_wheel, .pauses = c_pauses, .slot_rule = c_slot_rule, .transfer = transfer_by_glue, .tooltip = c_tooltip,
+    .drag = c_drag,
 };
 
 /* FML's OpenGui for a Lua mod (the server's OpenGui message): the glue's client side of the container - its size and

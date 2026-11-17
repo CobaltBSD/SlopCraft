@@ -135,4 +135,7 @@ int  loot_fill_tile(World *w, Nbt *tile, int slot_count, float luck);
 /* defined in crafting.c and used elsewhere (they had no prototype) */
 int crafting_recipe_exists(const char *name);
 
+/* loot.c */
+void loot_set_world_dir(const char *save_dir);
+
 #endif

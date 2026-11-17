@@ -820,7 +820,6 @@ static jboolean JNICALL n_harvest(JNIEnv *env, jclass c, jint dim, jint id, jint
 
 /* World.spawnEntity of one of vanilla's classes a mod made (a falling block, an arrow): the engine's entity of that
  * type, made from what the object's writeToNBT says, so it flies or falls as the engine's own */
-void projectile_set_shooter(Entity *e, Entity *shooter);    /* projectiles.c */
 
 static jint JNICALL n_spawn_nbt(JNIEnv *env, jclass c, jint dim, jbyteArray data, jint owner) {
     World *w = world_of(dim, 0);
@@ -881,7 +880,6 @@ static jlong JNICALL n_world_info_field(JNIEnv *env, jclass c, jint dim, jboolea
     return *f;
 }
 
-void player_set_active_hand(Entity *player, int hand);     /* item_use.c */
 
 static void JNICALL n_client_use(JNIEnv *env, jclass c, jint id, jint dim, jint hand) {
     Entity *e = entity_of(dim, 1, id);

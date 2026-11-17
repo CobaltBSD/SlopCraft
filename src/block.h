@@ -168,6 +168,8 @@ enum {
     BF_FOREIGN_PROPS    = 1 << 9,   /* a mod's block with properties of its own, which vanilla's may equal (hook below) */
     BF_MOD_LIQUID       = 1 << 10,  /* a mod's BlockLiquid subclass: drawn and flowing as vanilla's water or lava */
     BF_MOD_FLUID        = 1 << 11,  /* a Forge IFluidBlock: its own code flows it, and it answers for its fill level */
+    BF_FLUID_LIGHT      = 1 << 12,  /* a BlockFluidBase: getPackedLightmapCoords is the brighter of it and the block past its surface */
+    BF_FLUID_LIGHT_DOWN = 1 << 13,  /* ... which is below it (densityDir 1, a gas), not above */
 };
 
 #define MAX_BLOCK_PROPS 10
@@ -269,5 +271,12 @@ int blk_is_block_normal_cube(BState s);
 void block_set_light_level(Block *b, float f);
 void block_set_resistance(Block *b, float r);
 void block_set_hardness(Block *b, float h);
+
+/* soundtype.c */
+float sound_type_volume(SoundTypeId t);
+float sound_type_pitch(SoundTypeId t);
+const char *sound_type_break(SoundTypeId t);
+const char *sound_type_step(SoundTypeId t);
+const char *sound_type_hit(SoundTypeId t);
 
 #endif

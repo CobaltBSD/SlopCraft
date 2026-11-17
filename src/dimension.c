@@ -25,6 +25,8 @@
 #include "particles.h"
 #include "blocks_internal.h"
 #include "dragon_fight.h"
+#include "entity_internal.h"
+#include "server_internal.h"
 #include <stdlib.h>
 #include <string.h>
 

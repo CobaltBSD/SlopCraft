@@ -289,7 +289,13 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         below $y = 31$ a TF biome's underground list), then \java{WorldEvent.PotentialSpawns} --- with each entry's
         \java{EntitySpawnPlacementRegistry} type, and a new chunk's herds come from the biome's own
         \java{getSpawnableList} and \java{getSpawningChance}; vanilla's tables (their slimes, zombies and creepers on
-        Twilight Forest's surface) are only for vanilla's biomes. \java{Entity.changeDimension} travels, with the
+        Twilight Forest's surface) are only for vanilla's biomes. In a vanilla world the engine's own list (the
+        biome's, or a swamp hut's, a monument's or a fortress's) goes through \java{WorldEvent.PotentialSpawns} as
+        \java{ForgeEventFactory.getPotentialSpawns} has it, both where \java{getSpawnListEntryForTypeAt} draws a pack
+        and where \java{canCreatureTypeSpawnHere} checks the next position: a handler's removals and additions are
+        the list the spawner draws from, its cancel leaves nothing, and an entry it adds is found again by
+        \java{list.contains} when it is the same \java{SpawnListEntry} object (\java{Worldgen.potentialSpawns}),
+        before the Lua mods' handlers see the list. \java{Entity.changeDimension} travels, with the
         coordinates scaled by the providers' movement factors and the player placed by vanilla's teleporter;
         \java{changeDimension(dim, teleporter)} lets a mod's own \java{ITeleporter} (or \java{Teleporter} subclass)
         place the player instead. A mod that moves an entity
@@ -331,7 +337,10 @@ mod's blockstate and model JSON is loaded by Forge's
         the ones the engine draws. A model that places itself per perspective (\java{handlePerspective}) is held and
         shown as it asks, and the colour handlers of \java{BlockColors} and \java{ItemColors} tint a mod's quads with
         what they answer for each state and item subtype --- and for each position, when the handler reads the world
-        (a painted cable's tile entity). A block whose handler alone follows the position (Twilight Forest's leaves,
+        (a painted cable's tile entity). A handler a mod registers for one of vanilla's tinted blocks or items
+        (\java{Blocks.GRASS}, \java{Items.LEATHER\_BOOTS}, \ldots) replaces vanilla's there, as Forge's maps do;
+        the engine tints with it (per position when it answers by position, for tint index 0), and vanilla's own
+        handlers, which \java{BlockColors} holds as Forge's does, stay the engine's. A block whose handler alone follows the position (Twilight Forest's leaves,
         coloured by the biomes around them) keeps its state's model and is asked for its colours only, for the tint
         indices its quads use; the positions of a chunk that arrives, or around a block that changes, go to the JVM
         in one call (\java{Models.resolveMany}). An item whose model is \texttt{builtin/entity} is drawn by its
@@ -449,7 +458,9 @@ mod's blockstate and model JSON is loaded by Forge's
         in \texttt{Level} or beside it --- is in the region file and comes back to its \texttt{Load}. A world keeps
         one \java{Chunk} per loaded chunk, so a handler's chunk is the same object every time it is handed one, with
         Forge's chunk capabilities (\java{AttachCapabilitiesEvent<Chunk>}), saved in the chunk's
-        \texttt{Level.ForgeCaps} and read back as it loads. The compound crosses to Java only while a handler
+        \texttt{Level.ForgeCaps} and read back as it loads; the Lua mods' chunk capabilities are in the same
+        compound, each provider's entry under its own name, neither front end's write dropping the other's (one
+        \java{CapabilityDispatcher} per chunk in Forge). The compound crosses to Java only while a handler
         listens for the event or a chunk has capabilities.
   \item[Data fixers] There is one data fixer, as in Forge: \java{FMLCommonHandler.getDataFixer},
         \java{FMLClientHandler}'s, \java{Minecraft}'s and \java{MinecraftServer}'s are the same
@@ -460,10 +471,22 @@ mod's blockstate and model JSON is loaded by Forge's
         carries \texttt{ForgeDataVersion} --- \texttt{minecraft} 1343 and each mod's version --- beside
         \texttt{DataVersion}, as \java{writeVersionData} writes it. As such data loads, each mod whose version there
         is older than its own (or that it does not name) has its fixes of each type the data holds that are newer than
-        that version run on it, in its \java{ModFixs}' order, after vanilla's fixes and before vanilla's walkers carry
-        the fixer into the chunk's entities, tile entities and their items, as \java{CompoundDataFixer.process} runs
-        them. A mod's walkers (\java{registerWalker}) run on every compound of their type after vanilla's, and the
-        \java{IDataFixerData} they are handed carries the engine's fixer into what they find. A compound crosses to
+        that version run on it, in its \java{ModFixs}' order, as \java{CompoundDataFixer.process} runs them: the
+        fixers --- vanilla's (\texttt{minecraft}) and every mod's, Java or Lua --- in its \texttt{modFixers}
+        \java{HashMap}'s order, and after each one's fixes every walker of the type (vanilla's, then the mods'
+        \java{registerWalker} ones), which carries the fixer into the chunk's entities, tile entities and their items;
+        so the walkers run once for each out-of-date fixer, and the nested data goes through the same loop
+        (\src{src/datafix.c} \texttt{process}). \texttt{ForgeDataVersion}'s \texttt{minecraft} stands for the data's
+        vanilla version, as \java{getVersions} reads it. A mod's walkers run on every compound of their type after vanilla's, and the
+        \java{IDataFixerData} they are handed carries the engine's fixer into what they find and answers
+        \java{getVersion} with the version the data was written with (\texttt{datafix\_data\_version}), as Forge's
+        holder does; a walker gets the data's \texttt{DataVersion}. A fix or walker that throws fails the load, the
+        exception leaving \java{CompoundDataFixer.process} as in Forge: a player file is not read
+        (\java{SaveHandler.readPlayerData}'s catch), \src{level.dat} counts as unreadable, and a chunk is not read and
+        generates again --- vanilla's \java{ChunkProviderServer.loadChunkFromFile} catch, which the engine's chunk
+        loader keeps for every fixer exception; Forge's own \java{ChunkIOExecutor} would let it reach the server tick
+        and crash the game. \src{java/testmods/fixtest}, run by \texttt{sh tests/run.sh forgefix}, saves a world at
+        one data version and opens it at the next. A compound crosses to
         Java only for a mod that has a fix of its type newer than the data. A world saved with no mod that has a data
         version is written exactly as before; what a mod runs through the fixer itself (its own files, vanilla's
         \java{TemplateManager} reading a structure) is Forge's code over the same object. The Lua mods have the
@@ -562,7 +585,8 @@ mod's blockstate and model JSON is loaded by Forge's
         registry when none of their own recipes matches (\java{CraftingManager.findMatchingRecipe}, then the recipe's \java{getCraftingResult}
         and \java{getRemainingItems}); a furnace asks \java{FurnaceRecipes} and the fuel handlers; and every chunk's
         populate ends with \java{GameRegistry.generateWorld}, so a mod's \java{IWorldGenerator} places its ores and
-        trees, seeded as Forge seeds them (\src{java/full/slopcraft/forge/Recipes.java}, \java{Worldgen}). As on
+        trees, seeded as Forge seeds them (\src{java/full/slopcraft/forge/Recipes.java}, \java{Worldgen}), in one list with
+        the Lua mods' structures sorted by weight (\java{Worldgen.generators} runs the weights around theirs). As on
         a \java{WorldServer}, reading a block of a chunk that is not loaded loads or generates it, so a tree at the
         edge of the generated area grows over real terrain; IndustrialCraft's ores and rubber trees come out block for
         block as its code places them under Forge. The engine's own generator, populating the chunks around them
@@ -610,7 +634,20 @@ mod's blockstate and model JSON is loaded by Forge's
         (\java{getFilledPercentage}, which \java{ForgeHooks.isInsideOfMaterial} asks) and pushes what swims in it
         (\java{modifyAcceleration}); a \java{BlockLiquid} subclass is drawn and flows as vanilla's liquids. Buckets post
         \java{FillBucketEvent}, and the universal bucket (\java{FluidRegistry.enableUniversalBucket}) is registered
-        and picks a Forge fluid up. Bone meal posts \java{BonemealEvent} and grows a mod's \java{IGrowable}
+        and picks a Forge fluid up; when a Lua mod has registered \texttt{forge:bucketfilled} first, Forge's
+        \java{UniversalBucket} stands for that one item instead of a second --- the registry's entry of the name, by a
+        Forge override that keeps its number (\src{slopcraft.forge.Registrar}) ---, and
+        both front ends draw it per fluid through the engine's item-model hook (\java{ModelDynBucket}). Forge has one
+        \java{FluidRegistry}: the Lua mods' fluids are registered in it before any Forge mod's pre-initialisation
+        (\src{slopcraft.forge.Registrar.luaFluid}: each under its Lua mod's id, its block's stand-in its block, its
+        bucket by \java{addBucketForFluid}, the universal bucket enabled when a Lua mod enabled it), so a Forge mod's
+        \java{FluidUtil.getFluidContained} of a bucket of a Lua fluid, its tanks and its lookups see them, and the
+        Java mods' fluids join the Lua side's registry. A \java{BlockFluidBase}'s light is its
+        \java{getPackedLightmapCoords}' (the brighter of its block and the one past its surface). The view from inside a \java{BlockFluidBase} is its own (the fluid's fog colour
+        within it, the block past its surface otherwise: \src{slopcraft.forge.Blocks.fluid}, \src{render\_world.c}),
+        and \java{FluidEvent} is on the bus the Lua mods share: a Java \java{FluidTank}'s event reaches the Lua
+        handlers after the Forge ones, and a Lua tank's reaches the Forge handlers
+        (\src{java/full/slopcraft/forge/FluidEvents.java}). Bone meal posts \java{BonemealEvent} and grows a mod's \java{IGrowable}
         (IndustrialCraft's rubber sapling).
   \item[Sound] \java{SoundHandler.playSound} plays a sound event through the engine's mixer, and a mod that drives
         paulscode's \java{SoundSystem} itself --- IndustrialCraft's machine loops and its positional sources --- is
@@ -738,10 +775,39 @@ mod's blockstate and model JSON is loaded by Forge's
         at the engine's positions, a player's slot over the player's \java{InventoryPlayer} and the others reading
         what the engine shows in them, and \java{getSlotUnderMouse} is the slot the engine's screen found under the
         pointer, as vanilla's \java{hoveredSlot} (JEI's \emph{R} and \emph{U} on a slot). \java{InitGuiEvent}
-        when it opens or is resized (a mod adds a button of its own), \java{DrawScreenEvent} and
+        when it opens or is resized, as \java{setWorldAndResolution} posts it: \emph{Pre} before the engine lays the
+        screen out, with the \java{buttonList} as it stands (cancelled, the screen is not laid out and the list not
+        cleared), \emph{Post} after, with the screen's own buttons in the list as vanilla's \java{initGui} put them
+        there --- a mod moves, relabels, disables, hides or removes them, or adds a button of its own; the engine's
+        screen follows the list (\java{Guis.EngineButton}, \texttt{screen\_buttons\_set} in \src{src/game.c}).
+        Every button vanilla keeps in \java{buttonList} is there: the options screens' sliders and option buttons,
+        the controls screen's (not the key list's, which vanilla keeps in its \java{GuiKeyBindingList}), Video
+        Settings' Done (its options are the row list's), the inventory's and the crafting table's recipe-book button
+        (id 10), the creative screen's page buttons (Forge's 101 and 102, when a mod added a tab) and the villager's
+        trade arrows, and the beacon's (confirm, $-1$, and cancel, $-2$, from \java{initGui}; the power buttons, 100 on,
+        added by the screen's first \java{updateScreen} after it, so they are in the list a mod kept from
+        \java{InitGuiEvent} a tick later; choosing a power clears the list --- a mod's buttons with it --- and makes
+        them again, as \java{GuiBeacon.actionPerformed} does) --- the screen's own list first, then those it keeps
+        elsewhere (\texttt{screen\_button\_ref}, \texttt{screen\_button\_add}). A press on a button of the list
+        goes through \java{mouseClicked}'s loop as Forge's does: the screen's own buttons, then the mods'; every one the
+        press is on, in the list's order (buttons over each other each in turn), posts
+        \java{ActionPerformedEvent.Pre} (cancelled, nothing is done and the loop ends), its sound plays, the screen's
+        \java{actionPerformed} gets it --- a mod's button too: the screen switches on its id as vanilla's does, so a
+        mod's button of id 4 on the pause menu is Back to Game and one of an id the screen does not know does nothing
+        --- and \emph{Post} follows while the screen is up. An action (or a \emph{Pre} handler) that puts another
+        screen up does not end the loop, as it does not in Forge: the old screen is kept until the press is over and
+        the loop goes on over its list --- \emph{Pre} for the old screen (its view and the mods' buttons on it, as they
+        were), the sound, the old screen's \java{actionPerformed}, no \emph{Post} --- and then over the rest of its
+        \java{mouseClicked} (its fields). The book's page buttons are in its list as vanilla's are. A screen whose vanilla \java{mouseClicked} returns before
+        calling its superclass's runs no loop: a chat component \java{GuiChat} handled, a written book's page component
+        whose click was used, the controls screen binding a
+        key, a press on a creative tab, the recipe book taking a press presses no mod's button under it. The button
+        \java{setButton} leaves is the one \java{actionPerformed} gets: another of the screen's (a mod's button can stand for Options), or a
+        mod's (a mod's button of id 200 on the options screen is Done), \emph{Post} then carrying it.
+        \java{DrawScreenEvent} and
         \java{BackgroundDrawnEvent} each frame (an overlay beside a container, JEI's item list), \java{MouseInputEvent}
         and \java{KeyboardInputEvent.Pre} before the screen sees its input (a mod's overlay takes what is its own),
-        \java{KeyboardInputEvent.Post} after it while the screen is still up (where JEI shows recipes), and
+        their \emph{Post} after it while the screen is still up (where JEI shows recipes), and
         \java{ActionPerformedEvent} for a button; what the mods draw is drawn over the engine's screen
         (\src{src/game.c} \texttt{g\_forge\_screen\_event\_hook}, \java{Guis.engineScreenDraw}). A mod's screen
         shown over a container screen (JEI's recipes) leaves it open behind, as vanilla's \java{displayGuiScreen}
@@ -754,7 +820,11 @@ mod's blockstate and model JSON is loaded by Forge's
         (AppleSkin draws its saturation over the food bar). A cancelled \java{Pre} leaves its element out --- no
         \java{Post} for it, nothing added to the bar heights, and the engine does not draw that part of the HUD
         (\java{ALL}: none of it); because the layer's HUD pass runs after the engine's HUD, whose drawing it records its
-        mods' over, the engine leaves the element out from the next frame on; FML's \java{RenderTickEvent} brackets the frame, and
+        mods' over, the engine leaves the element out from the next frame on. Inside \java{BOSSHEALTH} each boss bar
+        the engine drew gets \java{RenderGameOverlayEvent.BossInfo} and its \java{Post(BOSSINFO)}, as
+        \java{GuiBossOverlay.renderBossHealth} posts them: a \java{BossInfoClient} with the bar's uuid, name,
+        percentage, colour, overlay and flags, its $x$ and $y$, and an increment a handler may change (the next bar
+        is that much lower); a cancelled bar is not drawn, both again from the next frame on; FML's \java{RenderTickEvent} brackets the frame, and
         \java{WorldTickEvent} is posted for the server's worlds only, as FML posts it.
   \item[Textures a mod makes] A \java{DynamicTexture}'s pixels (a picture a mod draws, a map tile) are the
         engine's texture under the name it is bound by --- the resource the \java{TextureManager} registered it as
@@ -793,7 +863,12 @@ mod's blockstate and model JSON is loaded by Forge's
         \texttt{forgeChunkLoading.cfg}, \texttt{forcedchunks.dat} and the mods' loading callbacks); the chunks its
         tickets hold are kept loaded by the engine however far the players are, loaded when forced, and random-ticked
         as a chunk near a player is (\src{java/full/slopcraft/forge/ChunkLoading.java}, \texttt{world\_force\_chunk} in
-        \src{src/world.c}).
+        \src{src/world.c}). \java{saveWorld} writes the file from the layer's tickets alone; right after that write,
+        on the same file IO thread, the Lua mods' tickets are put back in (\texttt{g\_mods\_forced\_merge\_hook}).
+        \src{src/world.c}). As on Forge's one bus, every ticket's \java{ForceChunkEvent} and \java{UnforceChunkEvent}
+        reaches both kinds of mod: a Lua mod's ticket's are posted here too, with a \java{Ticket} of the Lua mod's id
+        over the chunk (\java{ChunkLoading.luaTicket}), and a Forge mod's reach the Lua mods' handlers after this
+        bus's.
   \item[Commands, functions and chat] \java{MinecraftServer.getCommandManager} runs a command through the engine's
         own command table (\java{executeCommand}, with the sender's position and permission), and lists its names;
         \java{getFunctionManager} is vanilla's \java{FunctionManager} over the world's \texttt{data/functions} (an

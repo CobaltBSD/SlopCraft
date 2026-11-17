@@ -77,6 +77,8 @@ public final class TerrainEvents {
             if (ev.hasListeners(BiomeEvent.GetGrassColor.class)) m |= 1 << GRASS_COLOR;
             if (ev.hasListeners(BiomeEvent.GetFoliageColor.class)) m |= 1 << FOLIAGE_COLOR;
             if (ev.hasListeners(BiomeEvent.GetWaterColor.class)) m |= 1 << WATER_COLOR;
+            // [forgegui] bit 16: WorldEvent.PotentialSpawns for a vanilla world's lists (Worldgen.potentialSpawns)
+            if (ev.hasListeners(net.minecraftforge.event.world.WorldEvent.PotentialSpawns.class)) m |= 1 << 16;
         } catch (Throwable t) {
             Host.log(1, "forge: the terrain event listeners: " + t);
         }

@@ -13,10 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
-Screen *screen_entity_container(Game *g, int kind, int entity_id);   /* gui_entity.c */
 
 /* GuiKind (blocks_containers.c) */
 enum {
@@ -426,22 +423,37 @@ static void workbench_book_button_pos(ContainerScreen *cs, Game *g, int *x, int 
 }
 
 static void workbench_layout(ContainerScreen *cs, Game *g) {
+    int bx, by;
     if (!g_workbench_book) return;
     cs->left = recipe_book_layout(g_workbench_book, cs, g, g->scaled_width, g->scaled_height);
+    workbench_book_button_pos(cs, g, &bx, &by);
+    cs_book_button_init(cs, bx, by);
 }
 
+/* GuiCrafting.actionPerformed: the recipe button toggles the book ([forgegui3] a mod's button of its id too) */
+static void workbench_book_action(Screen *s, Game *g, Button *act) {
+    ContainerScreen *cs = s->data;
+    if (act->id != 10) return;
+    recipe_book_toggle(g_workbench_book, cs, g);
+    workbench_book_button_pos(cs, g, &cs->book_button.x, &cs->book_button.y);
+}
+
+/* GuiCrafting.mouseClicked: the recipe book first; it taking the press, or a narrow screen's open book, returns before
+ * super.mouseClicked - [forgegui4] no button of the list is pressed then, the mods' neither; then the buttons */
 static int workbench_pre_click(ContainerScreen *cs, Game *g, int mx, int my, int button) {
     if (!g_workbench_book) return 0;
-    int bx, by;
-    workbench_book_button_pos(cs, g, &bx, &by);
-    if (button == 0 && recipe_book_button_hit(bx, by, mx, my)) {
-        gui_play_click();
-        recipe_book_toggle(g_workbench_book, cs, g);
-        return 1;
-    }
-    if (recipe_book_mouse_down(g_workbench_book, cs, g, mx, my, button)) return 1;
-    recipe_book_slot_clicked(g_workbench_book, 0);
+    int r = recipe_book_mouse_down(g_workbench_book, cs, g, mx, my, button);
+    if (r == 1 || (recipe_book_narrow(g_workbench_book) && recipe_book_visible(g_workbench_book))) { screen_press_consumed(); return 1; }
+    /* super.mouseClicked: the loop, then - [forgegui5] whatever it did - the slot code (cs_mouse_down) */
+    if (cs_book_button_press(cs, mx, my, button, workbench_book_action) == 2) return 1;
     return 0;
+}
+
+/* GuiCrafting.handleMouseClick: GuiContainer's (the window click), then recipeBookGui.slotClicked(slot) - the ghost
+ * recipe dropped for a click on a slot (not on none: -999 outside the window) numbered up to 9 */
+static void workbench_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
+    cs_default_handle_click(cs, g, slot, button, type);
+    if (slot >= 0) recipe_book_slot_clicked(g_workbench_book, slot);
 }
 
 static int workbench_pre_key(ContainerScreen *cs, Game *g, int key, uint32_t chr) {
@@ -454,11 +466,7 @@ static void workbench_bg(ContainerScreen *cs, Game *g, int mx, int my, float par
     tex_bind(WORKBENCH_TEXTURE);
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
-    if (g_workbench_book) {
-        int bx, by;
-        workbench_book_button_pos(cs, g, &bx, &by);
-        recipe_book_draw_button(g_workbench_book, bx, by, WORKBENCH_TEXTURE, 0, 168, mx, my);
-    }
+    if (g_workbench_book) cs_book_button_draw(cs, WORKBENCH_TEXTURE, 0, 168, mx, my);
 }
 
 static void workbench_fg(ContainerScreen *cs, Game *g, int mx, int my) {
@@ -516,6 +524,7 @@ static Screen *open_workbench(Game *g, int x, int y, int z) {
     cs->layout = workbench_layout;
     cs->pre_click = workbench_pre_click;
     cs->pre_key = workbench_pre_key;
+    cs->handle_click = workbench_handle_click;
     return container_screen_open(cs);
 }
 

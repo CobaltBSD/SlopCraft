@@ -5,12 +5,13 @@
 #include "gen_biome.h"   /* gen_provider_biomes, biome_get (ItemMap.renderBiomePreviewMap) */
 #include "server.h"      /* server_player_name: map decorations are keyed by it */
 #include "stats.h"       /* stat.useItem of the empty map and the books */
+#include "tile_tick.h"
+#include "server_internal.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);                      /* tileentity.c */
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);    /* item.c */
 Nbt *nbt_clone(const Nbt *t);                                     /* item.c */
 void player_toss_stack(Player *p, ItemStack st, int trace);       /* gui_inventory.c: EntityPlayer.dropItem */
@@ -919,7 +920,6 @@ void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t 
 
 /* ================================================================== item hooks */
 void book_open(Player *p, int hand, int is_unsigned);   /* gui_book.c */
-void sv_send_open_book(ServerPlayer *sp, int hand, int resolved_main);   /* server_send.c */
 
 int item_extra_right_click(const Item *it, World *w, Entity *player, int hand) {
     if (!it || !player || player->kind != ENT_PLAYER || !player->player) return 0;

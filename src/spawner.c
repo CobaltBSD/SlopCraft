@@ -211,25 +211,32 @@ static void possible_creatures(World *w, int cat, int x, int y, int z, SpawnList
  * getPotentialSpawns (WorldEvent.PotentialSpawns), which a Lua listener may change or cancel (nothing spawns); NULL
  * without mods. A world of a mod's own generator or biome has had the Forge layer's event in mod_spawn_list. */
 int (*g_mods_potential_spawns_hook)(World *w, int cat, int x, int y, int z, ModSpawnEntry *e, int *orig, int n, int max);
+/* [forgegui] the Forge layer's WorldEvent.PotentialSpawns for the engine's own lists (a vanilla world's biome or
+ * structure list), before the Lua mods' as on Forge's one bus: the same list, its entries' orig as above; NULL without
+ * the layer */
+int (*g_forge_potential_spawns_hook)(World *w, int cat, int x, int y, int z, ModSpawnEntry *e, int *orig, int n, int max);
 
 static void potential_spawns(World *w, int cat, int x, int y, int z, SpawnList *out) {
     possible_creatures(w, cat, x, y, z, out);
-    if (!g_mods_potential_spawns_hook) return;
+    int forge = g_forge_potential_spawns_hook && out->source != SRC_MOD;
+    if (!g_mods_potential_spawns_hook && !forge) return;
     ModSpawnEntry e[SPAWN_LIST_MAX];
-    int orig[SPAWN_LIST_MAX], n;
+    int orig[SPAWN_LIST_MAX], n = out->n;
     for (int i = 0; i < out->n; i++) {
         e[i].name = out->e[i].name; e[i].weight = out->e[i].weight; e[i].min = out->e[i].min; e[i].max = out->e[i].max;
         e[i].placement = out->e[i].placement;
         orig[i] = i;
     }
-    n = g_mods_potential_spawns_hook(w, cat, x, y, z, e, orig, out->n, SPAWN_LIST_MAX);
+    if (forge) n = g_forge_potential_spawns_hook(w, cat, x, y, z, e, orig, n, SPAWN_LIST_MAX);
+    if (n >= 0 && g_mods_potential_spawns_hook) n = g_mods_potential_spawns_hook(w, cat, x, y, z, e, orig, n, SPAWN_LIST_MAX);
     if (n < 0) { out->n = 0; return; }
     SpawnList was = *out;
     out->n = 0;
     for (int i = 0; i < n && i < SPAWN_LIST_MAX; i++) {
         SpawnEntry *d = &out->e[out->n++];
         d->name = e[i].name; d->weight = e[i].weight; d->min = e[i].min; d->max = e[i].max;
-        d->orig = orig[i] >= 0 && orig[i] < was.n ? was.e[orig[i]].orig : -1;
+        /* [luagui] an entry a Lua listener added is told apart by its table (<= -2: in_list), as Forge's by its object */
+        d->orig = orig[i] >= 0 && orig[i] < was.n ? was.e[orig[i]].orig : orig[i] <= -2 ? orig[i] : -1;
         d->placement = orig[i] >= 0 && orig[i] < was.n ? was.e[orig[i]].placement : -1;
     }
 }
@@ -240,6 +247,20 @@ int spawner_possible_creatures(World *w, int cat, int x, int y, int z, const cha
     possible_creatures(w, cat, x, y, z, &l);
     int n = l.n < max ? l.n : max;
     for (int i = 0; i < n; i++) { if (names) names[i] = l.e[i].name; if (weights) weights[i] = l.e[i].weight; }
+    return n;
+}
+
+/* [forgegui] getSpawnListEntryForTypeAt's list after the PotentialSpawns listeners (Forge layer, then Lua), for tests:
+ * names / weights / origs (each entry's orig as in_list reads it) up to max, the count; 0 when cancelled */
+int spawner_potential_spawns(World *w, int cat, int x, int y, int z, const char **names, int *weights, int *origs, int max) {
+    SpawnList l;
+    potential_spawns(w, cat, x, y, z, &l);
+    int n = l.n < max ? l.n : max;
+    for (int i = 0; i < n; i++) {
+        if (names) names[i] = l.e[i].name;
+        if (weights) weights[i] = l.e[i].weight;
+        if (origs) origs[i] = l.e[i].orig;
+    }
     return n;
 }
 
@@ -319,7 +340,14 @@ static int in_list(const SpawnList *l, const SpawnList *from, const SpawnEntry *
         return 0;
     }
     int idx = e->orig;    /* the entry as it was in its own list: one a PotentialSpawns listener added is in none */
-    return l->source == from->source && idx >= 0 && idx < l->n;
+    if (idx <= -2) {      /* [luagui] a Lua listener's own: the same table added to this list too */
+        for (int i = 0; i < l->n; i++) if (l->e[i].orig == idx) return 1;
+        return 0;
+    }
+    if (l->source != from->source || idx < 0) return 0;
+    /* (the list as its PotentialSpawns listeners left it: an entry they removed is not in it) */
+    for (int i = 0; i < l->n; i++) if (l->e[i].orig == idx) return 1;
+    return 0;
 }
 
 typedef struct { int cx, cz; } CPos;
@@ -405,8 +433,10 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                         entry = weighted_pick(&list, &w->rand);
                         if (!entry) break;
                     }
+                    /* WorldServer.canCreatureTypeSpawnHere: getPossibleCreatures through getPotentialSpawns again
+                     * ([luagui] the event posted at this position too), then list.contains(entry) */
                     SpawnList here;
-                    possible_creatures(w, cat, x, y, z, &here);
+                    potential_spawns(w, cat, x, y, z, &here);
                     if (!in_list(&here, &list, entry)) continue;
                     const EntityType *t = entity_type_by_name(entry->name);
                     if (!t || !spawner_can_creature_type_spawn_at(entry->placement >= 0 ? entry->placement : entity_spawn_placement(t),

@@ -10,8 +10,10 @@
  *
  * Here the engine reads and writes the saves and runs vanilla's fixer itself, so the mods' part of it crosses: init
  * registers the mod with the engine as well (nInit: datafix_mod_init), which from then on writes the mod's version
- * into ForgeDataVersion and, loading data older than it, calls fix() with the compound of each type that data holds,
- * after vanilla's fixes and before vanilla's walkers carry it into the nested data. A mod's walker registers its type
+ * into ForgeDataVersion and, loading data older than it, calls fix() with the compound of each type that data holds.
+ * The engine walks CompoundDataFixer.process's loop itself (datafix.c process): the fixers - vanilla's and every mod's,
+ * Lua or Java - in modFixers' HashMap order, and for each one the data is older than, its fixes and then every walker
+ * of the type (vanilla's, then the mods'), so the walkers run once per out-of-date fixer as in Forge. A mod's walker registers its type
  * (nWalker: datafix_mod_walker), and the engine calls walk() with every compound of that type; the IDataFixerData a
  * walker is handed carries the engine's fixer into a compound it found (nNested: datafix_process_nested). What a mod
  * calls on the fixer itself - process on its own data, vanilla's TemplateManager reading a structure - is Forge's
@@ -45,6 +47,10 @@ public final class DataFixers {
     private static native void nWalker(int type);
     /** datafix_process_nested: the compound as the engine's fixer left it, null when no fixing is under way */
     private static native byte[] nNested(int type, byte[] nbt);
+    /** datafix_data_version: the version the data being fixed gives the mod ("minecraft": its DataVersion), -1 none */
+    private static native int nDataVersion(String mod);
+    /** datafix_fail: a fix or walker threw - the exception leaves CompoundDataFixer.process and the load fails */
+    private static native void nFail();
 
     private static volatile Fixer instance;
 
@@ -149,8 +155,11 @@ public final class DataFixers {
             for (IFixableData fix : new ArrayList<>(l)) if (fix.getFixVersion() > version) c = fix.fixTagCompound(c);
             return c == null ? null : Tiles.bytes(c);
         } catch (Throwable t) {
-            Host.log(1, "forge: a data fix of " + mod + " failed (the data is kept as it was): " + t);
+            // CompoundDataFixer.process catches nothing: the exception reaches the loader, whose catch drops the data
+            // (SaveHandler.readPlayerData, SaveFormatOld.getWorldData; a chunk: see 19-forge.tex)
+            Host.log(1, "forge: a data fix of " + mod + " threw; the data is not loaded: " + t);
             Host.logThrowable(t);
+            if (wired) nFail();
             return null;
         } finally {
             Host.setLogicalServer(saved);
@@ -165,7 +174,8 @@ public final class DataFixers {
         List<IDataWalker> ws = f.walkers(type);
         if (ws.isEmpty()) return null;
         // CompoundDataFixer.process's holder: process carries the engine's fixer into a nested compound (the data's
-        // own versions hold there, whatever version a walker passes), getVersion answers the mod's own version
+        // own versions hold there, whatever version a walker passes), getVersion answers the version the data was
+        // written with (getVersions over its ForgeDataVersion), as Forge's holder does
         IDataFixerData holder = new IDataFixerData() {
             @Override
             public NBTTagCompound process(IFixType t, NBTTagCompound n, int version) {
@@ -175,36 +185,23 @@ public final class DataFixers {
             }
             @Override
             public int getVersion(String mod) {
-                ModFixs m = f.fixs(mod);
-                return m == null ? -1 : modVersion(m);
+                return wired && mod != null ? nDataVersion(mod) : -1;
             }
         };
+        int mcversion = wired ? nDataVersion("minecraft") : -1;
         boolean saved = Host.logicalServer();
         Host.setLogicalServer(true);
         try {
             NBTTagCompound c = Tiles.nbt(nbt);
-            for (IDataWalker w : ws) c = w.process(holder, c, 1343);
+            for (IDataWalker w : ws) c = w.process(holder, c, mcversion);
             return c == null ? null : Tiles.bytes(c);
         } catch (Throwable t) {
-            Host.log(1, "forge: a mod's data walker failed (the data is kept as it was): " + t);
+            Host.log(1, "forge: a mod's data walker threw; the data is not loaded: " + t);
             Host.logThrowable(t);
+            if (wired) nFail();
             return null;
         } finally {
             Host.setLogicalServer(saved);
-        }
-    }
-
-    private static Field versionField;
-    private static int modVersion(ModFixs m) {
-        try {
-            if (versionField == null) {
-                Field f = ModFixs.class.getDeclaredField("version");
-                f.setAccessible(true);
-                versionField = f;
-            }
-            return versionField.getInt(m);
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            return -1;
         }
     }
 }

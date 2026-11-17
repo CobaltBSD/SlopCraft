@@ -79,7 +79,7 @@ static void copy_tree(const char *src, const char *dst) {
     dir_list(src, copy_cb, &c);
 }
 
-static char g_reply[512];
+static char g_reply[8192];
 static void reply(void *ctx, const char *text) { (void)ctx; snprintf(g_reply, sizeof g_reply, "%s", text); }
 
 /* /lsys <args...> in world w; the mod's answer in g_reply */
@@ -120,21 +120,102 @@ static void test_colors(World *w) {
     mods_models_bake();   /* ModelBakeEvent: the handlers asked for every state */
     CHECK(block_color_multiplier(tinted->default_state, NULL, 0, 0, 0, 0) == 0x123456, "IBlockColor at bake time, tint 0: %06x",
           block_color_multiplier(tinted->default_state, NULL, 0, 0, 0, 0));
-    CHECK(block_color_multiplier(tinted->default_state, NULL, 0, 0, 0, 1) == block_color_multiplier(BS_MAKE(2, 0), NULL, 0, 0, 0, 0), "\"grass\" without a world is the default grass");
+    CHECK(block_color_multiplier(tinted->default_state, NULL, 0, 0, 0, 1) == block_color_multiplier(block_state_from_legacy(31, 1), NULL, 0, 0, 0, 0), "\"grass\" without a world is the default grass (the tall grass's)");
     CHECK(block_color_multiplier(tinted->default_state, NULL, 0, 0, 0, 2) == 0xFFFFFF, "tint 2 has no colour");
     CHECK(item_color_multiplier(dye->id, 3, 0) == 0x100003 && item_color_multiplier(dye->id, 0, 0) == 0x100000,
           "IItemColor per damage value: %06x %06x", item_color_multiplier(dye->id, 3, 0), item_color_multiplier(dye->id, 0, 0));
     CHECK(item_color_multiplier(dye->id, 0, 1) == 0xFFFFFF, "an item's tint 1 has none");
-    /* a handler that reads the position, in a client's world: resolved when the block changes there */
+    /* a handler that reads the position, in a client's world: asked as its section is built (render_chunks.c job_new
+     * calls the hook on the client's thread for every build, whatever set it off) */
+    extern void (*g_chunks_section_build_hook)(World *w, int cx, int sy, int cz);
+    CHECK(g_chunks_section_build_hook == mods_models_section_rebuilt, "the renderer's section-build hook is the models'");
     world_set_state(w, 3, 20, 7, painted->default_state, 3);
     int remote = w->is_remote;
     w->is_remote = 1;
     mods_models_touch(w, 3, 20, 7);
+    if (g_chunks_section_build_hook) g_chunks_section_build_hook(w, 0, 1, 0);
     int c = block_color_multiplier(painted->default_state, w, 3, 20, 7, 0);
     w->is_remote = remote;
     CHECK(c == 3 * 65536 + 7, "IBlockColor with the world and the position: %06x", c);
     CHECK(block_color_multiplier(painted->default_state, NULL, 0, 0, 0, 0) == 0x010101, "and without them, its bake-time answer");
+    /* IItemColor with the whole stack: its NBT reaches the handler as the stack is drawn */
+    ItemStack st = stack_make(dye->id, 1, 3);
+    CHECK(item_stack_color_multiplier(&st, 0) == 0x100003, "a stack without a tag: %06x", item_stack_color_multiplier(&st, 0));
+    st.tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_int(st.tag, TAG_INT, "Shade", 0x00ABCD);
+    CHECK(item_stack_color_multiplier(&st, 0) == 0x00ABCD, "the handler read the stack's NBT: %06x", item_stack_color_multiplier(&st, 0));
+    nbt_free(st.tag);
+    /* a handler given no options is asked per position (Forge always passes the world), and again at every rebuild of
+     * its 16^3 render chunk, as BlockModelRenderer asks it in RenderChunk.rebuildChunk: a change anywhere in the
+     * section, and a rebuild no block change set off - a light change (notifyLightSet), a renderer reload (F3+A) */
+    const Block *counted = block_by_name("lsys:counted");
+    CHECK(counted != NULL, "lsys:counted");
+    if (counted && g_chunks_section_build_hook) {
+        world_set_state(w, 1, 20, 1, counted->default_state, 3);
+        w->is_remote = 1;
+        mods_models_touch(w, 1, 20, 1);
+        g_chunks_section_build_hook(w, 0, 1, 0);   /* the section the change marked */
+        int c1 = block_color_multiplier(counted->default_state, w, 1, 20, 1, 0);
+        mods_models_touch(w, 9, 25, 9);            /* the same section, far from it */
+        g_chunks_section_build_hook(w, 0, 1, 0);
+        int c2 = block_color_multiplier(counted->default_state, w, 1, 20, 1, 0);
+        g_chunks_section_build_hook(w, 0, 1, 0);   /* rebuilt for a light change, or a reload: no block changed */
+        int c3 = block_color_multiplier(counted->default_state, w, 1, 20, 1, 0);
+        mods_models_touch(w, 40, 25, 40);          /* another section: no rebuild of this one */
+        g_chunks_section_build_hook(w, 2, 1, 2);
+        g_chunks_section_build_hook(w, 0, 2, 0);   /* the section above: not its */
+        int c4 = block_color_multiplier(counted->default_state, w, 1, 20, 1, 0);
+        w->is_remote = remote;
+        CHECK(c1 > 0x200000 && c2 == c1 + 1, "asked per position, again over its render chunk: %06x %06x", c1, c2);
+        CHECK(c3 == c2 + 1, "asked again at a rebuild no block change set off (light, F3+A): %06x %06x", c2, c3);
+        CHECK(c4 == c3, "not asked for another section's rebuild: %06x %06x", c3, c4);
+        CHECK(block_color_multiplier(counted->default_state, NULL, 0, 0, 0, 0) == 0x0F0F0F, "its bake-time answer with no world");
+    }
+    /* a handler on vanilla's own tinted blocks and items replaces vanilla's there (BlockColors.registerBlockColorHandler,
+     * ItemColors.registerItemColorHandler: Forge's maps, the last registration winning); the rest stay vanilla's */
+    const Block *lily = block_by_name("minecraft:waterlily"), *wire = block_by_name("minecraft:redstone_wire");
+    const Block *grass = block_by_name("minecraft:grass"), *stem = block_by_name("minecraft:pumpkin_stem");
+    const Block *leaves = block_by_name("minecraft:leaves");
+    if (lily && wire && grass && stem && leaves) {
+        CHECK(block_color_multiplier(lily->default_state, NULL, 0, 0, 0, 0) == 0x222222,
+              "the lily pad's second handler, not vanilla's 7455580 nor the first: %06x", block_color_multiplier(lily->default_state, NULL, 0, 0, 0, 0));
+        CHECK(block_color_multiplier(lily->default_state, w, 1, 4, 1, 0) == 0x222222, "and in a world, not vanilla's 2129968");
+        BState w15 = wire->cls->state_from_meta(wire, 15), w0 = wire->cls->state_from_meta(wire, 0);
+        CHECK(block_color_multiplier(w15, w, 0, 4, 0, 0) == 0x000F07 && block_color_multiplier(w0, NULL, 0, 0, 0, 0) == 0x000007,
+              "the redstone wire's by its power: %06x %06x", block_color_multiplier(w15, w, 0, 4, 0, 0), block_color_multiplier(w0, NULL, 0, 0, 0, 0));
+        CHECK(block_color_multiplier(grass->default_state, NULL, 0, 0, 0, 0) == 0xFFFFFF, "the grass block's handler answers -1 with no world: white");
+        world_set_state(w, 5, 21, 6, grass->default_state, 3);
+        w->is_remote = 1;
+        mods_models_touch(w, 5, 21, 6);
+        if (g_chunks_section_build_hook) g_chunks_section_build_hook(w, 0, 1, 0);
+        int gc = block_color_multiplier(grass->default_state, w, 5, 21, 6, 0);
+        w->is_remote = remote;
+        CHECK(gc == 0x300506, "the grass block's handler at the position, not the biome's: %06x", gc);
+        BState s7 = stem->cls->state_from_meta(stem, 7);
+        CHECK(block_color_multiplier(s7, NULL, 0, 0, 0, 0) == ((7 * 32) << 16 | (255 - 7 * 8) << 8 | 7 * 4),
+              "a stem nobody registered for keeps vanilla's colour");
+        CHECK(block_color_multiplier(leaves->cls->state_from_meta(leaves, 1), NULL, 0, 0, 0, 0) == 0x619961, "spruce leaves keep vanilla's pine colour");
+        ItemStack helm = stack_make(298, 1, 0);
+        CHECK(item_color_multiplier(298, 0, 0) == 0x0A0B0C && item_stack_color_multiplier(&helm, 0) == 0x0A0B0C,
+              "the leather helmet's handler, not vanilla's dye colour: %06x %06x", item_color_multiplier(298, 0, 0), item_stack_color_multiplier(&helm, 0));
+        CHECK(item_color_multiplier(299, 0, 0) == 10511680, "the leather chestplate keeps vanilla's");
+    } else CHECK(0, "vanilla's tinted blocks");
     mods_models_positions_clear();
+}
+
+/* ------------------------------------------------------------------ longs past 2^53: sc.random, sc.world.seed */
+static void test_seed(World *w) {
+    JRandom r;
+    long long i = 0, hi = 0, lo = 0, i2 = 0, s = 0, shi = 0, slo = 0;
+    sscanf(lsys(w, "seed", NULL, NULL, NULL), "%lld %lld %lld %lld %lld %lld %lld", &i, &hi, &lo, &i2, &s, &shi, &slo);
+    jr_seed(&r, (int64_t)0x123456789ABCDEF0LL);
+    int want = jr_next_int(&r);
+    int64_t l = jr_next_long(&r);
+    CHECK(i == want, "new Random(0x123456789ABCDEF0) from its halves: nextInt %lld, Java's %d (%s)", i, want, g_reply);
+    CHECK(hi == (int32_t)((uint64_t)l >> 32) && lo == (long long)(uint32_t)(uint64_t)l, "nextLong exactly as its halves: %s", g_reply);
+    jr_seed(&r, l);
+    CHECK(i2 == jr_next_int(&r), "set_seed(hi, lo) with them: %s", g_reply);
+    CHECK(s == 4242 && shi == 0 && slo == 4242, "sc.world.seed and its halves: %s", g_reply);
 }
 
 /* ------------------------------------------------------------------ data fixers */
@@ -174,8 +255,29 @@ static void test_datafix(void) {
           (int)nbt_int(lvl, "LsysFixed", 0), (int)nbt_int(lvl, "LsysFrom", 0));
     Nbt *pig = nbt_get(lvl, "Entities")->children[0];
     CHECK(nbt_int(pig, "LsysPig", 0) == 1 && nbt_get(pig, "LsysPig")->type == TAG_BYTE, "the entity fix reached the chunk's entity, as a byte");
+    CHECK(nbt_int(pig, "LsysOrder", 0) == 1, "the fix of version 2, registered after the one of 3, ran before it (ModFixs.registerFix's order)");
     Nbt *item = nbt_get(nbt_get(lvl, "TileEntities")->children[0], "Items")->children[0];
     CHECK(!strcmp(nbt_string(item, "id", ""), "lsys:dye"), "the mod's walker carried the item fix into its tile entity: %s", nbt_string(item, "id", ""));
+    CHECK(nbt_int(nbt_get(lvl, "TileEntities")->children[0], "LsysWalks", 0) == 1, "vanilla up to date: the walkers ran once, for lsys");
+    nbt_free(root);
+    /* vanilla's data out of date too: CompoundDataFixer.process runs the walkers once per out-of-date fixer, in
+     * modFixers' HashMap order - "minecraft" (bucket 0) before "lsys" (bucket 3) - and the nested tile entity goes
+     * through the same loop each time: two turns of two walks each, lsys's chunk fix coming after the first two */
+    root = chunk_root(NULL, 0);
+    nbt_set_int(root, TAG_INT, "DataVersion", 1342);
+    CHECK(datafix_process(DF_CHUNK, root), "the fixer ran on 1342 data");
+    lvl = nbt_get(root, "Level");
+    CHECK(nbt_int(nbt_get(lvl, "TileEntities")->children[0], "LsysWalks", 0) == 4 && nbt_int(lvl, "LsysWalksBefore", -1) == 2,
+          "the walkers ran per fixer, vanilla's turn first (%d walks, %d before lsys's fix)",
+          (int)nbt_int(nbt_get(lvl, "TileEntities")->children[0], "LsysWalks", 0), (int)nbt_int(lvl, "LsysWalksBefore", -1));
+    nbt_free(root);
+    /* ForgeDataVersion's "minecraft" stands for the data's vanilla version (getVersions puts it over DataVersion) */
+    root = chunk_root("lsys", 3);
+    nbt_set_int(nbt_get(root, "ForgeDataVersion"), TAG_INT, "minecraft", 1342);
+    datafix_process(DF_CHUNK, root);
+    lvl = nbt_get(root, "Level");
+    CHECK(nbt_int(nbt_get(lvl, "TileEntities")->children[0], "LsysWalks", 0) == 1 && !nbt_get(lvl, "LsysFixed"),
+          "ForgeDataVersion.minecraft 1342: vanilla's turn alone, the walkers once");
     nbt_free(root);
     /* written at version 2: only the fix of version 3 runs */
     root = chunk_root("lsys", 2);
@@ -183,6 +285,18 @@ static void test_datafix(void) {
     lvl = nbt_get(root, "Level");
     pig = nbt_get(lvl, "Entities")->children[0];
     CHECK(!nbt_get(lvl, "LsysFixed") && nbt_int(pig, "LsysPig", 0) == 1, "from version 2: the entity fix only");
+    Nbt *crate = nbt_get(lvl, "TileEntities")->children[0];
+    CHECK(nbt_int(crate, "LsysSaw", 0) == 2 && nbt_int(crate, "LsysMc", 0) == 1343,
+          "the walker's holder answers the data's versions (lsys %d, minecraft %d), not the mod's",
+          (int)nbt_int(crate, "LsysSaw", 0), (int)nbt_int(crate, "LsysMc", 0));
+    nbt_free(root);
+    /* a fix that throws: the exception leaves CompoundDataFixer.process, and the load fails */
+    root = chunk_root(NULL, 0);
+    nbt_set_int(nbt_get(root, "Level"), TAG_BYTE, "LsysBoom", 1);
+    CHECK(!datafix_process(DF_CHUNK, root), "a throwing fix fails the load");
+    nbt_free(root);
+    root = chunk_root(NULL, 0);
+    CHECK(datafix_process(DF_CHUNK, root), "and the next load is not failed by it");
     nbt_free(root);
     /* up to date: nothing */
     root = chunk_root("lsys", 3);
@@ -190,6 +304,14 @@ static void test_datafix(void) {
     lvl = nbt_get(root, "Level");
     pig = nbt_get(lvl, "Entities")->children[0];
     CHECK(!nbt_get(lvl, "LsysFixed") && !nbt_get(pig, "LsysPig"), "data at the mod's version is left alone");
+    nbt_free(root);
+    /* a fix that hands back a compound of its own: the data is that compound from then on */
+    root = nbt_new(TAG_COMPOUND, "");
+    nbt_set_string(root, "id", "minecraft:cow");
+    nbt_set_int(root, TAG_INT, "LsysOld", 5);
+    CHECK(datafix_process(DF_ENTITY, root), "the cow's fixes ran");
+    CHECK(nbt_int(root, "LsysReplaced", 0) == 1 && !nbt_get(root, "LsysOld") && !strcmp(nbt_string(root, "id", ""), "minecraft:cow"),
+          "fixTagCompound's own compound replaced the data");
     nbt_free(root);
     /* writeVersionData */
     root = nbt_new(TAG_COMPOUND, "");
@@ -256,6 +378,11 @@ static void test_loot(void) {
     CHECK(diamonds == 6 && emeralds == 0, "set_count 3, then the mod's \"double\"; the mod's condition kept the second pool out (%d, %d)",
           diamonds, emeralds);
     CHECK(!loot_table_loads("lsys:bad"), "a table whose mod condition does not validate is the empty table");
+    /* ForgeHooks.readPoolName / readLootEntryName: a table outside minecraft's namespace without a pool's name, or with
+     * two entries of one name in a pool, throws as it deserializes - the empty table */
+    CHECK(!loot_table_loads("lsys:unnamed"), "a mod's table with an unnamed pool does not load");
+    CHECK(!loot_table_loads("lsys:dupe"), "nor one with two entries of one name in a pool");
+    CHECK(loot_table_loads("lsys:named"), "the same entries told apart by entryName load");
     /* LootTableLoadEvent: the mod's pool on vanilla's junk table */
     jr_seed(&r, 2);
     int emerald = 0;
@@ -266,7 +393,39 @@ static void test_loot(void) {
     CHECK(emerald == 4, "the pool added in loot_table_load rolls every time (%d)", emerald);
 }
 
+/* LootTableList.getAll: the HashSet<ResourceLocation>'s order - HashMap's, a table of 128 for 83 names (resized past
+ * 12, 24, 48, 96), each in bin (h ^ h >>> 16) & 127 of h = 31 * namespace.hashCode() + path.hashCode(), a bin in the
+ * order its names were added (none holds 8) */
+static void test_loot_all(World *w) {
+    char list[8192];
+    snprintf(list, sizeof list, "%s", lsys(w, "lootall", NULL, NULL, NULL));
+    char *names[128];
+    int n = 0;
+    for (char *p = strtok(list, ";"); p && n < 128; p = strtok(NULL, ";")) names[n++] = p;
+    CHECK(n == 83, "getAll: %d names", n);
+    int sorted = 1, has_mod = 0;
+    for (int i = 0; i < n; i++) {
+        const char *colon = strchr(names[i], ':');
+        char ns[64];
+        snprintf(ns, sizeof ns, "%.*s", colon ? (int)(colon - names[i]) : 0, names[i]);
+        int32_t h = (int32_t)((uint32_t)java_string_hash(ns) * 31u + (uint32_t)java_string_hash(colon ? colon + 1 : names[i]));
+        int bin = (int)(((uint32_t)h ^ ((uint32_t)h >> 16)) & 127);
+        static int prev;
+        if (i && bin < prev) sorted = 0;
+        prev = bin;
+        has_mod |= !strcmp(names[i], "lsys:chests/vault");
+    }
+    CHECK(sorted && has_mod, "in the HashSet's order, the mod's table among vanilla's");
+}
+
 /* ------------------------------------------------------------------ chunk loading */
+/* [forgegui] the Forge layer's ForceChunkEvent / UnforceChunkEvent for the Lua mods' tickets (g_forge_ticket_event_hook) */
+static char g_forge_tickets[128];
+static void forge_ticket_seen(int force, int dim, int cx, int cz, const char *mod, int type) {
+    size_t l = strlen(g_forge_tickets);
+    snprintf(g_forge_tickets + l, sizeof g_forge_tickets - l, "%c%d,%d,%d%s%d;", force ? 'F' : 'U', dim, cx, cz, mod, type);
+}
+
 static void test_tickets(World *w) {
     char path[1200];
     snprintf(path, sizeof path, "%s/forcedchunks.dat", w->dir);
@@ -289,7 +448,12 @@ static void test_tickets(World *w) {
         nbt_free(root);
     }
     fire_world(MOD_EV_WORLD_LOAD, w);
+    g_forge_tickets[0] = 0;
+    g_forge_ticket_event_hook = forge_ticket_seen;
     CHECK(!strcmp(lsys(w, "ticket", NULL, NULL, NULL), "3 198 25"), "requestTicket, forceChunk x3: %s", g_reply);
+    g_forge_ticket_event_hook = NULL;
+    CHECK(!strcmp(g_forge_tickets, "F0,5,5lsys0;F0,6,6lsys0;F0,9,9lsys0;"),
+          "the Lua tickets' ForceChunkEvent on the Forge layer's bus: %s", g_forge_tickets);
     CHECK(world_chunk_forced(w, 5, 5) && world_chunk_forced(w, 6, 6) && world_chunk_forced(w, 9, 9), "the chunks are the world's forced ones");
     fire_world(MOD_EV_WORLD_SAVE, w);
     size_t len = 0;
@@ -500,9 +664,11 @@ int main(int argc, char **argv) {
         g_game.world = w;
         for (int cx = -1; cx <= 1; cx++) for (int cz = -1; cz <= 1; cz++) world_get_chunk(w, cx, cz);
         test_colors(w);
+        test_seed(w);
         test_datafix();
         test_registry(w);
         test_loot();
+        test_loot_all(w);
         test_tickets(w);
         test_fake(w);
         test_chunk_caps(w);

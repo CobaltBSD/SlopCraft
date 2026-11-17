@@ -773,6 +773,11 @@ static void light_set_clear(void);   /* RenderGlobal.setLightUpdates, below */
 /* mods_models.c: what the mods resolved per position for the world that stops being drawn (and the models it outlived),
  * dropped once no batcher thread can be reading them. NULL until a mod gives a position a model. */
 void (*g_chunks_world_released_hook)(void);
+/* mods_models.c: a section is about to be built, for whatever reason (a block change, a light change through
+ * chunks_light_tick, a renderer reload or a settings change, its chunk's arrival) - on this, the client's thread, so
+ * a mod's colour handlers that read the world are asked here what Forge's chunk-render workers ask them during
+ * RenderChunk.rebuildChunk (BlockModelRenderer -> BlockColors.colorMultiplier). NULL without such a handler. */
+void (*g_chunks_section_build_hook)(World *w, int cx, int sy, int cz);
 
 void chunks_shutdown(void) {
     thread_guard_client_only("chunks_shutdown");
@@ -1452,6 +1457,7 @@ static int collect_built(double budget_seconds, double t0) {
 /* a build job for a section, its 3x3 columns pinned and the section marked as in flight (the caller queues it or
  * runs it) */
 static BuildJob *job_new(Chunk *ch, Column *col, int cx, int sy, int cz, double cam_x, double cam_y, double cam_z) {
+    if (g_chunks_section_build_hook) g_chunks_section_build_hook(g_w, cx, sy, cz);   /* before anything reads its tints */
     BuildJob *j = xcalloc(1, sizeof *j);
     j->cx = cx; j->sy = sy; j->cz = cz;
     /* the build's translucency sort is RenderChunk.rebuildChunk(f, f2, f3), whose f2 is posY + getEyeHeight();

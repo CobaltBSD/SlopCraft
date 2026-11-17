@@ -8,14 +8,13 @@
 #include "item.h"
 #include "game.h"      /* g_game.player: the local player's main hand is the option, not its metadata */
 #include "options.h"
+#include "render.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum { IT_BOW = 261, IT_COMPASS = 345, IT_FISHING_ROD = 346, IT_CLOCK = 347, IT_SHIELD = 442, IT_ELYTRA = 443 };
 
-int player_is_hand_active(Player *p);   /* item_use.c */
-int player_active_hand(Player *p);
 
 typedef struct {
     const ItemStack *st;

@@ -16,7 +16,7 @@
  * Build (Git Bash, project root, after make):
  *   clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/game_nomain_mods.o && \
  *     clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Itools/deps/include -DSC_HAVE_LUA \
- *     tests/test_mods.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) build/game_nomain_mods.o -o build/test_mods.exe \
+ *     tests/test_mods.c $(ls src/[a-z]*.o src/forge/[a-z]*.o 2>/dev/null | grep -v game.o) build/game_nomain_mods.o -o build/test_mods.exe \
  *     -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg \
  *     -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && ./build/test_mods.exe
  */
@@ -49,6 +49,8 @@ static void reply(void *ctx, const char *text) { (void)ctx; snprintf(g_reply, si
 #include "../src/gen_biome.h"   /* [luaevents] the terrain events' hooks */
 #include "../src/gui.h"         /* [luaevents] HUD_EL_* */
 #include "../src/game.h"        /* [luaevents] GSE_* */
+#include "../src/gui_screens.h" /* [forgegui] an engine screen's ButtonList */
+#include "../src/gui_enchant.h" /* [forgegui3] GuiBeacon's buttons (BeaconView) */
 #include "../src/render_mobs.h" /* [luaevents] RenderLivingEvent's hooks */
 #include "../src/entity_internal.h"   /* [luaevents] EntityVT */
 static void tile_stub_load(void *c, struct World *w, int x, int y, int z, const struct Nbt *t) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)t; }
@@ -189,6 +191,93 @@ static const char *LUAEV_LUA =
     "  sky_color = function(f) return 1, 0, 0 end, sky_renderer = function(d) end }\n"
     "if sc.dimensions.id('skyland') ~= LUAEV_DIM then error('sc.dimensions.id') end\n";
 
+
+/* [luagui] "luagui": the screens' button list and ActionPerformedEvent, RenderWorldLastEvent, InitMapGenEvent with a
+ * replacement, ForceChunkEvent / UnforceChunkEvent, the screenshot's image, RenderGameOverlayEvent.Text / .Chat /
+ * .BossInfo, a client command in Tab completion, PotentialSpawns' identity of a handler's own entry, a dimension's
+ * celestial angle and moon phase asked as the world asks, and pairs() over the shared proxies. What a handler saw is
+ * reported through the probe: gui_key_pre with key 199 is cancelled when ORDER is the screen name it is given. */
+static const char *LUAGUI_LUA =
+    "ORDER = ''\n"
+    "local n = 0\n"
+    "for k, v in pairs(sc) do n = n + 1 end\n"
+    "if n < 10 then error('pairs(sc) lists ' .. n .. ' names') end\n"
+    "local reg = false\n"
+    "for k, v in pairs(sc.blocks) do if k == 'register' and type(v) == 'function' then reg = true end end\n"
+    "if not reg then error('pairs(sc.blocks) does not list register') end\n"
+    "sc.on('gui_key_pre', function(e)\n"
+    "  if e.key == 199 then e.cancelled = (ORDER == e.screen) elseif e.key == 198 then ORDER = ''\n"
+    "  elseif e.key == 197 then ORDER = ORDER .. e.screen end end)\n"
+    "sc.on('gui_init_pre', function(e)\n"
+    "  if e.screen == 'lg_cancel' then e.cancelled = true end\n"
+    "  if e.screen == 'lgvc' then ORDER = ORDER .. 'C' .. #e.buttons; e.cancelled = true end\n"
+    "  if e.screen == 'lgv' then ORDER = ORDER .. 'P' .. #e.buttons end\n"
+    "  if e.screen == 'lg' then ORDER = ORDER .. 'I' .. #e.buttons\n"
+    "    e.buttons[#e.buttons + 1] = {id = 9, x = 10, y = 10, width = 50, height = 20, label = 'Gone'} end end)\n"
+    "sc.on('gui_init_post', function(e)\n"
+    "  if e.screen == 'lgvc' then ORDER = ORDER .. 'D' .. #e.buttons end\n"
+    "  if e.screen == 'lgv' then\n"
+    "    ORDER = ORDER .. 'Q' .. #e.buttons .. e.buttons[1].label .. (e.buttons[1].vanilla and 'v' or 'm')\n"
+    "    e.buttons[1].x = 5; e.buttons[2].label = 'Uno'; table.remove(e.buttons, 3)\n"
+    "    table.insert(e.buttons, {id = 50, x = 200, y = 10, width = 20, height = 20, label = 'M'})\n"
+    "    table.insert(e.buttons, {id = 51, x = 200, y = 40, width = 20, height = 20, label = 'N'}) end\n"
+    "  if e.screen == 'lgo' then\n"
+    "    table.insert(e.buttons, {id = 70, x = 10, y = 10, width = 20, height = 20, label = 'M70'})\n"
+    "    table.insert(e.buttons, {id = 71, x = 10, y = 10, width = 20, height = 20, label = 'M71'}) end\n"
+    "  if e.screen == 'lgq' then\n"
+    "    table.insert(e.buttons, {id = 72, x = 10, y = 10, width = 20, height = 20, label = 'M72'}) end\n"
+    "  if e.screen == 'lgb' then\n"
+    "    ORDER = ORDER .. 'B' .. #e.buttons .. e.buttons[1].id .. e.buttons[2].id\n"
+    "    table.insert(e.buttons, {id = 60, x = 300, y = 10, width = 20, height = 20, label = 'M60'}) end\n"
+    "  if e.screen == 'lgr' then\n"
+    "    ORDER = ORDER .. 'R' .. #e.buttons .. e.buttons[2].label .. (e.buttons[2].vanilla and 'v' or 'm')\n"
+    "    e.buttons[2].x = 5; table.remove(e.buttons, 4)\n"
+    "    table.insert(e.buttons, {id = 1, x = 200, y = 10, width = 20, height = 20, label = 'M1'}) end\n"
+    "  if e.screen == 'lg' then ORDER = ORDER .. 'J' .. #e.buttons\n"
+    "    table.insert(e.buttons, {id = 7, x = 10, y = 10, width = 50, height = 20, label = 'Hi'})\n"
+    "    table.insert(e.buttons, {id = 8, x = 100, y = 10, label = 'No'}) end end)\n"
+    "sc.on('gui_action_pre', function(e)\n"
+    "  ORDER = ORDER .. 'a' .. e.button.id .. (e.screen == 'lgv' and (e.button.vanilla and 'v' or 'm') or '')\n"
+    "  if e.screen == 'lgq' then ORDER = ORDER .. 'q' .. #e.buttons end\n"
+    "  if e.button.id == 8 or (e.screen == 'lgv' and e.button.id == 1) then e.cancelled = true end\n"
+    "  if e.button.id == 0 then e.button.label = 'Pressed0' end\n"
+    "  if e.button.id == 7 then e.button.label = 'Pressed' end\n"
+    "  if e.screen == 'lgr' and (e.button.id == 0 or e.button.id == 5) then e.button = e.buttons[#e.buttons] end\n"
+    "  if e.screen == 'lgv' and e.button.id == 51 then e.button = e.buttons[2] end\n"
+    "  if e.screen == 'lgb' then ORDER = ORDER .. '/' .. #e.buttons\n"
+    "    if e.button.id == 60 then\n"
+    "      for _, b in ipairs(e.buttons) do if b.id == 101 then b.x = 250; b.y = 100 end end\n"
+    "      e.button = e.buttons[2] end end end)\n"
+    "sc.on('gui_action_post', function(e)\n"
+    "  ORDER = ORDER .. 'p' .. (e.button and e.button.id or '-') .. (e.buttons[1] and e.buttons[1].label or '') end)\n"
+    "sc.on('render_world_last', function(e)\n"
+    "  if e.partial == 0.25 and type(e.context) == 'table' and e.draw == nil then ORDER = ORDER .. 'w' end end)\n"
+    "sc.on('init_map_gen', function(e)\n"
+    "  ORDER = ORDER .. e.kind:sub(1, 1)\n"
+    "  if e.kind == 'ravine' then e.new_gen = {generate = function(chunk, ctx) end} end end)\n"
+    "sc.on('force_chunk', function(e) ORDER = ORDER .. 'F' .. e.chunk_x .. e.chunk_z .. e.ticket.mod end)\n"
+    "sc.on('unforce_chunk', function(e) ORDER = ORDER .. 'U' .. e.dimension end)\n"
+    "sc.on('screenshot', function(e)\n"
+    "  if not e.image then return end\n"
+    "  ORDER = ORDER .. 'S' .. e.image.width .. string.format('%x', e.image:get(0, 0))\n"
+    "  e.image:set(1, 1, 0x00FF00)\n"
+    "  if pcall(e.image.get, e.image, 5, 5) then ORDER = ORDER .. '!' end end)\n"
+    "sc.on('render_overlay_pre', function(e)\n"
+    "  if e.element == 'text' then table.insert(e.left, 'luagui'); e.right[1] = false\n"
+    "  elseif e.element == 'chat' then e.pos_y = e.pos_y - 10; e.pos_x = 3\n"
+    "  elseif e.element == 'bossinfo' then\n"
+    "    e.increment = 30\n"
+    "    if e.boss_info.name == 'hidden' then e.cancelled = true end\n"
+    "    ORDER = ORDER .. 'B' .. e.boss_info.color .. e.y end end)\n"
+    "sc.commands.register { name = 'luaguic', client = true, run = function() end,\n"
+    "  complete = function(ctx) return {'one', 'two', 'other'} end }\n"
+    "local MINE = {type = 'minecraft:sheep', weight = 3, min = 1, max = 1}\n"
+    "sc.on('potential_spawns', function(e)\n"
+    "  if e.x ~= 777 then return end\n"
+    "  table.insert(e.list, MINE)\n"
+    "  table.insert(e.list, {type = 'minecraft:pig', weight = 3, min = 1, max = 1}) end)\n"
+    "LG_DIM = sc.dimensions.register { name = 'clock', generator = 'flat',\n"
+    "  celestial_angle = function(t, p) return (t + p) / 1000 end, moon_phase = function(t) return t / 100 end }\n";
 
 /* "alpha" registers a block and an item, and checks the sandbox from inside Lua: an error here fails the mod, and
  * the test then sees it in the failed list rather than the loaded one. */
@@ -495,6 +584,7 @@ static void build_tree(void) {
     write_mod("rfour", "{\"id\":\"rfour\",\"version\":\"1\"}", RFOUR_LUA);
     /* [luaevents] with JSON recipes in its assets (assets/<modid>/recipes: a Lua mod's own namespace) */
     write_mod("luaev", "{\"id\":\"luaev\",\"version\":\"1\"}", LUAEV_LUA);
+    write_mod("luagui", "{\"id\":\"luagui\",\"version\":\"1\"}", LUAGUI_LUA);   /* [luagui] */
     dir_create_all(DIR_ROOT "/mods/luaev/assets/recipes/sub");
     write_file(DIR_ROOT "/mods/luaev/assets/recipes/_constants.json",
                "[{\"name\": \"GRAVELLY\", \"ingredient\": [{\"item\": \"minecraft:gravel\"}, {\"item\": \"minecraft:sand\", \"data\": 0}]}]");
@@ -568,6 +658,459 @@ static const char *failed_reason(const char *id) {
 /* the probe: luaev's gui_key_pre handler cancels key 99 when its ORDER is the screen name it is given */
 static int probe_set(const char *expect) { return mods_event_gui_screen(expect, GSE_KEY, 99, 0, 0, 0.0f, 0, 0, 0); }
 
+/* [forgegui] an engine screen with buttons of its own, as gui_menus.c's keep theirs */
+typedef struct { ButtonList buttons; int inits, acted; } LgvData;
+static void lgv_init(Screen *s, Game *g) {
+    LgvData *d = s->data;
+    (void)g;
+    d->inits++;
+    bl_clear(&d->buttons);
+    bl_add(&d->buttons, 0, 10, 10, 50, 20, "Zero");
+    bl_add(&d->buttons, 1, 10, 40, 50, 20, "One");
+    bl_add(&d->buttons, 2, 10, 70, 50, 20, "Two");
+}
+static void lgv_act(Screen *s, Game *g, Button *b) {
+    LgvData *d = s->data;
+    (void)g;
+    d->acted = 100 + b->id;
+    char mark[16];   /* [forgegui3] actionPerformed's place among the events: "A<id>" in ORDER */
+    snprintf(mark, sizeof mark, "A%d", b->id);
+    mods_event_gui_screen(mark, GSE_KEY, 197, 0, 0, 0.0f, 0, 0, 0);
+}
+static void lgv_mouse(Screen *s, Game *g, int x, int y, int button) {
+    LgvData *d = s->data;
+    (void)g;
+    bl_press(&d->buttons, x, y, button, lgv_act);
+}
+static const ScreenClass LGV_CLASS = {"lgv", lgv_init, NULL, NULL, NULL, lgv_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+static const ScreenClass LGVC_CLASS = {"lgvc", lgv_init, NULL, NULL, NULL, lgv_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+
+/* [forgegui4] a screen whose own buttons overlap, under the mods' two (luagui puts them there) */
+static void lgo_init(Screen *s, Game *g) {
+    LgvData *d = s->data;
+    (void)g;
+    bl_clear(&d->buttons);
+    bl_add(&d->buttons, 0, 10, 10, 50, 20, "O0");
+    bl_add(&d->buttons, 1, 10, 10, 50, 20, "O1");
+    bl_add(&d->buttons, 2, 10, 40, 50, 20, "O2");
+}
+static const ScreenClass LGO_CLASS = {"lgo", lgo_init, NULL, NULL, NULL, lgv_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+/* ... and one whose mouseClicked returns before super.mouseClicked (as GuiChat's for a chat component it handled) */
+static void lgo_consumed(Screen *s, Game *g, int x, int y, int button) { (void)s; (void)g; (void)x; (void)y; (void)button; screen_press_consumed(); }
+static const ScreenClass LGOX_CLASS = {"lgo", lgo_init, NULL, NULL, NULL, lgo_consumed, NULL, NULL, NULL, NULL, 0, NULL};
+/* [forgegui5] the same buttons, the first of which puts another screen up (lgq2): Forge's loop goes on over the old
+ * screen's buttonList */
+static const ScreenClass LGQ2_CLASS = {"lgq2", lgo_init, NULL, NULL, NULL, lgv_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+static void lgq_act(Screen *s, Game *g, Button *b) {
+    if (b->id == 0) game_display_screen(g, screen_new(&LGQ2_CLASS, xcalloc(1, sizeof(LgvData))));
+    lgv_act(s, g, b);
+}
+static void lgq_mouse(Screen *s, Game *g, int x, int y, int button) {
+    LgvData *d = s->data;
+    (void)g;
+    bl_press(&d->buttons, x, y, button, lgq_act);
+}
+static const ScreenClass LGQ_CLASS = {"lgq", lgo_init, NULL, NULL, NULL, lgq_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+
+/* [forgegui2] a screen with a ButtonList and buttons kept elsewhere (as gui_options.c's sliders, a container's
+ * recipe-book button): both in its buttonList, the ButtonList's first */
+typedef struct { ButtonList bl; Button own[3]; int acted; char acted_label[32]; const Button *acted_on; } LgrData;
+static void lgr_init(Screen *s, Game *g) {
+    LgrData *d = s->data;
+    (void)g;
+    bl_clear(&d->bl);
+    bl_add(&d->bl, 5, 10, 100, 50, 20, "Five");
+    for (int i = 0; i < 3; i++) {
+        char label[8];
+        snprintf(label, sizeof label, "R%d", i);
+        button_init(&d->own[i], i, 10, 10 + 30 * i, 50, 20, label);
+        screen_button_ref(&d->own[i]);
+    }
+}
+static void lgr_act(LgrData *d, const Button *b) {
+    d->acted = 100 + b->id;
+    d->acted_on = b;
+    snprintf(d->acted_label, sizeof d->acted_label, "%s", b->label);
+}
+static void lgr_act_on(Screen *s, Game *g, Button *b) { (void)g; lgr_act(s->data, b); }
+static void lgr_mouse(Screen *s, Game *g, int x, int y, int button) {
+    LgrData *d = s->data;
+    Button *own[3] = {&d->own[0], &d->own[1], &d->own[2]};
+    (void)g;
+    if (bl_press(&d->bl, x, y, button, lgr_act_on) == 2 || button != MOUSE_LEFT) return;
+    screen_buttons_click(own, 3, x, y, lgr_act_on);   /* the ones kept elsewhere, then [forgegui3] the mods' */
+}
+static const ScreenClass LGR_CLASS = {"lgr", lgr_init, NULL, NULL, NULL, lgr_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+
+/* [forgegui3] GuiBeacon's buttons (gui_enchant.h BeaconView, as the local and the server's beacon screens keep them):
+ * confirm and cancel from initGui, the power buttons from updateScreen, pressed through mouseClicked's loop */
+typedef struct { BeaconView v; int r; } LgbData;
+static void lgb_init(Screen *s, Game *g) { LgbData *d = s->data; (void)g; beacon_view_init(&d->v, 10, 20); }
+static void lgb_tick(Screen *s, Game *g) { LgbData *d = s->data; (void)g; beacon_view_tick(&d->v, 1); }
+static void lgb_mouse(Screen *s, Game *g, int x, int y, int button) {
+    LgbData *d = s->data;
+    (void)g;
+    d->r = button == MOUSE_LEFT ? beacon_view_click(&d->v, x, y, 1, NULL) : -1;
+}
+static const ScreenClass LGB_CLASS = {"lgb", lgb_init, NULL, lgb_tick, NULL, lgb_mouse, NULL, NULL, NULL, NULL, 0, NULL};
+
+/* [luagui] */
+static int lg_probe(const char *expect) { return mods_event_gui_screen(expect, GSE_KEY, 199, 0, 0, 0.0f, 0, 0, 0); }
+static void lg_reset(void) { mods_event_gui_screen("x", GSE_KEY, 198, 0, 0, 0.0f, 0, 0, 0); }
+
+static void luagui_checks(void) {
+    CHECK(loaded("luagui"), "luagui did not load: %s", failed_reason("luagui") ? failed_reason("luagui") : "no reason recorded");
+    if (!loaded("luagui")) return;
+    /* 1. InitGuiEvent as setWorldAndResolution posts it: Pre with the list as it stands (it may cancel initGui), then
+     *    [forgegui] the list cleared - a button added in Pre goes with it - and Post; a press on each of Post's
+     *    buttons: ActionPerformedEvent.Pre (cancelled for 8), the click, .Post; a screen closed has no buttons */
+    lg_reset();
+    CHECK(mods_event_gui_init("lg_cancel", 0, 320, 240) == 0, "gui_init_pre's cancel was not honoured");
+    CHECK(mods_event_gui_init("lg", 0, 320, 240) == 1 && mods_event_gui_init("lg", 1, 320, 240) == 1, "gui_init");
+    CHECK(lg_probe("I0J0"), "InitGuiEvent: Pre with an empty list, Post with it cleared (Pre's button gone)");
+    {
+        unsigned serial = 1;
+        CHECK(mods_gui_buttons_press("lg", 15, 15, &serial) == 1 && serial == 0, "the press on the mod's button 7");
+        mods_event_gui_action("lg", 1, &serial);
+        CHECK(mods_gui_buttons_press("lg", 110, 15, &serial) == 0, "a cancelled Pre (button 8)");
+        CHECK(mods_gui_buttons_press("lg", 400, 15, &serial) == -1, "a press on no button");
+    }
+    CHECK(lg_probe("I0J0a7p7Presseda8"), "ActionPerformedEvent: the presses on the mods' buttons");
+    mods_event_gui_init("lg", 0, 320, 240);
+    CHECK(lg_probe("I0J0a7p7Presseda8I2"), "InitGuiEvent.Pre again: not the list as it stood");
+    mods_event_gui_screen("lg", GSE_CLOSE, 0, 0, 0, 0.0f, 320, 240, 0);
+    {
+        unsigned serial;
+        CHECK(mods_gui_buttons_press("lg", 15, 15, &serial) == -1, "a closed screen's button was pressed");
+    }
+    CHECK(lg_probe("I0J0a7p7Presseda8I2"), "a closed screen's buttons were pressed");
+
+    /* 2. RenderWorldLastEvent outside a recording pass (no draw object), and its context */
+    lg_reset();
+    {
+        ModEvent ev;
+        memset(&ev, 0, sizeof ev);
+        ev.type = MOD_EV_RENDER_WORLD_LAST;
+        ev.f0 = 0.25f;
+        mods_fire(&ev);
+        CHECK(lg_probe("w"), "render_world_last");
+    }
+
+    /* 3. InitMapGenEvent: one per map generator, in ChunkGeneratorOverworld's order; the ravine replaced from the
+     *    handler (the structures API) in that dimension only */
+    lg_reset();
+    {
+        World *w = xcalloc(1, sizeof *w);
+        w->dimension = 0;
+        CHECK(g_mods_init_map_gen_hook != NULL, "no InitMapGenEvent hook");
+        if (g_mods_init_map_gen_hook) g_mods_init_map_gen_hook(w, GEN_OVERWORLD);
+        CHECK(lg_probe("csvmsrow"), "init_map_gen's types (cave, stronghold, village, mineshaft, scattered_feature, "
+              "ravine, ocean_monument, woodland_mansion)");
+        unsigned bits = g_gen_map_gens_hook ? g_gen_map_gens_hook(w, GEN_OVERWORLD) : 0;
+        CHECK(bits & (1u << EVM_RAVINE), "the handler's new_gen did not replace the ravine (bits %x)", bits);
+        w->dimension = 7;
+        bits = g_gen_map_gens_hook ? g_gen_map_gens_hook(w, GEN_OVERWORLD) : 0;
+        CHECK(!(bits & (1u << EVM_RAVINE)), "the ravine was replaced in another dimension too");
+        lg_reset();
+        if (g_mods_init_map_gen_hook) g_mods_init_map_gen_hook(w, GEN_HELL);
+        CHECK(lg_probe("nn"), "init_map_gen for the Nether: nether_bridge, nether_cave");
+        free(w);
+    }
+
+    /* 4. ForceChunkEvent / UnforceChunkEvent (a Forge mod's ticket: its mod and type) */
+    lg_reset();
+    mods_event_chunk_force(1, NULL, 0, 3, 4, "somemod", -2, 0);
+    mods_event_chunk_force(0, NULL, -1, 3, 4, "somemod", -2, 0);
+    CHECK(lg_probe("F34somemodU-1"), "force_chunk / unforce_chunk");
+
+    /* 5. the screenshot's pixels: read, changed in place, out of bounds refused */
+    lg_reset();
+    {
+        uint8_t px[2 * 2 * 4] = {0x12, 0x34, 0x56, 255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9, 255};
+        char *file = NULL, *msg = NULL;
+        mods_event_screenshot_image("shot.png", px, 2, 2, &file, &msg);
+        free(file); free(msg);
+        CHECK(lg_probe("S2ff123456"), "screenshot: the image's width and pixel (0, 0)");
+        CHECK(px[12] == 0 && px[13] == 255 && px[14] == 0 && px[15] == 255, "screenshot: set(1, 1) did not change the pixels");
+    }
+
+    /* 6. RenderGameOverlayEvent.Text's lists, Chat's corner, BossInfo per bar */
+    lg_reset();
+    {
+        ModHudInfo h;
+        memset(&h, 0, sizeof h);
+        h.left = xcalloc(1, sizeof *h.left); h.left[0] = xstrdup("first"); h.nleft = 1;
+        h.right = xcalloc(1, sizeof *h.right); h.right[0] = xstrdup("demo"); h.nright = 1;
+        CHECK(mods_event_render_overlay_ex(HUD_EL_TEXT, 0, 0.5f, 320, 240, &h) == 1, "the Text event was cancelled");
+        CHECK(h.nleft == 2 && h.left[1] && !strcmp(h.left[1], "luagui") && h.nright == 1 && !h.right[0],
+              "the Text event's lists: %d left, %d right", h.nleft, h.nright);
+        mods_hud_info_free(&h);
+        memset(&h, 0, sizeof h);
+        h.pos_y = 240 - 48;
+        mods_event_render_overlay_ex(HUD_EL_CHAT, 0, 0.5f, 320, 240, &h);
+        CHECK(h.pos_x == 3 && h.pos_y == 182, "Chat: the corner %d, %d", h.pos_x, h.pos_y);
+        memset(&h, 0, sizeof h);
+        h.boss_name = "hidden"; h.boss_color = 2; h.boss_y = 12; h.boss_increment = 19;
+        CHECK(mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, 0.5f, 320, 240, &h) == 0 && h.boss_increment == 30,
+              "BossInfo: not cancelled, or the increment %d", h.boss_increment);
+        CHECK(lg_probe("Bred12"), "BossInfo: the bar's colour and y");
+    }
+
+    /* 6b. [forgegui] the Forge layer's BossInfo answer for a bar (Draw.bossAnswers, after its HUD pass) is the next
+     *     frame's: a bar of that uuid starts cancelled with its increment; another bar does not; the frame's bars
+     *     are what mods_boss_bars hands the layer */
+    lg_reset();
+    {
+        ModHudInfo h;
+        ModBossBar bars[4];
+        memset(&h, 0, sizeof h);
+        mods_event_render_overlay_ex(HUD_EL_BOSSHEALTH, 0, 0.5f, 320, 240, NULL);
+        h.boss_name = "wither"; h.boss_color = 2; h.boss_y = 12; h.boss_increment = 19; h.boss_uuid[15] = 7; h.boss_fog = 1;
+        mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, 0.5f, 320, 240, &h);
+        int n = mods_boss_bars(bars, 4);
+        CHECK(n == 1 && !strcmp(bars[0].name, "wither") && bars[0].color == 2 && bars[0].uuid[15] == 7 && bars[0].flags == 4,
+              "the frame's bars for the Forge layer: %d", n);
+        int answer[2] = {1, 25};
+        mods_boss_answers(answer, 1);
+        mods_event_render_overlay_ex(HUD_EL_BOSSHEALTH, 0, 0.5f, 320, 240, NULL);
+        h.boss_increment = 19;
+        CHECK(mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, 0.5f, 320, 240, &h) == 0, "the Forge layer's cancel of the bar");
+        h.boss_uuid[15] = 8;
+        h.boss_increment = 19;
+        CHECK(mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, 0.5f, 320, 240, &h) == 1 && h.boss_increment == 30,
+              "another bar: cancelled, or the increment %d", h.boss_increment);
+        h.boss_uuid[15] = 7;
+        answer[0] = 0;
+        mods_boss_answers(answer, 1);   /* (answers for this frame's first bar, uuid 7) */
+        mods_event_render_overlay_ex(HUD_EL_BOSSHEALTH, 0, 0.5f, 320, 240, NULL);
+        h.boss_increment = 19;
+        mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, 0.5f, 320, 240, &h);
+        CHECK(lg_probe("Bred12Bred12Bred12"), "BossInfo: the Lua handlers' bars");
+        mods_boss_answers(answer, 0);
+    }
+
+    /* 7. ClientCommandHandler.autoComplete: the client commands' names, then a command's arguments, grey */
+    {
+        char out[64][64];
+        int n = g_mods_client_complete_hook ? g_mods_client_complete_hook("luagui", out, 64) : 0;
+        CHECK(n == 1 && !strcmp(out[0], "\xC2\xA7" "7/luaguic\xC2\xA7r"), "client completion of the name: %d (%s)", n, n ? out[0] : "-");
+        n = g_mods_client_complete_hook ? g_mods_client_complete_hook("luaguic o", out, 64) : 0;
+        CHECK(n == 2 && !strcmp(out[0], "\xC2\xA7" "7one\xC2\xA7r") && !strcmp(out[1], "\xC2\xA7" "7other\xC2\xA7r"),
+              "client completion of the argument: %d", n);
+        n = g_mods_client_complete_hook ? g_mods_client_complete_hook("luaevcmd ", out, 64) : 0;
+        CHECK(n == 0, "a server command was completed as a client one");
+    }
+
+    /* 8. PotentialSpawns: a handler's own entry keeps its identity from one posting to the next (the same table: the
+     *    same number), a table made anew each time does not */
+    {
+        ModSpawnEntry e[8];
+        int orig[8], o1 = 0, o2 = 0, f1 = 0, f2 = 0;
+        for (int pass = 0; pass < 2 && g_mods_potential_spawns_hook; pass++) {
+            memset(e, 0, sizeof e);
+            e[0].name = "zombie"; e[0].weight = 100; e[0].min = 4; e[0].max = 4; e[0].placement = -1; orig[0] = 0;
+            int n = g_mods_potential_spawns_hook(NULL, 0, 777, 64, 0, e, orig, 1, 8);
+            CHECK(n == 3 && orig[0] == 0 && orig[1] <= -2 && orig[2] <= -2, "potential_spawns: %d entries", n);
+            if (pass == 0) { o1 = orig[1]; f1 = orig[2]; } else { o2 = orig[1]; f2 = orig[2]; }
+        }
+        CHECK(o1 == o2 && f1 != f2 && o1 != f1, "a handler's entries' identity: %d %d, %d %d", o1, o2, f1, f2);
+    }
+
+    /* 9. calculateCelestialAngle(worldTime, partial) and getMoonPhase(worldTime) asked when the world asks */
+    {
+        thread_guard_set_client();
+        World *w = xcalloc(1, sizeof *w);
+        w->dimension = mods_dimension_id_of("luagui:clock");
+        w->is_remote = 1;
+        w->info.world_time = 300;
+        float a = world_get_celestial_angle(w, 0.5f);
+        CHECK(a > 0.30049f && a < 0.30051f, "celestial_angle(300, 0.5) is %f", (double)a);
+        a = world_get_celestial_angle(w, 0.25f);
+        CHECK(a > 0.30024f && a < 0.30026f, "celestial_angle(300, 0.25) is %f (the partial ticks)", (double)a);
+        CHECK(world_get_moon_phase(w) == 3, "moon_phase(300) is %d", world_get_moon_phase(w));
+        free(w);
+    }
+
+    /* 10. [forgegui] an engine screen's own buttons in GuiScreen.buttonList: InitGuiEvent.Pre before initGui (the list
+     *     as it stands: empty for a new screen), Post after it with the screen's buttons first, which a handler moves,
+     *     relabels and removes (the screen's ButtonList follows); ActionPerformedEvent for the screen's own button
+     *     before the screen acts on it (Pre cancelled: no action) and Post after; a removed one is not pressed; a
+     *     mod's button after them; a cancelled Pre keeps initGui from running and the list from being cleared */
+    lg_reset();
+    {
+        LgvData *d = xcalloc(1, sizeof *d);
+        Screen *s = screen_new(&LGV_CLASS, d);
+        Screen *was = g_game.screen;
+        g_game.screen = s;
+        game_resize(&g_game, 640, 480);
+        CHECK(d->inits == 1 && s->buttons == &d->buttons, "initGui ran %d times; the screen's list %s recorded", d->inits,
+              s->buttons == &d->buttons ? "was" : "was not");
+        CHECK(lg_probe("P0Q3Zerov"), "InitGuiEvent around initGui with the screen's buttons");
+        CHECK(d->buttons.n == 3 && d->buttons.b[0].x == 5 && !strcmp(d->buttons.b[1].label, "Uno") && d->buttons.b[2].removed &&
+              d->buttons.b[2].id == 2, "the handler's changes to the screen's buttons");
+        ScreenButton own[8];
+        CHECK(screen_buttons_get(s, own, 8) == 2, "a removed button is still in the list");
+        game_screen_mouse_down(&g_game, 7, 15, MOUSE_LEFT);
+        CHECK(d->acted == 100 && !strcmp(d->buttons.b[0].label, "Pressed0"), "the screen acted on %d", d->acted);
+        d->acted = 0;
+        game_screen_mouse_down(&g_game, 15, 45, MOUSE_LEFT);
+        game_screen_mouse_down(&g_game, 15, 75, MOUSE_LEFT);
+        CHECK(d->acted == 0, "a cancelled or removed button was acted on (%d)", d->acted);
+        game_screen_mouse_down(&g_game, 205, 15, MOUSE_LEFT);
+        CHECK(d->acted == 150, "[forgegui3] the mod's button's press did not reach the screen's actionPerformed (%d)", d->acted);
+        d->acted = 0;
+        game_screen_mouse_down(&g_game, 205, 45, MOUSE_LEFT);
+        CHECK(d->acted == 101, "[forgegui3] setButton(the screen's own) for a mod's button: the screen acted on %d", d->acted);
+        CHECK(lg_probe("P0Q3Zerova0vA0p0Pressed0a1va50mA50p50Pressed0a51mA1p1Pressed0"),
+              "ActionPerformedEvent for the screen's own buttons and the mods': Pre, the screen's action, Post");
+        lg_reset();
+        s->cls = &LGVC_CLASS;
+        game_resize(&g_game, 640, 480);
+        CHECK(d->inits == 1, "a cancelled InitGuiEvent.Pre let initGui run");
+        CHECK(lg_probe("C4D4"), "a cancelled Pre: the list not cleared");
+        mods_event_gui_screen("lgvc", GSE_CLOSE, 0, 0, 0, 0.0f, 320, 240, 0);
+        g_game.screen = was;
+        free(d);
+        free(s);
+    }
+
+    /* 10b. [forgegui2] buttons a screen keeps outside its ButtonList (an options screen's sliders, the recipe-book
+     *      button) are in its buttonList after the ButtonList's: moved and removed by a handler; ActionPerformedEvent
+     *      for them; a handler's setButton to a mod's button hands the screen that button (a stand-in of its id and
+     *      label: vanilla's actionPerformed acts on its id), from a button kept elsewhere and from the ButtonList's,
+     *      and its Post is the mod's button's */
+    lg_reset();
+    {
+        LgrData *d = xcalloc(1, sizeof *d);
+        Screen *s = screen_new(&LGR_CLASS, d);
+        Screen *was = g_game.screen;
+        g_game.screen = s;
+        game_resize(&g_game, 640, 480);
+        CHECK(s->nrefs == 3 && s->buttons == &d->bl, "the buttons kept elsewhere: %d registered", s->nrefs);
+        CHECK(d->own[0].x == 5 && d->own[2].removed && !d->own[1].removed, "the handler's changes to them");
+        ScreenButton own[8];
+        CHECK(screen_buttons_get(s, own, 8) == 3 && own[0].id == 5 && own[1].id == 0 && own[2].id == 1,
+              "the list: the ButtonList's, then the others, the removed one left out");
+        game_screen_mouse_down(&g_game, 7, 15, MOUSE_LEFT);
+        CHECK(d->acted == 101 && !strcmp(d->acted_label, "M1") && d->acted_on != &d->own[1],
+              "setButton(the mod's button) from a button kept elsewhere: the screen acted on %d %s", d->acted, d->acted_label);
+        d->acted = 0;
+        game_screen_mouse_down(&g_game, 15, 75, MOUSE_LEFT);
+        CHECK(d->acted == 0, "a removed button kept elsewhere was pressed (%d)", d->acted);
+        game_screen_mouse_down(&g_game, 15, 105, MOUSE_LEFT);
+        CHECK(d->acted == 101 && !strcmp(d->acted_label, "M1"),
+              "setButton(the mod's button) from the ButtonList's: the screen acted on %d %s", d->acted, d->acted_label);
+        CHECK(lg_probe("R4R0va0p1Fivea5p1Five"), "ActionPerformedEvent for the buttons kept elsewhere and setButton");
+        d->acted = 0;
+        game_screen_mouse_down(&g_game, 205, 15, MOUSE_LEFT);
+        CHECK(d->acted == 101 && !strcmp(d->acted_label, "M1"), "[forgegui3] the mod's button past the ones kept "
+              "elsewhere: the screen acted on %d %s", d->acted, d->acted_label);
+        mods_event_gui_screen("lgr", GSE_CLOSE, 0, 0, 0, 0.0f, 320, 240, 0);
+        g_game.screen = was;
+        free(d);
+        free(s);
+    }
+
+    /* 10c. [forgegui3] GuiBeacon's buttons in its buttonList as vanilla's initGui and updateScreen add them: confirm
+     *      (-1) and cancel (-2) in InitGuiEvent.Post, the power buttons (100 on) from the first updateScreen; a mod's
+     *      button's Pre moving a power button and setButton to cancel (the screen cancels); the moved one pressed
+     *      where it was moved to (the power chosen: buttonList.clear(), the mod's button gone, the buttons made
+     *      again); cancel pressed */
+    lg_reset();
+    {
+        LgbData *d = xcalloc(1, sizeof *d);
+        Screen *s = screen_new(&LGB_CLASS, d);
+        Screen *was = g_game.screen;
+        ScreenButton own[16];
+        g_game.screen = s;
+        d->v.levels = 4;
+        d->v.primary = EFF_SPEED;
+        game_resize(&g_game, 640, 480);
+        CHECK(screen_buttons_get(s, own, 16) == 2 && own[0].id == -1 && own[0].x == 174 && own[0].y == 127 &&
+              !own[0].enabled && own[1].id == -2, "GuiBeacon.initGui's buttons");
+        s->cls->tick(s, &g_game);
+        int n = screen_buttons_get(s, own, 16), ids = n == 9;
+        for (int i = 2; i < n && ids; i++) ids = own[i].id == 100 + i - 2;
+        CHECK(ids && own[0].enabled && own[2].x == 63 && own[2].y == 42 && own[2].w == 22,
+              "GuiBeacon.updateScreen's power buttons: %d buttons", n);
+        game_screen_mouse_down(&g_game, 305, 15, MOUSE_LEFT);
+        CHECK(d->r == BEACON_BTN_CANCEL, "setButton(cancel) for the mod's button: the beacon did %d", d->r);
+        n = screen_buttons_get(s, own, 16);
+        CHECK(n == 9 && own[3].id == 101 && own[3].x == 250 && own[3].y == 100 && d->v.btn[3].b.x == 250,
+              "the power button the handler moved");
+        game_screen_mouse_down(&g_game, 255, 105, MOUSE_LEFT);
+        CHECK(d->r == BEACON_BTN_POWER && d->v.primary == EFF_HASTE, "the moved power button: %d, primary %d", d->r,
+              d->v.primary);
+        n = screen_buttons_get(s, own, 16);
+        CHECK(n == 9 && own[3].id == 101 && own[3].x == 10 + 76 + 24 - 23, "the buttons made again: %d", n);
+        game_screen_mouse_down(&g_game, 305, 15, MOUSE_LEFT);
+        CHECK(d->r == -1, "the mod's button outlived buttonList.clear() (%d)", d->r);
+        game_screen_mouse_down(&g_game, 201, 128, MOUSE_LEFT);
+        CHECK(d->r == BEACON_BTN_CANCEL, "cancel: %d", d->r);
+        CHECK(lg_probe("B2-1-2a60/10p-2a101/10p-a-2/9p-2"), "the beacon's ActionPerformedEvents");
+        mods_event_gui_screen("lgb", GSE_CLOSE, 0, 0, 0, 0.0f, 320, 240, 0);
+        g_game.screen = was;
+        free(d);
+        free(s);
+    }
+
+    /* 10d. [forgegui4] Forge's GuiScreen.mouseClicked hands every button of buttonList the press is on to
+     *      actionPerformed, in the list's order: two of the screen's own over each other, then the mods' two over
+     *      them - each its Pre, the screen's action, its Post */
+    lg_reset();
+    {
+        LgvData *d = xcalloc(1, sizeof *d);
+        Screen *s = screen_new(&LGO_CLASS, d);
+        Screen *was = g_game.screen;
+        g_game.screen = s;
+        game_resize(&g_game, 640, 480);
+        game_screen_mouse_down(&g_game, 15, 15, MOUSE_LEFT);
+        CHECK(d->acted == 171, "the last button the press was on: the screen acted on %d", d->acted);
+        CHECK(lg_probe("a0A0p0Pressed0a1A1p1Pressed0a70A70p70Pressed0a71A71p71Pressed0"),
+              "every button under the press, own and mod alike: Pre, actionPerformed, Post in the list's order");
+        lg_reset();
+        game_screen_mouse_down(&g_game, 15, 45, MOUSE_LEFT);
+        CHECK(lg_probe("a2A2p2Pressed0"), "a press on one button alone");
+        lg_reset();
+        s->cls = &LGOX_CLASS;
+        d->acted = 0;
+        game_screen_mouse_down(&g_game, 15, 15, MOUSE_LEFT);
+        CHECK(lg_probe("") && d->acted == 0, "a screen's mouseClicked that returned before super.mouseClicked: the mods' "
+              "buttons were pressed (%d)", d->acted);
+        mods_event_gui_screen("lgo", GSE_CLOSE, 0, 0, 0, 0.0f, 320, 240, 0);
+        g_game.screen = was;
+        free(d);
+        free(s);
+    }
+
+    /* 10e. [forgegui5] an action that puts another screen up does not end the loop: the old screen's further buttons
+     *      under the press - its own and a mod's - get Pre with the old screen (its name, its list with the mod's
+     *      button as it was) and its actionPerformed; no Post for any (the old screen is not mc.currentScreen) */
+    lg_reset();
+    {
+        LgvData *d = xcalloc(1, sizeof *d);
+        Screen *s = screen_new(&LGQ_CLASS, d);
+        Screen *was = g_game.screen;
+        g_game.screen = s;
+        game_resize(&g_game, 640, 480);
+        lg_reset();
+        game_screen_mouse_down(&g_game, 15, 15, MOUSE_LEFT);
+        Screen *now = g_game.screen;
+        CHECK(now && now != s && !strcmp(now->cls->name, "lgq2"), "the first button's action put lgq2 up (%s)",
+              now ? now->cls->name : "none");
+        CHECK(d->acted == 172, "the old screen acted on every button under the press, the mod's last (%d)", d->acted);
+        CHECK(lg_probe("a0q4A0a1q4A1a72q4A72"), "the loop went on over the old screen: Pre with its name and list, its "
+              "action, no Post");
+        if (now && now != s) {
+            mods_event_gui_screen("lgq2", GSE_CLOSE, 0, 0, 0, 0.0f, 320, 240, 0);
+            free(now->data);
+            free(now);
+        }
+        g_game.screen = was;
+        free(d);
+    }
+}
+
 static void luaevents_checks(void) {
     mods_event_gui_screen("arm", GSE_KEY, 97, 0, 0, 0.0f, 0, 0, 0);   /* luaev's handlers act from here */
     /* 1. a handler that filled its event with nonsense: the game goes on, the event keeps its own values where the
@@ -626,7 +1169,7 @@ static void luaevents_checks(void) {
     CHECK(mods_event_gui_screen("chat", GSE_KEY, 30, 0, 0, 0.0f, 320, 240, 0) == 1, "gui_key_pre did not take key 30");
     CHECK(mods_event_gui_screen("chat", GSE_KEY, 31, 0, 0, 0.0f, 320, 240, 0) == 0, "gui_key_pre took key 31");
     CHECK(mods_event_gui_screen("chat", GSE_MOUSE, 5, 5, 1, 0.0f, 320, 240, 0) == 1, "gui_mouse_pre did not take button 1");
-    mods_event_gui_screen("chat", GSE_OPEN, 0, 0, 0, 0.0f, 320, 240, 0);
+    mods_event_gui_init("chat", 1, 320, 240);   /* [luagui] InitGuiEvent.Post, after initGui (game.c screen_init) */
     CHECK(probe_set("ASTPQrRtcbi"), "gui_init_post with the screen's size");
     {
         float r = 1, g = 1, b = 1, st = 10, en = 100;
@@ -663,7 +1206,7 @@ static void luaevents_checks(void) {
               "init_noise_field: denied %f", field[0]);
     }
 
-    /* 5. PotentialSpawns: a listener's list, its own entries not in the generator's (orig -1) */
+    /* 5. PotentialSpawns: a listener's list, its own entries not in the generator's (orig <= -2: [luagui] its table's) */
     {
         ModSpawnEntry e[8];
         int orig[8];
@@ -671,7 +1214,7 @@ static void luaevents_checks(void) {
         e[0].name = "zombie"; e[0].weight = 100; e[0].min = 4; e[0].max = 4; e[0].placement = -1; orig[0] = 0;
         e[1].name = "skeleton"; e[1].weight = 100; e[1].min = 4; e[1].max = 4; e[1].placement = -1; orig[1] = 1;
         int n = g_mods_potential_spawns_hook ? g_mods_potential_spawns_hook(NULL, 0, 0, 64, 0, e, orig, 2, 8) : -2;
-        CHECK(n == 2 && strstr(e[0].name, "skeleton") && orig[0] == 1 && strstr(e[1].name, "cow") && orig[1] == -1 &&
+        CHECK(n == 2 && strstr(e[0].name, "skeleton") && orig[0] == 1 && strstr(e[1].name, "cow") && orig[1] <= -2 &&
               e[1].weight == 7, "potential_spawns: %d entries (%s %d, %s %d)", n, n > 0 ? e[0].name : "-", n > 0 ? orig[0] : 0,
               n > 1 ? e[1].name : "-", n > 1 ? orig[1] : 0);
     }
@@ -854,7 +1397,8 @@ int main(int argc, char **argv) {
           failed_reason("luaent_bad") ? failed_reason("luaent_bad") : "(loaded)");
     CHECK(loaded("rfour"), "rfour did not load: %s", failed_reason("rfour") ? failed_reason("rfour") : "no reason recorded");
     CHECK(loaded("luaev"), "luaev did not load: %s", failed_reason("luaev") ? failed_reason("luaev") : "no reason recorded");
-    CHECK(mods_count() == 10, "expected 10 mods loaded, got %d", mods_count());
+    CHECK(loaded("luagui"), "luagui did not load: %s", failed_reason("luagui") ? failed_reason("luagui") : "no reason recorded");
+    CHECK(mods_count() == 11, "expected 11 mods loaded, got %d", mods_count());
     CHECK(load_index("alpha") < load_index("beta"), "beta loaded before the alpha it depends on");
     {
         const char *v = mods_version_at(load_index("alpha"));
@@ -1481,6 +2025,7 @@ int main(int argc, char **argv) {
     }
 
     luaevents_checks();   /* [luaevents] before the Lua registrations go */
+    luagui_checks();      /* [luagui] */
 
     /* 7. the bus from C: priority order, and a cancelled event stops at the first listener that did not ask for
      * cancelled events. This clears the Lua registrations, so it comes last. */

@@ -18,6 +18,10 @@ public class BlockColors {
 
     /** with vanilla's own handlers, as BlockColors.init registers them: the engine tints vanilla's blocks itself, but
      *  a mod's handler may ask these (Twilight Forest's plants take the grass colour through BlockColors) */
+    /** vanilla's own handler of each block it tints, as the constructor registered it: one a mod registered
+     *  replaces it in the map (registerBlockColorHandler), and the engine asks the mod's there (Models.blockTints) */
+    private final Map<net.minecraftforge.registries.IRegistryDelegate<Block>, IBlockColor> scVanilla = new java.util.HashMap<>();
+
     public BlockColors() {
         registerBlockColorHandler((state, w, pos, tint) -> {
             net.minecraft.block.BlockDoublePlant.EnumPlantType t = state.getValue(net.minecraft.block.BlockDoublePlant.VARIANT);
@@ -51,6 +55,7 @@ public class BlockColors {
                                                                                      : net.minecraft.world.ColorizerGrass.getGrassColor(0.5D, 1.0D),
                                   net.minecraft.init.Blocks.TALLGRASS);
         registerBlockColorHandler((state, w, pos, tint) -> w != null && pos != null ? 2129968 : 7455580, net.minecraft.init.Blocks.WATERLILY);
+        scVanilla.putAll(blockColorMap);
     }
 
     public static BlockColors init() { return new BlockColors(); }
@@ -75,6 +80,12 @@ public class BlockColors {
 
     /** the handler a block has, for the engine's tint query */
     public IBlockColor sc_handler(Block b) { return blockColorMap.get(sc_key(b)); }
+
+    /** the block's handler is vanilla's own (the engine tints it itself) */
+    public boolean sc_vanilla(Block b) {
+        IBlockColor v = scVanilla.get(sc_key(b));
+        return v != null && v == blockColorMap.get(sc_key(b));
+    }
 
     private static net.minecraftforge.registries.IRegistryDelegate<Block> sc_key(Block x) { return x == null ? null : x.delegate; }
 }

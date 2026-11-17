@@ -13,7 +13,27 @@ public class ItemColors {
     /** Forge's map, by registry delegate, which mods read by reflection (Botania's, Quark's colour handlers) */
     private final Map<net.minecraftforge.registries.IRegistryDelegate<Item>, IItemColor> itemColorMap = new java.util.HashMap<>();
 
-    public ItemColors() {}
+    /** vanilla's own handler of each item it tints, as ItemColors.init registers them (each answering with the engine's
+     *  colour for the stack, slopcraft.forge.client.Models.vanillaItemColor): a mod's handler replaces it in the map,
+     *  and the engine asks the mod's there (Models.tints) */
+    private final Map<net.minecraftforge.registries.IRegistryDelegate<Item>, IItemColor> scVanilla = new java.util.HashMap<>();
+
+    public ItemColors() {
+        IItemColor v = (stack, tint) -> slopcraft.forge.client.Models.vanillaItemColor(stack, tint);
+        registerItemColorHandler(v, net.minecraft.init.Items.LEATHER_HELMET, net.minecraft.init.Items.LEATHER_CHESTPLATE,
+                                 net.minecraft.init.Items.LEATHER_LEGGINGS, net.minecraft.init.Items.LEATHER_BOOTS);
+        registerItemColorHandler(v, net.minecraft.init.Blocks.DOUBLE_PLANT);
+        registerItemColorHandler(v, net.minecraft.init.Items.FIREWORK_CHARGE);
+        registerItemColorHandler(v, net.minecraft.init.Items.POTIONITEM, net.minecraft.init.Items.SPLASH_POTION,
+                                 net.minecraft.init.Items.LINGERING_POTION);
+        registerItemColorHandler(v, net.minecraft.init.Items.SPAWN_EGG);
+        registerItemColorHandler(v, net.minecraft.init.Blocks.GRASS, net.minecraft.init.Blocks.TALLGRASS,
+                                 net.minecraft.init.Blocks.VINE, net.minecraft.init.Blocks.LEAVES,
+                                 net.minecraft.init.Blocks.LEAVES2, net.minecraft.init.Blocks.WATERLILY);
+        registerItemColorHandler(v, net.minecraft.init.Items.TIPPED_ARROW);
+        registerItemColorHandler(v, net.minecraft.init.Items.FILLED_MAP);
+        scVanilla.putAll(itemColorMap);
+    }
 
     public static ItemColors init(BlockColors colors) { return new ItemColors(); }
 
@@ -37,6 +57,12 @@ public class ItemColors {
     }
 
     public IItemColor sc_handler(Item i) { return itemColorMap.get(sc_key(i)); }
+
+    /** the item's handler is vanilla's own (the engine colours it itself) */
+    public boolean sc_vanilla(Item i) {
+        IItemColor v = scVanilla.get(sc_key(i));
+        return v != null && v == itemColorMap.get(sc_key(i));
+    }
 
     private static net.minecraftforge.registries.IRegistryDelegate<Item> sc_key(Item x) { return x == null ? null : x.delegate; }
 }

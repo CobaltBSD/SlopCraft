@@ -527,7 +527,6 @@ static int stained_pane_model(const Block *b, BState s, char *file, int flen, ch
     .item_dropped = pane_item_dropped
 static const BlockClass PANE = { .java_name = "BlockPane", PANE_COMMON };
 /* BlockStainedGlassPane.onBlockAdded / breakBlock -> BlockBeacon.updateColorAsync (blocks_terrain.c) */
-void block_beacon_update_color(World *w, int x, int y, int z);
 static void stained_pane_added(const Block *b, World *w, int x, int y, int z, BState s) {
     UNUSED(b, s);
     block_beacon_update_color(w, x, y, z);
@@ -1025,14 +1024,14 @@ static AABB cake_bb(const Block *b, BState s, World *w, int x, int y, int z) {
     return aabb(0.0625 + 0.125 * bs_get(s, &PROP_BITES), 0, 0.0625, 0.9375, 0.5, 0.9375);
 }
 /* EntityPlayer.canEat(false): foodStats.needFood() && !capabilities.disableDamage */
-static int player_can_eat(Entity *p) {
+static int cake_player_can_eat(Entity *p) {
     Player *pl = p ? p->player : NULL;
     return pl && pl->food.food_level < 20 && !pl->disable_damage;
 }
 /* BlockCake.eatCake (FoodStats.addStats(2, 0.1f) + one bite) */
 static int cake_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face,
                           float hx, float hy, float hz) {
-    if (!player_can_eat(player)) return 0;
+    if (!cake_player_can_eat(player)) return 0;
     void stat_add(Player *p, const char *name, int amount);   /* stats.c */
     stat_add(player->player, "stat.cakeSlicesEaten", 1);      /* EntityPlayer.addStat(StatList.CAKE_SLICES_EATEN) */
     FoodStats *fs = &player->player->food;
@@ -1084,7 +1083,6 @@ static int path_side(const Block *b, BState s, World *w, int x, int y, int z, Fa
     return block_default_should_side_render(b, s, w, x, y, z, side);
 }
 /* BlockGrassPath.updateBlockState -> BlockFarmland.turnToDirt (blocks_plants.c) */
-void block_farmland_turn_to_dirt(World *w, int x, int y, int z);
 static void path_update(World *w, int x, int y, int z) {
     if (blk_material(world_get_state(w, x, y + 1, z))->solid) block_farmland_turn_to_dirt(w, x, y, z);
 }

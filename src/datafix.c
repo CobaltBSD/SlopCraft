@@ -1568,6 +1568,8 @@ typedef struct { DfType type; DfModWalkFn fn; void *ctx; } DfModWalker;
 static DfModWalker g_df_walkers[64];
 static int g_df_walker_count;
 static int g_df_cur_n, g_df_busy;           /* the data's vanilla version, while a fixing is under way */
+static int g_df_order[DF_MAX_MODS + 1], g_df_order_count = -1;   /* df_mod_order */
+static int g_df_mc_ver;                     /* ForgeDataVersion's "minecraft", -2 when it has none */
 
 void datafix_mod_walker(DfType type, DfModWalkFn fn, void *ctx) {
     if (g_df_walker_count < 64 && type < DF_TYPE_COUNT) g_df_walkers[g_df_walker_count++] = (DfModWalker){type, fn, ctx};
@@ -1586,9 +1588,33 @@ int datafix_mod_init(const char *mod, int version, DfModFixFn fn, void *ctx, con
     m->version = version;
     m->fn = fn;
     m->ctx = ctx;
+    g_df_order_count = -1;
     return 1;
 }
-void datafix_mod_clear(void) { g_df_mod_count = 0; g_df_walker_count = 0; }
+void datafix_mod_clear(void) { g_df_mod_count = 0; g_df_walker_count = 0; g_df_order_count = -1; }
+
+/* The order CompoundDataFixer.process walks its modFixers in: a java.util.HashMap<String, ModFixs> holding vanilla's
+ * ("minecraft", put by the constructor) and then each mod's in init order. Its iteration runs the table's buckets in
+ * index order (String.hashCode spread by h ^ h >>> 16, masked by the capacity: 16, doubled each time the size passes
+ * three quarters of it), each bucket's entries in the order they were put (a resize splits a bucket keeping that
+ * order). -1 in the result stands for "minecraft". */
+static void df_mod_order(void) {
+    if (g_df_order_count == g_df_mod_count + 1) return;
+    int n = g_df_mod_count + 1, cap = 16;
+    while (n > cap * 3 / 4) cap *= 2;
+    int bucket[DF_MAX_MODS + 1];
+    for (int k = 0; k < n; k++) {
+        uint32_t h = (uint32_t)java_string_hash(k == 0 ? "minecraft" : g_df_mods[k - 1].mod);
+        bucket[k] = (int)((h ^ h >> 16) & (uint32_t)(cap - 1));
+        g_df_order[k] = k - 1;
+    }
+    for (int i = 1; i < n; i++) {   /* a stable insertion sort by bucket */
+        int v = g_df_order[i], b = bucket[v + 1], j = i - 1;
+        while (j >= 0 && bucket[g_df_order[j] + 1] > b) { g_df_order[j + 1] = g_df_order[j]; j--; }
+        g_df_order[j + 1] = v;
+    }
+    g_df_order_count = n;
+}
 int datafix_mod_count(void) { return g_df_mod_count; }
 int datafix_mod_version(const char *mod) {
     for (int i = 0; i < g_df_mod_count; i++) if (!strcmp(g_df_mods[i].mod, mod)) return g_df_mods[i].version;
@@ -1607,29 +1633,45 @@ void datafix_write_versions(Nbt *root) {
 static int df_read_versions(const Nbt *root) {
     const Nbt *sub = g_df_mod_count && has_key(root, "ForgeDataVersion", 10) ? nbt_get(root, "ForgeDataVersion") : NULL;
     int due = 0;
+    /* getVersions puts DataVersion as "minecraft" and then every key of ForgeDataVersion, its "minecraft" included */
+    g_df_mc_ver = has_key(sub, "minecraft", 99) ? get_int(sub, "minecraft") : -2;
     for (int i = 0; i < g_df_mod_count; i++) {
         g_df_data_ver[i] = has_key(sub, g_df_mods[i].mod, 99) ? get_int(sub, g_df_mods[i].mod) : -1;
         if (g_df_data_ver[i] < g_df_mods[i].version) due = 1;
     }
     return due;
 }
-static int df_mods_due(void) {
-    for (int i = 0; i < g_df_mod_count; i++) if (g_df_data_ver[i] < g_df_mods[i].version) return 1;
-    return 0;
+
+/* every walker of the type: vanilla's (registered by createFixer) and then the mods' (registerWalker), one list */
+static Nbt *run_walkers(DfType type, Nbt *t, int n) {
+    for (int i = 0; i < g_nwalkers[type]; i++) t = g_walkers[type][i].fn(&g_walkers[type][i], t, n);
+    for (int i = 0; i < g_df_walker_count; i++) if (g_df_walkers[i].type == type) g_df_walkers[i].fn(g_df_walkers[i].ctx, type, t);
+    return t;
 }
 
+/* DataFixer.process, and with mods CompoundDataFixer's holder.process: for each fixer in modFixers' order (vanilla's
+ * among them) whose data is older than it, its fixes of the type newer than that (ModFixs.getFixes,
+ * fix.getFixVersion() > ver) and then every walker of the type - the walkers run once per out-of-date fixer, and a
+ * walker's nested data goes through this same loop */
 static Nbt *process(DfType type, Nbt *t, int n) {
-    int mods = g_df_mod_count && type != DF_OPTIONS && df_mods_due();   /* options are vanilla's only */
-    if (n < DATAFIX_VERSION || mods) {
-        if (n < DATAFIX_VERSION)
+    if (!g_df_mod_count) {
+        if (n < DATAFIX_VERSION) {
             for (int i = 0; i < g_nfixes[type]; i++) if (g_fixes[type][i].version > n) t = g_fixes[type][i].fn(t);
-        /* each mod whose data is older than it: its fixes newer than that (ModFixs.getFixes, fix.getFixVersion() > ver) */
-        for (int i = 0; mods && i < g_df_mod_count; i++)
-            if (g_df_data_ver[i] < g_df_mods[i].version && g_df_mods[i].fn) {
-                g_df_mods[i].fn(g_df_mods[i].ctx, g_df_mods[i].mod, type, t, g_df_data_ver[i]);   /* in place */
-            }
-        for (int i = 0; i < g_nwalkers[type]; i++) t = g_walkers[type][i].fn(&g_walkers[type][i], t, n);
-        for (int i = 0; i < g_df_walker_count; i++) if (g_df_walkers[i].type == type) g_df_walkers[i].fn(g_df_walkers[i].ctx, type, t);
+            t = run_walkers(type, t, n);
+        }
+        return t;
+    }
+    df_mod_order();
+    for (int k = 0; k < g_df_order_count; k++) {
+        int i = g_df_order[k];
+        if (i < 0) {
+            if (n >= DATAFIX_VERSION) continue;
+            for (int f = 0; f < g_nfixes[type]; f++) if (g_fixes[type][f].version > n) t = g_fixes[type][f].fn(t);
+        } else {
+            if (g_df_data_ver[i] >= g_df_mods[i].version) continue;
+            if (g_df_mods[i].fn) g_df_mods[i].fn(g_df_mods[i].ctx, g_df_mods[i].mod, type, t, g_df_data_ver[i]);   /* in place */
+        }
+        t = run_walkers(type, t, n);
     }
     return t;
 }
@@ -1993,6 +2035,7 @@ int datafix_process(DfType type, Nbt *tag) {
     if (!tag || tag->type != TAG_COMPOUND) return 1;
     int n = has_key(tag, "DataVersion", 99) ? get_int(tag, "DataVersion") : -1;
     int mods = g_df_mod_count && df_read_versions(tag);
+    if (g_df_mod_count && g_df_mc_ver != -2) n = g_df_mc_ver;
     if (n >= DATAFIX_VERSION && !mods) return 1;
     df_init();
     g_failed = 0;
@@ -2004,6 +2047,15 @@ int datafix_process(DfType type, Nbt *tag) {
     g_df_cur_n = cur;
     return !g_failed;
 }
+
+int datafix_data_version(const char *mod) {
+    if (!g_df_busy || !mod) return -1;
+    if (!strcmp(mod, "minecraft")) return g_df_cur_n;
+    for (int i = 0; i < g_df_mod_count; i++) if (!strcmp(g_df_mods[i].mod, mod)) return g_df_data_ver[i];
+    return -1;
+}
+
+void datafix_fail(void) { g_failed = 1; }
 
 int datafix_process_nested(DfType type, Nbt *node) {
     if (!g_df_busy || !node || node->type != TAG_COMPOUND || type >= DF_TYPE_COUNT) return 0;

@@ -16,6 +16,22 @@
 #endif
 
 /* System.currentTimeMillis */
+struct tm *util_localtime(const time_t *t, struct tm *out) {
+#ifdef _WIN32
+    return localtime_s(out, t) == 0 ? out : NULL;
+#else
+    return localtime_r(t, out);
+#endif
+}
+
+struct tm *util_gmtime(const time_t *t, struct tm *out) {
+#ifdef _WIN32
+    return gmtime_s(out, t) == 0 ? out : NULL;
+#else
+    return gmtime_r(t, out);
+#endif
+}
+
 int64_t util_wall_millis(void) {
 #ifdef _WIN32
     struct __timeb64 tb;

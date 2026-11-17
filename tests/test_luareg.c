@@ -147,6 +147,22 @@ static void sample_layers(int64_t seed, int *out, int n) {
     layers_destroy(s);
 }
 
+/* [forgegui] the Forge layer's WorldEvent.PotentialSpawns over a vanilla world's list (spawner.c
+ * g_forge_potential_spawns_hook): what a handler of its leaves - the first entry taken out, a creeper of its own added
+ * (the same object every time: one number) - is the list the spawner draws from; cancelled, nothing */
+static int g_forge_spawns_cancel, g_forge_spawns_seen;
+static int forge_spawns(World *w, int cat, int x, int y, int z, ModSpawnEntry *e, int *orig, int n, int max) {
+    (void)w; (void)cat; (void)x; (void)y; (void)z;
+    g_forge_spawns_seen = n;
+    if (g_forge_spawns_cancel) return -1;
+    if (n < 1 || n >= max) return n;
+    memmove(&e[0], &e[1], sizeof *e * (size_t)(n - 1));
+    memmove(&orig[0], &orig[1], sizeof *orig * (size_t)(n - 1));
+    e[n - 1].name = "creeper"; e[n - 1].weight = 77; e[n - 1].min = 1; e[n - 1].max = 2; e[n - 1].placement = 0;
+    orig[n - 1] = -(1 << 29) - 3;
+    return n;
+}
+
 static int has_name(const char **names, int *weights, int n, const char *name, int weight) {
     for (int i = 0; i < n; i++) if (!strcmp(names[i], name) && (weight < 0 || weights[i] == weight)) return 1;
     return 0;
@@ -370,6 +386,18 @@ static void test_world(const char *root) {
     n = spawner_possible_creatures(w, CAT_MONSTER, 0, 5, 0, names, weights, 64);
     CHECK(has_name(names, weights, n, "blaze", 3) && has_name(names, weights, n, "zombie", 7) && !has_name(names, weights, n, "zombie", 95),
           "plains' monsters with addSpawn's blaze and the zombie's weight replaced");
+    {
+        int origs[64], all = n, m;
+        g_forge_potential_spawns_hook = forge_spawns;
+        m = spawner_potential_spawns(w, CAT_MONSTER, 0, 5, 0, names, weights, origs, 64);
+        CHECK(g_forge_spawns_seen == all && m == all && has_name(names, weights, m, "creeper", 77) && origs[m - 1] == -(1 << 29) - 3 &&
+              origs[0] == 1, "PotentialSpawns on the Forge layer's bus for plains: %d of %d, the creeper %d", m, all, origs[m - 1]);
+        g_forge_spawns_cancel = 1;
+        m = spawner_potential_spawns(w, CAT_MONSTER, 0, 5, 0, names, weights, origs, 64);
+        CHECK(m == 0, "a cancelled PotentialSpawns left %d entries", m);
+        g_forge_spawns_cancel = 0;
+        g_forge_potential_spawns_hook = NULL;
+    }
 
     /* a villager of the mod's profession: its career's trades, from the villager's Random */
     Nbt *vt = nbt_new(TAG_COMPOUND, "");

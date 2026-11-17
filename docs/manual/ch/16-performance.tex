@@ -2334,6 +2334,25 @@ for the same reason the batcher does. From the last of 800 queued chunks to the 
 runs: 2.07--2.47\,s with the writer alone, 1.28--1.44\,s with two compressors, 1.03--1.16\,s with three.
 \texttt{SC\_TIMELOG=1} logs what a world's close saved and how long the queued writes took after it.
 
+\paragraph{The save queue's lookups.} Every chunk load, every look-ahead of the generation pool
+(\texttt{region\_chunk\_exists}) and every chunk save asked the queue whether it held the chunk, and each question
+walked the whole queue under its lock with a string compare of the folder per entry; the compressors looked for work
+from the head of the queue past everything already compressed, and an idle one did so again at every signal. With an
+autosave's worth of chunks queued that is quadratic, and the game thread paid it while holding the lock the writer
+needs. The queue now keeps an index of its chunks by folder and position (\src{region.c}). A chunk has at most two
+entries --- the one the writer has taken, always the head, and the one waiting behind it, since a newer save replaces
+a waiting entry's bytes --- so the index changes only where an entry is queued and where the writer drops it, and a
+read takes the later of the two as the walk did. A count of the entries a compressor may take, and a mark before which
+there are none, replace the compressors' scans, and the queue's length is counted, not walked. Nothing about what is
+written changed: the same entries in the same order with the same bytes, which \texttt{test\_saves} checks with 18\,900
+saves of 6\,400 chunks in four folders (one folder's name a prefix of another's), a third of them saved again while
+the writer works, read back while queued and after: every read is the newest save, and the files end with the last.
+Region files written by the old and the new queue from the same 12\,000 saves are identical but for the timestamp
+table. A scratch benchmark queueing 20\,000 chunks over four folders, asking after each whether it and a chunk that
+does not exist are there, two interleaved runs a side on the loaded machine: the game thread's side took 2.16 and
+2.39\,s before (1.55 and 1.53\,s of it in \texttt{region\_chunk\_exists}), 0.21 and 0.26\,s after (0.11 and 0.15\,s),
+and the queue drained 2.3 and 2.5\,s after the first save before, 1.5 and 2.1\,s after.
+
 \paragraph{The server's network writes.} Vanilla's \java{NettyCompressionEncoder} and
 \java{NettyEncryptingEncoder} run on Netty's event loop, so the server thread only serialises a packet. Here the
 server thread framed and deflated every packet for a remote player itself --- 0.4\,ms for a chunk, the larger half of
@@ -2548,6 +2567,30 @@ whole world per removed entity --- per pair, the AI tasks of both lists and the 
 against a set of the removed entities; only the entities that hold one of them are visited for each, in the same
 order the walks visited them. \texttt{test\_mobs} removes the same scene both ways and finds the same entities,
 targets and dropped leads.
+
+\paragraph{Entity type checks.} \texttt{entity\_is\_type(e, "spider")} is how the code asks what an entity is ---
+some 280 places, several of them for every entity every tick (the brightness of a blaze, the climbing of a spider, the
+push rules) --- and it compared names: the entity's type name and the asked one, each without a
+\texttt{minecraft:} prefix. A 720-mob scene asked it 11\,000 times a tick. With a string literal (all but a few
+callers) it now goes through a cache of eight words at the call site (\src{entity.h}, \texttt{entity\_is\_type\_cached}),
+each an \texttt{EntityType}'s address with the answer in its low bit: a repeat is a load and a compare. Only answers
+that depend on the type alone are kept --- a player, a type-less entity and an unknown id (whose name is its NBT's)
+take the compare as before --- and a type's name never changes, so the answer is the compare's; \texttt{test\_mobs}
+asks every type, a player, a type-less and an unknown-id entity for every type's names through shared caches, twice
+round, and finds no difference. 23--40\,ns a call before, 6--13\,ns after, in the mobs scene on the loaded machine;
+about 0.2\,ms of a 15--20\,ms tick there, which is within that machine's run-to-run spread of the whole tick. The
+string property keys (\texttt{entity\_get\_int(e, "spider.climbing")}) were counted in the same scene too: some 70
+calls a tick, nearly all the spiders' climbing flag, not worth an interned key.
+
+\paragraph{Game rules.} The rules are read wherever a mob grieves, drops loot or crams (every living entity every
+tick asks \texttt{maxEntityCramming}), and each read looked the name up among the 24 tags of the level.dat compound
+and parsed the string. The vanilla rules are now kept parsed per save (\src{world.c}, \texttt{gamerule\_bool} /
+\texttt{gamerule\_int}), as \java{GameRules.Value} keeps them, and dropped by a generation that every write bumps
+--- all writes go through \texttt{gamerule\_set} --- so a command block's /gamerule is seen by the next read in the
+same tick. Putting every reader and writer on that one path is also a parity fix (Chapter~\ref{ch:commands}):
+the Nether and the End read their own copy of the rules taken when they were opened, so a later /gamerule never reached their entities, where vanilla's \java{DerivedWorldInfo} hands out the overworld's
+rules; and the readers parsed \texttt{true} case-sensitively and numbers with \texttt{atoi} instead of as
+\java{Boolean.parseBoolean} and \java{Integer.parseInt} do.
 
 \paragraph{Smaller things.} An avoid-entity task (a wolf's, every tick, for every entity near it) matched names by
 copying the name list and \texttt{strtok}'ing it, which was a fifth of the mobs scene; it reads the list in place.

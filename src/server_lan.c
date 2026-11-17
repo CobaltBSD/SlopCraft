@@ -162,10 +162,8 @@ static int share_game_type(const char *name) {
     return 0;
 }
 
-static void share_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+static void share_action(Screen *s, Game *g, Button *b) {   /* GuiShareToLan.actionPerformed */
     ShareData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
     switch (b->id) {
     case SHARE_CANCEL:
         game_display_screen(g, screen_pause());
@@ -201,6 +199,11 @@ static void share_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     }
 }
 
+static void share_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    ShareData *d = s->data;
+    bl_press(&d->buttons, x, y, button, share_action);
+}
+
 static void share_key(Screen *s, Game *g, int key, uint32_t chr) {
     (void)s; (void)chr;
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);   /* GuiScreen.keyTyped: GuiShareToLan has no keyTyped of its own */
@@ -209,7 +212,7 @@ static void share_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void share_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
 static const ScreenClass SHARE_TO_LAN_CLASS = {"GuiShareToLan", share_init, share_draw, NULL, share_key,
-                                               share_mouse_down, NULL, NULL, NULL, share_close, 1};
+                                               share_mouse_down, NULL, NULL, NULL, share_close, 1, NULL};
 
 Screen *screen_share_to_lan(void) {
     ShareData *d = xcalloc(1, sizeof *d);

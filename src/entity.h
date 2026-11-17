@@ -241,6 +241,16 @@ extern const char *(*g_mods_entity_base_hook)(const EntityType *t);
 const EntityType *entity_type_at(int i);
 const char *entity_type_name(const Entity *e);            /* "minecraft:player" for players, never NULL */
 int  entity_is_type(const Entity *e, const char *name);   /* name without namespace allowed */
+/* entity_is_type with a string literal (most of its few hundred callers, many per entity per tick) goes through a
+ * cache at each call site: the answer for the last types asked about there, keyed by the EntityType, so a repeat
+ * costs a load and a compare instead of the name compares. Same answer as the function, which anything else (a
+ * name in a variable, a player, a type-less or unknown-type entity) still gets. entity_types.c. */
+int  entity_is_type_cached(const Entity *e, const char *name, uintptr_t cache[8]);
+#if defined(__GNUC__) || defined(__clang__)
+#define entity_is_type(e, name) (__builtin_constant_p(name) \
+    ? __extension__({ static uintptr_t ist_cache_[8]; entity_is_type_cached((e), (name), ist_cache_); }) \
+    : (entity_is_type)((e), (name)))
+#endif
 
 /* ------------------------------------------------------------------ creation / list */
 Entity *entity_create(World *w, const EntityType *t);     /* constructed (attributes, AI), not in the world */
@@ -771,5 +781,11 @@ const char *entity_get_string(const Entity *e, const char *key, const char *def)
 const ItemStack *entity_equipment(const Entity *e, int slot); /* never NULL (empty stack) */
 /* Item carried / displayed by non-living entities (item frame item, thrown item icon, firework): never NULL */
 const ItemStack *entity_display_item(const Entity *e);
+
+/* entity.c */
+void entity_set_in_web(Entity *e);
+
+/* glue.c */
+void entity_change_dimension(Entity *e, int dim);   /* Entity.changeDimension */
 
 #endif

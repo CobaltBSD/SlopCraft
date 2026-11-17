@@ -529,18 +529,23 @@ static void adv_screen_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE || key == g_options.keys[KB_ADVANCEMENTS].code) game_display_screen(g, NULL);
 }
 
+/* onGuiClosed: CPacketSeenAdvancements.closedScreen() */
+static void adv_screen_closed(Screen *s, Game *g) {
+    (void)g;
+    if (s->data && net_active()) net_send_seen_advancements(NULL);
+}
+
 static void adv_screen_close(Screen *s, Game *g) {
     (void)g;
     AdvScreen *d = s->data;
     if (!d) return;
-    if (net_active()) net_send_seen_advancements(NULL);   /* onGuiClosed: CPacketSeenAdvancements.closedScreen() */
     free_tabs(d);
     free(d);
     s->data = NULL;
 }
 
 static const ScreenClass ADV_SCREEN_CLASS = {"GuiScreenAdvancements", adv_screen_init, adv_screen_draw, adv_screen_tick,
-                                             adv_screen_key, adv_screen_mouse_down, NULL, NULL, NULL, adv_screen_close, 1};
+                                             adv_screen_key, adv_screen_mouse_down, NULL, NULL, NULL, adv_screen_close, 1, adv_screen_closed};
 
 Screen *screen_advancements(void) {
     AdvScreen *d = xcalloc(1, sizeof *d);

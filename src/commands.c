@@ -59,7 +59,6 @@ int  potion_lookup(const char *n, int *id);               /* potion.c */
 void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out); /* gui.c */
 void hud_set_default_title_times(void);                                                              /* gui.c */
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color);                          /* gui.c */
-void loot_set_world_dir(const char *save_dir);                                                     /* loot.c */
 
 #define SECT "\xC2\xA7"
 #define MAX_ARGS 256
@@ -917,13 +916,9 @@ static const char *rule_get(World *w, const char *name) {
     int i = rule_index(name);
     return i >= 0 ? RULES[i].def : NULL;
 }
-static int rule_bool(World *w, const char *name) { const char *v = rule_get(w, name); return v && !strcmp(v, "true"); }
-static int rule_int(World *w, const char *name) {
-    const char *v = rule_get(w, name);
-    if (!v) return 0;
-    if (!strcmp(v, "true")) return 1;
-    return mh_get_int(v, 0);
-}
+/* GameRules.getBoolean / getInt, parsed as GameRules.Value does (world.c) */
+static int rule_bool(World *w, const char *name) { return gamerule_value_bool(rule_get(w, name)); }
+static int rule_int(World *w, const char *name) { const char *v = rule_get(w, name); return v ? gamerule_value_int(v) : 0; }
 /* the rules a mod added (GameRules.addGameRule from the Forge layer), with the type it gave them */
 static struct { char name[64]; int type; } g_mod_rules[64];
 static int g_mod_rule_count;
@@ -935,7 +930,7 @@ static int rule_type(World *w, const char *name) {
     for (i = 0; i < g_mod_rule_count; i++) if (!strcmp(g_mod_rules[i].name, name)) return g_mod_rules[i].type;
     return RULE_ANY;
 }
-static void rule_set(World *w, const char *name, const char *value) { nbt_set_string(rules_nbt(w, 1), name, value); }
+static void rule_set(World *w, const char *name, const char *value) { gamerule_set(w, name, value); }
 
 void (*g_gamerule_changed_hook)(World *w, const char *name);
 
@@ -1161,7 +1156,6 @@ static void p_blockpos(X *x, char **a, int i, int center, int out[3]) {
 /* World.isBlockLoaded */
 /* EntityPlayerMP.setPositionAndUpdate: a command that moves a player must tell that player's client where it is
  * now, or the next CPacketPlayer undoes the move (server_players.c; a no-op for the host and in single player). */
-void server_sync_player_position(Entity *e);
 
 static int block_loaded(World *w, int x, int y, int z) {
     return y >= 0 && y < 256 && x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000 &&
@@ -3254,7 +3248,7 @@ static void c_debug(X *x, int argc, char **argv) {
         snprintf(dir, sizeof dir, "%s/debug", g->game_dir);
         dir_create(dir);
         time_t t = time(NULL);
-        strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", localtime(&t));
+        strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", util_localtime(&t, &(struct tm){0}));
         snprintf(path, sizeof path, "%s/profile-results-%s.txt", dir, stamp);
         /* getWittyComment: System.nanoTime() % 14 */
         static const char *const WITTY[14] = {"Shiny numbers!", "Am I not running fast enough? :(", "I'm working as hard as I can!",
@@ -4208,7 +4202,6 @@ static const char *const DYNAMIC_RECIPES[11] = {"armordye", "bookcloning", "mapc
     "repairitem", "tippedarrow", "bannerduplicate", "banneraddpattern", "shielddecoration", "shulkerboxcoloring"};
 /* EntityPlayerMP.resetRecipes -> RecipeBookServer.remove: the target player's own book loses the recipes (index -1:
  * all of them) and that player gets SPacketRecipeBook REMOVE (server_progress.c) */
-void server_recipe_book_remove(Entity *player, const char *const *names, int n);
 static void recipe_lock(Player *p, int index) {
     int total = crafting_recipe_count();
     const char **names = xmalloc(sizeof(char *) * (size_t)(total ? total : 1));
@@ -6480,7 +6473,7 @@ int commands_run_logic(World *w, Entity *entity, double x, double y, double z, c
     if (s.capture_tc && out_len > 32) {
         /* sendMessage: lastOutput = new TextComponentString("[HH:mm:ss] ").appendSibling(component) */
         time_t now = time(NULL);
-        struct tm *tm = localtime(&now);
+        struct tm *tm = util_localtime(&now, &(struct tm){0});
         char stamp[32];
         snprintf(stamp, sizeof stamp, "[%02d:%02d:%02d] ", tm ? tm->tm_hour : 0, tm ? tm->tm_min : 0, tm ? tm->tm_sec : 0);
         TC *wrap = tc_new(TK_TEXT, stamp);
@@ -6522,7 +6515,6 @@ static int sign_command_run(Entity *player, World *w, int x, int y, int z, const
 extern int (*g_command_block_hook)(World *w, int x, int y, int z, const char *command, char *out, int out_len);
 extern int (*g_sign_command_hook)(Entity *player, World *w, int x, int y, int z, const char *command);
 extern int (*g_can_send_commands_hook)(Entity *player);   /* tileentity.c */
-int server_player_can_send_commands(Entity *e);           /* server_players.c */
 
 void commands_init(void) {
     static int done;

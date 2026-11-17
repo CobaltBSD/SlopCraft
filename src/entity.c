@@ -339,12 +339,7 @@ static void parts_join(World *w, Entity *e) {
     for (int i = 0; i < n; i++) { parts[i]->world = w; parts[i]->id = e->id + 1 + i; }
 }
 
-void dimension_entity_in_portal(Entity *e, int x, int y, int z);  /* dimension.c (lead) */
 void player_try_pickup(Player *p, Entity *item);                   /* player.c */
-void world_explode(World *w, Entity *source, double x, double y, double z, float strength, int fire, int smoke);
-const char *sound_type_step(SoundTypeId t);
-float sound_type_volume(SoundTypeId t);
-float sound_type_pitch(SoundTypeId t);
 
 static EntityList *elist(World *w) {
     if (!w->entities) w->entities = xcalloc(1, sizeof(EntityList));
@@ -1013,7 +1008,6 @@ void entity_set_size(Entity *e, float w, float h) {
     }
 }
 
-int hanging_set_position(Entity *e, double x, double y, double z);   /* mobs_misc.c */
 
 void entity_set_position(Entity *e, double x, double y, double z) {
     /* [player agent] EntityHanging.setPosition: the hanging block becomes the one at (x, y, z) and the box follows it
@@ -1097,7 +1091,6 @@ void entity_set_portal(Entity *e, int x, int y, int z) {
 /* Entity.getPortalCooldown: 300 for everything except EntityPlayer (10) */
 int entity_portal_cooldown(const Entity *e) { return e->kind == ENT_PLAYER ? 10 : 300; }
 
-void entity_change_dimension(Entity *e, int dim);   /* glue.c */
 
 /* Entity.onUpdate portal part for non-players */
 static void entity_update_portal(Entity *e) {
@@ -1499,7 +1492,6 @@ static int can_trigger_walking(const Entity *e) {
 }
 
 static void entity_move_impl(Entity *e, int move_type, double dx, double dy, double dz);
-void arrow_after_move(Entity *e);   /* projectiles.c */
 
 void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {
     /* [blocks] EntityHanging.move: a painting, item frame or leash knot never moves - a server-side move by anything
@@ -2153,17 +2145,7 @@ int entity_can_see(Entity *e, Entity *other) {
 
 int world_difficulty(World *w) { return w->info.difficulty; }
 
-int gamerule_bool(World *w, const char *name, int def) {
-    const char *v = nbt_string(w->info.game_rules, name, NULL);
-    if (!v) return def;
-    return !strcmp(v, "true");
-}
-
-int gamerule_int_value(World *w, const char *name, int def) {
-    const char *v = nbt_string(w->info.game_rules, name, NULL);
-    if (!v) return def;
-    return atoi(v);
-}
+/* gamerule_bool, gamerule_int_value: world.c (the root World's rules, parsed as GameRules.Value) */
 
 int world_is_daytime(World *w) { return w->skylight_subtracted < 4; }
 

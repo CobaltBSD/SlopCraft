@@ -8,6 +8,7 @@
 #include "entity_internal.h"
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "render.h"        /* chunks_note_edit: SC_EDITLAG times an edit to the frame that shows it */
+#include "tile_tick.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,28 +18,20 @@ void entity_create_running_particles(Entity *e);   /* entity.c: Entity.createRun
 void living_death_poof(Entity *e);                 /* entity_living.c: onDeathUpdate's twenty puffs */
 Entity *world_add_entity(World *w, Entity *e);
 Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
-const char *sound_type_break(SoundTypeId t);
-const char *sound_type_hit(SoundTypeId t);
-float sound_type_volume(SoundTypeId t);
-float sound_type_pitch(SoundTypeId t);
 float liquid_height_percent(int level);
-void player_update_active_hand(Player *p);
 int  item_is_block_item(const Item *it);              /* item.c */
 void stack_on_block_destroyed(ItemStack *s, World *w, BState state, int x, int y, int z, Entity *e);   /* item.c */
 
 int player_xp_seed(Player *p);   /* gui_enchant.c */
-void horse_set_jump_power(Entity *e, int n);          /* mobs_passive2.c: IJumpingMount.setJumpPower */
 void gui_ender_items_load(const Nbt *player_tag);     /* gui_containers.c */
 void gui_ender_items_save(Nbt *player_tag);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
 void tutorial_on_hit_block(World *w, int x, int y, int z, BState state, float progress);   /* tutorial.c */
-Nbt *tile_get(World *w, int x, int y, int z);                   /* tileentity.c */
 
 /* EntityPlayerSP.getHorseJumpPower, for the HUD jump bar */
 float player_horse_jump_power(const Player *p) { return p->horse_jump_power; }
 
 static void add_exhaustion(Player *p, float f);
-void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* glue.c: EntityPlayer.wakeUpPlayer */
 
 /* EntityPlayer.jump: EntityLivingBase.jump (getJumpUpwardsMotion plus (amplifier + 1) * 0.1 with Jump Boost, and
  * the sprint nudge), then the exhaustion and the statistic EntityPlayer adds on top.  The server calls it too,
@@ -63,7 +56,6 @@ void player_jump(Player *p) {
 void player_on_death(Player *p);
 static void drop_death_xp(Player *p);
 int  bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);   /* blocks_containers.c */
-int  block_spectator_open_container(World *w, int x, int y, int z, Entity *player);                  /* blocks_containers.c */
 const char *i18n_fmt(const char *key, ...);                                                           /* gui.c */
 
 Player *player_create(World *w) {
@@ -447,9 +439,7 @@ static void food_tick(Player *p) {
         if (fs->saturation > 0.0f) fs->saturation = fs->saturation - 1.0f > 0.0f ? fs->saturation - 1.0f : 0.0f;
         else if (difficulty != 0) fs->food_level = fs->food_level - 1 > 0 ? fs->food_level - 1 : 0;
     }
-    int regen = 1;
-    const char *rule = nbt_string(w->info.game_rules, "naturalRegeneration", "true");
-    if (!strcmp(rule, "false")) regen = 0;
+    int regen = gamerule_bool(w, "naturalRegeneration", 1);
     /* [entities] EntityPlayer.shouldHeal: below the maximum health (Health Boost hearts refill too) */
     int should_heal = p->e.health > 0.0f && p->e.health < entity_max_health(&p->e);
     if (regen && fs->saturation > 0.0f && should_heal && fs->food_level >= 20) {
@@ -971,7 +961,7 @@ void player_tick(Player *p) {
     /* EntityPlayer.onLivingUpdate */
     if (p->fly_toggle_timer > 0) p->fly_toggle_timer--;
     /* [entities] peaceful regeneration needs naturalRegeneration and heals up to the maximum health */
-    if (w->info.difficulty == 0 && strcmp(nbt_string(w->info.game_rules, "naturalRegeneration", "true"), "false")) {
+    if (w->info.difficulty == 0 && gamerule_bool(w, "naturalRegeneration", 1)) {
         if (e->health < entity_max_health(e) && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
@@ -1050,7 +1040,7 @@ void player_server_tick(Player *p) {
     living_base_tick(p);
     player_update_active_hand(p);
     if (e->fire > 0 && p->disable_damage) e->fire = 0;   /* EntityPlayer.onUpdate: isBurning() && disableDamage */
-    if (w->info.difficulty == 0 && strcmp(nbt_string(w->info.game_rules, "naturalRegeneration", "true"), "false")) {
+    if (w->info.difficulty == 0 && gamerule_bool(w, "naturalRegeneration", 1)) {
         if (e->health < entity_max_health(e) && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
@@ -1275,7 +1265,6 @@ static ItemStack silk_touch_drop(const Block *b, BState s) {
 }
 
 /* Block.harvestBlock (with BlockLeaves/BlockTallGrass/... shears overrides and BlockIce) */
-ItemStack tile_banner_item(World *w, int x, int y, int z);   /* blocks_containers.c: TileEntityBanner.getItem */
 /* te_item: the tile entity's item captured before the block was removed (BlockBanner.harvestBlock drops
  * TileEntityBanner.getItem, patterns included); consumed here */
 static void harvest_block(Player *p, const Block *b, World *w, int x, int y, int z, BState s, const ItemStack *tool, ItemStack *te_item,

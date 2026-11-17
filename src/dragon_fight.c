@@ -26,12 +26,6 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
-Entity *area_effect_cloud_create(World *w, double x, double y, double z);
-void area_effect_cloud_setup(Entity *cloud, float radius, float radius_on_use, int wait, int duration, int mode);
-void area_effect_cloud_add_effect(Entity *c, int potion, int duration, int amplifier, int ambient, int particles);
-void area_effect_cloud_set_owner(Entity *c, Entity *owner, int particle);
-Entity *fireball_create(World *w, const char *name, Entity *shooter, double ax, double ay, double az);
 int nbt_has(const Nbt *c, const char *name);
 
 #define DRD(e) DATA(e, DragonData)
@@ -702,6 +696,8 @@ void dragon_fight_try_respawn(World *w) {
     fight_respawn_dragon_with(f, ids, n);
 }
 
+static void dragon_on_crystal_destroyed(Entity *e, Entity *crystal, int x, int y, int z, const DamageSource *s);
+
 void dragon_fight_on_crystal_destroyed(Entity *crystal, const DamageSource *s) {
     if (!crystal) return;
     DFight *f = fight_get(crystal->world);
@@ -720,7 +716,6 @@ void dragon_fight_on_crystal_destroyed(Entity *crystal, const DamageSource *s) {
     Entity *d = find_live_dragon(crystal->world);
     if (!d) return;
     int bx = floor_i(crystal->posX), by = floor_i(crystal->posY), bz = floor_i(crystal->posZ);
-    void dragon_on_crystal_destroyed(Entity *e, Entity *crystal, int x, int y, int z, const DamageSource *s);
     dragon_on_crystal_destroyed(d, crystal, bx, by, bz, s);
 }
 
@@ -1278,7 +1273,7 @@ static void phase_do_local_update(Entity *e) {
 }
 
 /* PhaseHoldingPattern.onCrystalDestroyed / EntityDragon.onCrystalDestroyed */
-void dragon_on_crystal_destroyed(Entity *e, Entity *crystal, int x, int y, int z, const DamageSource *s) {
+static void dragon_on_crystal_destroyed(Entity *e, Entity *crystal, int x, int y, int z, const DamageSource *s) {
     DragonData *d = DRD(e);
     Entity *player = s && s->source && s->source->kind == ENT_PLAYER ? s->source
                                                                      : nearest_attackable_player(e->world, x + 0.5, y + 0.5, z + 0.5, 64.0, 64.0);

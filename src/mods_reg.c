@@ -30,22 +30,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* the Lua front end's behaviour (mod_lua_reg.c; stubs without LuaJIT) */
-int   modlua_reg_potion_ready(const char *full, int duration, int amplifier);
-void  modlua_reg_potion_perform(const char *full, Entity *e, int amplifier);
-void  modlua_reg_potion_affect(const char *full, Entity *source, Entity *indirect, Entity *target, int amplifier,
-                               double health);
-int   modlua_reg_ench_level_fn(const char *full, const char *which, int level, int dflt);
-int   modlua_reg_ench_stack_fn(const char *full, const char *which, const ItemStack *st, int dflt);
-int   modlua_reg_ench_other_fn(const char *full, const char *other, int dflt);
-int   modlua_reg_ench_item_fn(const char *full, const char *item, int dflt);
-float modlua_reg_ench_damage_fn(const char *full, int level, int creature_attribute, float dflt);
-int   modlua_reg_ench_protection_fn(const char *full, int level, const DamageSource *s, int dflt);
-void  modlua_reg_ench_effect_fn(const char *full, const char *which, Entity *a, Entity *b, int level);
-void  modlua_reg_trade_fn(int handle, Entity *villager, JRandom *r);
-int   modlua_reg_biome_decorate(const char *full, World *w, JRandom *r, int bx, int bz);
-int   modlua_reg_biome_tree(const char *full, JRandom *r);
-
 /* "name" in a mod's namespace: lower-case letters, digits, underscores, slashes and dots, as a ResourceLocation path */
 static int good_name(const char *s) {
     if (!s || !*s) return 0;

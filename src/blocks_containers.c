@@ -1,6 +1,7 @@
 /* blocks_containers.c - tile-entity blocks: chests, furnaces, jukebox, spawner, enchanting table, brewing stand,
  * cauldron, beacon, shulker boxes, bed, signs, skull, banners, flower pot (1.12.2 Block* classes). */
 #include "blocks_internal.h"
+#include "tile_tick.h"
 #include <stdlib.h>
 
 /* ------------------------------------------------------------------ GUI kinds for player_open_container */
@@ -24,31 +25,17 @@ int     player_try_sleep(Entity *player, int x, int y, int z);            /* Ent
 ItemStack *player_held_item(Entity *player, int hand);                    /* never NULL */
 void    player_set_held_item(Entity *player, int hand, ItemStack st);     /* takes ownership of st */
 int     player_add_item_to_inventory(Entity *player, ItemStack *st);      /* 1 if fully added (takes ownership) */
-void    player_drop_item(Entity *player, ItemStack st);                   /* EntityPlayer.dropItem(st, false) */
+void    player_toss_stack(struct Player *p, ItemStack st, int trace_item);   /* gui_inventory.c: EntityPlayer.dropItem(st, false, trace) */
 void    player_send_status_key(Entity *player, const char *key, const char *color, int action_bar);   /* glue.c */
 Entity *world_player_in_bed(World *w, int x, int y, int z);               /* sleeping player whose bedLocation == pos */
-void    world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float strength, int flaming, int smoking);
 void    world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
 int     tile_receive_client_event(World *w, int x, int y, int z, int id, int param); /* 0 if no tile entity */
 int     tile_chest_viewers(World *w, int x, int y, int z);
 int     tile_try_open(World *w, int x, int y, int z, Entity *player);   /* Lock check + fillWithLoot(player) */
-int     tile_comparator_output(World *w, int x, int y, int z);  /* Container.calcRedstone; chests merge the adjacent chest */
-void    tile_drop_inventory(World *w, int x, int y, int z);     /* InventoryHelper.dropInventoryItems */
-void    tile_set_custom_name(World *w, int x, int y, int z, const char *name);
-ItemStack tile_jukebox_get_record(World *w, int x, int y, int z);  /* copy; empty if none / no tile */
-void    tile_jukebox_set_record(World *w, int x, int y, int z, ItemStack record);
 int     tile_shulker_animation_status(World *w, int x, int y, int z);   /* CLOSED,OPENING,OPENED,CLOSING; -1 no tile */
 float   tile_shulker_progress(World *w, int x, int y, int z, float partial);
 void    tile_shulker_on_harvested(World *w, int x, int y, int z, Entity *player);  /* setDestroyedByCreativePlayer + fillWithLoot */
-int     tile_shulker_make_drop(World *w, int x, int y, int z, int block_id, ItemStack *out); /* -1 no tile, 0 no drop, 1 drop */
-int     tile_bed_color(World *w, int x, int y, int z);            /* EnumDyeColor meta, -1 if no tile */
-int     tile_skull_type(World *w, int x, int y, int z);           /* -1 if no tile */
-Nbt    *tile_skull_owner(World *w, int x, int y, int z);          /* newly allocated GameProfile compound or NULL */
-ItemStack tile_banner_item(World *w, int x, int y, int z);        /* TileEntityBanner.getItem; empty if no tile */
-int     tile_sign_execute_command(World *w, int x, int y, int z, Entity *player); /* 0 if no tile */
 int     tile_beacon_update(World *w, int x, int y, int z);        /* 0 if no tile */
-int     tile_flower_pot_contents(World *w, int x, int y, int z, int *item_damage); /* item id, 0 empty, -1 no tile */
-void    tile_flower_pot_set(World *w, int x, int y, int z, int item_id, int damage);
 float   block_biome_temperature(World *w, int x, int y, int z);   /* blocks_liquids.c */
 
 /* ------------------------------------------------------------------ exported */
@@ -292,7 +279,6 @@ static int chest_activated(const Block *b, World *w, int x, int y, int z, BState
  * an ILootContainer, so a double chest opens and rolls its loot); locks do not apply to spectators. No stat, no
  * sound and no lid animation (TileEntityChest / TileEntityShulkerBox.openInventory skip spectators). Returns 1 for
  * EnumActionResult.SUCCESS, 0 for PASS. */
-Nbt *tile_get(World *w, int x, int y, int z);
 const char *i18n(const char *key);
 int block_spectator_open_container(World *w, int x, int y, int z, Entity *player) {
     Nbt *t = tile_get(w, x, y, z);
@@ -702,9 +688,16 @@ static void cauldron_collision(const Block *b, World *w, int x, int y, int z, BS
     }
 }
 
+/* BlockCauldron: an emptied hand takes the result; otherwise InventoryPlayer.addItemStackToInventory, and what does
+ * not fit is EntityPlayer.dropItem(stack, false) - dropItem(stack, false, false). (This used to call
+ * player_drop_item(Player *, int), the Q-key drop, through a mismatched local declaration: it threw the held item
+ * and leaked the new one.) */
 static void give_or_drop(Entity *p, int hand, ItemStack *held, ItemStack st) {
     if (stack_empty(held)) player_set_held_item(p, hand, st);
-    else if (!player_add_item_to_inventory(p, &st)) player_drop_item(p, st);
+    else if (!player_add_item_to_inventory(p, &st)) {
+        if (p->player && !stack_empty(&st)) player_toss_stack(p->player, st, 0);
+        else stack_free(&st);
+    }
 }
 
 static int is_water_potion(const ItemStack *st) {

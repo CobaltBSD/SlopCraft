@@ -300,7 +300,7 @@ static void props_write_pair(Buf *b, const char *key, const char *value) {
  * one of these). */
 static void java_date_string(char *out, size_t n) {
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm *tm = util_localtime(&now, &(struct tm){0});
     if (!tm) { snprintf(out, n, "Thu Jan 01 00:00:00 GMT 1970"); return; }
     char head[64], zone[96] = "", year[16];
     strftime(head, sizeof head, "%a %b %d %H:%M:%S", tm);
@@ -328,7 +328,7 @@ static void java_date_string(char *out, size_t n) {
     if (abbr) snprintf(zone, sizeof zone, "%s", abbr);
     else {
         /* TimeZone.getDisplayName of a custom zone: "GMT+hh:mm" */
-        struct tm g = *gmtime(&now);
+        struct tm g = *util_gmtime(&now, &(struct tm){0});
         g.tm_isdst = tm->tm_isdst;
         long off = (long)difftime(mktime(tm), mktime(&g)) / 60;
         snprintf(zone, sizeof zone, "GMT%c%02ld:%02ld", off < 0 ? '-' : '+', labs(off) / 60, labs(off) % 60);
@@ -574,7 +574,7 @@ int sv_eula_check(const char *dir) {
 /* SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z") */
 static void user_date(char *out, size_t n, int64_t millis_from_now) {
     time_t t = time(NULL) + (time_t)(millis_from_now / 1000);
-    struct tm *tm = localtime(&t);
+    struct tm *tm = util_localtime(&t, &(struct tm){0});
     if (!tm || !strftime(out, n, "%Y-%m-%d %H:%M:%S %z", tm)) snprintf(out, n, "1970-01-01 00:00:00 +0000");
 }
 

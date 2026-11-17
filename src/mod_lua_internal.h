@@ -81,12 +81,18 @@ uint32_t modlua_with_props(lua_State *ls, uint32_t base, int idx, const char **b
 void modlua_push_block_ctx(struct World *w, int x, int y, int z, uint32_t s);
 int  modlua_block_field(const ModBlockDef *d, const char *field);
 const char *modlua_tile_def(const char *id);
+void modlua_tile_root_fields(const char *id);       /* [luasys] its record has the Lua side's fields at the root */
+void modlua_tile_root_load(const struct Nbt *tag);  /* the tile on the stack's top reads them from its record */
 int  modlua_tile_get_obj(struct World *w, int x, int y, int z);
 struct World *modlua_tile_world(lua_State *ls, int idx);
 void modlua_tile_pos(lua_State *ls, int idx, int *x, int *y, int *z);
 void modlua_push_tile_mt(void);
 void modlua_ctx_entity(struct Entity *e, const char *field);
 int  modlua_draw_into(const char *mod, ModDrawList *out, float partial);   /* [luaevents] a dimension's renderer */
+/* [luagui] mod_lua_ext.c: the world pass's draw object while it is being recorded (RenderWorldLastEvent), else nil */
+void modlua_push_world_draw(float partial);
+/* [luagui] mod_lua.c: __sys.ticket_event(ticket, dim, cx, cz, force) - ForceChunkEvent / UnforceChunkEvent */
+int  modlua_l_ticket_event(lua_State *ls);
 
 /* [luaent] mod_lua_ent.c: block shapes and states past the metadata, tile inventories and mod containers, item stack
  * capabilities, mobs' AI tasks and models built in code */
@@ -141,5 +147,13 @@ int  modlua_ent_inv_valid(struct World *w, int x, int y, int z, int slot, const 
 void modlua_ent_inv_changed(struct World *w, int x, int y, int z);
 ModDrawList *modlua_draw_begin(ModDrawList *out, float partial, int width, int height);
 void modlua_draw_end(ModDrawList *prev);
+
+/* mod_lua_ext.c */
+int modlua_core_phase_open(void);
+
+/* mod_lua_mob.c */
+void modlua_mob_open(void);
+void modlua_mob_lifecycle(const char *phase);
+void modlua_mob_close(void);
 
 #endif

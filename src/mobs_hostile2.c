@@ -6,10 +6,9 @@
 #include "audio.h"
 #include "dragon_fight.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
+#include "server.h"
 #include <float.h>
 
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
-Entity *fireball_create(World *w, const char *name, Entity *shooter, double ax, double ay, double az);
 int nbt_has(const Nbt *c, const char *name);
 
 #define DRD(e) DATA(e, DragonData)
@@ -262,7 +261,6 @@ static void guardian_client_tick(Entity *e) {
     if (GD(e)->target_id) e->rotationYaw = e->rotationYawHead;
 }
 
-void server_player_game_state(Entity *e, int reason, float value);   /* server_players.c (SPacketChangeGameState) */
 
 static void guardian_update_ai(Entity *e) {
     if (!is_elder(e)) return;

@@ -17,7 +17,9 @@
 # and the speed libraries as the REQUIRE probe found them), so they need no guessing on any system.
 #
 # A suite whose prerequisite is missing says so and counts as skipped, not failed: mods and luareg without LuaJIT
-# (the build's -DSC_HAVE_LUA, in build/.mode), forge without a JDK's jni.h, png without build/deps ("make fastlibs").
+# (the build's -DSC_HAVE_LUA, in build/.mode), forge without a JDK's jni.h, png without build/deps ("make fastlibs"),
+# forgefix, screentest and fluidmix without the full shim and its test mods ("make forge"), screentest and fluidmix
+# also without LuaJIT.
 # None of the suites is Windows-only; what differs per system is only how they are linked.
 
 cd "$(dirname "$0")/.." || exit 1
@@ -86,7 +88,7 @@ fi
 FULL="advancements:build blocks:build commands:build dispense:build dragon:build gui:build integration:build
 items:build maps:build mobs:build physics:build tiles:build saves:root server:root skins:build mods:root:-DSC_HAVE_LUA
 luareg:build luasys:build luafluid:build luastruct:build"
-SOLO="core net gen forge particles render_chunks sound_mix ultrafps png deflate tty_input gl_soft"
+SOLO="core net gen forge forgefix screentest fluidmix particles render_chunks sound_mix ultrafps png deflate tty_input gl_soft"
 ALL="$(for s in $FULL; do echo "$s" | cut -d: -f1; done | tr '\n' ' ')$SOLO"
 
 if [ "$1" = "--list" ]; then echo "$ALL"; exit 0; fi
@@ -166,6 +168,209 @@ build_solo() {
 	esac
 }
 
+# forgefix: the Forge layer's data fixer bridge end to end, in the client run headless three times over one world
+# (java/testmods/fixtest): saved by a mod at data version 1, opened with the mod at 2 (its ModFixs fixes run on the
+# chunks, level.dat, the player and an item: a stick becomes a diamond), opened again at 2 (nothing runs: the second
+# run wrote ForgeDataVersion {fixtest: 2}). Skipped without the full shim, the test mod or a client built by
+# "make forge".
+forgefix_run() {
+	gd=build/tmp/forgefix
+	exe=./build/slopcraft$EXE
+	if [ ! -f build/testmods/fixtest.jar ] || [ ! -f build/slopcraft-forge.jar ] || [ ! -f src/forge/forge_ext.o ] || [ ! -x "$exe" ]; then
+		echo "forgefix: skipped (needs \"make forge\" with the full shim: build/testmods/fixtest.jar)"; return 0
+	fi
+	rm -rf "$gd"; mkdir -p "$gd/mods" "$gd/config"
+	cp build/testmods/fixtest.jar "$gd/mods/" || return 1
+	root=$(pwd -W 2>/dev/null || pwd)
+	printf 'jar=%s/build/slopcraft-forge.jar\n' "$root" > "$gd/slopcraft-forge.txt"
+	# the sticks: a script's "cmd" with cheats on (the integrated server checks the player's own permission)
+	printf '5 cheats 1\n30 cmd /give @p minecraft:stick 3\n' > "$gd/give.txt"
+	for phase in 1 2 3; do
+		echo $phase > "$gd/config/fixtest-phase.txt"
+		if [ $phase = 1 ]; then
+			$exe --root . --gamedir "$gd" --new-world fixw 12345 --script "$gd/give.txt" --frames 400 --no-show \
+				> "$gd/run$phase.log" 2>&1
+		else
+			$exe --root . --gamedir "$gd" --world fixw --frames 400 --no-show > "$gd/run$phase.log" 2>&1
+		fi
+		rc=$?
+		[ $rc -eq 0 ] || { echo "FAIL forgefix: phase $phase exited with $rc (see $gd/run$phase.log)"; return 1; }
+	done
+	out="$gd/config/fixtest.txt"
+	f=0
+	chunks2=$(grep -c '^phase 2 chunk ' "$out")
+	echo "forgefix: phase 2 fixed $chunks2 chunk(s); $(grep '^phase 2 inventory' "$out")"
+	[ "$chunks2" -gt 0 ] || { echo "FAIL forgefix: no chunk saved at fixtest 1 was fixed when the mod's version was 2"; f=1; }
+	grep -q '^phase 2 level fixw' "$out" || { echo "FAIL forgefix: the LEVEL fix did not run on level.dat"; f=1; }
+	grep -q '^phase 2 player' "$out" || { echo "FAIL forgefix: the PLAYER fix did not run on the player"; f=1; }
+	grep -q '^phase 2 item stick' "$out" || { echo "FAIL forgefix: the ITEM_INSTANCE fix did not reach the player's stick"; f=1; }
+	grep -q '^phase 2 inventory diamonds=3 sticks=0' "$out" || { echo "FAIL forgefix: the player does not hold the fixed item"; f=1; }
+	if grep -q '^phase 3 \(level\|player\|item\)' "$out"; then
+		echo "FAIL forgefix: level.dat or the player saved at fixtest 2 was fixed again (ForgeDataVersion not written)"; f=1
+	fi
+	# a chunk is written again only when it changed (Chunk.needsSaving), so one the second run only read - or never
+	# loaded, which on a slow machine depends on how far each run got - keeps fixtest 1 and is fixed in the third,
+	# as in Forge. One the second run wrote (ChunkDataEvent.Save, logged by the mod) has ForgeDataVersion
+	# {fixtest: 2} and must not meet the fix again.
+	chunks3=$(grep -c '^phase 3 chunk ' "$out")
+	saved2=$(grep -c '^phase 2 saved ' "$out")
+	grep '^phase 2 saved ' "$out" | sed 's/^phase 2 saved //' | sort -u > "$gd/s2"
+	grep '^phase 3 chunk ' "$out" | sed 's/^phase 3 chunk //' | sort -u > "$gd/c3"
+	again=$(comm -12 "$gd/s2" "$gd/c3" | wc -l)
+	echo "forgefix: phase 2 saved $saved2 chunk(s); phase 3 fixed $chunks3, $again of them saved at fixtest 2"
+	[ "$saved2" -gt 0 ] || { echo "FAIL forgefix: the second run saved no chunk (ChunkDataEvent.Save)"; f=1; }
+	if [ "$again" -ne 0 ]; then echo "FAIL forgefix: chunks saved at fixtest 2 were fixed again"; f=1; fi
+	grep -q '^phase 3 inventory diamonds=3' "$out" || { echo "FAIL forgefix: the third run did not see the fixed item"; f=1; }
+	[ $f -eq 0 ] && echo "forgefix: ok"
+	return $f
+}
+
+# screentest: the Forge layer's view of the engine's own screens and HUD, and the two front ends' one event bus, in
+# the client run headless over a new world with java/testmods/screentest (a Forge mod) and tests/screentest/screenlua
+# (a Lua mod) in one game dir, driven by tests/screentest/script.txt: the pause menu's InitGuiEvent (Pre with an empty
+# list, Post with vanilla's six buttons) and ActionPerformedEvent (Options' Pre cancelled once, a relabelled Back to
+# Game), the wither's BossInfo, PotentialSpawns; [forgegui2] the options screen's sliders and option buttons in its
+# buttonList, a slider's Pre with setButton to the mod's button (Post with that button), Video Settings' Pre with
+# setButton to the mod's button of Done's id (the screen acts on it: back to the pause menu, a third InitGuiEvent);
+# [forgegui3] the mod's own buttons' presses reaching the pause menu's actionPerformed (its button of Back to Game's
+# id closes the menu; setButton(Options) for its other one opens the options), GuiBeacon's buttons (confirm and
+# cancel in InitGuiEvent.Post, the power buttons in the same list later, one moved by a handler and pressed there: the
+# list cleared and made again, the mod's button gone; cancel - a beacon over a one-level pyramid before the player,
+# right-clicked); [forgegui4] two mod's buttons over the FOV slider, pressed after it in the list's order; [forgegui5] a
+# mod's button under the one that closes the pause menu, after it in the list: its Pre for the old screen object and
+# its list (game.c screen_event_screen, forge_ext.c GSE_OLD, Guis.java pressView), no Post; and each mod's chunk
+# ticket's ForceChunkEvent / UnforceChunkEvent seen by the other kind of mod.
+screentest_run() {
+	gd=build/tmp/screentest
+	exe=./build/slopcraft$EXE
+	if [ ! -f build/testmods/screentest.jar ] || [ ! -f build/slopcraft-forge.jar ] || [ ! -f src/forge/forge_ext.o ] || [ ! -x "$exe" ]; then
+		echo "screentest: skipped (needs \"make forge\" with the full shim: build/testmods/screentest.jar)"; return 0
+	fi
+	[ "$HAVE_LUA" = 1 ] || { echo "screentest: skipped (the build has no LuaJIT: no -DSC_HAVE_LUA in build/.mode)"; return 0; }
+	rm -rf "$gd"; mkdir -p "$gd/mods/screenlua" "$gd/config"
+	cp build/testmods/screentest.jar "$gd/mods/" || return 1
+	cp tests/screentest/screenlua/mod.json tests/screentest/screenlua/init.lua "$gd/mods/screenlua/" || return 1
+	root=$(pwd -W 2>/dev/null || pwd)
+	printf 'jar=%s/build/slopcraft-forge.jar\n' "$root" > "$gd/slopcraft-forge.txt"
+	$exe --root . --gamedir "$gd" --new-world stw 12345 --script tests/screentest/script.txt --frames 2000 --no-show \
+		> "$gd/run.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL screentest: the client exited with $rc (see $gd/run.log)"; return 1; }
+	out="$gd/config/screentest.txt"
+	[ -f "$out" ] || { echo "FAIL screentest: no $out (see $gd/run.log)"; return 1; }
+	f=0
+	want() { # line pattern, what it shows
+		grep -q "$1" "$out" || { echo "FAIL screentest: $2 (no \"$1\" in $out)"; f=1; }
+	}
+	want '^init.pre 0$' "InitGuiEvent.Pre for the pause menu before initGui, with an empty list"
+	want '^init.post 6 ' "InitGuiEvent.Post with the pause menu's six buttons"
+	want '^action.pre 0 ' "ActionPerformedEvent.Pre for Options"
+	want '^action.pre 4 Resume!$' "ActionPerformedEvent.Pre for the relabelled Back to Game"
+	want '^boss Wither ' "RenderGameOverlayEvent.BossInfo for the wither's bar"
+	want '^spawns MONSTER [0-9]* zombie=1$' "WorldEvent.PotentialSpawns' monster list"
+	want '^force screentest 20 20$' "the Forge mod's own ticket's ForceChunkEvent"
+	want '^unforce screentest 20 20$' "the Forge mod's own ticket's UnforceChunkEvent"
+	want '^force screenlua 30 30$' "the Lua mod's ticket's ForceChunkEvent on the Forge bus"
+	want '^unforce screenlua 30 30$' "the Lua mod's ticket's UnforceChunkEvent on the Forge bus"
+	want '^options.post 12 2 true$' "GuiOptions' buttonList: twelve buttons, the FOV slider (id 2) first, Done in it"
+	want '^options.pre 2 ' "ActionPerformedEvent.Pre for the FOV slider"
+	want '^options.post.action 301 M301$' "ActionPerformedEvent.Post with the mod's button setButton picked"
+	want '^options.pre 101 ' "ActionPerformedEvent.Pre for Video Settings"
+	if grep -q '^action.post 0' "$out" || grep -q '^options.post.action 200' "$out" || grep -q '^action.post 4' "$out" ||
+		grep -q '^action.post 99' "$out" || grep -q '^beacon.post -2' "$out" || grep -q '^action.post 98' "$out"; then
+		echo "FAIL screentest: a Post after the screen was gone"; f=1
+	fi
+	n=$(grep -c '^init.pre 0$' "$out")
+	[ "$n" -eq 4 ] || { echo "FAIL screentest: $n pause menus (want 4: the third after setButton(the mod's button of Done's id), the fourth after its Mod4 closed one)"; f=1; }
+	follows() { # line, the line that must follow it, what it shows
+		[ "$(grep -A1 -x -- "$1" "$out" | sed -n 2p)" = "$2" ] || { echo "FAIL screentest: $3 (\"$1\" not followed by \"$2\" in $out)"; f=1; }
+	}
+	follows 'action.pre 4 Mod4' 'open null' "the mod's button of Back to Game's id: the pause menu's actionPerformed closes it"
+	# [forgegui4] the mod's two buttons over the FOV slider: each its Pre and Post after the slider's, in the list's order
+	follows 'options.post.action 301 M301' 'options.pre 302 M302' "the first mod's button under the slider's press after it"
+	follows 'options.pre 302 M302' 'options.post.action 302 M302' "ActionPerformedEvent.Post for the first mod's button under the press"
+	follows 'options.post.action 302 M302' 'options.pre 303 M303' "the second mod's button under the press after the first"
+	follows 'options.pre 303 M303' 'options.post.action 303 M303' "ActionPerformedEvent.Post for the second mod's button under the press"
+	follows 'action.pre 99 Mine' 'open GuiOptions' "setButton(Options) for the mod's button: the pause menu opens the options"
+	# [forgegui5] Late under Mod4: the loop goes on over the closed pause menu - Pre with the old screen and its list
+	[ "$(grep -A2 -x -- 'action.pre 4 Mod4' "$out" | sed -n 3p)" = 'action.pre 98 Late' ] ||
+		{ echo "FAIL screentest: the mod's button under Mod4 not pressed after the menu closed (no \"action.pre 98 Late\" after \"open null\")"; f=1; }
+	follows 'action.pre 98 Late' 'late.pre true true true null' "Late's Pre: the old pause menu and its list's buttons, mc.currentScreen null"
+	want '^beacon.init 2 -1 -2$' "GuiBeacon's InitGuiEvent.Post: confirm (-1) and cancel (-2)"
+	want '^beacon.draw 9 -1 -2 100 101 102 103 104 105 70$' "GuiBeacon's power buttons in the list InitGuiEvent handed over (no primary yet: no level II one)"
+	want '^beacon.pre 70 9$' "ActionPerformedEvent.Pre for the mod's button on the beacon"
+	want '^beacon.post 70 9$' "ActionPerformedEvent.Post for the mod's button on the beacon"
+	want '^beacon.pre 101 9$' "the power button pressed where the handler moved it"
+	want '^beacon.post 101 9$' "the power chosen: the list made again without the mod's button, with Haste at level II"
+	want '^beacon.pre -2 9$' "ActionPerformedEvent.Pre for the beacon's cancel"
+
+	for l in 'screenlua: force screentest 20 20' 'screenlua: unforce screentest 20 20' 'screenlua: force screenlua 30 30' \
+		'screenlua: unforce screenlua 30 30'; do
+		grep -q "$l" "$gd/run.log" || { echo "FAIL screentest: the Lua handler did not see \"$l\" (see $gd/run.log)"; f=1; }
+	done
+	echo "screentest: $(wc -l < "$out") lines in config/screentest.txt"
+	[ $f -eq 0 ] && echo "screentest: ok"
+	return $f
+}
+
+# fluidmix: one FluidRegistry, one universal bucket and one event bus for both front ends, in the client run headless
+# over a new world with java/testmods/fluidmix (a Forge mod: "jfluid" with a bucket, the universal bucket enabled
+# in its static initialiser) and tests/fluidmix/fluidmixlua (a Lua mod: "lfluid" with a bucket) in one game dir:
+# (a) FluidEvent both ways - the Java FluidTank's FluidFillingEvent / FluidDrainingEvent heard by the Lua handlers
+# (its fluid's tag across), the Lua tank's heard by the Forge mod's @SubscribeEvent with no tank; (b) one
+# forge:bucketfilled - the registry's entry is ForgeModContainer.universalBucket, with its name and number, saved as
+# itself - filled with either mod's fluid from either side; (c) the Lua fluid from Java: FluidRegistry.getFluid with
+# its properties and owner, FluidUtil.getFluidContained of its filled bucket, a Java FluidTank taking it; (d) the Java
+# fluid from Lua: sc.fluids.get, its bucket, a Lua tank taking it. Skipped without the full shim, the test mod, a
+# client built by "make forge" or LuaJIT.
+fluidmix_run() {
+	gd=build/tmp/fluidmix
+	exe=./build/slopcraft$EXE
+	if [ ! -f build/testmods/fluidmix.jar ] || [ ! -f build/slopcraft-forge.jar ] || [ ! -f src/forge/forge_ext.o ] || [ ! -x "$exe" ]; then
+		echo "fluidmix: skipped (needs \"make forge\" with the full shim: build/testmods/fluidmix.jar)"; return 0
+	fi
+	[ "$HAVE_LUA" = 1 ] || { echo "fluidmix: skipped (the build has no LuaJIT: no -DSC_HAVE_LUA in build/.mode)"; return 0; }
+	rm -rf "$gd"; mkdir -p "$gd/mods/fluidmixlua" "$gd/config"
+	cp build/testmods/fluidmix.jar "$gd/mods/" || return 1
+	cp tests/fluidmix/fluidmixlua/mod.json tests/fluidmix/fluidmixlua/init.lua "$gd/mods/fluidmixlua/" || return 1
+	root=$(pwd -W 2>/dev/null || pwd)
+	printf 'jar=%s/build/slopcraft-forge.jar\n' "$root" > "$gd/slopcraft-forge.txt"
+	$exe --root . --gamedir "$gd" --new-world fmw 12345 --script tests/fluidmix/script.txt --frames 3000 --no-show \
+		> "$gd/run.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL fluidmix: the client exited with $rc (see $gd/run.log)"; return 1; }
+	out="$gd/config/fluidmix.txt"
+	[ -f "$out" ] || { echo "FAIL fluidmix: no $out (see $gd/run.log)"; return 1; }
+	f=0
+	if grep -q '^bad ' "$out"; then grep '^bad ' "$out" | sed 's/^/FAIL fluidmix: java: /'; f=1; fi
+	if grep -q 'fluidmixlua: bad ' "$gd/run.log"; then grep 'fluidmixlua: bad ' "$gd/run.log" | sed 's/^.*fluidmixlua: /FAIL fluidmix: lua: /'; f=1; fi
+	want() { # file, line pattern, what it shows
+		grep -q "$2" "$1" || { echo "FAIL fluidmix: $3 (no \"$2\" in $1)"; f=1; }
+	}
+	for c in c.getFluid c.properties c.bucketFluid c.owner c.getFluidContained c.tank c.tankNBT b.enabled b.instance \
+		b.registry b.one b.name b.saved b.fill.jfluid b.fill.lfluid b.filledBucket.jfluid b.filledBucket.lfluid; do
+		want "$out" "^ok $c\$" "the Forge mod's check $c"
+	done
+	for c in d.get d.properties d.registered d.hasBucket d.tank d.getFluidContained b.enabled b.bucketItem.jfluid \
+		b.bucketItem.lfluid b.fill.jfluid b.fill.lfluid e.blockColor e.itemColor e.vanilla; do
+		want "$gd/run.log" "fluidmixlua: ok $c\$" "the Lua mod's check $c"
+	done
+	want "$out" '^heard filling jfluid 1000 1000 10 70 10 java tag=javatag world=0$' "the Java tank's own FluidFillingEvent"
+	want "$out" '^heard filling lfluid 500 500 5 70 5 null tag=luatag world=0$' "the Lua tank's FluidFillingEvent on Forge's bus"
+	want "$out" '^heard draining lfluid 300 200 5 70 5 null tag=luatag world=0$' "the Lua tank's FluidDrainingEvent on Forge's bus"
+	want "$gd/run.log" 'fluidmixlua: heard filling jfluid 1000 1000 10 70 10 tank=nil tag=javatag$' "the Java tank's FluidFillingEvent for the Lua handlers"
+	want "$gd/run.log" 'fluidmixlua: heard draining jfluid 700 300 10 70 10 tank=nil tag=javatag$' "the Java tank's FluidDrainingEvent for the Lua handlers"
+	want "$gd/run.log" 'fluidmixlua: heard filling lfluid 500 500 5 70 5 tank=lua tag=luatag$' "the Lua tank's own FluidFillingEvent"
+	n=$(grep -c '^heard ' "$out")
+	[ "$n" -eq 4 ] || { echo "FAIL fluidmix: the Forge mod heard $n FluidEvents (want 4: its own two and the Lua tank's two)"; f=1; }
+	n=$(grep -c 'fluidmixlua: heard ' "$gd/run.log")
+	[ "$n" -eq 4 ] || { echo "FAIL fluidmix: the Lua mod heard $n FluidEvents (want 4)"; f=1; }
+	want "$out" '^done$' "the Forge mod's tick 60"
+	echo "fluidmix: $(grep -c '^ok ' "$out") Java checks, $(grep -c 'fluidmixlua: ok ' "$gd/run.log") Lua checks passed"
+	[ $f -eq 0 ] && echo "fluidmix: ok"
+	return $f
+}
+
 run_one() { # suite
 	s=$1
 	spec=$(for f in $FULL; do case $f in "$s":*) echo "$f" ;; esac; done)
@@ -177,6 +382,12 @@ run_one() { # suite
 		[ $rc -eq 2 ] && return 0
 		[ $rc -ne 0 ] && return 1
 		if [ "$where" = build ]; then (cd build && ./tmp/test_$s$EXE ..); else ./build/tmp/test_$s$EXE; fi
+	elif [ "$s" = forgefix ]; then
+		forgefix_run
+	elif [ "$s" = screentest ]; then
+		screentest_run
+	elif [ "$s" = fluidmix ]; then
+		fluidmix_run
 	else
 		build_solo "$s"
 		rc=$?

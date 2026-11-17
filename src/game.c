@@ -30,6 +30,9 @@
 #include "forge.h"      /* the optional Forge compatibility layer; empty inline functions unless FORGE is defined */
 #include "ultrafps.h"   /* --ultrafps: the UltraFPS mode and its settings (ultrafps.h) */
 #include "cpu.h"        /* run-time CPU feature detection for the SIMD paths */
+#include "render_mobs.h"
+#include "entity_internal.h"
+#include "gui_container.h"
 #include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -48,29 +51,16 @@ static double g_render_start;    /* plat_time() when render_frame began: the chu
 static double g_prof_ticks;      /* SC_PROFILE: wall time spent in run_tick (world ticks, chunk loading, saving) */
 
 void world_tick_entities(World *w);
-void world_random_ticks(World *w, int pcx, int pcz, int radius);
 void world_free_entities(World *w);
-void player_wake_up(Player *p);
-void render_entities(World *w, Player *p, float partial, const Frustum *f);
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
-void render_hand(Game *g, float partial);
-void item_renderer_update_equipped(Player *p);   /* render_entities.c: ItemRenderer.updateEquippedItem */
-void item_renderer_reset_equipped(int hand);     /* ItemRenderer.resetEquippedProgress */
 /* mods.h (mods_draw.c): the mods' drawing passes; NULL without the mod layer */
 void (*g_mods_draw_pass_hook)(int pass, float partial, int width, int height);
 void (*g_mods_draw_frame_hook)(int passes, float partial, int width, int height);
 int  rm_toggle_debug_bounding_box(void);   /* render_mobs.c: RenderManager.setDebugBoundingBox (F3+B) */
-void render_block_damage(Game *g, float partial);
-void render_weather(Game *g, float partial);
-void render_world_border(Game *g, float partial);   /* render_entities.c: RenderGlobal.renderWorldBorder */
-void biome_colors_init(void);
-void item_models_init(void);
 void tile_entities_tick(World *w);
 void tile_entities_tick_client(World *w);
 static void run_command_as_operator(Game *g, const char *line);
 int  item_use_action(const ItemStack *s);
-int  player_is_hand_active(Player *p);
-void player_stop_active_hand(Player *p);
 
 /* ------------------------------------------------------------------ screens */
 Screen *screen_new(const ScreenClass *cls, void *data) {
@@ -117,11 +107,382 @@ int g_forge_screen_event_posted;
 int (*g_forge_screen_event_hook)(Game *g, int what, int a, int b, int c, float partial);
 int (*g_forge_input_hook)(Game *g, const Event *ev, int op);   /* [fgmisc] LWJGL's input queues (game.h) */
 
+static int screen_event(Game *g, int what, int a, int b, int c, float partial);
+static Screen *loop_screen(Game *g);
+static Screen *kept_screen;   /* game_display_screen_over's (below) */
+
+/* [forgegui] the screen whose initGui is running: the first ButtonList it fills is its buttonList (s->buttons) */
+static Screen *g_screen_initing;
+static int g_screen_init_seen;
+unsigned g_screen_action_serial;
+
+void screen_buttons_seen(struct ButtonList *l) {
+    if (!g_screen_initing || g_screen_init_seen) return;
+    g_screen_init_seen = 1;
+    g_screen_initing->buttons = l;
+}
+
+/* GuiScreen.setWorldAndResolution as Forge patches it: InitGuiEvent.Pre (the Forge layer's bus, then the Lua mods',
+ * which see its cancel) with the list as it stands - empty for a screen just made, the old layout's when it is laid
+ * out again; cancelled, "this.buttonList.clear(); this.initGui();" are skipped; then InitGuiEvent.Post, the Forge
+ * layer's and the Lua mods'. The mods' buttons of a screen are cleared with its own (mods.c, Guis.engineScreenInput). */
+static void screen_init(Game *g, Screen *s, int again) {
+    int cancelled = screen_event(g, GSE_OPEN, again, 0, 0, 0.0f);
+    if (g->screen != s) return;
+    if (mods_active()) cancelled = !mods_event_gui_init_ex(s->cls->name, 0, s->width, s->height, cancelled);
+    if (g->screen != s) return;
+    if (!cancelled && s->cls->init) {
+        Screen *outer = g_screen_initing;
+        int outer_seen = g_screen_init_seen;
+        g_screen_initing = s;
+        g_screen_init_seen = 0;
+        s->nrefs = 0;   /* [forgegui2] "this.buttonList.clear()": initGui registers them again */
+        s->cls->init(s, g);
+        g_screen_initing = outer;
+        g_screen_init_seen = outer_seen;
+    }
+    if (g->screen != s) return;
+    screen_event(g, GSE_INIT_POST, !cancelled, 0, 0, 0.0f);
+    if (g->screen == s && mods_active()) mods_event_gui_init_ex(s->cls->name, 1, s->width, s->height, 0);
+}
+
+static void screen_ref_add(Screen *s, Button *b) {
+    if (!s || !b || s->nrefs >= (int)(sizeof s->refs / sizeof s->refs[0])) return;
+    for (int i = 0; i < s->nrefs; i++) if (s->refs[i] == b) return;
+    s->refs[s->nrefs++] = b;
+}
+
+/* [forgegui2] game.h: a button the screen keeps outside a ButtonList, in its buttonList after the ButtonList's */
+void screen_button_ref(Button *b) { screen_ref_add(g_screen_initing, b); }
+
+/* [forgegui3] game.h: "this.buttonList.add(b)" from the screen's updateScreen or actionPerformed (GuiBeacon's power
+ * buttons), and "this.buttonList.clear()" from its actionPerformed - the mods' buttons go with its own (mods.c
+ * gui_buttons_pull, Guis.pullEngineButtons follow g_screen_list_clears) */
+unsigned g_screen_list_clears;
+
+void screen_button_add(Button *b) { screen_ref_add(g_screen_initing ? g_screen_initing : loop_screen(&g_game), b); }
+
+void screen_buttons_clear(void) {
+    Screen *s = g_screen_initing ? g_screen_initing : loop_screen(&g_game);
+    if (!s) return;
+    s->nrefs = 0;
+    if (s->buttons) { s->buttons->n = 0; s->buttons->selected = -1; }
+    g_screen_list_clears++;
+}
+
+/* game.h: the screen's own buttons, those a mod took out of the list left out: the ButtonList's, then those kept
+ * elsewhere */
+int screen_buttons_get(const Screen *s, ScreenButton *out, int max) {
+    const ButtonList *l = s ? s->buttons : NULL;
+    int n = 0;
+    for (int i = 0, all = (l ? l->n : 0) + (s ? s->nrefs : 0); i < all && n < max; i++) {
+        const Button *b = l && i < l->n ? &l->b[i] : s->refs[i - (l ? l->n : 0)];
+        if (b->removed) continue;
+        ScreenButton *o = &out[n++];
+        o->serial = b->serial;
+        o->id = b->id; o->x = b->x; o->y = b->y; o->w = b->w; o->h = b->h;
+        o->enabled = b->enabled; o->visible = b->visible;
+        snprintf(o->label, sizeof o->label, "%s", b->label);
+    }
+    return n;
+}
+
+/* game.h: the list as a mod left it. A button it removed stays in the array, after the others (the screen finds its
+ * own buttons by id: bl_find), neither drawn nor pressed; the pressed one (GuiScreen.selectedButton) followed. One kept
+ * outside the ButtonList stays where the screen keeps it, its fields changed or marked removed. */
+void screen_buttons_set(Screen *s, const ScreenButton *in, int n) {
+    ButtonList *l = s ? s->buttons : NULL;
+    static ButtonList was;
+    int used[MAX_BUTTONS] = {0}, k = 0;
+    if (!s) return;
+    for (int r = 0; r < s->nrefs; r++) {
+        Button *b = s->refs[r];
+        int i;
+        for (i = 0; i < n && in[i].serial != b->serial; i++) {}
+        b->removed = i >= n;
+        if (i >= n) continue;
+        b->id = in[i].id; b->x = in[i].x; b->y = in[i].y; b->w = in[i].w; b->h = in[i].h;
+        b->enabled = in[i].enabled; b->visible = in[i].visible;
+        snprintf(b->label, sizeof b->label, "%s", in[i].label);
+    }
+    if (!l) return;
+    was = *l;
+    l->selected = -1;
+    for (int i = 0; i < n && k < MAX_BUTTONS; i++) {
+        int j;
+        for (j = 0; j < was.n && (used[j] || was.b[j].serial != in[i].serial); j++) {}
+        if (j >= was.n) continue;
+        used[j] = 1;
+        Button *b = &l->b[k];
+        *b = was.b[j];
+        b->id = in[i].id; b->x = in[i].x; b->y = in[i].y; b->w = in[i].w; b->h = in[i].h;
+        b->enabled = in[i].enabled; b->visible = in[i].visible; b->removed = 0;
+        snprintf(b->label, sizeof b->label, "%s", in[i].label);
+        if (was.selected == j) l->selected = k;
+        k++;
+    }
+    for (int j = 0; j < was.n && k < MAX_BUTTONS; j++) {
+        if (used[j]) continue;
+        l->b[k] = was.b[j];
+        l->b[k].removed = 1;
+        if (was.selected == j) l->selected = k;
+        k++;
+    }
+    l->n = k;
+}
+
+/* [forgegui] the ActionPerformedEvent.Post owed once the screen has acted on its button (game_handle_event), and
+ * [forgegui3] on which buses: 1 the Forge layer's, 2 the Lua mods' (a mod's button is in the list of its own kind) */
+static unsigned g_action_post_serial, g_action_post_screen;
+static int g_action_post_pending, g_action_post_buses;
+/* [forgegui3] a left press under way (game_screen_mouse_down): 1 while GuiScreen.mouseClicked's loop is owed the mods'
+ * buttons, 2 once it has had them or ended ("break" on a cancelled Pre); 0 outside a press */
+static int g_mods_press;
+int g_screen_mod_pressed;
+static unsigned screen_serial;   /* counts the screens put up: whether the one an input went to is still up */
+
+/* [forgegui5] the press under way (game_screen_mouse_down): the screen whose mouseClicked has it, and whether another
+ * screen has replaced it since. Vanilla's and Forge's mouseClicked go on over the old screen object after an
+ * actionPerformed (or an ActionPerformedEvent.Pre handler) put another screen up: the rest of its buttonList - Pre
+ * (its gui the old screen), the press sound, its actionPerformed; no Post, it is not mc.currentScreen - and what the
+ * subclass does after super.mouseClicked (its text fields, lists). So the replaced screen is closed as vanilla's
+ * displayGuiScreen closes it (GSE_CLOSE, its class's closed: onGuiClosed), its memory (its class's close) kept until
+ * the press is over (screen_release); the loops go on over it (screen_shown stays the same while it lives), and the
+ * events of its loop are posted for it (screen_event_screen: the mods' view of it, its list of the mods' buttons). */
+static Screen *g_press_screen;
+static unsigned g_press_shown;
+static int g_press_replaced;
+static int g_displaying;   /* game_display_screen is putting a screen up: the events posted are the new screen's */
+
+int screen_event_old(void) { return g_press_replaced && !g_displaying && g_game.screen != g_press_screen; }
+
+Screen *screen_event_screen(void) { return screen_event_old() ? g_press_screen : g_game.screen; }
+
+int screen_press_keeps(const Screen *s) { return s && s == g_press_screen; }
+
+Screen *screen_loop_screen(void) { return loop_screen(&g_game); }
+
+/* the screen GuiScreen.mouseClicked's loop runs on: the press's (replaced or not), else the one that is up */
+static Screen *loop_screen(Game *g) { return g_press_screen ? g_press_screen : g->screen; }
+
+/* a screen gone: its memory freed (its class's close) - [forgegui5] once the press is over for the press's own */
+static void screen_release(Game *g, Screen *s) {
+    if (!s) return;
+    if (s == g_press_screen) { g_press_replaced = 1; return; }
+    if (s->cls->close) s->cls->close(s, g);
+    free(s);
+}
+
+/* [forgegui2] the mod's button a Pre handler's setButton picked: a stand-in the screen's actionPerformed is handed
+ * (vanilla's switch on its id: GuiIngameMenu's case 0 opens the options for a mod's button of id 0 as for its own) */
+static Button g_action_mod;
+static int g_action_mod_set;
+Button *g_screen_action_button;
+
+void screen_action_mod_button(int id, int x, int y, int w, int h, int enabled, int visible, const char *label) {
+    button_init(&g_action_mod, id, x, y, w, h, label ? label : "");
+    g_action_mod.serial = 0;
+    g_action_mod.enabled = enabled;
+    g_action_mod.visible = visible;
+    g_action_mod_set = 1;
+}
+
+/* the screen's own button of that serial, NULL for none */
+static Button *screen_own_button(Screen *s, unsigned serial) {
+    ButtonList *l = s->buttons;
+    for (int k = 0; l && k < l->n; k++) if (l->b[k].serial == serial && !l->b[k].removed) return &l->b[k];
+    for (int r = 0; r < s->nrefs; r++) if (s->refs[r]->serial == serial && !s->refs[r]->removed) return s->refs[r];
+    return NULL;
+}
+
+/* the press goes on to actionPerformed: its Post owed on those buses, and the button the screen acts on - one of its
+ * own (serial), or the mod's stand-in */
+static Button *screen_action_owed(Game *g, unsigned serial, int buses) {
+    Screen *s = loop_screen(g);
+    /* [forgegui5] "if (this.equals(this.mc.currentScreen))": no Post for a screen another one has replaced */
+    g_action_post_pending = s && s == g->screen;
+    g_action_post_serial = serial;
+    g_action_post_screen = screen_serial;
+    g_action_post_buses = buses;
+    if (!s) return NULL;
+    return serial ? screen_own_button(s, serial) : g_action_mod_set ? &g_action_mod : NULL;
+}
+
+/* Forge's GuiScreen.mouseClicked for the screen's own button b: ActionPerformedEvent.Pre on the Forge layer's bus,
+ * then the Lua mods' (seeing the first's setButton); 0 when cancelled, else 1 and the button the screen acts on */
+static int screen_action_pre(Game *g, Button *b, Button **act) {
+    unsigned shown = screen_shown(), serial = b->serial;
+    int cancelled;
+    g_screen_action_serial = serial;
+    g_action_mod_set = 0;
+    *act = NULL;
+    cancelled = screen_event(g, GSE_ACTION_PRE, (int)serial, 0, 0, 0.0f);
+    serial = g_screen_action_serial;
+    if (!cancelled && screen_event_screen() && mods_active())
+        cancelled = !mods_event_gui_action(screen_event_screen()->cls->name, 0, &serial);
+    if (cancelled) {
+        if (g_mods_press) g_mods_press = 2;   /* [forgegui3] "if (post(event)) break;": no mod's button is pressed */
+        return 0;
+    }
+    /* [forgegui5] a handler that put another screen up does not end the press's loop (its screen lives on); outside
+     * a press the screen is gone */
+    if (!shown || screen_shown() != shown) return 0;
+    *act = screen_action_owed(g, serial, 3);
+    return 1;
+}
+
+/* "if (this.equals(this.mc.currentScreen)) post(new ActionPerformedEvent.Post(...))" */
+static void screen_button_post(Game *g);
+
+unsigned screen_shown(void) {
+    if (g_press_screen) return g_press_shown;   /* [forgegui5] the press's screen lives until the press is over */
+    return g_game.screen ? screen_serial + 1 : 0;
+}
+
+/* game.h: [forgegui4] actionPerformed for one button of the loop, then its Post */
+int screen_button_done(ScreenAction act, Button *b) {
+    Game *g = &g_game;
+    unsigned shown = screen_shown();
+    Screen *s = loop_screen(g);
+    if (s && b && s->buttons && b >= s->buttons->b && b < s->buttons->b + s->buttons->n)
+        s->buttons->selected = (int)(b - s->buttons->b);   /* this.selectedButton = guibutton */
+    if (s && b && act) act(s, g, b);
+    screen_button_post(g);
+    return shown && screen_shown() == shown;
+}
+
+void screen_press_consumed(void) {
+    if (g_mods_press) g_mods_press = 2;
+}
+
+/* game.h: the mods' buttons past the screen's own in GuiScreen.mouseClicked's loop - the Forge layer's
+ * (Guis.engineScreenLifecycle: GSE_MOD_PRESS), then the Lua mods' (mods.c mods_gui_buttons_press_from) - every one the
+ * press is on, from where the last one pressed was */
+int screen_mods_press(int mx, int my, ScreenAction act) {
+    Game *g = &g_game;
+    unsigned shown = screen_shown(), serial = 0;
+    int pressed = 0, from = 0, r;
+    if (g_mods_press != 1 || !loop_screen(g)) return 0;
+    g_mods_press = 2;
+    while (g_forge_screen_event_hook) {
+        g_action_mod_set = 0;
+        g_screen_mod_pressed = 0;
+        g_screen_action_serial = 0;
+        r = g_forge_screen_event_hook(g, GSE_MOD_PRESS, mx, my, from, 0.0f);
+        if (screen_shown() != shown) return 2;
+        if (r) return pressed;   /* "if (post(event)) break;" */
+        if (g_screen_mod_pressed <= from) break;
+        from = g_screen_mod_pressed;
+        pressed = 1;
+        if (!screen_button_done(act, screen_action_owed(g, g_screen_action_serial, 1))) return 2;
+    }
+    for (from = 0; mods_active();) {
+        r = mods_gui_buttons_press_from(loop_screen(g)->cls->name, mx, my, &serial, &from);
+        if (screen_shown() != shown) return 2;
+        if (r <= 0) break;   /* 0: Pre cancelled, the loop ends; -1: no more */
+        pressed = 1;
+        if (!screen_button_done(act, screen_action_owed(g, serial, 2))) return 2;
+    }
+    return pressed;
+}
+
+/* game.h: [forgegui4] buttons kept outside a ButtonList, then the mods' */
+int screen_buttons_click(Button *const *bs, int n, int mx, int my, ScreenAction act) {
+    unsigned shown = screen_shown();
+    int pressed = 0, r;
+    if (g_mods_press == 2) return 0;   /* the loop has ended (a cancelled Pre) */
+    for (int i = 0; i < n; i++) {
+        Button *b = bs[i], *a;
+        if (!b || !button_hit(b, mx, my)) continue;
+        int go = screen_button_act(b, &a);
+        if (screen_shown() != shown) return 2;
+        if (!go) return pressed;   /* "if (post(event)) break;" */
+        gui_play_click();
+        pressed |= a != NULL;
+        if (!screen_button_done(act, a)) return 2;
+    }
+    r = screen_mods_press(mx, my, act);
+    return r == 2 ? 2 : pressed | r;
+}
+
+int screen_button_act(Button *b, Button **act) {
+    Game *g = &g_game;
+    Screen *s = loop_screen(g);
+    int own = 0;
+    for (int r = 0; s && r < s->nrefs && !own; r++) own = s->refs[r] == b;
+    for (int k = 0; s && s->buttons && k < s->buttons->n && !own; k++) own = &s->buttons->b[k] == b;
+    *act = b;
+    if (!own) return 1;
+    return screen_action_pre(g, b, act);
+}
+
+int screen_button_pre(struct ButtonList *l, int i) {
+    Game *g = &g_game;
+    Button *act;
+    g_screen_action_button = NULL;
+    if (!loop_screen(g) || loop_screen(g)->buttons != l || i < 0 || i >= l->n) return i;
+    if (!screen_action_pre(g, &l->b[i], &act)) return -1;
+    if (act && act >= l->b && act < l->b + l->n) return (int)(act - l->b);
+    g_screen_action_button = act;
+    return -2;
+}
+
+/* game.h: a press on the screen that is up, at mx, my in its scaled coordinates (handle_event's EV_MOUSE_DOWN):
+ * MouseInputEvent.Pre, the screen's mouseClicked - [forgegui3] whose loop over the buttonList has the screen's own
+ * buttons, then the mods' (screen_mods_press), each acted on by the screen as Forge's mouseClicked hands every one to
+ * actionPerformed - then MouseInputEvent.Post */
+void game_screen_mouse_down(Game *g, int mx, int my, int key) {
+    unsigned shown = screen_serial;
+    Screen *s, *outer = g_press_screen;
+    unsigned outer_shown = g_press_shown;
+    int outer_replaced = g_press_replaced, outer_mods = g_mods_press;
+    if (!g->screen || screen_event(g, GSE_MOUSE, mx, my, key, 0.0f)) return;
+    if (!g->screen || screen_serial != shown) return;
+    s = g->screen;
+    g_action_post_pending = 0;
+    g_mods_press = key == MOUSE_LEFT;
+    /* [forgegui5] the screen keeps its memory until its mouseClicked is over, another screen put up or not */
+    g_press_screen = s;
+    g_press_shown = screen_serial + 1;
+    g_press_replaced = 0;
+    if (s->cls->mouse_down) s->cls->mouse_down(s, g, mx, my, key);
+    screen_button_post(g);   /* [forgegui] ActionPerformedEvent.Post for a button the screen acted on itself */
+    /* [forgegui4] the screen's mouseClicked did not come to its loop (one without buttons of its own that is not a
+     * container screen): the mods' buttons, for whose press its actionPerformed (GuiScreen's) does nothing. Not when it
+     * returned before super.mouseClicked (screen_press_consumed). */
+    if (g_mods_press == 1) screen_mods_press(mx, my, NULL);
+    g_mods_press = outer_mods;
+    g_press_screen = outer;
+    g_press_shown = outer_shown;
+    if (g_press_replaced && g->screen != s) {   /* another screen replaced it: freed now its press is over */
+        g_press_replaced = outer_replaced;
+        if (s != kept_screen) screen_release(g, s);   /* (one a mod's screen was put up over is kept) */
+        return;
+    }
+    g_press_replaced = outer_replaced;
+    if (g->screen && screen_serial == shown)
+        screen_event(g, GSE_MOUSE_POST, mx, my, key, 0.0f);   /* [luaevents] MouseInputEvent.Post */
+}
+
+static void screen_button_post(Game *g) {
+    if (!g_action_post_pending) return;
+    g_action_post_pending = 0;
+    if (!g->screen || g_action_post_screen != screen_serial) return;
+    unsigned serial = g_action_post_serial;
+    if (g_action_post_buses & 1) screen_event(g, GSE_ACTION_POST, (int)serial, 0, 0, 0.0f);
+    if ((g_action_post_buses & 2) && g->screen && g_action_post_screen == screen_serial && mods_active())
+        mods_event_gui_action(g->screen->cls->name, 1, &serial);
+}
+
 static int screen_event(Game *g, int what, int a, int b, int c, float partial) {
-    int taken = g_forge_screen_event_hook && g->screen && what < GSE_MOUSE_POST ? g_forge_screen_event_hook(g, what, a, b, c, partial) : 0;
+    /* [forgegui5] the screen the event is for: the one that is up, or the press's another replaced (its loop's) */
+    Screen *s = screen_event_screen();
+    /* [forgegui3] the Forge layer's MouseInputEvent.Post too, after the screen had the input (GuiScreen.handleInput) */
+    int taken = g_forge_screen_event_hook && s ? g_forge_screen_event_hook(g, what, a, b, c, partial) : 0;
+    s = screen_event_screen();
     /* [luaevents] the Lua mods' GuiScreenEvents after the Forge layer's (mods.c: a cancelled Pre arrives cancelled) */
-    if (g->screen && mods_active())
-        taken = mods_event_gui_screen(g->screen->cls->name, what, a, b, c, partial, g->screen->width, g->screen->height, taken);
+    if (s && mods_active())
+        taken = mods_event_gui_screen(s->cls->name, what, a, b, c, partial, s->width, s->height, taken);
     return taken;
 }
 
@@ -129,14 +490,13 @@ static int screen_event(Game *g, int what, int a, int b, int c, float partial) {
  * being shown now */
 static Screen *kept_screen;
 static int showing_over;
-static unsigned screen_serial;   /* counts the screens put up: whether the one an input went to is still up */
 
 static void close_kept_screen(Game *g) {
     Screen *k = kept_screen;
     kept_screen = NULL;
     if (!k) return;
-    if (k->cls->close) k->cls->close(k, g);
-    free(k);
+    if (k->cls->closed) k->cls->closed(k, g);
+    screen_release(g, k);
 }
 
 void game_display_screen(Game *g, Screen *s) {
@@ -156,14 +516,17 @@ void game_display_screen(Game *g, Screen *s) {
             s = NULL;
         }
     }
+    g_displaying++;
     /* a screen other than the mod's replaces the mod's: the one it was put up over closes as it would have then */
     if (kept_screen && !showing_over) close_kept_screen(g);
     screen_serial++;
     if (g->screen) {
-        screen_event(g, GSE_CLOSE, 0, 0, 0, 0.0f);
-        if (g->screen->cls->close) g->screen->cls->close(g->screen, g);
-        free(g->screen);
+        Screen *old = g->screen;
+        /* [forgegui5] a 1: the press's screen, whose loop goes on over it (the mods keep their view of it) */
+        screen_event(g, GSE_CLOSE, old == g_press_screen, 0, 0, 0.0f);
+        if (old->cls->closed) old->cls->closed(old, g);   /* oldScreen.onGuiClosed() */
         g->screen = NULL;
+        screen_release(g, old);
     }
     if (!s && !g->world) s = screen_main_menu();
     else if (!s && g->player && g->player->dead) s = screen_game_over();
@@ -173,12 +536,12 @@ void game_display_screen(Game *g, Screen *s) {
         keys_unpress_all(&g_options);
         s->width = g->scaled_width;
         s->height = g->scaled_height;
-        if (s->cls->init) s->cls->init(s, g);
-        if (g->screen == s) screen_event(g, GSE_OPEN, 0, 0, 0, 0.0f);
+        screen_init(g, s, s->buttons != NULL);
     } else {
         sound_resume_all();     /* Minecraft.displayGuiScreen(null): SoundHandler.resumeSounds */
         set_ingame_focus(g);
     }
+    g_displaying--;
 }
 
 /* game.h: Minecraft.displayGuiScreen of a Forge mod's screen over the screen that is up. Vanilla's displayGuiScreen
@@ -189,7 +552,10 @@ void game_display_screen(Game *g, Screen *s) {
 void game_display_screen_over(Game *g, Screen *s, int keep) {
     thread_guard_client_only("game_display_screen_over");
     if (keep && g->screen && !kept_screen) {
-        screen_event(g, GSE_CLOSE, 0, 0, 0, 0.0f);
+        /* [forgegui5] the press's screen: its loop goes on over it, as over one replaced */
+        int pressed = g->screen == g_press_screen;
+        screen_event(g, GSE_CLOSE, pressed, 0, 0, 0.0f);
+        if (pressed) g_press_replaced = 1;
         kept_screen = g->screen;
         g->screen = NULL;
     }
@@ -250,7 +616,6 @@ static void hook_play_sound(void *ctx, struct World *w, struct Entity *except, d
 
 void sound_play_ui(const char *name, float pitch) { sound_play_at(name, SC_MASTER, 0, 0, 0, 0.25f, pitch); }
 
-void parrot_set_partying_near(World *w, int x, int y, int z, int partying);   /* mobs_passive2.c */
 
 /* RenderGlobal.mapSoundPositions: the record each jukebox position is playing (the handle, 0 none), so that a
  * jukebox stops its own record and no other one's */
@@ -505,7 +870,6 @@ static void hook_status(void *ctx, Player *p, const StatusMessage *m, int action
     free(text);
 }
 
-void dimension_tick(Game *g);
 
 /* Entity.changeDimension on the client.  A WorldClient never changes dimension by itself: the integrated server
  * does it and says so with SPacketRespawn, and the client-side prediction that walks into an End portal's
@@ -750,7 +1114,7 @@ static void missing_entries_answer(Game *g, int yes, int id, const char *folder)
     }
     char dir[1400], zip[1600];
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm *tm = util_localtime(&now, &(struct tm){0});
     snprintf(dir, sizeof dir, "%s/saves/%s", g->game_dir, folder);
     snprintf(zip, sizeof zip, "%s/saves/%s-%04d%02d%02d-%02d%02d%02d.zip", g->game_dir, folder, tm ? tm->tm_year + 1900 : 0,
              tm ? tm->tm_mon + 1 : 0, tm ? tm->tm_mday : 0, tm ? tm->tm_hour : 0, tm ? tm->tm_min : 0, tm ? tm->tm_sec : 0);
@@ -875,6 +1239,10 @@ void game_leave_world(Game *g) {
 /* --script and --exec are developer tools: they run with operator permission even in a world without cheats */
 static void run_command_as_operator(Game *g, const char *line) {
     if (!g->world) return;
+    if (server_is_running() && server_is_split()) {
+        server_exec_as_owner(line);     /* the integrated server decides the permission (server_players.c) */
+        return;
+    }
     World *w = g->world;
     int saved = w->info.allow_commands;
     w->info.allow_commands = 1;
@@ -1100,12 +1468,12 @@ static void debug_crash_key_check(Game *g) {
         if (plat_time() - debug_crash_key_press_time >= 6.0) {
             char dir[1200], path[1300], stamp[32];
             time_t t = time(NULL);
-            strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", localtime(&t));
+            strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", util_localtime(&t, &(struct tm){0}));
             snprintf(dir, sizeof dir, "%s/crash-reports", g->game_dir);
             dir_create_all(dir);
             snprintf(path, sizeof path, "%s/crash-%s-client.txt", dir, stamp);
             char report[512];
-            strftime(stamp, sizeof stamp, "%d/%m/%y %H:%M", localtime(&t));
+            strftime(stamp, sizeof stamp, "%d/%m/%y %H:%M", util_localtime(&t, &(struct tm){0}));
             int n = snprintf(report, sizeof report,
                              "---- Minecraft Crash Report ----\n// Don't be sad, have a hug! <3\n\nTime: %s\n"
                              "Description: Manually triggered debug crash\n\njava.lang.Throwable\n", stamp);
@@ -1265,8 +1633,7 @@ void game_resize(Game *g, int width, int height) {
     if (g->screen) {
         g->screen->width = g->scaled_width;
         g->screen->height = g->scaled_height;
-        if (g->screen->cls->init) g->screen->cls->init(g->screen, g);
-        screen_event(g, GSE_OPEN, 0, 0, 0, 0.0f);
+        screen_init(g, g->screen, 1);
     }
 }
 
@@ -1377,10 +1744,7 @@ static void handle_event(Game *g, const Event *ev) {
         break;
     case EV_MOUSE_DOWN:
         if (g->screen) {
-            int mx = ev->x / g->scale_factor, my = ev->y / g->scale_factor;
-            if (screen_event(g, GSE_MOUSE, mx, my, ev->key, 0.0f)) break;
-            if (g->screen->cls->mouse_down) g->screen->cls->mouse_down(g->screen, g, mx, my, ev->key);
-            screen_event(g, GSE_MOUSE_POST, mx, my, ev->key, 0.0f);   /* [luaevents] MouseInputEvent.Post */
+            game_screen_mouse_down(g, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key);
         } else if (g->world) {
             if (!g->in_game_has_focus) { set_ingame_focus(g); break; }
             if (!mods_event_mouse(ev->key, 1, 0, 0, 0)) break;   /* ForgeHooksClient.postMouseEvent: MouseEvent */
@@ -1396,7 +1760,8 @@ static void handle_event(Game *g, const Event *ev) {
         keys_set_state(&g_options, ev->key - 100, 0);
         /* runTickMouse ends every event with FMLCommonHandler.fireMouseInput, a release too [fgmisc] */
         if (!g->screen && g->world) mods_event_key_input(ev->key - 100, 0);
-        screen_event(g, GSE_RELEASE, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key, 0.0f);
+        /* [forgegui3] MouseInputEvent.Pre cancelled: "continue" - no handleMouseInput, no Post */
+        if (screen_event(g, GSE_RELEASE, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key, 0.0f)) break;
         if (g->screen && g->screen->cls->mouse_up) g->screen->cls->mouse_up(g->screen, g, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key);
         screen_event(g, GSE_RELEASE_POST, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key, 0.0f);   /* [luaevents] */
         break;
@@ -2259,7 +2624,7 @@ void game_screenshot(Game *g) {
     snprintf(dir, sizeof dir, "%s/screenshots", g->game_dir);
     dir_create(dir);
     time_t t = time(NULL);
-    strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", localtime(&t));
+    strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", util_localtime(&t, &(struct tm){0}));
     /* [gui] ScreenShotHelper.getTimestampedPNGFileForDirectory: the first free "<stamp>[_n].png" */
     for (int i = 1;; i++) {
         if (i == 1) snprintf(name, sizeof name, "%s.png", stamp);
@@ -2270,7 +2635,7 @@ void game_screenshot(Game *g) {
     /* [luaevents] ScreenShotHelper.saveScreenshot's ScreenshotEvent: a handler may cancel it (its message is said
      * instead), name another file, or give the message said after it was written */
     char *mod_file = NULL, *mod_msg = NULL;
-    if (!mods_event_screenshot(path, &mod_file, &mod_msg)) {
+    if (!mods_event_screenshot_image(path, flip, w, h, &mod_file, &mod_msg)) {   /* [luagui] with the image */
         if (mod_msg) game_chat(g, "%s", mod_msg);
         free(mod_file); free(mod_msg); free(px); free(flip);
         return;
@@ -2901,7 +3266,6 @@ static void print_usage(const char *prog) {
 
 /* mods.h: the client half of sc.gui.open and sc.player.change_dimension. Kept here rather than in mods.c so that
  * the mod loader does not link against the GUI and the dimension code, which test_mods does not have. */
-Screen *screen_mod_container(Game *g, int index);   /* gui_containers.c */
 void game_change_dimension(Game *g, int dim);      /* dimension.c */
 void sv_change_dimension(ServerPlayer *sp, int dim);  /* server_players.c (server_internal.h) */
 
@@ -2935,6 +3299,7 @@ static int game_mod_change_dimension(int dim) {
  * renamed out of the way rather than dropped, and nothing in that build calls it. */
 #ifdef SC_SERVER
 #define main slopcraft_client_main
+int main(int argc, char **argv);   /* its prototype, for -Wmissing-prototypes */
 #endif
 /* SC_TIMELOG=1: the wall-clock seconds since main() at each step of the start-up, and at the first frames */
 static double g_startup_t0;

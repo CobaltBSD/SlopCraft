@@ -851,7 +851,6 @@ static jint JNICALL n_open_window(JNIEnv *env, jclass c, jint dim, jint player, 
     return sv_window_open_forge(sp, handle, jcopy(env, mod, m, sizeof m), gui, x, y, z, lay, (int)n);
 }
 
-void net_adopt_window(int window_id, const char *type);   /* net_client.c */
 void sv_window_close(ServerPlayer *sp, int send);          /* server_internal.h */
 
 /* Minecraft.displayGuiScreen: a plain screen, or a GuiContainer whose Container is window window (slots as

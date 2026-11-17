@@ -16,6 +16,7 @@
 #include "net.h"
 #include "profiler.h"
 #include "ultrafps.h"   /* the F3 line in UltraFPS mode */
+#include "tile_tick.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,10 +25,7 @@ void sound_play_ui(const char *name, float pitch);
 const char *item_translation_key(const ItemStack *s);
 float ench_modifier_for_creature(const ItemStack *s, int creature_attribute);   /* combat.c: EnchantmentHelper */
 int   entity_is_inside_of_material(Entity *e, const Material *m);                 /* entity.c: Entity.isInsideOfMaterial */
-Nbt  *tile_get(World *w, int x, int y, int z);                                    /* tileentity.c */
 extern int g_rm_entities_rendered, g_rm_entities_total;                           /* render_mobs.c */
-void sysinfo_memory(uint64_t *in_use, uint64_t *allocated, uint64_t *physical);   /* gui_sysinfo.c */
-const char *sysinfo_cpu(void);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
 static uint32_t hsv_to_rgb(float h, float s, float v);         /* MathHelper.hsvToRGB (below) */
 
@@ -811,9 +809,6 @@ static void gui_item_lighting(int on) {
     glPopMatrix();
 }
 
-const BakedModel *item_model_for(const ItemStack *st, Entity *holder, World *world);   /* item_props.c */
-int  item_has_effect(const ItemStack *st);                                             /* render_glint.c */
-void render_item_glint(const BakedModel *m);
 
 void gui_draw_item(const ItemStack *st, int x, int y) {
     if (stack_empty(st)) return;
@@ -1153,14 +1148,17 @@ void gui_draw_item_tooltip(Game *g, const ItemStack *st, int x, int y) {
 void gui_play_click(void) { sound_play_ui("ui.button.click", 1.0f); }
 
 void button_init(Button *b, int id, int x, int y, int w, int h, const char *label) {
+    static unsigned serials;
     memset(b, 0, sizeof *b);
     b->id = id; b->x = x; b->y = y; b->w = w; b->h = h;
     b->enabled = b->visible = 1;
+    if (!++serials) serials = 1;   /* [forgegui] (0 stands for a mod's button) */
+    b->serial = serials;
     snprintf(b->label, sizeof b->label, "%s", label);
 }
 
 void button_draw(Button *b, int mx, int my) {
-    if (!b->visible) return;
+    if (!b->visible || b->removed) return;
     tex_bind("textures/gui/widgets.png");
     glColor4f(1, 1, 1, 1);
     b->hovered = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
@@ -1175,12 +1173,12 @@ void button_draw(Button *b, int mx, int my) {
 }
 
 int button_hit(const Button *b, int mx, int my) {
-    return b->enabled && b->visible && mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
+    return b->enabled && b->visible && !b->removed && mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
 }
 
 void slider_draw(Slider *s, int mx, int my) {
     Button *b = &s->b;
-    if (!b->visible) return;
+    if (!b->visible || b->removed) return;
     int en = b->enabled;
     b->enabled = 0;   /* slider track uses the disabled button texture */
     int hovered = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
@@ -1752,8 +1750,24 @@ void hud_tick(Game *g) {
     }
 }
 
+/* [luagui] while the HUD's text goes through RenderGameOverlayEvent.Text (GuiIngameForge.renderHUDText), the debug
+ * screen's lines are collected into its lists (GuiOverlayDebugForge.getLeft / getRight) instead of drawn */
+static ModHudInfo *debug_collect;
+
+static void hud_text_add(char ***list, int *n, const char *s) {
+    *list = xrealloc(*list, sizeof **list * (size_t)(*n + 1));
+    (*list)[(*n)++] = xstrdup(s);
+}
+
 /* GuiOverlayDebug.renderDebugInfoLeft / Right */
 static void debug_column(char lines[][256], int n, int right_side, int sw) {
+    if (debug_collect) {
+        for (int i = 0; i < n; i++) {
+            if (right_side) hud_text_add(&debug_collect->right, &debug_collect->nright, lines[i]);
+            else hud_text_add(&debug_collect->left, &debug_collect->nleft, lines[i]);
+        }
+        return;
+    }
     for (int i = 0; i < n; i++) {
         if (!lines[i][0]) continue;
         int wdt = font_width(lines[i]);
@@ -2062,7 +2076,28 @@ static void draw_debug(Game *g) {
         }
     }
     debug_column(right, m, 1, g->scaled_width);
-    if (g_options.show_lagometer) render_lagometer(g);
+    if (g_options.show_lagometer && !debug_collect) render_lagometer(g);   /* (Forge's: FPS_GRAPH, hud_draw) */
+}
+
+/* GuiIngameForge.renderHUDText's drawing of the Text event's lists: each line on its grey box, down the left and the
+ * right edge, a null (in Lua: anything but a string) skipped without its row */
+static void hud_text_draw(const ModHudInfo *t, int sw) {
+    int top = 2;
+    for (int i = 0; i < t->nleft; i++) {
+        if (!t->left[i]) continue;
+        int w = font_width(t->left[i]);
+        gui_draw_rect(1, top - 1, 2 + w + 1, top + FONT_HEIGHT - 1, 0x90505050u);
+        font_draw(t->left[i], 2.0f, (float)top, 0xE0E0E0);
+        top += FONT_HEIGHT;
+    }
+    top = 2;
+    for (int i = 0; i < t->nright; i++) {
+        if (!t->right[i]) continue;
+        int w = font_width(t->right[i]), left = sw - 2 - w;
+        gui_draw_rect(left - 1, top - 1, left + w + 1, top + FONT_HEIGHT - 1, 0x90505050u);
+        font_draw(t->right[i], (float)left, (float)top, 0xE0E0E0);
+        top += FONT_HEIGHT;
+    }
 }
 
 /* ------------------------------------------------------------------ GuiNewChat
@@ -2481,6 +2516,10 @@ const char *hud_chat_component_at(Game *g, int *out_src) {
 }
 
 /* GuiNewChat.drawChat */
+/* [luagui] GuiIngameForge.renderChat's corner (RenderGameOverlayEvent.Chat's posX / posY): vanilla's (0, height - 48)
+ * unless a handler moved it */
+static int hud_chat_x, hud_chat_y, hud_chat_set;
+
 static void draw_chat(Game *g) {
     hud_chat_line_count = chat_line_count(g);
     if (g_options.chat_visibility == 2) return;       /* EnumChatVisibility.HIDDEN */
@@ -2491,7 +2530,8 @@ static void draw_chat(Game *g) {
     float scale = chat_scale();
     int n8 = (int)ceilf((float)chat_width() / scale);
     glPushMatrix();
-    glTranslatef(0.0f, (float)(g->scaled_height - 48), 0.0f);
+    if (hud_chat_set) glTranslatef((float)hud_chat_x, (float)hud_chat_y, 0.0f);
+    else glTranslatef(0.0f, (float)(g->scaled_height - 48), 0.0f);
     glTranslatef(2.0f, 8.0f, 0.0f);
     glScalef(scale, scale, 1.0f);
     int shown = 0;
@@ -2716,7 +2756,20 @@ void hud_draw(Game *g, float partial) {
         net_boss_overlay_draw(g);   /* (renderGameOverlay runs at all only without F1 or with a screen open) */
     } else {
         BossBarInfo bar = entity_boss_bar(g->world, &p->e);
-        if (bar.visible) {
+        ModHudInfo bi;
+        memset(&bi, 0, sizeof bi);
+        bi.boss_name = bar.name ? bar.name : "";
+        bi.boss_percent = bar.percent;
+        bi.boss_color = bar.color;
+        bi.boss_overlay = bar.overlay;
+        bi.boss_x = sw / 2 - 91;
+        bi.boss_y = 12;
+        bi.boss_increment = 10 + FONT_HEIGHT;
+        /* [luagui] GuiBossOverlay: ForgeHooksClient.bossBarRenderPre (RenderGameOverlayEvent.BossInfo) per bar */
+        if (bar.visible && g_hud_overlay_hook && !mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, partial, sw, sh, &bi))
+            bar.visible = -1;
+        if (bar.visible == -1) {
+        } else if (bar.visible) {
             int x = sw / 2 - 91, y = 12;
             tex_bind("textures/gui/bars.png");
             glColor4f(1, 1, 1, 1);
@@ -2731,6 +2784,7 @@ void hud_draw(Game *g, float partial) {
             font_draw_shadow(name, (float)(sw / 2 - font_width(name) / 2), (float)(y - 9), 0xFFFFFF);
             tex_bind("textures/gui/icons.png");
         }
+        if (bar.visible && g_hud_overlay_hook) mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 1, partial, sw, sh, NULL);
     }
     if (bosses) HUD_POST(HUD_EL_BOSSHEALTH);
     int survival = p->game_type == 0 || p->game_type == 2;
@@ -2903,8 +2957,10 @@ void hud_draw(Game *g, float partial) {
             font_draw_shadow(highlight_name, (float)x, (float)y, 0xFFFFFF | (uint32_t)(alpha << 24));
         }
     }
+    /* [luagui] with a mod listening for the HUD's events, its text is GuiIngameForge.renderHUDText's (below) */
+    int forge_text = g_hud_overlay_hook && (mods_listened(MOD_EV_RENDER_OVERLAY_PRE) || mods_listened(MOD_EV_RENDER_OVERLAY_POST));
     /* GuiIngame.renderDemo: the time left (StringUtils.ticksToElapsedTime) or that it is over, top right */
-    if (game_is_demo() && g->world && HUD_PRE(HUD_EL_TEXT)) {
+    if (!forge_text && game_is_demo() && g->world && HUD_PRE(HUD_EL_TEXT)) {
         int64_t t = g->world->info.total_time;
         char line[256];
         if (t >= 120500) {
@@ -2962,7 +3018,33 @@ void hud_draw(Game *g, float partial) {
         glColor4f(1, 1, 1, 1);
         HUD_POST(HUD_EL_POTION_ICONS);
     }
-    if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) { draw_debug(g); HUD_POST(HUD_EL_DEBUG); }
+    if (forge_text) {
+        /* GuiIngameForge.renderHUDText: the demo's line and the debug screen's into the lists, the Text event (TEXT's
+         * Pre: a handler adds to them, or cancels), the lists drawn, Post(TEXT); then renderFPSGraph */
+        ModHudInfo ti;
+        memset(&ti, 0, sizeof ti);
+        if (game_is_demo() && g->world) {
+            int64_t t = g->world->info.total_time;
+            char line[256], el[32];
+            int sec = (int)(120500 - t) / 20;
+            snprintf(el, sizeof el, "%d:%02d", sec / 60, sec % 60);
+            snprintf(line, sizeof line, "%s", t >= 120500 ? i18n("demo.demoExpired") : i18n_fmt("demo.remainingTime", el));
+            hud_text_add(&ti.right, &ti.nright, line);
+        }
+        if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) {
+            debug_collect = &ti;
+            draw_debug(g);
+            debug_collect = NULL;
+            HUD_POST(HUD_EL_DEBUG);
+        }
+        if (mods_event_render_overlay_ex(HUD_EL_TEXT, 0, partial, sw, sh, &ti)) hud_text_draw(&ti, sw);
+        mods_hud_info_free(&ti);
+        HUD_POST(HUD_EL_TEXT);
+        if (g_options.show_debug_info && g_options.show_lagometer && HUD_PRE(HUD_EL_FPS_GRAPH)) {
+            render_lagometer(g);
+            HUD_POST(HUD_EL_FPS_GRAPH);
+        }
+    } else if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) { draw_debug(g); HUD_POST(HUD_EL_DEBUG); }
     /* action bar / record "Now playing" (the latter cycles through hues) */
     if (g->title_overlay_time > 0) {
         float t = (float)g->title_overlay_time - partial;
@@ -3008,7 +3090,21 @@ void hud_draw(Game *g, float partial) {
     net_sidebar_draw(g);
     glDisable(GL_ALPHA_TEST);
     glEnable(GL_BLEND);
-    if (HUD_PRE(HUD_EL_CHAT)) { draw_chat(g); HUD_POST(HUD_EL_CHAT); }
+    /* GuiIngameForge.renderChat: RenderGameOverlayEvent.Chat (CHAT's Pre) at (0, height - 48), a corner a handler may
+     * move ([luagui]) */
+    {
+        ModHudInfo ci;
+        memset(&ci, 0, sizeof ci);
+        ci.pos_y = sh - 48;
+        if (!g_hud_overlay_hook || mods_event_render_overlay_ex(HUD_EL_CHAT, 0, partial, sw, sh, &ci)) {
+            hud_chat_x = ci.pos_x;
+            hud_chat_y = ci.pos_y;
+            hud_chat_set = 1;
+            draw_chat(g);
+            hud_chat_set = 0;
+            HUD_POST(HUD_EL_CHAT);
+        }
+    }
     glEnable(GL_ALPHA_TEST);
     glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);

@@ -204,6 +204,14 @@ int render_packed_light(World *w, BState s, int x, int y, int z) {
         int n3 = n & 0xFF, n4 = n2 & 0xFF, n5 = n >> 16 & 0xFF, n6 = n2 >> 16 & 0xFF;
         return (n3 > n4 ? n3 : n4) | (n5 > n6 ? n5 : n6) << 16;
     }
+    /* [luasys] BlockFluidBase.getPackedLightmapCoords: the same over the block past the surface, pos.down(densityDir) -
+     * above it, below a gas */
+    if (b->flags & BF_FLUID_LIGHT) {
+        int dy = b->flags & BF_FLUID_LIGHT_DOWN ? -1 : 1;
+        int n = cc_combined(w, x, y, z, 0), n2 = cc_combined(w, x, y + dy, z, 0);
+        int n3 = n & 0xFF, n4 = n2 & 0xFF, n5 = n >> 16 & 0xFF, n6 = n2 >> 16 & 0xFF;
+        return (n3 > n4 ? n3 : n4) | (n5 > n6 ? n5 : n6) << 16;
+    }
     if (id == ID_MAGMA) return 0xF000F0;
     int n = cc_combined(w, x, y, z, b->cls->light_value(b, s));
     if (n == 0 && b->cls->java_name && !strncmp(b->cls->java_name, "BlockSlab", 9)) {

@@ -136,4 +136,7 @@ void commands_profiler_start(const char *name);
 void commands_profiler_end(void);
 void commands_profiler_end_start(const char *name);
 
+/* commands.c */
+char *commands_book_page(Entity *player, const char *page);   /* one page through processComponent */
+
 #endif

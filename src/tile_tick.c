@@ -24,11 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-Nbt *tile_get(World *w, int x, int y, int z);
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
 Nbt *nbt_clone(const Nbt *t);
-void daylight_detector_update_power(World *w, int x, int y, int z);
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
 
 enum { IT_REDSTONE = 331, IT_GLOWSTONE_DUST = 348, IT_FISH = 349, IT_SUGAR = 353, IT_GHAST_TEAR = 370,
@@ -172,7 +169,6 @@ static int stack_can_combine(const ItemStack *a, const ItemStack *b) {   /* Tile
 }
 
 /* InventoryHelper.spawnItemStack (tileentity.c: InventoryHelper's own Random, not the world's) */
-void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st);
 static void spawn_item_stack(World *w, double x, double y, double z, ItemStack s) { inventory_helper_spawn_item_stack(w, x, y, z, s); }
 
 /* ================================================================== PotionHelper */
@@ -423,8 +419,6 @@ typedef struct {
     Entity *cart;               /* IK_CART: the minecart */
 } Inv;
 
-Entity *minecart_container_at(World *w, int x, int y, int z);   /* mobs_misc.c */
-ItemStack *minecart_inventory(Entity *e, int *count);            /* mobs_misc.c (EntityMinecartContainer.addLoot first) */
 
 static int inv_kind_of_block(int id) {
     switch (id) {

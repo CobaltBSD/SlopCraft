@@ -14,9 +14,6 @@
 #include "stats.h"        /* [items] stat.useItem of a spawn egg used on a liquid */
 void maps_frame_removed(World *w, ItemStack *st, int frame_entity_id);   /* maps.c: EntityItemFrame.removeFrameFromMap */
 
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
-void player_open_container(Entity *e, World *w, int x, int y, int z, int kind);   /* glue.c */
-Nbt *tile_get(World *w, int x, int y, int z);                                    /* tileentity.c */
 int nbt_equal(const Nbt *a, const Nbt *b);                                       /* item.c */
 
 static JRandom *R(Entity *e) { return &e->rand; }
@@ -1217,8 +1214,6 @@ void moving_sound_elytra(Entity *player) {
 
 typedef struct { World *w; int guardian; } GuardianSnd;
 
-int guardian_has_targeted_entity(const Entity *e);
-float guardian_attack_animation_scale(const Entity *e, float partial);
 
 /* GuardianSound.update */
 static int guardian_sound_update(void *ctx, SoundTickState *st) {

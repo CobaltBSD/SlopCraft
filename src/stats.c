@@ -955,20 +955,24 @@ static void stats_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
+static void stats_action(Screen *s, Game *g, Button *b) {   /* GuiStats.actionPerformed */
+    StatsData *d = s->data;
+    switch (b->id) {
+    case 0: game_display_screen(g, g->world ? screen_pause() : NULL); return;
+    case 1: d->mode = 0; return;
+    case 2: d->mode = 1; return;
+    case 3: d->mode = 2; return;
+    case 4: d->mode = 3; return;
+    default: return;
+    }
+}
+
 static void stats_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     StatsData *d = s->data;
     if (d->downloading) return;   /* no buttons or lists yet */
-    Button *b = bl_press(&d->buttons, mx, my, button);
-    if (b) {
-        switch (b->id) {
-        case 0: game_display_screen(g, g->world ? screen_pause() : NULL); return;
-        case 1: d->mode = 0; return;
-        case 2: d->mode = 1; return;
-        case 3: d->mode = 2; return;
-        case 4: d->mode = 3; return;
-        default: return;
-        }
-    }
+    /* GuiStats.handleMouseInput: super.handleMouseInput (mouseClicked: the loop), then displaySlot.handleMouseInput -
+     * [forgegui5] the list the loop's action left shown, whatever it did */
+    if (bl_press(&d->buttons, mx, my, button, stats_action) == 2) return;
     if (button != 0 || (d->mode != 1 && d->mode != 2)) return;
     ScrollList *l = &d->lists[d->mode];
     if (my < l->top || my > l->bottom) return;
@@ -1009,7 +1013,7 @@ static void stats_close(Screen *s, Game *g) {
 }
 
 static const ScreenClass STATS_CLASS = {"GuiStats", stats_init, stats_draw, NULL, stats_key, stats_mouse_down, NULL, NULL,
-                                        stats_wheel, stats_close, 1};
+                                        stats_wheel, stats_close, 1, NULL};
 
 Screen *screen_statistics(void) {
     StatsData *d = xcalloc(1, sizeof *d);

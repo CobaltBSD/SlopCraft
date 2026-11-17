@@ -704,7 +704,7 @@ public final class Tiles {
         catch (IOException | RuntimeException e) { return new NBTTagCompound(); }
     }
 
-    static byte[] bytes(NBTTagCompound c) {
+    public static byte[] bytes(NBTTagCompound c) {
         try {
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             CompressedStreamTools.write(c, new DataOutputStream(bo));

@@ -100,12 +100,17 @@ struct ContainerScreen {
     int last_click_slot, last_click_button, double_click;
     ItemStack shift_clicked;
     int event_button, last_mx, last_my;
+    /* GuiInventory.buttonClicked: its recipe button was pressed - the release that follows is not the slots' */
+    int book_button_clicked;
     const char *texture;
     void (*draw_bg)(ContainerScreen *cs, Game *g, int mx, int my, float partial);
     void (*draw_fg)(ContainerScreen *cs, Game *g, int mx, int my);
     /* after the slots, the foreground and the held item, in screen coordinates: what a GuiContainer subclass draws
      * in its own drawScreen after super.drawScreen (a Forge mod's text field, its tooltips) */
     void (*draw_post)(ContainerScreen *cs, Game *g, int mx, int my, float partial);
+    /* [luasys] a subclass's own renderHoveredToolTip: 1 when it drew the hovered slot's tooltip itself (or chose to
+     * draw none), 0 for vanilla's (cs_render_hovered_tooltip); NULL: vanilla's */
+    int  (*hovered_tooltip)(ContainerScreen *cs, Game *g, int mx, int my);
     void (*handle_click)(ContainerScreen *cs, Game *g, int slot, int button, int type);
     void (*on_close)(ContainerScreen *cs, Game *g);
     void (*after_click)(ContainerScreen *cs, Game *g);        /* persist tile inventories after a click */
@@ -116,6 +121,8 @@ struct ContainerScreen {
     int  (*pre_click)(ContainerScreen *cs, Game *g, int mx, int my, int button);   /* 1 = consumed */
     int  (*pre_key)(ContainerScreen *cs, Game *g, int key, uint32_t chr);          /* 1 = consumed */
     void *ext;
+    /* [forgegui2] GuiInventory / GuiCrafting's recipeButton (GuiButtonImage id 10), in the screen's buttonList */
+    Button book_button;
 };
 
 extern const ScreenClass CONTAINER_SCREEN_CLASS;
@@ -143,6 +150,10 @@ typedef struct NetForgeGuiHooks {
     /* [luagui] the client Container's transferStackInSlot for the shift-click's prediction (1 and *ret, a copy, when
      * it ran; 0: the default rule) - a Lua container's (mod_lua_gui.c), NULL in the Forge layer's set */
     int  (*transfer)(int handle, Container *c, int index, ItemStack *ret);
+    /* [luasys] GuiContainer.renderHoveredToolTip of the mod's subclass: the slot under the pointer (index into the
+     * container, -1 none) and its stack; 1 when the mod's tooltip replaced vanilla's - a Lua container's, NULL in the
+     * Forge layer's set */
+    int  (*tooltip)(int handle, int index, const ItemStack *st, int mx, int my);
 } NetForgeGuiHooks;
 extern NetForgeGuiHooks g_net_forge_gui_hooks;
 /* slots: n triples (code, x, y), code as g_net.window_layout */
@@ -168,6 +179,7 @@ void cs_key(Screen *s, Game *g, int key, uint32_t chr);
 void cs_mouse_down(Screen *s, Game *g, int x, int y, int button);
 void cs_mouse_up(Screen *s, Game *g, int x, int y, int button);
 void cs_mouse_drag(Screen *s, Game *g, int x, int y, int button);
+void cs_closed(Screen *s, Game *g);   /* [forgegui5] onGuiClosed: game.h ScreenClass.closed */
 void cs_close(Screen *s, Game *g);
 int  cs_slot_at(ContainerScreen *cs, int mx, int my);
 int  cs_point_in_region(ContainerScreen *cs, int x, int y, int w, int h, int mx, int my);
@@ -203,9 +215,14 @@ int  recipe_book_narrow(const RecipeBook *rb);               /* widthTooNarrow: 
 void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my);          /* panel + buttons */
 void recipe_book_draw_ghost(RecipeBook *rb, ContainerScreen *cs, Game *g);                    /* over the slots */
 void recipe_book_draw_tooltip(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my);
+/* GuiRecipeBook.mouseClicked: 1 when it took the press (GuiInventory / GuiCrafting return before super.mouseClicked),
+ * [forgegui4] 2 for a press on the open panel's background (vanilla's false: the buttons get it, the slots do not),
+ * else 0 */
 int  recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my, int button);
 int  recipe_book_key(RecipeBook *rb, ContainerScreen *cs, Game *g, int key, uint32_t chr);
 void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g);
+/* GuiRecipeBook.slotClicked(slot) from a crafting screen's handleMouseClick, for a click on a slot (slot >= 0): one
+ * numbered up to 9 drops the ghost recipe (and the stacked contents are counted again) */
 void recipe_book_slot_clicked(RecipeBook *rb, int slot);
 void recipe_book_recipes_updated(void);
 /* the containers' transferStackInSlot, also run for a server's window (net_gui.c), as vanilla's client runs them */
@@ -217,10 +234,19 @@ void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mo
 /* ServerRecipeBookHelper: a recipe clicked in the book laid out in the crafting grid (as many as the inventory
  * allows when `all`); 1 laid out, 0 not at hand (the grid emptied: send the ghost recipe), -1 nothing done */
 int  recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all);
-void recipe_book_server_ghost(int recipe);   /* SPacketPlaceGhostRecipe: ghost recipe of the open crafting screen */     /* GuiRecipeBook.slotClicked: drops the ghost recipe */
+void recipe_book_server_ghost(int recipe);   /* SPacketPlaceGhostRecipe: ghost recipe of the open crafting screen */
+int  recipe_book_ghost(void);                /* the open crafting screen's ghost recipe, -1 for none */
 /* the toggle button drawn by the container screen itself (GuiButtonImage 10) */
 void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, int u, int v, int mx, int my);
 int  recipe_book_button_hit(int x, int y, int mx, int my);
+/* [forgegui2] the recipeButton as a button of the screen's buttonList (a mod moves, hides or removes it): made by the
+ * screen's initGui (its layout hook) at x, y; drawn (GuiButtonImage.drawButton: u, v, v + 19 hovered); pressed -
+ * [forgegui4] mouseClicked's loop over buttonList: the button, then the mods' (game.c screen_buttons_click), each the
+ * press is on handed to the screen's actionPerformed (act: it toggles the book for id 10 and puts the button at x, y
+ * again, setPosition) - 1 when the press is on it, 2 when the screen is no longer up, else 0 */
+void cs_book_button_init(ContainerScreen *cs, int x, int y);
+void cs_book_button_draw(ContainerScreen *cs, const char *texture, int u, int v, int mx, int my);
+int  cs_book_button_press(ContainerScreen *cs, int mx, int my, int button, ScreenAction act);
 /* RecipeBookClient grouping and GuiRecipeOverlay state, for tests */
 int  recipe_book_list_count(void);                           /* RecipeLists over all tabs */
 int  recipe_book_list_size(int list);                        /* recipes in one RecipeList */
@@ -229,5 +255,15 @@ int  recipe_book_list_of(int recipe);                        /* the RecipeList h
 /* ---- misc ---- */
 void gui_draw_item_with_text(const ItemStack *st, int x, int y, const char *text);
 void gui_draw_atlas_sprite(const char *sprite_name, int x, int y);   /* 16x16 atlas sprite (empty armor slot icons) */
+
+/* gui_containers.c */
+Screen *screen_mod_container(Game *g, int index);
+
+/* gui_entity.c */
+Screen *screen_entity_container(Game *g, int kind, int entity_id);   /* x = entity id */
+
+/* gui_inventory.c */
+ItemStack *inventory_craft_slot(int slot);   /* the ContainerPlayer's result and 2x2 grid */
+void inventory_craft_reset(void);
 
 #endif

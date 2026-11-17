@@ -183,6 +183,7 @@ public final class Registrar {
                     /* luareg: the Lua mods' potions, potion types, enchantments, biomes, professions and sounds, as
                      * stand-ins at the engine's numbers (EngineThings) */
                     case "P": case "T": case "N": case "G": case "V": case "U": luaEntry(f, add); break;
+                    case "F": luaFluid(f); break;
                     default: break;
                 }
             } catch (Throwable t) {
@@ -322,6 +323,66 @@ public final class Registrar {
         if (n > 0) Host.log(0, "forge: " + n + " smelting recipe(s) of the Lua mods in FurnaceRecipes");
     }
 
+    /** [luasys] a Lua mod's fluid into Forge's FluidRegistry (one registry in Forge, so a Java mod's code sees it: its
+     *  FluidRegistry.getFluid, FluidUtil.getFluidContained of a universal bucket holding it, a tank it fills), before
+     *  any Forge mod's preInit, as the Lua mods registered theirs before the layer started - "F", then (forge_ext.c
+     *  n_lua_registry, mods.h g_lua_fluids_hook) name, mod, still, flowing, overlay, density, temperature, viscosity,
+     *  luminosity, gaseous, colour, block, bucket, unlocalized name; {"F", "U"}: a Lua mod enabled the universal
+     *  bucket, which forge:bucketfilled then is here too (universalBucket adopts the Lua item) */
+    private static void luaFluid(String[] f) {
+        if (f.length >= 2 && f[1].equals("U")) { enableUniversalBucket(); return; }
+        if (f.length < 15) return;
+        String name = f[1];
+        net.minecraftforge.fluids.Fluid fl = new net.minecraftforge.fluids.Fluid(name, new ResourceLocation(f[3]), new ResourceLocation(f[4]),
+            f[5].isEmpty() ? null : new ResourceLocation(f[5]), (int) Long.parseLong(f[11]));
+        fl.setDensity(Integer.parseInt(f[6])).setTemperature(Integer.parseInt(f[7])).setViscosity(Integer.parseInt(f[8]))
+          .setLuminosity(Integer.parseInt(f[9])).setGaseous(f[10].equals("1")).setUnlocalizedName(f[14]);
+        if (!f[12].isEmpty()) {
+            Block b = Block.getBlockFromName(f[12]);
+            if (b != null && b != net.minecraft.init.Blocks.AIR) fl.setBlock(b);
+        }
+        // FluidRegistry.uniqueName: the active mod container's id - the Lua mod's, as a FluidRegistry.getModId asks
+        net.minecraftforge.fml.common.Loader loader = net.minecraftforge.fml.common.Loader.instance();
+        ModContainer was = loader.activeModContainer();
+        try {
+            ModContainer lua = luaModContainer(f[2]);
+            if (lua != null) loader.setActiveModContainer(lua);
+            net.minecraftforge.fluids.FluidRegistry.registerFluid(fl);
+        } finally {
+            loader.setActiveModContainer(was);
+        }
+        if (f[13].equals("1")) {
+            enableUniversalBucket();
+            net.minecraftforge.fluids.FluidRegistry.addBucketForFluid(fl);
+        }
+    }
+
+    /** a stand-in ModContainer of a Lua mod's id, for FluidRegistry's unique names (null when none can be made) */
+    private static ModContainer luaModContainer(String modid) {
+        try {
+            net.minecraftforge.fml.common.ModMetadata md = new net.minecraftforge.fml.common.ModMetadata();
+            md.modId = modid;
+            md.name = modid;
+            return new net.minecraftforge.fml.common.DummyModContainer(md);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** FluidRegistry.enableUniversalBucket, which Forge allows only before the mods' pre-initialisation - when this
+     *  runs - and refuses after (the flag set directly then: the Lua mods enabled it before the layer started) */
+    private static void enableUniversalBucket() {
+        net.minecraftforge.fluids.FluidRegistry.enableUniversalBucket();
+        if (net.minecraftforge.fluids.FluidRegistry.isUniversalBucketEnabled()) return;
+        try {
+            java.lang.reflect.Field fd = net.minecraftforge.fluids.FluidRegistry.class.getDeclaredField("universalBucketEnabled");
+            fd.setAccessible(true);
+            fd.setBoolean(null, true);
+        } catch (Throwable t) {
+            Host.log(1, "forge: the universal bucket the Lua mods enabled: " + t);
+        }
+    }
+
     /** ForgeModContainer.registrItems: Forge's universal bucket (forge:bucketfilled), when a mod enabled it
      *  (FluidRegistry.enableUniversalBucket, from its static initialiser), with its FillBucketEvent handler */
     private static void universalBucket() {
@@ -333,6 +394,37 @@ public final class Registrar {
                     b.setTranslationKey("forge.bucketFilled");
                     @SuppressWarnings("unchecked")
                     net.minecraftforge.registries.IForgeRegistry<Item> reg = (net.minecraftforge.registries.IForgeRegistry<Item>) e.getRegistry();
+                    // a Lua mod enabled it first (mod_lua_fluid.lua): forge:bucketfilled is the engine's item already,
+                    // here its stand-in (EngineThings). Forge has one universal bucket, so this instance becomes that
+                    // item - the stand-in's engine id both ways, ForgeModContainer's field, its FillBucketEvent handler,
+                    // and the registry's entry of the name: registered over the stand-in, under Forge's own id, it is
+                    // an override, which ForgeRegistry.add gives the overridden entry's number (so Item.REGISTRY names
+                    // and numbers it, and a stack of it is saved as forge:bucketfilled) - rather than a second item
+                    Item lua = ForgeRegistries.ITEMS.getValue(new ResourceLocation("forge", "bucketfilled"));
+                    if (lua != null && EngineThings.isProxy(lua)) {
+                        int id = engineItemId(lua);
+                        net.minecraftforge.fml.common.Loader loader = net.minecraftforge.fml.common.Loader.instance();
+                        ModContainer was = loader.activeModContainer();
+                        try {
+                            // registered as ForgeModContainer.registerItems registers it, with "forge" the active mod:
+                            // the override's owner (ForgeRegistry.add asks the active container's id)
+                            ModContainer forge = luaModContainer("forge");
+                            if (forge != null) loader.setActiveModContainer(forge);
+                            b.setRegistryName("forge", "bucketFilled");
+                            reg.register(b);
+                        } catch (Throwable t) {
+                            Host.log(1, "forge: the universal bucket over the Lua mods' forge:bucketfilled: " + t);
+                        } finally {
+                            loader.setActiveModContainer(was);
+                        }
+                        ITEM_BY_ENGINE_ID.put(id, b);
+                        ENGINE_ID_OF_ITEM.put(b, id);
+                        net.minecraftforge.common.ForgeModContainer.getInstance().universalBucket = b;
+                        net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(b);
+                        Host.log(0, "forge: the universal bucket is the Lua mods' forge:bucketfilled (engine id " + id + ", registry id "
+                                 + Item.getIdFromItem(b) + ")");
+                        return;
+                    }
                     reg.register(b.setRegistryName("forge", "bucketFilled"));
                     net.minecraftforge.common.ForgeModContainer.getInstance().universalBucket = b;
                     net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(b);
@@ -414,6 +506,7 @@ public final class Registrar {
         try { push(); } catch (Throwable t) { Host.log(1, "forge: registering what the mods added in init: " + t); Host.logThrowable(t); }
         Entities.open();
         ChunkLoading.start();
+        FluidEvents.start();
         try { if (Engine.wired) Villagers.push(); } catch (Throwable t) { Host.log(1, "forge: villager professions: " + t); Host.logThrowable(t); }
         tileIds();
         creativeSubtypes();

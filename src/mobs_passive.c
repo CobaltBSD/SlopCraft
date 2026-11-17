@@ -1334,7 +1334,6 @@ const EntityVT OCELOT_VT = {
 };
 
 /* ================================================================== registration */
-void mobs_passive2_register(void (*reg)(const EntityType *t));
 
 #define ANIMAL (ETF_LIVING | ETF_AI | ETF_ANIMAL | ETF_AGEABLE)
 void mobs_passive_register(void (*reg)(const EntityType *t)) {

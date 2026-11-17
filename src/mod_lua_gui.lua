@@ -44,7 +44,7 @@ end
 
 -- sc.gui.container{name, title, width, height, background, slots = {{x, y [, slot, output, valid, limit, can_take,
 -- on_take]}}, player_inventory = {x, y} | false, storage = "tile" | "functions", get, set, data, on_data, transfer,
--- buttons, on_button, on_button_client, fields, on_text, draw, draw_fg, draw_post, usable, on_open, on_close}: Forge's
+-- buttons, on_button, on_button_client, fields, on_text, draw, draw_fg, draw_post, tooltip, usable, on_open, on_close}: Forge's
 -- IGuiHandler's server and client elements in one, opened with sc.gui.open(name, player [, x, y, z])
 function sc.gui.container(def)
     need_loading("sc.gui.container")
@@ -79,8 +79,8 @@ function sc.gui.container(def)
     return name
 end
 
--- sc.gui.screen{name, draw, buttons, fields, on_button, on_text, on_mouse, on_key, on_wheel, on_open, on_close,
--- on_tick, pauses, background}: a GuiScreen, shown on the client with sc.gui.show(name [, data])
+-- sc.gui.screen{name, draw, buttons, fields, on_button, on_text, on_mouse, on_drag, on_key, on_wheel, on_open,
+-- on_close, on_tick, pauses, background}: a GuiScreen, shown on the client with sc.gui.show(name [, data])
 function sc.gui.screen(def)
     need_loading("sc.gui.screen")
     if type(def) ~= "table" or type(def.name) ~= "string" then error("sc.gui.screen{name, ...}", 2) end
@@ -361,6 +361,23 @@ end
 
 -- GuiScreen.mouseClicked: a button under the pointer (actionPerformed; a container's goes to the server as
 -- CPacketEnchantItem, Container.enchantItem there), a text field's focus, then the mod's own
+-- GuiContainer.renderHoveredToolTip, the mod's own (def.tooltip(gui, stack, mx, my, draw, slot)): after the rest of
+-- drawScreen, with the stack under the pointer (nil when none, or an item is held) and its slot (1-based, over the
+-- container's slots). true: the mod drew its own (or none), with draw in screen coordinates; a list of lines:
+-- renderToolTip with them (a getItemToolTip of its own); nil / false: vanilla's
+function G.gui_tooltip(handle, index, stack, mx, my, draw)
+    local e = cli[handle]
+    if not e or not e.def.tooltip then return nil end
+    local ok, r = call(e.def.mod, nil, e.def.tooltip, e.gui, stack, mx, my, draw, index >= 0 and index + 1 or nil)
+    if not ok then return nil end
+    if type(r) == "table" then
+        local lines = {}
+        for _, l in ipairs(r) do lines[#lines + 1] = tostring(l) end
+        return lines
+    end
+    return r and true or nil
+end
+
 function G.gui_mouse(handle, x, y, button, down)
     local e = cli[handle]
     if not e then return false end
@@ -414,6 +431,11 @@ function G.gui_key(handle, chr, key)
         return ok and r == true
     end
     return false
+end
+-- GuiScreen.mouseClickMove: the pointer moved with a button held (on_drag(gui, x, y, button))
+function G.gui_drag(handle, x, y, button)
+    local e = cli[handle]
+    if e and e.def.on_drag then call(e.def.mod, nil, e.def.on_drag, e.gui, x, y, button) end
 end
 function G.gui_wheel(handle, x, y, notches)
     local e = cli[handle]

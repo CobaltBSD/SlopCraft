@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "screentest",
+    "name": "ScreenTest",
+    "description": "The acceptance test for the Forge layer's view of the engine's screens and HUD: InitGuiEvent around initGui with the screen's own buttons, ActionPerformedEvent for them, RenderGameOverlayEvent.BossInfo per bar, WorldEvent.PotentialSpawns in a vanilla world, ForceChunkEvent of every ticket.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "url": "",
+    "authorList": ["SlopCraft"],
+    "credits": ""
+  }
+]

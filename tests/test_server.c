@@ -38,12 +38,15 @@
 #include "../src/commands.h"
 #include "../src/gui_screens.h"
 #include "../src/util.h"
+void nbt_remove(Nbt *c, const char *name);   /* entity.c */
 #include "../src/crafting.h"     /* tile_items_load / tile_items_save, for the chest the window test opens */
 #include "../src/gui_enchant.h"   /* ContainerRepair, which the window test runs on its own side of the wire */
 #include "../src/advancements.h"  /* the per-player progress the progress test reads back */
 #include "../src/stats.h"
 #include "../src/assets.h"
 #include "../src/maps.h"
+#include "../src/gui_container.h"   /* the client half of a Lua mod's container (test_lua_container) */
+#include "../src/mods.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,6 +359,13 @@ typedef struct FakeClient {
     int map_first_columns, map_first_rows;   /* the rectangle of the first packet of the current run */
     int move_vehicle_packets;
     double move_vehicle_pos[3];
+    /* FML's OpenGui on the mod channel (server_window.c open_forge: a Forge or Lua mod's container) */
+    int fml_opens, fml_window, fml_gui, fml_pos[3];
+    char fml_mod[64];
+    /* set: this client also runs the game's own client half of a mod's window (net_client.c's FML OpenGui, then
+     * the window's packets into the open container screen's slots, the cursor and updateProgressBar), as a real
+     * client would, so the screen the mod shows can be checked against what the server holds */
+    int client_half;
     /* MC|TrList (server_window.c's merchant window) */
     int trade_payloads, trade_window, trade_count;
     int trade_uses[8], trade_max_uses[8], trade_disabled[8];
@@ -464,6 +474,22 @@ static void kill_items_of(World *w, int id) {
     }
 }
 
+/* the client half's SPacketWindowItems / SPacketSetSlot: into the open mod container screen's slot (a slot of the
+ * window, its own or the player's inventory under it), or the cursor (window -1, slot -1), as
+ * NetHandlerPlayClient.handleSetSlot puts them */
+static ContainerScreen *client_half_screen(void) {
+    return g_game.screen && g_game.screen->cls == &CONTAINER_SCREEN_CLASS ? g_game.screen->data : NULL;
+}
+static void client_half_slot(int window, int slot, const ItemStack *st) {
+    ContainerScreen *cs = client_half_screen();
+    ItemStack *dst = NULL;
+    if (window == -1 && slot == -1 && g_game.player) dst = &g_game.player->cursor;
+    else if (cs && window > 0 && window == g_net.window_id && slot >= 0 && slot < cs->c.count) dst = cs->c.slots[slot].st;
+    if (!dst) return;
+    stack_free(dst);
+    *dst = stack_empty(st) ? stack_make(0, 0, 0) : stack_copy(st);
+}
+
 static void fc_read_play(FakeClient *fc, int id, PRead *r) {
     if (fc->id_count < 512) fc->ids[fc->id_count++] = id;
     if (id == SP_TIME_UPDATE) fc->time_updates++;
@@ -538,6 +564,7 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->win_items_packets++;
         for (int i = 0; i < n && !r->err; i++) {
             ItemStack st = pr_slot(r);
+            if (fc->client_half) client_half_slot(fc->win_items_window, i, &st);
             if (i < 96) { stack_free(&fc->win_items[i]); fc->win_items[i] = st; }
             else stack_free(&st);
         }
@@ -616,6 +643,7 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->set_slot_slot = pr_i16(r);
         stack_free(&fc->set_slot_item);
         fc->set_slot_item = pr_slot(r);
+        if (fc->client_half) client_half_slot(fc->set_slot_window, fc->set_slot_slot, &fc->set_slot_item);
         if (fc->set_slot_window > 0 && fc->set_slot_slot >= 0 && fc->set_slot_slot < 64) {
             stack_free(&fc->slot_of[fc->set_slot_slot]);
             fc->slot_of[fc->set_slot_slot] = stack_copy(&fc->set_slot_item);
@@ -631,10 +659,29 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->prop_value = pr_i16(r);
         if (fc->prop_id >= 0 && fc->prop_id < 16) fc->prop_of[fc->prop_id] = fc->prop_value;
         fc->props++;
+        /* NetHandlerPlayClient.handleWindowProperty: openContainer.updateProgressBar */
+        if (fc->client_half && g_net_hooks.window_property)
+            g_net_hooks.window_property(&g_game, g_net.window_id, fc->prop_id, fc->prop_value);
         break;
     case SP_CUSTOM_PAYLOAD: {
         char channel[64];
         pr_string(r, channel, sizeof channel, 20);
+        if (!r->err && !strcmp(channel, "FML")) {
+            /* FMLMessage.OpenGui (discriminator 1): window id, mod id, the mod's gui id, x, y, z */
+            if (pr_u8(r) != 1) break;
+            fc->fml_window = pr_i32(r);
+            pr_string(r, fc->fml_mod, sizeof fc->fml_mod, 32767);
+            fc->fml_gui = pr_i32(r);
+            for (int k = 0; k < 3; k++) fc->fml_pos[k] = pr_i32(r);
+            if (r->err) break;
+            fc->fml_opens++;
+            if (fc->client_half && g_net_forge_open_gui) {
+                g_net.window_id = fc->fml_window;   /* net_client.c: clear_window, then the window id */
+                g_net_forge_open_gui(&g_game, fc->fml_window, fc->fml_mod, fc->fml_gui, fc->fml_pos[0], fc->fml_pos[1],
+                                     fc->fml_pos[2]);
+            }
+            break;
+        }
         if (r->err || strcmp(channel, "MC|TrList")) break;
         fc->trade_window = pr_i32(r);
         int n = pr_u8(r);
@@ -981,10 +1028,36 @@ static void drain_extra(void) {
 }
 
 /* one round: let the server run, then drain everything it sent */
+/* the server's end of a fake client's socket (NULL over the pipe or when it is gone) */
+static NetConn *fc_server_end(FakeClient *fc) {
+    if (fc->conn.sock == NET_INVALID_SOCKET) return NULL;
+    int port = net_sock_local_port(fc->conn.sock);
+    for (int i = 0; port && i < g_server.conn_count; i++) {
+        NetConn *sc = &g_server.conns[i]->conn;
+        if (sc->sock != NET_INVALID_SOCKET && net_sock_peer_port(sc->sock) == port) return sc;
+    }
+    return NULL;
+}
+
 static void fc_pump(FakeClient *fc, int ticks) {
     for (int i = 0; i < ticks; i++) {
         tick_server(1);
         drain_extra();
+        /* what this tick sent to the client: the server's writer thread has written all of it to the socket once
+         * net_conn_flush_blocking returns, and the bytes are then on the loopback - wait (briefly) for them to be
+         * readable, so a check made right after a one-tick pump does not race the writer on a busy machine */
+        NetConn *sc = fc_server_end(fc);
+        if (sc) {
+            net_conn_flush_blocking(sc, 500);
+            double t0 = net_time();
+            int last = -1, steady = 0;
+            while (net_time() - t0 < 0.05 && steady < 2) {
+                int n = net_sock_pending(fc->conn.sock);
+                steady = n == last ? steady + 1 : 0;
+                last = n;
+                if (steady < 2) net_sleep_ms(1);
+            }
+        }
         for (;;) {
             int id;
             PRead body;
@@ -1365,6 +1438,30 @@ static void test_play(int local) {
     g_server.commands_allowed_for_all = 0;
     sv_update_permission_level(sp);
     if (host) sv_update_permission_level(host);
+
+    /* --exec / script "cmd" (server_exec_as_owner): run as the owner at level 4 even where the world allows no
+     * commands, and the owner's own level is put back */
+    if (host) {
+        char owner_was[sizeof g_server.owner];
+        snprintf(owner_was, sizeof owner_was, "%s", g_server.owner);
+        snprintf(g_server.owner, sizeof g_server.owner, "%s", host->name);
+        World *w0 = sv_world(0);
+        int allow = w0->info.allow_commands;
+        w0->info.allow_commands = 0;
+        sv_update_permission_level(host);
+        int level_before = host->perm_level;
+        int diamonds = 0;
+        for (int i = 0; i < 36; i++) if (host->p->main[i].id == 264) diamonds += host->p->main[i].count;
+        server_exec_as_owner("give Host minecraft:diamond 2");
+        fc_pump(&fc, 2);
+        int after = 0;
+        for (int i = 0; i < 36; i++) if (host->p->main[i].id == 264) after += host->p->main[i].count;
+        CHECK(after == diamonds + 2, "an --exec command runs as the owner with operator permission (no cheats)");
+        CHECK(host->perm_level == level_before, "and the owner's own permission level is back afterwards");
+        w0->info.allow_commands = allow;
+        snprintf(g_server.owner, sizeof g_server.owner, "%s", owner_was);
+        sv_update_permission_level(host);
+    }
 
     /* breaking a block: creative destroys it on START_DESTROY_BLOCK */
     int bx = (int)floor(sp->p->e.posX), bz = (int)floor(sp->p->e.posZ);
@@ -3264,6 +3361,58 @@ static void test_play(int local) {
         CHECK(world_entity_by_id(w, sp->p->e.id) == NULL, "and left the overworld's");
         CHECK(world_entity_by_id(nether, sp->p->e.id) == &sp->p->e, "with the same entity id");
         CHECK(g_server.world_owned[1], "the Nether is the server's own world");
+        /* DerivedWorldInfo.getGameRulesInstance: the Nether reads and writes the overworld's GameRules, so a
+         * /gamerule in the overworld is what the Nether's entities read in the same tick (they used to keep the
+         * copy of the rules the Nether was opened with) - and the readers' parsed rules follow every writer */
+        char keep_cram[32], keep_grief[32], keep_inv[32], keep_rts[32];
+        snprintf(keep_cram, sizeof keep_cram, "%s", nbt_string(w->info.game_rules, "maxEntityCramming", "24"));
+        snprintf(keep_grief, sizeof keep_grief, "%s", nbt_string(w->info.game_rules, "mobGriefing", "true"));
+        snprintf(keep_inv, sizeof keep_inv, "%s", nbt_string(w->info.game_rules, "keepInventory", "false"));
+        snprintf(keep_rts, sizeof keep_rts, "%s", nbt_string(w->info.game_rules, "randomTickSpeed", "3"));
+        int cram0 = gamerule_int_value(nether, "maxEntityCramming", -1), grief0 = gamerule_bool(nether, "mobGriefing", -1);
+        CHECK(cram0 == atoi(keep_cram) && grief0 == 1, "the Nether reads the overworld's rules");
+        commands_execute_console_in(g_server.g, w, "gamerule maxEntityCramming 3");
+        commands_execute_console_in(g_server.g, w, "gamerule mobGriefing false");
+        CHECK(gamerule_int_value(nether, "maxEntityCramming", -1) == 3, "/gamerule maxEntityCramming in the overworld reaches the Nether's entities at once");
+        CHECK(gamerule_bool(nether, "mobGriefing", -1) == 0, "/gamerule mobGriefing in the overworld reaches the Nether's entities at once");
+        CHECK(gamerule_int(sv_world(1), "maxEntityCramming", -1) == 3, "and the End's");
+        /* run in the Nether, the command changes the overworld's rules (there is only the one GameRules) */
+        commands_execute_console_in(g_server.g, nether, "gamerule maxEntityCramming 5");
+        CHECK(gamerule_int_value(w, "maxEntityCramming", -1) == 5 && !strcmp(nbt_string(w->info.game_rules, "maxEntityCramming", ""), "5"),
+              "/gamerule run in the Nether sets the overworld's rule");
+        /* a command block's /gamerule in the middle of a tick: the very next read has the new value */
+        CHECK(gamerule_bool(nether, "doFireTick", -1) == 1, "doFireTick is on");
+        commands_execute_in(g_server.g, w, NULL, 0.5, 64.0, 0.5, "gamerule doFireTick false", 2, 0);
+        CHECK(gamerule_bool(nether, "doFireTick", -1) == 0, "a command block's /gamerule is seen by the next read");
+        commands_execute_in(g_server.g, w, NULL, 0.5, 64.0, 0.5, "gamerule doFireTick true", 2, 0);
+        CHECK(gamerule_bool(nether, "doFireTick", -1) == 1, "and its change back");
+        /* GameRules.Value.setValue: Boolean.parseBoolean ignores case; getInt is parseInt, or 1/0 from the boolean when
+         * the string is no int (setOrCreateGameRule takes any string - a mod's, or /gamerule on a number rule) */
+        gamerule_set(nether, "keepInventory", "TRUE");
+        CHECK(gamerule_bool(w, "keepInventory", -1) == 1 && gamerule_int(w, "keepInventory", -1) == 1, "TRUE is true (Boolean.parseBoolean)");
+        gamerule_set(w, "keepInventory", "yes");
+        CHECK(gamerule_bool(nether, "keepInventory", -1) == 0, "yes is false");
+        static const struct { const char *v; int n; } INTS[] = {
+            {"7", 7}, {"+12", 12}, {"-4", -4}, {"007", 7}, {"abc", 0}, {"TRUE", 1}, {"true", 1}, {"false", 0},
+            {" 5", 0}, {"5 ", 0}, {"5x", 0}, {"", 0}, {"-", 0}, {"2147483647", 2147483647}, {"2147483648", 0},
+            {"-2147483648", -2147483647 - 1}, {"-2147483649", 0}, {"99999999999999999999", 0}, {"1.5", 0},
+        };
+        for (size_t i = 0; i < sizeof INTS / sizeof INTS[0]; i++) {
+            gamerule_set(w, "randomTickSpeed", INTS[i].v);
+            int got = gamerule_int(nether, "randomTickSpeed", -99);
+            char what[96];
+            snprintf(what, sizeof what, "GameRules.getInt of \"%s\" is %d (got %d)", INTS[i].v, INTS[i].n, got);
+            CHECK(got == INTS[i].n, what);
+        }
+        /* a rule only a mod has: not in the parsed set, read from the NBT, the same parse */
+        gamerule_set(nether, "perf2TestRule", "TrUe");
+        CHECK(gamerule_bool(w, "perf2TestRule", 0) == 1 && gamerule_int(w, "perf2TestRule", 0) == 1, "a mod's rule parses the same");
+        CHECK(gamerule_bool(w, "noSuchRule", 7) == 7 && gamerule_int(nether, "noSuchRule", 8) == 8, "a rule nobody made reads as the default given");
+        gamerule_set(w, "maxEntityCramming", keep_cram);
+        gamerule_set(w, "mobGriefing", keep_grief);
+        gamerule_set(w, "keepInventory", keep_inv);
+        gamerule_set(w, "randomTickSpeed", keep_rts);
+        nbt_remove(w->info.game_rules, "perf2TestRule");
         /* transferEntityToWorld: 8:1 coordinate scaling, then Teleporter.placeInPortal */
         CHECK(fabs(sp->p->e.posX) < fabs(fc.pos[0]) + 1.0e9, "a position was chosen");
         int nx = (int)floor(sp->p->e.posX), ny = (int)floor(sp->p->e.posY), nz = (int)floor(sp->p->e.posZ);
@@ -5557,6 +5706,226 @@ static void test_end_exit(void) {
     g_test_game.world = NULL;
 }
 
+/* ================================================================== a Lua mod's container over the network
+ * tests/luasys/lgui: a container of the mod's own (mod_lua_gui.lua / mod_lua_gui.c) opened for a player of the
+ * server with sc.gui.open, as FMLNetworkHandler.openGui opens a Forge mod's: FML's OpenGui on the mod channel, then
+ * SPacketWindowItems. The client runs the game's own client half too (FakeClient.client_half): the Lua screen
+ * net_client.c's FML handler opens, its slots where the mod put them, its prediction of each click by the mod's slot
+ * rules and transferStackInSlot ranges (which the server must accept), the window properties into the mod's
+ * updateProgressBar, the buttons as CPacketEnchantItem, and closing from either side. */
+/* CHECK with the values that failed */
+#define CHECKF(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); \
+                                        fprintf(stderr, "\n"); fails++; } } while (0)
+static char g_lgui_reply[256];
+static void lgui_reply(void *ctx, const char *text) { (void)ctx; snprintf(g_lgui_reply, sizeof g_lgui_reply, "%s", text); }
+static const char *lgui(World *w, const char *a0, const char *a1, const char *a2) {
+    char *argv[3] = {(char *)a0, (char *)a1, (char *)a2};
+    int argc = a2 ? 3 : a1 ? 2 : 1;
+    g_lgui_reply[0] = 0;
+    if (!g_mods_command_hook || g_mods_command_hook("lgui", "Boxer", NULL, w, 4, argc, argv, lgui_reply, NULL) != 1)
+        snprintf(g_lgui_reply, sizeof g_lgui_reply, "(the command failed)");
+    return g_lgui_reply;
+}
+
+/* the client's click: its own prediction (Container.slotClick on the screen's container, as
+ * PlayerControllerMP.windowClick runs it), then CPacketClickWindow with the predicted stack; 1 when the server
+ * accepted it (SPacketConfirmTransaction true) */
+static int lgui_click(FakeClient *fc, ContainerScreen *cs, int window, int slot, int button, int mode, int action) {
+    ItemStack claimed = container_slot_click(&cs->c, slot, button, mode);
+    fc->tx_count = 0;
+    fc_click(fc, window, slot, button, mode, action, &claimed);
+    stack_free(&claimed);
+    fc_wait(fc, &fc->tx_count, 1, 4);
+    fc_pump(fc, 1);
+    return fc->tx_count == 1 && fc->tx_action == action && fc->tx_accepted;
+}
+
+/* the client's screen against the server: the player's 36 slots under the window and the cursor */
+static int lgui_agrees(ContainerScreen *cs, const Player *sp_p) {
+    int bad = 0;
+    for (int i = 3; i < cs->c.count; i++) {
+        const ItemStack *c = cs->c.slots[i].st, *s = &sp_p->main[cs->c.slots[i].index];
+        if (stack_empty(c) != stack_empty(s) || (!stack_empty(c) && (c->id != s->id || c->count != s->count))) bad++;
+    }
+    const ItemStack *cc = &g_game.player->cursor, *sc = &sp_p->cursor;
+    if (stack_empty(cc) != stack_empty(sc) || (!stack_empty(cc) && (cc->id != sc->id || cc->count != sc->count))) bad++;
+    return bad == 0;
+}
+
+static void test_lua_container(void) {
+    const char *dir = "build/tmp/luagui";
+    dir_delete_tree(dir);
+    dir_create_all("build/tmp/luagui/mods/lgui");
+    const char *files[2] = {"mod.json", "init.lua"};
+    for (int i = 0; i < 2; i++) {
+        char src[256], dst[256];
+        size_t len = 0;
+        snprintf(src, sizeof src, "tests/luasys/lgui/%s", files[i]);
+        snprintf(dst, sizeof dst, "%s/mods/lgui/%s", dir, files[i]);
+        uint8_t *data = file_read(src, &len);
+        CHECKF(data && file_write(dst, data, len), "lua container: copied the test mod's %s", files[i]);
+        free(data);
+    }
+    mods_init(dir);
+    CHECKF(mods_count() == 1, "lua container: the test mod loaded (tests/luasys/lgui; the log says why not)");
+    if (mods_count() != 1) { mods_shutdown(); return; }
+    mods_start(&g_game);
+
+    WorldSettings ws = {0};
+    ws.seed = 77;
+    ws.game_type = 0;
+    ws.allow_commands = 1;
+    ws.generator = "flat";
+    ws.generator_options = "";
+    char wdir[128], err[256];
+    snprintf(wdir, sizeof wdir, "%s/world", dir);
+    memset(&g_test_game, 0, sizeof g_test_game);
+    snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
+    CHECKF(server_start_split(&g_test_game, wdir, "luagui", &ws, err, sizeof err) == 0, "lua container: server_start_split");
+    if (!server_is_running()) { mods_shutdown(); return; }
+    World *w = sv_world(0);
+    static FakeClient fc;
+    static Player client_player;
+    Player *saved_player = g_game.player;
+    Game *saved_net_game = g_net.game;
+    CHECKF(fc_join_local(&fc, "Boxer"), "lua container: the player joined");
+    ServerPlayer *sp = sv_player_by_name("Boxer");
+    if (!sp || !sp->p || !fc.in_play) { server_stop(); mods_shutdown(); return; }
+    Player *p = sp->p;
+    int coal = item_by_name("minecraft:coal")->id, stone = item_by_name("minecraft:stone")->id;
+    int diamond = item_by_name("minecraft:diamond")->id;
+    for (int i = 0; i < 36; i++) { stack_free(&p->main[i]); p->main[i] = stack_make(0, 0, 0); }
+    p->main[0] = stack_make(coal, 20, 0);
+    p->main[1] = stack_make(stone, 5, 0);
+
+    /* the client: a player of its own whose inventory the window's packets fill, the screen net_client.c opens */
+    memset(&client_player, 0, sizeof client_player);
+    g_game.player = &client_player;
+    g_net.game = &g_game;
+    fc.client_half = 1;
+    fc.fml_opens = fc.win_items_packets = 0;
+    int opened = atoi(lgui(w, "open", "Boxer", NULL));
+    fc_wait(&fc, &fc.win_items_packets, 1, 6);
+    CHECKF(fc.fml_opens == 1 && !strcmp(fc.fml_mod, "lgui") && fc.fml_gui == 0,
+          "lua container: FML's OpenGui on the mod channel (%d, %s, gui %d)", fc.fml_opens, fc.fml_mod, fc.fml_gui);
+    int win = fc.fml_window;
+    CHECKF(win > 0 && win == opened && sv_window_id(sp) == win, "lua container: one window id on both sides (%d, %d, %d)",
+          win, opened, sv_window_id(sp));
+    CHECKF(fc.win_items_window == win && fc.win_items_count == 39, "lua container: SPacketWindowItems: 3 own + 36 player slots (%d)",
+          fc.win_items_count);
+    CHECKF(fc.win_items[30].id == coal && fc.win_items[30].count == 20 && fc.win_items[31].id == stone,
+          "lua container: the hotbar under the mod's slots (30: %d x%d)", fc.win_items[30].id, fc.win_items[30].count);
+    ContainerScreen *cs = client_half_screen();
+    CHECKF(cs != NULL, "lua container: the client shows the mod's GuiContainer");
+    if (!cs) goto done;
+    CHECKF(cs->c.count == 39 && cs->xsize == 176 && cs->ysize == 166, "lua container: the screen's 39 slots, 176x166");
+    CHECKF(cs->c.slots[0].inv == INV_TILE && cs->c.slots[0].x == 56 && cs->c.slots[0].y == 17 && cs->c.slots[2].x == 116 &&
+          cs->c.slots[3].inv == INV_PLAYER && cs->c.slots[3].index == 9 && cs->c.slots[3].x == 8 && cs->c.slots[3].y == 84 &&
+          cs->c.slots[30].index == 0 && cs->c.slots[30].y == 142, "lua container: the slots where the mod put them");
+    CHECKF(cs->c.slots[30].st->id == coal && cs->c.slots[30].st->count == 20, "lua container: the client's hotbar from the window");
+    /* detectAndSendChanges' ints, on the next tick: SPacketWindowProperty into updateProgressBar (gui.data) */
+    fc_pump(&fc, 2);
+    CHECKF(fc.prop_of[0] == 5 && fc.prop_of[1] == 200, "lua container: the window properties went out (%d, %d)", fc.prop_of[0], fc.prop_of[1]);
+    char want[64];
+    snprintf(want, sizeof want, "%d 5 200", win);
+    CHECKF(!strcmp(lgui(w, "client", NULL, NULL), want), "lua container: the client's gui.data: %s", g_lgui_reply);
+
+    /* the client's rules are the server's: coal only, 16 at most, in the fuel slot; nothing into the output */
+    ItemStack st_coal = stack_make(coal, 1, 0), st_stone = stack_make(stone, 1, 0);
+    CHECKF(cs->c.custom_valid(&cs->c, 0, &st_coal) && !cs->c.custom_valid(&cs->c, 0, &st_stone) &&
+          !cs->c.custom_valid(&cs->c, 2, &st_coal) && cs->c.custom_valid(&cs->c, 1, &st_stone) &&
+          cs->c.custom_limit(&cs->c, 0) == 16, "lua container: Slot.isItemValid / getSlotStackLimit on the client");
+    stack_free(&st_coal);
+    stack_free(&st_stone);
+    int action = 1;
+    /* stone onto the fuel slot: refused there by both, put back */
+    CHECKF(lgui_click(&fc, cs, win, 31, 0, 0, action++), "lua container: picking up the stone accepted");
+    CHECKF(lgui_click(&fc, cs, win, 0, 0, 0, action++), "lua container: the stone onto the fuel slot: both refuse it alike");
+    CHECKF(!strcmp(lgui(w, "store", NULL, NULL), "- - -"), "lua container: the fuel slot stayed empty: %s", g_lgui_reply);
+    CHECKF(lgui_click(&fc, cs, win, 31, 0, 0, action++), "lua container: the stone put back");
+    /* coal: 16 of the 20 go in (getSlotStackLimit), 4 stay on the cursor and go back */
+    CHECKF(lgui_click(&fc, cs, win, 30, 0, 0, action++), "lua container: picking up the coal");
+    CHECKF(lgui_click(&fc, cs, win, 0, 0, 0, action++), "lua container: the coal into the fuel slot, 16 of it");
+    CHECKF(!strcmp(lgui(w, "store", NULL, NULL), "minecraft:coalx16 - -"), "lua container: the mod's storage: %s", g_lgui_reply);
+    CHECKF(lgui_click(&fc, cs, win, 30, 0, 0, action++), "lua container: the rest back on the hotbar");
+    CHECKF(lgui_agrees(cs, p), "lua container: the client's inventory and cursor are the server's");
+    /* shift-click: the fuel slot into the player's slots, from the end, merging with the coal there */
+    CHECKF(lgui_click(&fc, cs, win, 0, 0, 1, action++), "lua container: shift-click out of the fuel slot");
+    CHECKF(!strcmp(lgui(w, "store", NULL, NULL), "- - -") && p->main[0].id == coal && p->main[0].count == 20,
+          "lua container: transferStackInSlot merged it back onto the hotbar's coal (%s, %d)", g_lgui_reply, p->main[0].count);
+    /* and back: the player's coal into the fuel slot first - 16 of it, getSlotStackLimit - and the QUICK_MOVE loop's
+     * second transferStackInSlot then tops that stack up to 20: mergeItemStack's first pass stops at the item's
+     * maximum only, not the slot's, in vanilla's Container as here (the plain slot's range is never reached) */
+    CHECKF(lgui_click(&fc, cs, win, 30, 0, 1, action++), "lua container: shift-click from the hotbar");
+    CHECKF(!strcmp(lgui(w, "store", NULL, NULL), "minecraft:coalx20 - -") && stack_empty(&p->main[0]),
+          "lua container: the transfer ranges in order: %s", g_lgui_reply);
+    /* the stone: not valid for the fuel slot, so into the second range, the plain slot */
+    CHECKF(lgui_click(&fc, cs, win, 31, 0, 1, action++), "lua container: shift-click of the stone");
+    CHECKF(!strcmp(lgui(w, "store", NULL, NULL), "minecraft:coalx20 minecraft:stonex5 -") && stack_empty(&p->main[1]),
+          "lua container: the stone passed the fuel slot's range: %s", g_lgui_reply);
+    CHECKF(lgui_agrees(cs, p), "lua container: client and server agree after the shift-clicks");
+    /* the output slot: the machine fills it; canTakeStack refuses until a button unlocks it, then onTake */
+    lgui(w, "put", "minecraft:diamond", "2");
+    fc_pump(&fc, 2);
+    CHECKF(fc.slot_of[2].id == diamond && cs->c.slots[2].st->id == diamond, "lua container: the output reached the client (SPacketSetSlot)");
+    CHECKF(lgui_click(&fc, cs, win, 2, 0, 0, action++), "lua container: a locked output: both leave it");
+    CHECKF(stack_empty(&p->cursor) && !strcmp(lgui(w, "store", NULL, NULL), "minecraft:coalx20 minecraft:stonex5 minecraft:diamondx2"),
+          "lua container: canTakeStack kept the diamonds in (%s)", g_lgui_reply);
+    /* a button: CPacketEnchantItem -> Container.enchantItem; detectAndSendChanges runs at once */
+    fc.props = 0;
+    Buf en = {0};
+    pw_u8(&en, win);
+    pw_u8(&en, 3);
+    fc_send(&fc, CP_ENCHANT_ITEM, &en);
+    fc_pump(&fc, 1);
+    CHECKF(fc.prop_of[0] == 35, "lua container: the button's change went out with it (%d)", fc.prop_of[0]);
+    snprintf(want, sizeof want, "%d 35 200", win);
+    CHECKF(!strcmp(lgui(w, "client", NULL, NULL), want), "lua container: and reached gui.data: %s", g_lgui_reply);
+    Buf en2 = {0};
+    pw_u8(&en2, win + 1);   /* another window's: not this container's */
+    pw_u8(&en2, 9);
+    fc_send(&fc, CP_ENCHANT_ITEM, &en2);
+    fc_pump(&fc, 1);
+    CHECKF(!strncmp(lgui(w, "state", NULL, NULL), "1 0 0 3 ", 8), "lua container: one press, of button 3: %s", g_lgui_reply);
+    CHECKF(lgui_click(&fc, cs, win, 2, 0, 0, action++), "lua container: the unlocked output taken");
+    CHECKF(p->cursor.id == diamond && p->cursor.count == 2 && !strcmp(lgui(w, "state", NULL, NULL), "1 0 0 3 2"),
+          "lua container: Slot.onTake with the two diamonds (%s)", g_lgui_reply);
+    CHECKF(lgui_agrees(cs, p), "lua container: client and server agree after taking the output");
+    CHECKF(lgui_click(&fc, cs, win, 33, 0, 0, action++), "lua container: the diamonds into the hotbar");
+    /* closing from the client: CPacketCloseWindow, Container.onContainerClosed on the server */
+    game_display_screen(&g_game, NULL);
+    CHECKF(client_half_screen() == NULL, "lua container: the client's screen closed");
+    Buf cw = {0};
+    pw_u8(&cw, win);
+    fc_send(&fc, CP_CLOSE_WINDOW, &cw);
+    fc_pump(&fc, 2);
+    CHECKF(sv_window_id(sp) == 0, "lua container: the server closed the window");
+    CHECKF(!strcmp(lgui(w, "state", NULL, NULL), "1 1 1 3 2"), "lua container: on_close on both sides: %s", g_lgui_reply);
+    /* and from the server: EntityPlayer.closeScreen (sc.gui.close) sends SPacketCloseWindow */
+    fc.fml_opens = 0;
+    lgui(w, "open", "Boxer", NULL);
+    fc_wait(&fc, &fc.fml_opens, 1, 6);
+    CHECKF(fc.fml_opens == 1 && fc.fml_window != win && client_half_screen() != NULL, "lua container: opened again, the next window id");
+    fc.closes = 0;
+    lgui(w, "close", "Boxer", NULL);
+    fc_wait(&fc, &fc.closes, 1, 4);
+    CHECKF(fc.closes == 1 && fc.closed_window == fc.fml_window && sv_window_id(sp) == 0,
+          "lua container: sc.gui.close sent SPacketCloseWindow (%d)", fc.closes);
+    if (client_half_screen()) game_display_screen(&g_game, NULL);   /* NetHandlerPlayClient.handleCloseWindow */
+    CHECKF(!strncmp(lgui(w, "state", NULL, NULL), "2 2 2 ", 6), "lua container: closed on both sides again: %s", g_lgui_reply);
+done:
+    fc.client_half = 0;
+    g_game.player = saved_player;
+    g_net.game = saved_net_game;
+    g_net.window_id = 0;
+    for (int i = 0; i < 36; i++) stack_free(&client_player.main[i]);
+    stack_free(&client_player.cursor);
+    server_stop();
+    net_conn_close(&fc.conn);
+    mods_shutdown();
+    dir_delete_tree(dir);
+}
+
 int main(void) {
     crash_trace_install();
     net_sock_init();
@@ -5584,6 +5953,7 @@ int main(void) {
     test_legacy_and_conns();
     test_timeouts();
     test_chm_order();
+    test_lua_container();
     printf("test_server: %s\n", fails ? "FAILURES" : "all checks passed");
     return fails ? 1 : 0;
 }

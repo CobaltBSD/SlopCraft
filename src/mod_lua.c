@@ -156,7 +156,11 @@ static const char *const EVENT_NAMES[MOD_EV_COUNT] = {
     "biome_grass_color", "biome_foliage_color", "biome_water_color",
     "texture_stitch_pre", "texture_stitch_post", "model_bake", "color_handler_block", "color_handler_item",
     "play_sound_source", "play_streaming_source", "screenshot", "entity_constructing", "gamerule_change",
-    "potential_spawns"
+    "potential_spawns",
+    /* [luagui] */
+    "gui_action_pre", "gui_action_post", "render_world_last", "init_map_gen", "force_chunk", "unforce_chunk",
+    /* [luasys] */
+    "fluid_motion", "fluid_filling", "fluid_draining", "fluid_spilled"
 };
 /* every event has a name: a new MOD_EV_* without one fails to compile here rather than crash sc.on */
 typedef char event_names_complete[sizeof EVENT_NAMES / sizeof EVENT_NAMES[0] == MOD_EV_COUNT ? 1 : -1];
@@ -582,7 +586,8 @@ static int l_item_register(lua_State *ls) {
     luaL_checktype(ls, 1, LUA_TTABLE);
     memset(&d, 0, sizeof d);
     d.block_id = -1;
-    snprintf(d.mod, sizeof d.mod, "%s", cur_mod(ls));
+    /* [luasys] __namespace: an item the systems layer registers under Forge's own id (forge:bucketfilled) */
+    snprintf(d.mod, sizeof d.mod, "%s", tstr(ls, 1, "__namespace", cur_mod(ls)));
     snprintf(d.name, sizeof d.name, "%s", tstr(ls, 1, "name", ""));
     snprintf(d.texture, sizeof d.texture, "%s", tstr(ls, 1, "texture", d.name));
     snprintf(d.display, sizeof d.display, "%s", tstr(ls, 1, "display_name", ""));
@@ -885,7 +890,8 @@ static int dim_render(void *ctx, int what, float partial, ModDrawList *out) {
     return ok;
 }
 
-/* calculateCelestialAngle(worldTime, partial) / getMoonPhase(worldTime) given as functions: once a tick (above) */
+/* calculateCelestialAngle(worldTime, partial) / getMoonPhase(worldTime) given as functions: once a tick (above), the
+ * value a thread other than the client's and the server's reads ([luagui] those two ask dim_provider_fn) */
 static void dim_clock(World *w) {
     const char *mod = NULL;
     if (!w || !dim_table(w->dimension, &mod)) return;
@@ -893,7 +899,8 @@ static void dim_clock(World *w) {
     lua_getfield(L, t, "celestial_angle");
     if (lua_isfunction(L, -1)) {
         lua_pushnumber(L, (double)w->info.world_time);
-        if (modlua_call_as(mod, 1, 1)) {
+        lua_pushnumber(L, 1.0);   /* World.calculateSkylightSubtracted(1.0F)'s */
+        if (modlua_call_as(mod, 2, 1)) {
             if (lua_isnumber(L, -1)) mods_dimension_set_celestial(w->dimension, (float)lua_tonumber(L, -1));
             lua_pop(L, 1);
         }
@@ -907,6 +914,50 @@ static void dim_clock(World *w) {
         }
     } else lua_pop(L, 1);
     lua_settop(L, t - 1);
+}
+
+/* [luagui] world.c: WorldProvider.calculateCelestialAngle(worldTime, partialTicks) (what 0) and getMoonPhase(worldTime)
+ * (what 1) of a Lua dimension that gives them as functions, called whenever the world asks - on the client's and the
+ * server's threads; the last answer is kept per side for the same world, time and partial (the sky asks several
+ * times a frame) */
+static int dim_provider_fn(World *w, int what, float partial, float *out) {
+    static struct { World *w; int dim, has; int64_t time; float partial, v; } cache[2][2];
+    const char *mod = NULL;
+    int side = w && w->is_remote, ok = 0;
+    if (!w || !L || what < 0 || what > 1) return 0;
+    if (side ? !thread_is_client() : !on_server_thread()) return 0;   /* another thread: dim_clock's value */
+    const ModDimensionDef *d = mods_dimension_by_id(w->dimension);
+    if (!d || d->java > 0) return 0;
+    if (what) partial = 0.0f;
+    if (cache[what][side].w == w && cache[what][side].dim == w->dimension && cache[what][side].time == w->info.world_time
+        && cache[what][side].partial == partial) {
+        if (cache[what][side].has) *out = cache[what][side].v;
+        return cache[what][side].has;
+    }
+    mods_lock();
+    if (dim_table(w->dimension, &mod)) {
+        lua_getfield(L, -1, what ? "moon_phase" : "celestial_angle");
+        lua_remove(L, -2);
+        if (lua_isfunction(L, -1)) {
+            World *saved = g_cur_world;
+            g_cur_world = w;
+            lua_pushnumber(L, (double)w->info.world_time);
+            if (!what) lua_pushnumber(L, partial);
+            if (modlua_call_as(mod, what ? 1 : 2, 1)) {
+                if (lua_isnumber(L, -1)) { *out = (float)lua_tonumber(L, -1); ok = 1; }
+                lua_pop(L, 1);
+            }
+            g_cur_world = saved;
+        } else lua_pop(L, 1);
+    }
+    mods_unlock();
+    cache[what][side].w = w;
+    cache[what][side].dim = w->dimension;
+    cache[what][side].time = w->info.world_time;
+    cache[what][side].partial = partial;
+    cache[what][side].has = ok;
+    cache[what][side].v = ok ? *out : 0.0f;
+    return ok;
 }
 
 static void dim_clock_listener(void *ctx, ModEvent *ev) {
@@ -932,6 +983,7 @@ static void dim_sky_install(int clock) {
         mods_listen(MOD_EV_TICK, MOD_PRIO_HIGHEST, 1, dim_clock_listener, NULL);
         *clocked = 1;
     }
+    if (clock) g_mods_provider_fn_hook = dim_provider_fn;   /* [luagui] */
 }
 
 static int l_dimension_register(lua_State *ls) {
@@ -1364,7 +1416,39 @@ static void sched_tick(void *ctx, ModEvent *ev) {
     lua_pop(L, 1);
 }
 
+/* [luagui] ForgeChunkManager.forceChunk / unforceChunk's ForceChunkEvent / UnforceChunkEvent, posted by a Lua mod's
+ * ticket (mod_lua_sys.lua Ticket:force / :unforce): __sys.ticket_event(ticket, dim, cx, cz, force) */
+int modlua_l_ticket_event(lua_State *ls) {
+    int force = lua_toboolean(ls, 5);
+    int dim = (int)luaL_checknumber(ls, 2), cx = (int)luaL_checknumber(ls, 3), cz = (int)luaL_checknumber(ls, 4);
+    if (!lua_istable(ls, 1)) return 0;
+    lua_getfield(ls, 1, "mod");
+    char mod[64];
+    snprintf(mod, sizeof mod, "%s", lua_tostring(ls, -1) ? lua_tostring(ls, -1) : "");
+    lua_pop(ls, 1);
+    lua_getfield(ls, 1, "ttype");
+    int type = (int)lua_tonumber(ls, -1);
+    lua_pop(ls, 1);
+    /* [forgegui] Forge has one bus: the Forge layer's handlers hear the Lua mods' tickets too (and the Lua handlers the
+     * Forge mods', forge_ext.c n_ticket_event) */
+    if (g_forge_ticket_event_hook) g_forge_ticket_event_hook(force, dim, cx, cz, mod, type);
+    if (!mods_listened(force ? MOD_EV_FORCE_CHUNK : MOD_EV_UNFORCE_CHUNK)) return 0;
+    World *w = modlua_server_world(dim);
+    lua_pushvalue(ls, 1);
+    int ref = luaL_ref(ls, LUA_REGISTRYINDEX);
+    char saved[64];
+    snprintf(saved, sizeof saved, "%s", g_cur_mod);
+    mods_event_chunk_force(force, w, dim, cx, cz, mod, ref, type);
+    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", saved);
+    luaL_unref(ls, LUA_REGISTRYINDEX, ref);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- sc.commands */
+
+/* [luagui] which registry modlua_command_names / modlua_command_complete read: the server's commands, or the client's
+ * while ClientCommandHandler completes (modlua_client_complete) */
+static const char *g_cmd_reg;
 
 /* sc.commands.register { name = "heal", usage = "/heal [player]", permission = 2, run = function(ctx) ... end }
  * - CommandBase, with ICommand.execute as run. ctx: sender, args, player (when a player ran it), x/y/z,
@@ -1475,7 +1559,7 @@ static int modlua_command_names(const char *sender, Entity *who, World *w, int p
     size_t pl = prefix ? strlen(prefix) : 0;
     if (!L) return 0;
     mods_lock();
-    reg_get(&K_COMMANDS);
+    reg_get(g_cmd_reg ? g_cmd_reg : &K_COMMANDS);   /* [luagui] or the client's (modlua_client_complete) */
     int reg = lua_gettop(L);
     lua_pushnil(L);
     while (lua_next(L, reg) && n < max) {
@@ -1498,7 +1582,7 @@ static int modlua_command_complete(const char *name, const char *sender, Entity 
     int n = 0;
     if (!L) return 0;
     mods_lock();
-    reg_get(&K_COMMANDS);
+    reg_get(g_cmd_reg ? g_cmd_reg : &K_COMMANDS);   /* [luagui] or the client's (modlua_client_complete) */
     lua_getfield(L, -1, name);
     int t = lua_gettop(L);
     if (lua_istable(L, t) && command_permitted(t, sender, who, w, perm)) {
@@ -1528,6 +1612,41 @@ static int modlua_command_complete(const char *name, const char *sender, Entity 
 }
 
 static void client_command_reply(void *ctx, const char *text) { (void)ctx; game_chat(&g_game, "%s", text); }
+
+
+/* ClientCommandHandler.autoComplete(leftOfCursor) without its "/": CommandHandler.getTabCompletions over the client
+ * commands - the names the player may use that start with the word (each "\u00a77/name\u00a7r"), or the named
+ * command's completions of its last argument (each "\u00a77...\u00a7r") */
+static int modlua_client_complete(const char *line, char out[][64], int max) {
+    char buf[512], *argv[64], cand[64][64];
+    int argc = 0, n, k = 0;
+    if (!L || !line) return 0;
+    snprintf(buf, sizeof buf, "%s", line);
+    for (char *p = buf; argc < 64; ) {   /* input.split(" ", -1) */
+        argv[argc++] = p;
+        char *sp = strchr(p, ' ');
+        if (!sp) break;
+        *sp = 0;
+        p = sp + 1;
+    }
+    Entity *who = g_game.player ? &g_game.player->e : NULL;
+    const char *sender = who ? entity_player_name(who) : "@";
+    g_cmd_reg = &K_CCOMMANDS;
+    if (argc == 1) n = modlua_command_names(sender, who, g_game.world, 4, argv[0], cand, 64);
+    else n = modlua_command_complete(argv[0], sender, who, g_game.world, 4, argc - 1, argv + 1, cand, 64);
+    g_cmd_reg = NULL;
+    for (int i = 0; i < n && k < max; i++) {
+        if (argc > 1) {   /* the last word's matches, as the server's completions of a Lua command are filtered */
+            const char *last = argv[argc - 1];
+            size_t ll = strlen(last);
+            int match = 1;
+            for (size_t j = 0; j < ll && match; j++) match = cand[i][j] && (cand[i][j] | 32) == (last[j] | 32);
+            if (!match) continue;
+        }
+        snprintf(out[k++], 64, "\xC2\xA7" "7%s%s\xC2\xA7" "r", argc == 1 ? "/" : "", cand[i]);
+    }
+    return k;
+}
 
 /* ClientCommandHandler.executeCommand: a typed "/name args" (the slash gone); 1 when it was a client command */
 static int modlua_command_run(const char *table, const char *name, const char *sender, Entity *who, World *w, int perm,
@@ -2444,10 +2563,15 @@ static int l_world_sound(lua_State *ls) {
     return 0;
 }
 
+/* sc.world.seed([dim]) -> World.getSeed as a number (exact up to 2^53), then exactly as hi (signed), lo (the unsigned
+ * low 32 bits): a Lua number is a double, so a long crosses whole only in halves */
 static int l_world_seed(lua_State *ls) {
     World *w = arg_world(ls, 1);
+    uint64_t v = (uint64_t)w->info.seed;
     lua_pushnumber(ls, (lua_Number)w->info.seed);
-    return 1;
+    lua_pushnumber(ls, (lua_Number)(int32_t)(uint32_t)(v >> 32));
+    lua_pushnumber(ls, (lua_Number)(uint32_t)v);
+    return 3;
 }
 
 /* ---------------------------------------------------------------- sc.net */
@@ -2665,6 +2789,7 @@ static void register_more_api(void) {
     g_mods_command_names_hook = modlua_command_names;       /* [luaevents] */
     g_mods_command_complete_hook = modlua_command_complete;
     g_mods_client_command_hook = modlua_client_command;
+    g_mods_client_complete_hook = modlua_client_complete;   /* [luagui] */
     g_crafting_custom_hook = modlua_recipe_custom;
     g_crafting_condition_hook = modlua_recipe_condition;
     g_crafting_factory_hook = modlua_recipe_factory;
@@ -2940,6 +3065,8 @@ void modlua_close(void) {
     g_mods_command_names_hook = NULL;          /* [luaevents] */
     g_mods_command_complete_hook = NULL;
     g_mods_client_command_hook = NULL;
+    g_mods_client_complete_hook = NULL;   /* [luagui] */
+    if (g_mods_provider_fn_hook == dim_provider_fn) g_mods_provider_fn_hook = NULL;
     g_crafting_custom_hook = NULL;
     g_crafting_condition_hook = NULL;
     g_crafting_factory_hook = NULL;
@@ -2974,7 +3101,44 @@ void modlua_close(void) {
 static const char K_VIEWS = 0;      /* the mod's proxies: real table -> proxy, while one view is built */
 static const char *const SHARED_LIBS[] = {"sc", "string", "table", "math", "bit", "coroutine", "os", "jit", NULL};
 
-int modlua_core_phase_open(void);   /* mod_lua_ext.c */
+
+/* [luagui] pairs as Lua 5.2's: a table whose metatable has __pairs is walked by what that returns, so pairs() over a
+ * read-only proxy lists the real table's keys with the values the proxy reads (LuaJIT 2.1's own pairs ignores __pairs) */
+static int l_proxy_next(lua_State *ls) {
+    luaL_checktype(ls, 1, LUA_TTABLE);
+    lua_settop(ls, 2);
+    if (!lua_getmetatable(ls, 1)) return 0;
+    lua_getfield(ls, -1, "_real");
+    if (!lua_istable(ls, -1)) return 0;
+    lua_pushvalue(ls, 2);
+    if (!lua_next(ls, -2)) { lua_pushnil(ls); return 1; }
+    lua_pop(ls, 1);
+    lua_pushvalue(ls, -1);
+    lua_gettable(ls, 1);         /* the proxy's own reading of it: a namespace's proxy, or the live value */
+    return 2;
+}
+static int l_proxy_pairs(lua_State *ls) {
+    lua_pushcfunction(ls, l_proxy_next);
+    lua_pushvalue(ls, 1);
+    lua_pushnil(ls);
+    return 3;
+}
+static int l_pairs_sb(lua_State *ls) {
+    luaL_checkany(ls, 1);
+    if (lua_getmetatable(ls, 1)) {
+        lua_getfield(ls, -1, "__pairs");
+        if (lua_isfunction(ls, -1)) {
+            lua_pushvalue(ls, 1);
+            lua_call(ls, 1, 3);
+            return 3;
+        }
+        lua_pop(ls, 2);
+    }
+    lua_pushvalue(ls, lua_upvalueindex(1));   /* the base library's pairs */
+    lua_insert(ls, 1);
+    lua_call(ls, lua_gettop(ls) - 1, 3);
+    return 3;
+}
 
 /* __newindex of a proxy: (proxy, key, value) */
 static int l_ro_newindex(lua_State *ls) {
@@ -3017,6 +3181,7 @@ static void push_proxy(int idx, const char *name, int core, int depth) {
     lua_pushvalue(L, shadow); lua_setfield(L, -2, "__index");
     lua_pushcfunction(L, l_ro_newindex); lua_setfield(L, -2, "__newindex");
     lua_pushliteral(L, "read-only"); lua_setfield(L, -2, "__metatable");
+    lua_pushcfunction(L, l_proxy_pairs); lua_setfield(L, -2, "__pairs");   /* [luagui] */
     lua_pushvalue(L, idx); lua_setfield(L, -2, "_real");
     lua_pushstring(L, name); lua_setfield(L, -2, "_name");
     lua_pushboolean(L, core); lua_setfield(L, -2, "_core");
@@ -3127,6 +3292,7 @@ static void sandbox_view(void) {
             if (!strcmp(k, "getfenv")) lua_pushcclosure(L, l_getfenv_sb, 1);
             else if (!strcmp(k, "setfenv")) lua_pushcclosure(L, l_setfenv_sb, 1);
             else if (!strcmp(k, "load") || !strcmp(k, "loadstring")) lua_pushcclosure(L, l_load_sb, 1);
+            else if (!strcmp(k, "pairs")) lua_pushcclosure(L, l_pairs_sb, 1);   /* [luagui] */
             if (strcmp(k, "_G")) { lua_pushvalue(L, -2); lua_insert(L, -2); lua_rawset(L, view); }
             else lua_pop(L, 1);
         } else lua_pop(L, 1);
@@ -3515,6 +3681,155 @@ static void push_primer(void *p) {
     lua_setmetatable(L, -2);
 }
 
+/* [luagui] GuiScreen.buttonList: {id, x, y, width, height, label, enabled, visible} each; [forgegui] the screen's own
+ * buttons first, each with `vanilla` (its serial: what ties the table to the button, which the handler may move,
+ * relabel, hide or take out of the list), then the Lua mods' */
+static void push_gui_buttons(const ModGuiButtons *bl) {
+    lua_createtable(L, bl ? bl->n : 0, 0);
+    for (int i = 0; bl && i < bl->n; i++) {
+        const ModGuiButton *b = &bl->b[i];
+        lua_createtable(L, 0, 9);
+        set_int("id", b->id); set_int("x", b->x); set_int("y", b->y); set_int("width", b->w); set_int("height", b->h);
+        set_str("label", b->label); set_bool("enabled", b->enabled); set_bool("visible", b->visible);
+        if (b->serial) set_int("vanilla", (int)b->serial);
+        lua_rawseti(L, -2, i + 1);
+    }
+}
+
+/* the list as a handler left it (a button it added is a table with at least its place; GuiButton's defaults for the
+ * rest: 200 x 20, enabled, visible); *pressed, when asked, the index in it of the table e.button is (-1: none) */
+static void read_gui_buttons(int t, ModGuiButtons *bl, int *pressed) {
+    t = t < 0 ? lua_gettop(L) + t + 1 : t;
+    rawfield(t, "buttons");
+    rawfield(t, "button");
+    int lt = lua_gettop(L) - 1, bt = lt + 1, k = 0, at = -1;
+    if (bl && lua_istable(L, lt)) {
+        int n = (int)lua_objlen(L, lt);
+        if (n > 256) n = 256;
+        ModGuiButton *nb = xcalloc((size_t)(n > 0 ? n : 1), sizeof *nb);
+        for (int i = 1; i <= n; i++) {
+            lua_rawgeti(L, lt, i);
+            if (lua_istable(L, -1)) {
+                ModGuiButton *b = &nb[k];
+                b->id = get_int(-1, "id", 0);
+                b->x = get_int(-1, "x", 0);
+                b->y = get_int(-1, "y", 0);
+                b->w = get_int(-1, "width", 200);
+                b->h = get_int(-1, "height", 20);
+                b->enabled = get_bool(-1, "enabled", 1);
+                b->visible = get_bool(-1, "visible", 1);
+                b->serial = (unsigned)get_int(-1, "vanilla", 0);
+                rawfield(-1, "label");
+                snprintf(b->label, sizeof b->label, "%s", lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "");
+                lua_pop(L, 1);
+                if (lua_rawequal(L, -1, bt)) at = k;
+                k++;
+            }
+            lua_pop(L, 1);
+        }
+        if (bl->cap < k) { bl->b = xrealloc(bl->b, sizeof *bl->b * (size_t)k); bl->cap = k; }
+        if (k) memcpy(bl->b, nb, sizeof *nb * (size_t)k);
+        bl->n = k;
+        free(nb);
+        if (pressed) *pressed = at;
+    }
+    lua_pop(L, 2);
+}
+
+/* [luagui] ScreenshotEvent.getImage: the pixels about to be written (a BufferedImage of TYPE_INT_RGB), for the length
+ * of the handler - e.image.width / height, e.image:get(x, y) -> 0xFFRRGGBB, e.image:set(x, y, rgb) */
+static uint8_t *g_shot_px;
+static int g_shot_w, g_shot_h;
+static unsigned g_shot_gen;
+static uint8_t *shot_at(lua_State *ls) {
+    unsigned gen = (unsigned)lua_tonumber(ls, lua_upvalueindex(1));
+    int x = (int)luaL_checknumber(ls, 2), y = (int)luaL_checknumber(ls, 3);
+    if (gen != g_shot_gen || !g_shot_px) { luaL_error(ls, "the screenshot's image is gone (it lives as long as its handler)"); return NULL; }
+    if (x < 0 || y < 0 || x >= g_shot_w || y >= g_shot_h) { luaL_error(ls, "Coordinate out of bounds!"); return NULL; }
+    return g_shot_px + ((size_t)y * (size_t)g_shot_w + (size_t)x) * 4;
+}
+static int l_image_get(lua_State *ls) {
+    const uint8_t *p = shot_at(ls);
+    lua_pushnumber(ls, (double)(0xFF000000u | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | (uint32_t)p[2]));
+    return 1;
+}
+static int l_image_set(lua_State *ls) {
+    uint8_t *p = shot_at(ls);
+    uint32_t c = (uint32_t)(int64_t)luaL_checknumber(ls, 4);
+    p[0] = (uint8_t)(c >> 16); p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)c; p[3] = 255;   /* TYPE_INT_RGB: no alpha */
+    return 0;
+}
+static void push_image(uint8_t *px, int w, int h) {
+    g_shot_px = px; g_shot_w = w; g_shot_h = h;
+    lua_createtable(L, 0, 4);
+    set_int("width", w); set_int("height", h);
+    lua_pushnumber(L, g_shot_gen); lua_pushcclosure(L, l_image_get, 1); lua_setfield(L, -2, "get");
+    lua_pushnumber(L, g_shot_gen); lua_pushcclosure(L, l_image_set, 1); lua_setfield(L, -2, "set");
+}
+
+/* [luagui] a PotentialSpawns entry a handler added, told apart by its table as Forge tells a SpawnListEntry apart by
+ * its object (WorldServer.canCreatureTypeSpawnHere's list.contains): the same table, the same number (weak keys) */
+static const char K_SPAWN_IDS = 0;
+static int g_spawn_ids;
+static int spawn_entry_id(int idx) {
+    int id;
+    idx = idx < 0 ? lua_gettop(L) + idx + 1 : idx;
+    reg_get(&K_SPAWN_IDS);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_createtable(L, 0, 1);
+        lua_pushliteral(L, "k");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        lua_pushvalue(L, -1);
+        reg_set(&K_SPAWN_IDS);
+    }
+    lua_pushvalue(L, idx);
+    lua_rawget(L, -2);
+    if (lua_isnumber(L, -1)) id = (int)lua_tonumber(L, -1);
+    else {
+        id = ++g_spawn_ids;
+        if (g_spawn_ids > 1000000000) g_spawn_ids = 0;
+        lua_pushvalue(L, idx);
+        lua_pushinteger(L, id);
+        lua_rawset(L, -4);
+    }
+    lua_pop(L, 2);
+    return id;
+}
+
+/* [luagui] RenderGameOverlayEvent.Text's lists: strings, a line some handler took out as false (Forge's null) */
+static void push_lines(const char *field, char **lines, int n) {
+    lua_createtable(L, n, 0);
+    for (int i = 0; i < n; i++) {
+        if (lines[i]) lua_pushstring(L, lines[i]); else lua_pushboolean(L, 0);
+        lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, -2, field);
+}
+static void read_lines(int t, const char *field, char ***lines, int *n) {
+    rawfield(t, field);
+    if (lua_istable(L, -1)) {
+        int m = (int)lua_objlen(L, -1);
+        if (m > 1024) m = 1024;
+        for (int i = 0; i < *n; i++) free((*lines)[i]);
+        *lines = xrealloc(*lines, sizeof **lines * (size_t)(m > 0 ? m : 1));
+        for (int i = 0; i < m; i++) {
+            lua_rawgeti(L, -1, i + 1);
+            (*lines)[i] = lua_type(L, -1) == LUA_TSTRING ? xstrdup(lua_tostring(L, -1)) : NULL;
+            lua_pop(L, 1);
+        }
+        *n = m;
+    }
+    lua_pop(L, 1);
+}
+
+static const char *const BOSS_COLORS[] = {"pink", "blue", "red", "green", "yellow", "purple", "white", NULL};
+static const char *const BOSS_OVERLAYS[] = {"progress", "notched_6", "notched_10", "notched_12", "notched_20", NULL};
+static const char *const MAP_GENS[] = {"cave", "mineshaft", "nether_bridge", "nether_cave", "ravine", "scattered_feature",
+                                       "stronghold", "village", "ocean_monument", "woodland_mansion", "end_city", NULL};
+
 /* the [luaevents] events' fields (mods.h names what each carries) */
 static void push_event_luaevents(ModEvent *ev) {
     switch (ev->type) {
@@ -3542,6 +3857,20 @@ static void push_event_luaevents(ModEvent *ev) {
     case MOD_EV_RENDER_OVERLAY_PRE: case MOD_EV_RENDER_OVERLAY_POST:
         set_str("element", enum_name(HUD_ELEMENTS, ev->i0));
         set_num("partial", ev->f0); set_int("width", ev->x); set_int("height", ev->y);
+        if (ev->data) {   /* [luagui] RenderGameOverlayEvent.Text / .Chat / .BossInfo */
+            const ModHudInfo *h = ev->data;
+            if (ev->i0 == HUD_EL_TEXT) { push_lines("left", h->left, h->nleft); push_lines("right", h->right, h->nright); }
+            else if (ev->i0 == HUD_EL_CHAT) { set_int("pos_x", h->pos_x); set_int("pos_y", h->pos_y); }
+            else if (ev->i0 == HUD_EL_BOSSINFO) {
+                set_int("x", h->boss_x); set_int("y", h->boss_y); set_int("increment", h->boss_increment);
+                lua_createtable(L, 0, 7);
+                set_str("name", h->boss_name); set_num("percent", h->boss_percent);
+                set_str("color", enum_name(BOSS_COLORS, h->boss_color)); set_str("overlay", enum_name(BOSS_OVERLAYS, h->boss_overlay));
+                set_bool("darken_sky", h->boss_darken); set_bool("play_end_boss_music", h->boss_music);
+                set_bool("create_fog", h->boss_fog);
+                lua_setfield(L, -2, "boss_info");
+            }
+        }
         break;
     case MOD_EV_FOG_COLORS:
         set_num("partial", ev->f0); set_num("red", ev->d0); set_num("green", ev->d1); set_num("blue", ev->d2);
@@ -3557,6 +3886,50 @@ static void push_event_luaevents(ModEvent *ev) {
     case MOD_EV_FOV_MODIFIER: set_num("partial", ev->f0); set_num("fov", ev->f1); break;
     case MOD_EV_GUI_INIT_PRE: case MOD_EV_GUI_INIT_POST:
         set_str("screen", ev->s0); set_int("width", ev->x); set_int("height", ev->y);
+        push_gui_buttons(ev->data); lua_setfield(L, -2, "buttons");   /* [luagui] the buttonList */
+        break;
+    case MOD_EV_GUI_ACTION_PRE: case MOD_EV_GUI_ACTION_POST:   /* [luagui] */
+        set_str("screen", ev->s0);
+        push_gui_buttons(ev->data);
+        if (ev->i0 >= 0) { lua_rawgeti(L, -1, ev->i0 + 1); lua_setfield(L, -3, "button"); }
+        lua_setfield(L, -2, "buttons");
+        break;
+    case MOD_EV_RENDER_WORLD_LAST:   /* [luagui] RenderWorldLastEvent: getPartialTicks, getContext */
+        set_num("partial", ev->f0);
+        modlua_push_world_draw(ev->f0);
+        lua_createtable(L, 0, 2);
+        if (lua_istable(L, -2)) { lua_getfield(L, -2, "camera"); lua_setfield(L, -2, "camera"); }
+        if (ev->w) set_int("dimension", ev->w->dimension);
+        lua_setfield(L, -3, "context");
+        lua_setfield(L, -2, "draw");
+        break;
+    case MOD_EV_INIT_MAP_GEN:        /* [luagui] InitMapGenEvent: getType; new_gen (rw) */
+        set_str("kind", enum_name(MAP_GENS, ev->i0));
+        break;
+    case MOD_EV_FORCE_CHUNK: case MOD_EV_UNFORCE_CHUNK:   /* [luagui] getTicket, getLocation */
+        set_int("dimension", ev->i0); set_int("chunk_x", ev->x); set_int("chunk_z", ev->z); set_str("mod", ev->s0);
+        if (ev->i2 != LUA_NOREF && ev->i2 != LUA_REFNIL) lua_rawgeti(L, LUA_REGISTRYINDEX, ev->i2);
+        else {
+            lua_createtable(L, 0, 2);
+            set_str("mod", ev->s0); set_str("type", ev->i1 == 1 ? "entity" : "normal");
+        }
+        lua_setfield(L, -2, "ticket");
+        break;
+    case MOD_EV_FLUID_MOTION: case MOD_EV_FLUID_FILLING: case MOD_EV_FLUID_DRAINING: case MOD_EV_FLUID_SPILLED:
+        /* [luasys] FluidEvent: getFluid as a FluidStack (mod_lua_fluid.lua), getPos, getWorld; getTank, getAmount */
+        push_xyz(ev);
+        if (ev->w) set_int("dimension", ev->w->dimension);
+        if (ev->s0 && modlua_glue_fn("fluid_event_stack")) {
+            lua_pushstring(L, ev->s0);
+            lua_pushinteger(L, ev->i0);
+            modlua_push_nbt(L, ev->data);
+            modlua_glue_call(3, 1);
+            lua_setfield(L, -2, "fluid");
+        }
+        if (ev->type == MOD_EV_FLUID_FILLING || ev->type == MOD_EV_FLUID_DRAINING) {
+            set_int("amount", ev->i1);
+            if (ev->i2 != LUA_NOREF && ev->i2 != LUA_REFNIL) { lua_rawgeti(L, LUA_REGISTRYINDEX, ev->i2); lua_setfield(L, -2, "tank"); }
+        }
         break;
     case MOD_EV_GUI_DRAW_PRE: case MOD_EV_GUI_BACKGROUND_DRAWN: case MOD_EV_GUI_DRAW_POST:
         set_str("screen", ev->s0); set_int("mouse_x", ev->x); set_int("mouse_y", ev->y); set_num("partial", ev->f0);
@@ -3621,6 +3994,7 @@ static void push_event_luaevents(ModEvent *ev) {
     case MOD_EV_SCREENSHOT:
         set_str("file", ev->replacement ? ev->replacement : ev->s0);
         if (ev->component) set_str("message", ev->component);
+        if (ev->data) { push_image(ev->data, ev->x, ev->y); lua_setfield(L, -2, "image"); }   /* [luagui] */
         break;
     case MOD_EV_GAMERULE_CHANGE: set_str("rule", ev->s0); set_str("value", ev->s1); break;
     case MOD_EV_POTENTIAL_SPAWNS: {
@@ -3675,7 +4049,52 @@ static void read_back_luaevents(ModEvent *ev, int t) {
     case MOD_EV_BIOME_GRASS_COLOR: case MOD_EV_BIOME_FOLIAGE_COLOR: case MOD_EV_BIOME_WATER_COLOR:
         ev->i2 = get_int(t, "color", ev->i2);
         break;
+    case MOD_EV_RENDER_OVERLAY_PRE:   /* [luagui] the Text event's lists, Chat's corner, BossInfo's increment */
+        if (ev->data) {
+            ModHudInfo *h = ev->data;
+            if (ev->i0 == HUD_EL_TEXT) { read_lines(t, "left", &h->left, &h->nleft); read_lines(t, "right", &h->right, &h->nright); }
+            else if (ev->i0 == HUD_EL_CHAT) { h->pos_x = get_int(t, "pos_x", h->pos_x); h->pos_y = get_int(t, "pos_y", h->pos_y); }
+            else if (ev->i0 == HUD_EL_BOSSINFO) h->boss_increment = get_int(t, "increment", h->boss_increment);
+        }
+        break;
+    case MOD_EV_GUI_INIT_PRE: case MOD_EV_GUI_INIT_POST: case MOD_EV_GUI_ACTION_POST:   /* [luagui] */
+        read_gui_buttons(t, ev->data, NULL);
+        break;
+    case MOD_EV_GUI_ACTION_PRE: read_gui_buttons(t, ev->data, &ev->i0); break;   /* setButton */
+    case MOD_EV_INIT_MAP_GEN: {
+        /* [luagui] setNewGen: e.new_gen, a table as sc.structures.replace takes, becomes the type's replacement in this
+         * world's dimension - registered as though the mod were loading (Forge's registries are not involved) */
+        rawfield(t, "new_gen");
+        if (lua_istable(L, -1) && ev->w) {
+            int nt = lua_gettop(L);
+            lua_getglobal(L, "sc");
+            lua_getfield(L, -1, "structures");
+            lua_getfield(L, -1, "replace");
+            if (lua_isfunction(L, -1)) {
+                lua_pushstring(L, enum_name(MAP_GENS, ev->i0));
+                lua_newtable(L);
+                lua_pushnil(L);
+                while (lua_next(L, nt)) { lua_pushvalue(L, -2); lua_insert(L, -2); lua_rawset(L, -4); }
+                lua_createtable(L, 1, 0);
+                lua_pushinteger(L, ev->w->dimension);
+                lua_rawseti(L, -2, 1);
+                lua_setfield(L, -2, "dimensions");
+                int was = g_loading;
+                g_loading = 1;
+                int rc = lua_pcall(L, 2, 0, 0);
+                g_loading = was;
+                if (rc != 0) {
+                    log_warn("mods: %s: init_map_gen's new_gen: %s", g_cur_mod, lua_tostring(L, -1) ? lua_tostring(L, -1) : "?");
+                    lua_pop(L, 1);
+                }
+            } else lua_pop(L, 1);
+            lua_settop(L, nt);
+        }
+        lua_pop(L, 1);
+        break;
+    }
     case MOD_EV_SCREENSHOT: {
+        g_shot_gen++;   /* [luagui] the image is the handler's only while it runs */
         rawfield(t, "file");
         if (lua_type(L, -1) == LUA_TSTRING && strcmp(lua_tostring(L, -1), ev->replacement ? ev->replacement : ev->s0)) {
             free(ev->replacement);
@@ -3715,7 +4134,8 @@ static void read_back_luaevents(ModEvent *ev, int t) {
                         d->min = get_int(-1, "min", same ? was[idx].min : 1);
                         d->max = get_int(-1, "max", same ? was[idx].max : 1);
                         d->placement = same ? was[idx].placement : -1;
-                        l->orig[k] = same ? worig[idx] : -1;
+                        /* [luagui] a handler's own entry: its table's number (spawner.c in_list) */
+                        l->orig[k] = same ? worig[idx] : -2 - spawn_entry_id(-1);
                         if (d->weight > 0) k++;
                     }
                 }

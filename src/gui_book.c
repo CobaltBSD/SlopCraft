@@ -4,6 +4,7 @@
 #include "gui_screens.h"
 #include "net.h"
 #include "textures.h"
+#include "commands.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -125,7 +126,6 @@ int book_apply_sign(ItemStack *held, const char *const *pages, int count, const 
     return 1;
 }
 
-char *commands_book_page(Entity *player, const char *page);   /* commands.c: one page through processComponent */
 
 /* ItemWrittenBook.resolveContents: once ("resolved"), every page of a valid book goes through fromJsonLenient,
  * processComponent with the player as sender and target, and componentToJson; a page that fails either is a
@@ -276,16 +276,152 @@ static void draw_split_string(const char *s, int x, int y, int wrap, uint32_t co
 
 /* ================================================================== GuiScreenBook */
 typedef struct {
-    ButtonList buttons;           /* 0 done, 3 sign, 5 finalize, 4 cancel */
-    Button next_page, prev_page;  /* NextPageButton ids 1, 2 */
+    /* buttonList as initGui fills it: [3 sign, 0 done, 5 finalize, 4 cancel] or [0 done], then the NextPageButtons 1
+     * and 2. [forgegui5] The fields (buttonSign, buttonDone ...) by the buttons' serials: a mod may move them in the
+     * list or change their ids, and updateButtons still sets the same ones (0: no such field) */
+    ButtonList buttons;
+    unsigned sign, done, finalize, cancel, next_page, prev_page;
     int hand, slot;
     int is_unsigned, modified, signing, update_count;
     int total_pages, curr_page;
     char **pages; int page_count; int has_pages;   /* bookPages (NULL list when !has_pages) */
     char title[128];
     int cached_page;
-    Lines cached; int cached_valid;
+    /* cachedComponents: the page's lines as splitText made them (components 0: null, the raw page is drawn), and
+     * the click / hover spans of the page's components the pieces point into */
+    struct BookLine *lines; int nlines, components;
+    NetTextEvent *events; int nevents;
 } BookData;
+
+/* ================================================================== the page's components */
+/* a TextComponentString of a line: its text (the style's formatting code and the component's text, as splitText
+ * with forceTextColor makes it), getStringWidth of it, and the span of its events (-1 none) */
+typedef struct { char *text; int width, ev; } BookPiece;
+typedef struct BookLine { BookPiece *p; int n; char *drawn; } BookLine;   /* drawn: getUnformattedText */
+#define BOOK_MAX_EVENTS 128
+
+static void book_lines_free(BookData *d) {
+    for (int i = 0; i < d->nlines; i++) {
+        for (int k = 0; k < d->lines[i].n; k++) free(d->lines[i].p[k].text);
+        free(d->lines[i].p);
+        free(d->lines[i].drawn);
+    }
+    free(d->lines);
+    free(d->events);
+    d->lines = NULL;
+    d->events = NULL;
+    d->nlines = d->nevents = d->components = 0;
+}
+
+static void line_append(BookLine *l, const char *text, size_t len, int width, int ev) {
+    l->p = xrealloc(l->p, sizeof *l->p * (size_t)(l->n + 1));
+    BookPiece *p = &l->p[l->n++];
+    p->text = xmalloc(len + 1);
+    memcpy(p->text, text, len);
+    p->text[len] = 0;
+    p->width = width;
+    p->ev = ev;
+}
+
+static void lines_add(BookData *d, BookLine *l) {
+    Buf b = {0};
+    for (int k = 0; k < l->n; k++) buf_push(&b, l->p[k].text, strlen(l->p[k].text));
+    buf_push(&b, "", 1);
+    l->drawn = (char *)b.data;
+    d->lines = xrealloc(d->lines, sizeof *d->lines * (size_t)(d->nlines + 1));
+    d->lines[d->nlines++] = *l;
+    memset(l, 0, sizeof *l);
+}
+
+typedef struct { const char *code; char *text; int ev; } SplitComp;
+
+static void split_insert(SplitComp **w, int *n, int *cap, int at, const char *code, const char *text, int ev) {
+    if (*n == *cap) { *cap = *cap * 2 + 8; *w = xrealloc(*w, sizeof **w * (size_t)*cap); }
+    memmove(&(*w)[at + 1], &(*w)[at], sizeof **w * (size_t)(*n - at));
+    (*w)[at].code = code;
+    (*w)[at].text = xstrdup(text);
+    (*w)[at].ev = ev;
+    (*n)++;
+}
+
+/* GuiUtilRenderComponents.splitText(component, width, fontRenderer, true, true): the components fill a line one after
+ * another; a newline in one ends the line there (the rest comes next); one that does not fit is cut at the last space
+ * inside what fits (the space dropped: trimSpace), moved whole to the next line when it has no space and the line is
+ * not empty, or else cut where the width runs out - the rest a component of its own, with the same style. Each piece
+ * keeps its style's formatting code in its text (forceTextColor). */
+static void split_text(BookData *d, const NetTextComp *comps, int nc, int width) {
+    int n = 0, cap = nc + 8, n2 = 0;
+    SplitComp *w = xmalloc(sizeof *w * (size_t)cap);
+    for (int i = 0; i < nc; i++) split_insert(&w, &n, &cap, n, comps[i].code, comps[i].text, comps[i].ev);
+    BookLine cur = {0};
+    for (int i = 0; i < n && i < 65536; i++) {
+        const char *code = w[i].code;
+        int ev = w[i].ev, bl3 = 0;
+        char *nl = strchr(w[i].text, '\n');
+        if (nl) {   /* the rest after the newline: the next component */
+            split_insert(&w, &n, &cap, i + 1, code, nl + 1, ev);
+            nl = strchr(w[i].text, '\n');
+            nl[1] = 0;
+            bl3 = 1;
+        }
+        size_t cl = strlen(code), tl = strlen(w[i].text), sl = cl + tl;
+        char *str = xmalloc(sl + 1);   /* getFormattingCode() + text */
+        memcpy(str, code, cl);
+        memcpy(str + cl, w[i].text, tl + 1);
+        size_t l2 = sl > 0 && str[sl - 1] == '\n' ? sl - 1 : sl;   /* without a trailing newline */
+        char *s2 = xmalloc(sl + 1);
+        memcpy(s2, str, l2);
+        s2[l2] = 0;
+        int n4 = font_width(s2);
+        size_t piece_len = l2;
+        const char *piece = s2;
+        if (n2 + n4 > width) {
+            char *s5 = xmalloc(sl + 1);
+            font_trim(str, width - n2, s5, (int)sl + 1);
+            size_t l5 = strlen(s5);
+            if (l5 < sl) {   /* string4: what did not fit */
+                size_t r4 = l5;
+                char *sp = strrchr(s5, ' ');
+                char *head = NULL;
+                if (sp) {
+                    head = xmalloc((size_t)(sp - s5) + 1);
+                    memcpy(head, str, (size_t)(sp - s5));
+                    head[sp - s5] = 0;
+                }
+                if (sp && font_width(head) > 0) {
+                    l5 = (size_t)(sp - s5);
+                    r4 = l5 + 1;   /* trimSpace: "++n5" */
+                } else if (n2 > 0 && !strchr(str, ' ')) {
+                    l5 = 0;
+                    r4 = 0;
+                }
+                free(head);
+                split_insert(&w, &n, &cap, i + 1, code, str + r4, ev);
+            }
+            memcpy(s2, str, l5);
+            s2[l5] = 0;
+            piece_len = l5;
+            n4 = font_width(s2);
+            free(s5);
+            bl3 = 1;
+        }
+        if (n2 + n4 <= width) {
+            n2 += n4;
+            line_append(&cur, piece, piece_len, n4, ev);
+        } else {
+            bl3 = 1;
+        }
+        free(str);
+        free(s2);
+        if (bl3) {
+            lines_add(d, &cur);
+            n2 = 0;
+        }
+    }
+    lines_add(d, &cur);
+    for (int i = 0; i < n; i++) free(w[i].text);
+    free(w);
+}
 
 static ItemStack *book_stack(Player *p, BookData *d) {
     if (!p) return NULL;
@@ -323,13 +459,20 @@ static void page_insert(BookData *d, const char *s) {
     free(joined);
 }
 
+/* the button of the list with that serial (one of the screen's fields), NULL for none */
+static Button *book_button(BookData *d, unsigned serial) {
+    for (int i = 0; serial && i < d->buttons.n; i++) if (d->buttons.b[i].serial == serial) return &d->buttons.b[i];
+    return NULL;
+}
+
 static void update_buttons(BookData *d) {
-    d->next_page.visible = !d->signing && (d->curr_page < d->total_pages - 1 || d->is_unsigned);
-    d->prev_page.visible = !d->signing && d->curr_page > 0;
-    Button *done = bl_find(&d->buttons, 0);
+    Button *next = book_button(d, d->next_page), *prev = book_button(d, d->prev_page);
+    if (next) next->visible = !d->signing && (d->curr_page < d->total_pages - 1 || d->is_unsigned);
+    if (prev) prev->visible = !d->signing && d->curr_page > 0;
+    Button *done = book_button(d, d->done);
     if (done) done->visible = !d->is_unsigned || !d->signing;
     if (d->is_unsigned) {
-        Button *sign = bl_find(&d->buttons, 3), *cancel = bl_find(&d->buttons, 4), *fin = bl_find(&d->buttons, 5);
+        Button *sign = book_button(d, d->sign), *cancel = book_button(d, d->cancel), *fin = book_button(d, d->finalize);
         if (sign) sign->visible = !d->signing;
         if (cancel) cancel->visible = d->signing;
         if (fin) {
@@ -339,6 +482,111 @@ static void update_buttons(BookData *d) {
             fin->enabled = *t != 0;
         }
     }
+}
+
+/* GuiScreenBook.drawScreen's cache of a signed book's page: a valid book's page through jsonToComponent and
+ * splitText(component, 116, fontRenderer, true, true) - null (the raw page drawn) when it is not a component's JSON -
+ * or, for an invalid book tag, the one TextComponentString "* Invalid book tag *" in dark red */
+static void book_cache_page(BookData *d, Game *g, const char *page) {
+    book_lines_free(d);
+    ItemStack *st = book_stack(g->player, d);
+    if (st && book_written_valid(st->tag)) {
+        int nc = 0;
+        d->events = xcalloc(BOOK_MAX_EVENTS, sizeof *d->events);
+        NetTextComp *comps = net_text_components(page, &nc, d->events, BOOK_MAX_EVENTS, &d->nevents);
+        if (comps) {
+            split_text(d, comps, nc, 116);
+            d->components = 1;
+        }
+        net_text_components_free(comps, nc);
+    } else {
+        static const char INVALID[] = SECT "4* Invalid book tag *";
+        BookLine l = {0};
+        line_append(&l, INVALID, strlen(INVALID), font_width(INVALID), -1);
+        lines_add(d, &l);
+        d->components = 1;
+    }
+    d->cached_page = d->curr_page;
+}
+
+void book_cache(Screen *s, Game *g) {
+    BookData *d = s ? s->data : NULL;
+    if (!d || d->signing || d->is_unsigned || d->cached_page == d->curr_page) return;
+    book_cache_page(d, g, page_get(d));
+}
+
+/* GuiScreenBook.getClickedComponentAt: the line under y (one past the drawn ones too, as vanilla's bound allows), the
+ * first of its components whose summed widths pass x - its text, and its events in *ev (NULL: none); NULL for none */
+const char *book_component_at(Screen *s, int x, int y, const NetTextEvent **ev) {
+    BookData *d = s ? s->data : NULL;
+    if (ev) *ev = NULL;
+    if (!d || !d->components) return NULL;
+    int n3 = x - (s->width - 192) / 2 - 36, n4 = y - 2 - 16 - 16;
+    if (n3 < 0 || n4 < 0) return NULL;
+    int n5 = 128 / FONT_HEIGHT < d->nlines ? 128 / FONT_HEIGHT : d->nlines;
+    if (n3 > 116 || n4 >= FONT_HEIGHT * n5 + n5) return NULL;
+    int n6 = n4 / FONT_HEIGHT;
+    if (n6 < 0 || n6 >= d->nlines) return NULL;
+    int n7 = 0;
+    for (int k = 0; k < d->lines[n6].n; k++) {
+        const BookPiece *p = &d->lines[n6].p[k];
+        n7 += p->width;   /* getStringWidth(getText()) */
+        if (n7 <= n3) continue;
+        if (ev && p->ev >= 0 && p->ev < d->nevents) *ev = &d->events[p->ev];
+        return p->text;
+    }
+    return NULL;
+}
+
+/* Integer.parseInt: an optional sign and decimal digits that fit an int; 0 when it throws */
+static int java_parse_int(const char *s, long long *out) {
+    const char *p = s;
+    int neg = *p == '-';
+    if (*p == '-' || *p == '+') p++;
+    if (!*p) return 0;
+    long long v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (*p - '0');
+        if (v > 2147483648LL) return 0;
+    }
+    if (neg) v = -v;
+    if (v > 2147483647LL) return 0;
+    *out = v;
+    return 1;
+}
+
+static Screen *book_screen_at(Player *p, int hand, int slot, int is_unsigned);
+
+/* GuiScreen.confirmClicked's displayGuiScreen(this) after GuiConfirmOpenLink: the book again, at the page it was */
+static Screen *book_reopen(const char *arg) {
+    int hand = 0, slot = 0, page = 0;
+    sscanf(arg, "%d %d %d", &hand, &slot, &page);
+    Screen *s = book_screen_at(g_game.player, hand, slot, 0);
+    BookData *d = s->data;
+    if (page >= 0 && page < d->total_pages) d->curr_page = page;
+    return s;
+}
+
+/* GuiScreenBook.handleComponentClick: none without a click event; CHANGE_PAGE turns to that page (1 based) when it is
+ * another page of the book; the rest is GuiScreen's, and a RUN_COMMAND it used closes the book */
+static int book_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
+    BookData *d = s->data;
+    if (!ev || ev->click == NET_CLICK_NONE) return 0;
+    if (ev->click == NET_CLICK_CHANGE_PAGE) {
+        long long v;
+        if (java_parse_int(ev->value, &v) && v - 1 >= 0 && v - 1 < d->total_pages && v - 1 != d->curr_page) {
+            d->curr_page = (int)(v - 1);
+            update_buttons(d);
+            return 1;
+        }
+        return 0;
+    }
+    char arg[64];
+    snprintf(arg, sizeof arg, "%d %d %d", d->hand, d->slot, d->curr_page);
+    int used = gui_component_click(s, g, ev, NULL, book_reopen, arg);
+    if (used && ev->click == NET_CLICK_RUN_COMMAND) game_display_screen(g, NULL);
+    return used;
 }
 
 static void trimmed_title(const char *in, char *out, size_t n) {
@@ -387,17 +635,20 @@ static void book_init(Screen *s, Game *g) {
     BookData *d = s->data;
     bl_clear(&d->buttons);
     int w = s->width;
+    d->sign = d->finalize = d->cancel = 0;
     if (d->is_unsigned) {
-        bl_add(&d->buttons, 3, w / 2 - 100, 196, 98, 20, i18n("book.signButton"));
-        bl_add(&d->buttons, 0, w / 2 + 2, 196, 98, 20, i18n("gui.done"));
-        bl_add(&d->buttons, 5, w / 2 - 100, 196, 98, 20, i18n("book.finalizeButton"));
-        bl_add(&d->buttons, 4, w / 2 + 2, 196, 98, 20, i18n("gui.cancel"));
+        d->sign = bl_add(&d->buttons, 3, w / 2 - 100, 196, 98, 20, i18n("book.signButton"))->serial;
+        d->done = bl_add(&d->buttons, 0, w / 2 + 2, 196, 98, 20, i18n("gui.done"))->serial;
+        d->finalize = bl_add(&d->buttons, 5, w / 2 - 100, 196, 98, 20, i18n("book.finalizeButton"))->serial;
+        d->cancel = bl_add(&d->buttons, 4, w / 2 + 2, 196, 98, 20, i18n("gui.cancel"))->serial;
     } else {
-        bl_add(&d->buttons, 0, w / 2 - 100, 196, 200, 20, i18n("gui.done"));
+        d->done = bl_add(&d->buttons, 0, w / 2 - 100, 196, 200, 20, i18n("gui.done"))->serial;
     }
     int n = (w - 192) / 2;
-    button_init(&d->next_page, 1, n + 120, 156, 23, 13, "");
-    button_init(&d->prev_page, 2, n + 38, 156, 23, 13, "");
+    /* [forgegui5] "this.addButton(new NextPageButton(1, n + 120, 156, true))" and (2, n + 38, 156, false): in
+     * buttonList after the others, pressed in mouseClicked's loop over it */
+    d->next_page = bl_add(&d->buttons, 1, n + 120, 156, 23, 13, "")->serial;
+    d->prev_page = bl_add(&d->buttons, 2, n + 38, 156, 23, 13, "")->serial;
     update_buttons(d);
 }
 
@@ -407,7 +658,7 @@ static void book_tick(Screen *s, Game *g) {
 }
 
 static void draw_page_button(const Button *b, int forward, int mx, int my) {
-    if (!b->visible) return;
+    if (!b->visible || b->removed) return;
     int hover = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
     glColor4f(1, 1, 1, 1);
     tex_bind(BOOK_TEX);
@@ -447,47 +698,42 @@ static void book_draw(Screen *s, Game *g, int mx, int my, float partial) {
             /* a right-to-left font gets a plain "_" (its colour codes would be reordered with the text) */
             snprintf(text, n, "%s%s", page, font_get_bidi() ? "_" : d->update_count / 6 % 2 == 0 ? SECT "0_" : SECT "7_");
         } else if (d->cached_page != d->curr_page) {
-            lines_free(&d->cached);
-            d->cached_valid = 0;
-            ItemStack *st = book_stack(g->player, d);
-            if (st && book_written_valid(st->tag)) {
-                const char *p = page;
-                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-                JVal *v = (*p == '{' || *p == '[' || *p == '"') ? json_parse(page) : NULL;
-                if (v) {
-                    json_free(v);
-                    char *formatted = net_text_format_json(page);
-                    d->cached = wrap_lines(formatted, 116);
-                    free(formatted);
-                    d->cached_valid = 1;
-                }
-            } else {
-                lines_push(&d->cached, SECT "4* Invalid book tag *", (int)strlen(SECT "4* Invalid book tag *"));
-                d->cached_valid = 1;
-            }
-            d->cached_page = d->curr_page;
+            book_cache_page(d, g, page);
         }
         font_draw(ind, (float)(n3 - font_width(ind) + 192 - 44), 18.0f, 0);
-        if (d->is_unsigned || !d->cached_valid) {
+        if (d->is_unsigned || !d->components) {
             draw_split_string(text ? text : page, n3 + 36, 34, 116, 0);
         } else {
-            int count = 128 / FONT_HEIGHT < d->cached.count ? 128 / FONT_HEIGHT : d->cached.count;
-            for (int i = 0; i < count; i++) font_draw(d->cached.lines[i], (float)(n3 + 36), (float)(34 + i * FONT_HEIGHT), 0);
+            int count = 128 / FONT_HEIGHT < d->nlines ? 128 / FONT_HEIGHT : d->nlines;
+            for (int i = 0; i < count; i++) font_draw(d->lines[i].drawn, (float)(n3 + 36), (float)(34 + i * FONT_HEIGHT), 0);
+            /* "this.handleComponentHover(this.getClickedComponentAt(n, n2), n, n2)", before super.drawScreen */
+            const NetTextEvent *ev = NULL;
+            if (book_component_at(s, mx, my, &ev) && ev) gui_component_hover(s, g, ev, mx, my);
         }
         free(text);
     }
     glColor4f(1, 1, 1, 1);
-    bl_draw(&d->buttons, mx, my);
-    draw_page_button(&d->next_page, 1, mx, my);
-    draw_page_button(&d->prev_page, 0, mx, my);
+    /* super.drawScreen: buttonList in its order, a NextPageButton drawing itself as one */
+    for (int i = 0; i < d->buttons.n; i++) {
+        Button *b = &d->buttons.b[i];
+        if (b->serial == d->next_page || b->serial == d->prev_page) draw_page_button(b, b->serial == d->next_page, mx, my);
+        else button_draw(b, mx, my);
+    }
 }
 
 static void action(Screen *s, Game *g, int id) {
     BookData *d = s->data;
     if (id == 0) {
-        send_book(d, g, 0);           /* vanilla closes first; the screen data must still exist here */
-        game_display_screen(g, NULL);
-        return;
+        /* "this.mc.displayGuiScreen(null); this.sendBookToServer(false);" - [forgegui5] the old screen kept until its
+         * press is over (game.h screen_press_keeps); one acted on outside a press sends first, its data going */
+        if (screen_press_keeps(s)) {
+            game_display_screen(g, NULL);
+            send_book(d, g, 0);
+        } else {
+            send_book(d, g, 0);
+            game_display_screen(g, NULL);
+            return;
+        }
     } else if (id == 3 && d->is_unsigned) {
         d->signing = 1;
     } else if (id == 1) {
@@ -501,23 +747,27 @@ static void action(Screen *s, Game *g, int id) {
     } else if (id == 5 && d->signing) {
         send_book(d, g, 1);
         game_display_screen(g, NULL);
-        return;
+        if (!screen_press_keeps(s)) return;   /* updateButtons() on the old screen, as vanilla's goes on to it */
     } else if (id == 4 && d->signing) {
         d->signing = 0;
     }
     update_buttons(d);
 }
 
+static void book_action(Screen *s, Game *g, Button *b) {   /* GuiScreenBook.actionPerformed: "if (button.enabled)" */
+    if (b->enabled) action(s, g, b->id);
+}
+
+/* GuiScreenBook.mouseClicked: a left press on a component of a signed book's page that handleComponentClick used
+ * returns before super.mouseClicked - [forgegui4] no button of the list is pressed then, the mods' neither; else
+ * super.mouseClicked - [forgegui5] the loop over buttonList, page buttons included (Pre, the sound,
+ * actionPerformed, Post for each the press is on: a page turned shows or hides the others, which the loop then finds
+ * as vanilla's does) */
 static void book_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     BookData *d = s->data;
-    if (button != 0) return;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        if (b->enabled) action(s, g, b->id);
-        return;
-    }
-    if (button_hit(&d->next_page, x, y)) { gui_play_click(); action(s, g, 1); }
-    else if (button_hit(&d->prev_page, x, y)) { gui_play_click(); action(s, g, 2); }
+    const NetTextEvent *ev = NULL;
+    if (button == 0 && book_component_at(s, x, y, &ev) && book_component_click(s, g, ev)) { screen_press_consumed(); return; }
+    bl_press(&d->buttons, x, y, button, book_action);
 }
 
 static int allowed_char(uint32_t c) { return c != 0xA7 && c >= ' ' && c != 127; }
@@ -592,17 +842,17 @@ static void book_close(Screen *s, Game *g) {
     if (!d) return;
     for (int i = 0; i < d->page_count; i++) free(d->pages[i]);
     free(d->pages);
-    lines_free(&d->cached);
+    book_lines_free(d);
     free(d);
     s->data = NULL;
 }
 
-static const ScreenClass BOOK_CLASS = {"GuiScreenBook", book_init, book_draw, book_tick, book_key, book_mouse_down, NULL, NULL, NULL, book_close, 1};
+static const ScreenClass BOOK_CLASS = {"GuiScreenBook", book_init, book_draw, book_tick, book_key, book_mouse_down, NULL, NULL, NULL, book_close, 1, NULL};
 
-Screen *screen_book(Player *p, int hand, int is_unsigned) {
+static Screen *book_screen_at(Player *p, int hand, int slot, int is_unsigned) {
     BookData *d = xcalloc(1, sizeof *d);
     d->hand = hand;
-    d->slot = p ? p->current_item : 0;
+    d->slot = slot;
     d->is_unsigned = is_unsigned;
     d->total_pages = 1;
     d->cached_page = -1;
@@ -619,6 +869,10 @@ Screen *screen_book(Player *p, int hand, int is_unsigned) {
         d->total_pages = 1;
     }
     return screen_new(&BOOK_CLASS, d);
+}
+
+Screen *screen_book(Player *p, int hand, int is_unsigned) {
+    return book_screen_at(p, hand, p ? p->current_item : 0, is_unsigned);
 }
 
 void book_open(Player *p, int hand, int is_unsigned) {

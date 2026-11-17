@@ -576,6 +576,10 @@ void (*g_models_mod_after_atlas)(void);
 void (*g_models_mod_bake)(void);
 const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);
 const struct BakedModel *(*g_models_mod_item)(int item_id, int damage);
+/* [luasys4] the model of one stack (Forge's ItemOverrideList.handleItemState, as RenderItem.getItemModelWithOverrides
+ * asks it): a front end's answer for an item whose model depends on the stack's NBT (ModelDynBucket's per fluid);
+ * NULL: the item's own model and its JSON overrides */
+const struct BakedModel *(*g_models_mod_item_stack)(const struct ItemStack *st);
 int (*g_models_mod_sprite_pixels)(const char *name, int *w, int *h, int *frames, int *frametime, const uint8_t **rgba);
 /* mods_models.c: 1 for a block whose models a front end gives itself (a Forge block's ModelBakeEvent models), so a
  * blockstate file it does not ship is expected rather than warned about */
@@ -2048,6 +2052,11 @@ void render_item_tint_context(const ItemStack *st);   /* render_colors.c */
 const BakedModel *models_get_item_overridden(int item_id, int damage, ItemPropertyFn prop, void *ctx) {
     /* ctx starts with the stack being drawn (item_props.c PropCtx): stash its NBT tints for the draw call */
     if (ctx) render_item_tint_context(*(const ItemStack *const *)ctx);
+    if (ctx && g_models_mod_item_stack && g_models_ready) {
+        const ItemStack *st = *(const ItemStack *const *)ctx;
+        const BakedModel *m = st ? g_models_mod_item_stack(st) : NULL;
+        if (m) return m;
+    }
     const BakedModel *base = models_get_item(item_id, damage);
     if (!base || !prop) return base;
     const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);

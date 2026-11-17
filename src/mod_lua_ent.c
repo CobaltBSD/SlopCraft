@@ -54,9 +54,6 @@ void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, I
 int stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c */
 void nbt_remove(Nbt *c, const char *name);                      /* entity.c */
 Nbt *nbt_clone(const Nbt *t);                                   /* item.c */
-void modlua_mob_open(void);                /* mod_lua_mob.c */
-void modlua_mob_close(void);
-void modlua_mob_lifecycle(const char *phase);
 
 static const char K_SCREENS = 0;     /* "mod:name" -> the screen's definition table (sc.gui.register's) */
 static const char K_STACK_CAPS = 0;  /* capability -> {items = {name = true}, attach, default, sync, mod} */
@@ -694,6 +691,7 @@ static void t_read(void *ctx, World *w, int x, int y, int z, const Nbt *tag) {
         modlua_push_nbt(L, nbt_get(tag, "LuaData"));
         if (lua_istable(L, -1)) lua_setfield(L, -2, "data");
         else lua_pop(L, 1);
+        modlua_tile_root_load(tag);   /* [luasys] a TileFluidHandler's tank */
         lua_pop(L, 1);
     }
     mods_unlock();

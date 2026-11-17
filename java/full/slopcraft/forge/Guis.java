@@ -556,9 +556,14 @@ public final class Guis {
      * The screen a mod sees is an object of vanilla's class for it (GuiInventory, GuiChest, GuiIngameMenu, made
      * without its constructor) standing where the engine's stands - its size, and a container's guiLeft, guiTop,
      * xSize and ySize - with the buttons mods added; what mods draw is recorded and drawn over the engine's screen,
-     * and a button of theirs is clicked before the engine sees the click (src/game.c g_forge_screen_event_hook). */
+     * and a button of theirs is pressed in the engine's loop over the buttonList, after the screen's own, and handed
+     * to the screen's actionPerformed as vanilla's mouseClicked hands it (src/game.c screen_mods_press). */
     private static GuiScreen engineView;
     private static String engineName;
+    /** [forgegui5] the view of the engine screen a press was under way on when another replaced it (its close's a 1):
+     *  vanilla's mouseClicked goes on over that old screen object's buttonList, so the events of its loop (what with
+     *  64, game.h GSE_OLD) are posted with it - its gui, its list with the mods' buttons on it */
+    private static GuiScreen pressView;
 
     private static GuiScreen engineView(String name, int[] geom, int width, int height, boolean open) {
         if (name == null) return null;
@@ -589,13 +594,170 @@ public final class Guis {
                 else if (book != null) book.sc_engineState(false, 0, width, height, 0);
             }
         }
-        if (open) {
-            List<net.minecraft.client.gui.GuiButton> buttons = engineView.sc_buttonList();
-            buttons.clear();
-            post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Pre(engineView, buttons));
-            post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Post(engineView, buttons));
-        }
+        if (open) engineView.sc_buttonList().clear();
         return engineView;
+    }
+
+    /* [forgegui] The engine screen's own buttons in the view's buttonList, as vanilla's initGui puts them there: a mod
+     * reads them, moves, relabels, hides or removes them (the engine's screen does as the list says: Engine.
+     * setScreenButtons), and gets ActionPerformedEvent for them before the screen acts on one. They are drawn and
+     * clicked by the engine, so here they draw nothing and are passed over by the clicks the mods' buttons get. */
+    public static final class EngineButton extends net.minecraft.client.gui.GuiButton {
+        final int serial;
+
+        EngineButton(int serial, int id, int x, int y, int w, int h, String label) {
+            super(id, x, y, w, h, label);
+            this.serial = serial;
+        }
+
+        @Override
+        public void drawButton(Minecraft mc, int mouseX, int mouseY, float partialTicks) {}
+    }
+
+    /** the list with the engine screen's own buttons as they are now: each EngineButton of the list brought up to
+     *  date, one the engine no longer has taken out, one the list lacks added after the last of them (all of them,
+     *  in the engine's order, for a list initGui has just filled) */
+    private static void pullEngineButtons(List<net.minecraft.client.gui.GuiButton> list) {
+        Object[] r = Engine.screenButtons();
+        // [forgegui3] the screen's actionPerformed cleared its buttonList (GuiBeacon's power buttons): the mods' go too
+        int clears = r != null && r.length >= 3 && r[2] instanceof int[] && ((int[]) r[2]).length > 0 ? ((int[]) r[2])[0] : listClears;
+        if (clears != listClears) {
+            listClears = clears;
+            list.removeIf(b -> !(b instanceof EngineButton));
+        }
+        int[] d = r != null && r.length >= 2 ? (int[]) r[0] : new int[0];
+        String[] labels = r != null && r.length >= 2 ? (String[]) r[1] : new String[0];
+        int n = Math.min(d.length / 8, labels.length);
+        Map<Integer, Integer> at = new HashMap<>();
+        for (int i = 0; i < n; i++) at.put(d[i * 8], i);
+        boolean[] seen = new boolean[n];
+        int last = -1;
+        for (int k = 0; k < list.size(); k++) {
+            if (!(list.get(k) instanceof EngineButton)) continue;
+            EngineButton b = (EngineButton) list.get(k);
+            Integer i = at.get(b.serial);
+            if (i == null || seen[i]) { list.remove(k--); continue; }
+            seen[i] = true;
+            int o = i * 8;
+            b.id = d[o + 1]; b.x = d[o + 2]; b.y = d[o + 3]; b.width = d[o + 4]; b.height = d[o + 5];
+            b.enabled = d[o + 6] != 0; b.visible = d[o + 7] != 0;
+            b.displayString = labels[i];
+            last = k;
+        }
+        for (int i = 0; i < n; i++) {
+            if (seen[i]) continue;
+            int o = i * 8;
+            EngineButton b = new EngineButton(d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], labels[i]);
+            b.enabled = d[o + 6] != 0; b.visible = d[o + 7] != 0;
+            list.add(++last, b);
+        }
+    }
+
+    /** the engine screen's own buttons as the handlers left them in the list */
+    private static void pushEngineButtons(List<net.minecraft.client.gui.GuiButton> list) {
+        java.util.ArrayList<EngineButton> own = new java.util.ArrayList<>();
+        for (net.minecraft.client.gui.GuiButton b : list) if (b instanceof EngineButton) own.add((EngineButton) b);
+        int[] d = new int[own.size() * 8];
+        String[] labels = new String[own.size()];
+        for (int i = 0; i < own.size(); i++) {
+            EngineButton b = own.get(i);
+            int o = i * 8;
+            d[o] = b.serial; d[o + 1] = b.id; d[o + 2] = b.x; d[o + 3] = b.y; d[o + 4] = b.width; d[o + 5] = b.height;
+            d[o + 6] = b.enabled ? 1 : 0; d[o + 7] = b.visible ? 1 : 0;
+            labels[i] = b.displayString == null ? "" : b.displayString;
+        }
+        Engine.setScreenButtons(d, labels);
+    }
+
+    /** the engine's buttonList.clear()s as pullEngineButtons last saw them */
+    private static int listClears;
+
+    /** ActionPerformedEvent.Pre's button (setButton), for its Post: the serial of an engine button (0 for a mod's),
+     *  which forge_ext.c reads after GSE_ACTION_PRE */
+    public static int actionSerial;
+    /** [forgegui3] when GSE_MOD_PRESS pressed a mod's button (its Pre not cancelled): [forgegui4] its place among the
+     *  mods' buttons + 1, where the loop goes on from (0 for none), which forge_ext.c reads */
+    public static int modPressed;
+    private static net.minecraft.client.gui.GuiButton actionButton;
+    /** [forgegui2] ... and a mod's button it picked, {id, x, y, width, height, enabled, visible} and its label: the
+     *  engine screen's actionPerformed gets it, acting on its id as vanilla's would */
+    public static int[] actionData;
+    public static String actionLabel;
+
+    private static EngineButton engineButton(List<net.minecraft.client.gui.GuiButton> list, int serial) {
+        for (net.minecraft.client.gui.GuiButton b : list)
+            if (b instanceof EngineButton && ((EngineButton) b).serial == serial) return (EngineButton) b;
+        return null;
+    }
+
+    /** GuiScreen.setWorldAndResolution's InitGuiEvent (what 0 Pre, a 1 when the screen is laid out again; 8 Post, a
+     *  1 when the list was cleared for initGui) and mouseClicked's ActionPerformedEvent for one of the screen's own
+     *  buttons (9 Pre, 10 Post; a its serial, 0 for a mod's), around what the engine's screen does; [forgegui3] 11
+     *  the loop past the screen's own buttons, over the mods' (a, b the press; [forgegui4] c the mods' button, by its
+     *  place among them, the loop is at). True: Pre was cancelled. */
+    private static boolean engineScreenLifecycle(GuiScreen s, int what, int a, int b2, int c) {
+        List<net.minecraft.client.gui.GuiButton> list = s.sc_buttonList();
+        try {
+            pullEngineButtons(list);
+            if (what == 0) return post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Pre(s, list));
+            if (what == 8) {
+                // "this.buttonList.clear(); this.initGui();" ran in the engine: the list is the screen's buttons alone
+                if (a != 0) { list.clear(); pullEngineButtons(list); }
+                post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Post(s, list));
+                return false;
+            }
+            if (what == 11) {
+                // GuiScreen.mouseClicked's loop goes on to the mods' buttons: the next the press is on, from the c-th
+                // of them, gets ActionPerformedEvent.Pre ("if (post(event)) break;"), then the press sound of the
+                // button it left; the engine's screen then acts on that button, GSE_ACTION_POST (a 0) posts Post with
+                // it, and [forgegui4] the engine asks again from the one after it
+                modPressed = 0;
+                int k = -1;
+                for (net.minecraft.client.gui.GuiButton bt : new java.util.ArrayList<>(list)) {
+                    if (bt instanceof EngineButton) continue;
+                    if (++k < c || !bt.mousePressed(s.mc, a, b2)) continue;
+                    net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre pre =
+                        new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre(s, bt, list);
+                    if (post(pre)) return true;
+                    pickAction(pre.getButton());
+                    modPressed = k + 1;
+                    if (actionButton != null) actionButton.playPressSound(s.mc.getSoundHandler());
+                    return false;
+                }
+                return false;
+            }
+            EngineButton b = engineButton(list, a);
+            if (what == 9) {
+                actionSerial = a;
+                actionButton = b;
+                if (b == null) return false;
+                net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre pre =
+                    new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre(s, b, list);
+                if (post(pre)) return true;
+                pickAction(pre.getButton());
+                return false;
+            }
+            net.minecraft.client.gui.GuiButton pressed = b != null ? b : actionButton;
+            if (pressed != null)
+                post(new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Post(s, pressed, list));
+            return false;
+        } finally {
+            pushEngineButtons(list);
+        }
+    }
+
+    /** the button ActionPerformedEvent.Pre left (setButton), which the engine's screen acts on: one of its own
+     *  (actionSerial), or a mod's ({id, x, y, width, height, enabled, visible} and its label for a stand-in) */
+    private static void pickAction(net.minecraft.client.gui.GuiButton picked) {
+        actionButton = picked;
+        actionSerial = actionButton instanceof EngineButton ? ((EngineButton) actionButton).serial : 0;
+        actionData = null;
+        actionLabel = null;
+        if (actionSerial == 0 && actionButton != null) {
+            net.minecraft.client.gui.GuiButton m = actionButton;
+            actionData = new int[] {m.id, m.x, m.y, m.width, m.height, m.enabled ? 1 : 0, m.visible ? 1 : 0};
+            actionLabel = m.displayString == null ? "" : m.displayString;
+        }
     }
 
     /* The engine's container screen's slots, as the Container of vanilla's class for the screen (ContainerPlayer for
@@ -692,11 +854,19 @@ public final class Guis {
         try {
             GuiScreen s = engineView(name, geom, width, height, false);
             if (s == null) return GuiOps.end();
-            post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Pre(s, mx, my, partial));
-            post(new net.minecraftforge.client.event.GuiScreenEvent.BackgroundDrawnEvent(s));
-            for (net.minecraft.client.gui.GuiButton b : new java.util.ArrayList<>(s.sc_buttonList())) b.drawButton(s.mc, mx, my, partial);
-            for (net.minecraft.client.gui.GuiLabel l : new java.util.ArrayList<>(s.sc_labelList())) l.drawLabel(s.mc, mx, my);
-            post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Post(s, mx, my, partial));
+            // [forgegui3] the buttonList as the engine's screen has it now (GuiBeacon's power buttons, added by its
+            // updateScreen), and as the handlers leave it
+            List<net.minecraft.client.gui.GuiButton> list = s.sc_buttonList();
+            pullEngineButtons(list);
+            try {
+                post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Pre(s, mx, my, partial));
+                post(new net.minecraftforge.client.event.GuiScreenEvent.BackgroundDrawnEvent(s));
+                for (net.minecraft.client.gui.GuiButton b : new java.util.ArrayList<>(list)) b.drawButton(s.mc, mx, my, partial);
+                for (net.minecraft.client.gui.GuiLabel l : new java.util.ArrayList<>(s.sc_labelList())) l.drawLabel(s.mc, mx, my);
+                post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Post(s, mx, my, partial));
+            } finally {
+                pushEngineButtons(list);
+            }
         } catch (Throwable t) {
             Host.log(1, "forge: drawing over " + name + ": " + t);
         } finally {
@@ -705,22 +875,40 @@ public final class Guis {
         return GuiOps.end();
     }
 
-    /** what happened to an engine screen (game.h GSE_*): 0 opened or resized, 2 a press (a, b the point, c the
+    /** what happened to an engine screen (game.h GSE_*): 0 opened or resized (InitGuiEvent.Pre; 8 its Post, 9 and 10
+     *  ActionPerformedEvent for its own button: engineScreenLifecycle), 2 a press (a, b the point, c the
      *  button), 3 a release, 4 a key (a the key, b the char), 5 the wheel (a notches), 6 closed, 7 the screen has
      *  had the key of 4 and is still up (KeyboardInputEvent.Post, where JEI shows the recipes of the slot under the
-     *  pointer). True when a mod took the input, which the engine's screen then does not get. */
+     *  pointer), [forgegui3] 11 the mods' buttons for a press (engineScreenLifecycle), 16, 17, 18 the screen has had
+     *  the press, release or wheel of 2, 3, 5 and is still up (MouseInputEvent.Post). True when a mod took the input,
+     *  which the engine's screen then does not get. */
     public static boolean engineScreenInput(String name, int what, int a, int b, int c, int[] geom, int width, int height) {
         boolean saved = Host.logicalServer();
         Host.setLogicalServer(false);
         try {
+            boolean old = (what & 64) != 0;
+            what &= ~64;
             if (what == 6) {
                 Minecraft m = Minecraft.getMinecraft();
                 if (m.currentScreen != null && m.currentScreen == engineView) m.currentScreen = null;
+                if (a != 0) pressView = engineView;
                 engineView = null; engineName = null; engineSlots = null; engineLayout = null;
                 return false;
             }
-            GuiScreen s = engineView(name, geom, width, height, what == 0);
-            if (s == null || what == 0) return false;
+            if (old) {   // [forgegui5] the press's old screen: its loop's Pre and the mods' buttons on it, no other
+                return pressView != null && (what == 9 || what == 11) && engineScreenLifecycle(pressView, what, a, b, c);
+            }
+            if (what == 0 || (what >= 8 && what <= 11)) {
+                GuiScreen v = engineView(name, geom, width, height, what == 0 && a == 0);
+                return v != null && engineScreenLifecycle(v, what, a, b, c);
+            }
+            GuiScreen s = engineView(name, geom, width, height, false);
+            if (s == null) return false;
+            if (what >= 16 && what <= 18) {   // GuiScreen.handleInput: Post after handleMouseInput, the screen still up
+                post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Post(s));
+                return false;
+            }
+            if (what < 2 || what > 7) return false;
             if (what == 4 || what == 7) {
                 org.lwjgl.input.Keyboard.sc_event((char) b, a, true);
                 if (what == 4) return post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Pre(s));
@@ -729,21 +917,9 @@ public final class Guis {
             int x = what == 5 ? -1 : a, y = what == 5 ? -1 : b;
             if (what == 5) { int[] st = Engine.mouse(); x = 0; y = 0; if (st != null && st.length >= 5) { mouseAt(s, st); x = sx; y = sy; } }
             mouseEvent(s, what == 5 ? -1 : c, what == 2, x, y, what == 5 ? Integer.signum(a) * 120 : 0);
-            if (post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Pre(s))) return true;
-            if (what == 2 && c == 0) {
-                for (net.minecraft.client.gui.GuiButton bt : new java.util.ArrayList<>(s.sc_buttonList())) {
-                    if (!bt.mousePressed(s.mc, x, y)) continue;
-                    net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre pre =
-                        new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre(s, bt, s.sc_buttonList());
-                    if (!post(pre)) {
-                        pre.getButton().playPressSound(s.mc.getSoundHandler());
-                        post(new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Post(s, pre.getButton(), s.sc_buttonList()));
-                    }
-                    return true;
-                }
-            }
-            post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Post(s));
-            return false;
+            // MouseInputEvent.Pre; the buttons (the mods' after the screen's own: what 11) and Post (16 - 18) follow
+            // as the engine's screen has the input
+            return post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Pre(s));
         } catch (Throwable t) {
             Host.log(1, "forge: input on " + name + ": " + t);
             return false;

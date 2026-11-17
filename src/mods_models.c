@@ -85,7 +85,7 @@ typedef struct ModBlockModels {
 
 static ModBlockModels *g_blocks[4096];
 
-static BakedModel *new_model(const float *q, int quads, int ao, int gui3d, int particle) {
+static BakedModel *new_model(const float *q, int quads, int ao, int gui3d, int particle, const uint32_t *colors) {
     BakedModel *m = xcalloc(1, sizeof *m);
     m->quads = quads ? xcalloc((size_t)quads, sizeof(BakedQuad)) : NULL;
     m->quad_count = quads;
@@ -105,9 +105,22 @@ static BakedModel *new_model(const float *q, int quads, int ao, int gui3d, int p
         b->shade = (uint8_t)(int)f[22];
         b->cull_face = (int8_t)(int)f[23];
         b->sprite = (uint16_t)(int)f[24];
+        /* [luasys] its vertex colours (UnpackedBakedQuad's COLOR element), when any is not white and opaque */
+        for (int v = 0; colors && v < 4; v++) {
+            b->color[v] = colors[i * 4 + v];
+            if (b->color[v] != 0xFFFFFFFFu) b->has_color = 1;
+        }
     }
     return m;
 }
+
+/* [luasys4] a model of a front end's own making (the universal bucket's per fluid), and its end: kept until the
+ * graveyard is emptied, as a frame may still hold it */
+BakedModel *mods_models_new(const float *quads, int quad_count, int ao, int gui3d, int particle) {
+    return new_model(quads, quad_count, ao, gui3d, particle, NULL);
+}
+static void bury(BakedModel *m);
+void mods_models_release(BakedModel *m) { bury(m); }
 
 static void free_model(BakedModel *m) {
     if (!m) return;
@@ -125,6 +138,11 @@ static ModBlockModels *block_models(int block_id, int create) {
 }
 
 void mods_models_block_state(int block_id, int index, const float *quads, int quad_count, int ao, int particle) {
+    mods_models_block_state_c(block_id, index, quads, quad_count, ao, particle, NULL);
+}
+
+void mods_models_block_state_c(int block_id, int index, const float *quads, int quad_count, int ao, int particle,
+                               const uint32_t *colors) {
     ModBlockModels *b = block_models(block_id, 1);
     if (!b || index < 0) return;
     if (index >= b->count) {
@@ -133,7 +151,7 @@ void mods_models_block_state(int block_id, int index, const float *quads, int qu
         b->count = index + 1;
     }
     free_model(b->models[index]);
-    b->models[index] = new_model(quads, quad_count, ao, 0, particle);
+    b->models[index] = new_model(quads, quad_count, ao, 0, particle, colors);
 }
 
 void mods_models_block_meta(int block_id, int meta, int index, int dynamic) {
@@ -156,10 +174,14 @@ int mods_models_has_block(int block_id) { return block_id > 0 && block_id < 4096
  * gives it (mods_models_for answers "not mine" for it) */
 static int mods_block_color(BState s, World *w, int x, int y, int z, int tint);
 extern int (*g_mods_block_color_hook)(BState s, World *w, int x, int y, int z, int tint);
+static int g_any_positional;   /* some block's tints are resolved per position */
+extern void (*g_chunks_section_build_hook)(World *w, int cx, int sy, int cz);   /* render_chunks.c */
 void mods_models_block_positional(int block_id) {
     ModBlockModels *b = block_models(block_id, 1);
     if (b) b->positional = 0xFFFF;
+    g_any_positional = 1;
     g_mods_block_color_hook = mods_block_color;   /* its tints are read per position even with none at bake time */
+    g_chunks_section_build_hook = mods_models_section_rebuilt;   /* and asked again at every rebuild of its section */
 }
 
 /* per position, for the dynamic blocks of the world being drawn: an open-addressed table under one lock, since the
@@ -221,7 +243,12 @@ static void bury(BakedModel *m) {
 extern void (*g_chunks_world_released_hook)(void);   /* render_chunks.c */
 
 void mods_models_position(int x, int y, int z, const float *quads, int quad_count, int ao, int particle) {
-    BakedModel *m = new_model(quads, quad_count, ao, 0, particle);
+    mods_models_position_c(x, y, z, quads, quad_count, ao, particle, NULL);
+}
+
+void mods_models_position_c(int x, int y, int z, const float *quads, int quad_count, int ao, int particle,
+                            const uint32_t *colors) {
+    BakedModel *m = new_model(quads, quad_count, ao, 0, particle, colors);
     g_chunks_world_released_hook = mods_models_positions_clear;   /* the positions belong to the world being drawn */
     if (!g_pos_lock) g_pos_lock = net_mutex_new();
     net_mutex_lock(g_pos_lock);
@@ -301,7 +328,7 @@ static int g_item_count, g_item_cap;
 
 void mods_models_item(int item_id, int damage, const float *quads, int quad_count, int gui3d, int particle,
                       const float *display, const uint8_t *has_display) {
-    BakedModel *m = new_model(quads, quad_count, 0, gui3d, particle);
+    BakedModel *m = new_model(quads, quad_count, 0, gui3d, particle, NULL);
     if (display) memcpy(m->display, display, sizeof m->display);
     if (has_display) memcpy(m->has_display, has_display, sizeof m->has_display);
     for (int i = 0; i < g_item_count; i++) {
@@ -348,6 +375,7 @@ static int g_item_tint_count, g_item_tint_cap;
 
 extern int (*g_mods_block_color_hook)(BState s, World *w, int x, int y, int z, int tint);
 extern int (*g_mods_item_color_hook)(int item_id, int damage, int tint);
+extern uint8_t g_mods_block_color_owner[4096], g_mods_item_color_owner[32000];   /* render_colors.c */
 
 static int mods_block_color(BState s, World *w, int x, int y, int z, int tint) {
     int id = 0, meta;
@@ -387,6 +415,31 @@ void mods_models_block_tint(int block_id, int meta, int tint, int color) {
     g_mods_block_color_hook = mods_block_color;
 }
 
+/* BlockColors.registerBlockColorHandler / ItemColors.registerItemColorHandler (kind 0 a block, 1 an item): front end
+ * `owner` (MODS_COLOR_LUA, MODS_COLOR_FORGE) has the handler of that block or item now - on one of vanilla's tinted
+ * blocks or items too, whose own handler it replaces (render_colors.c) as Forge's map replaces it. The answers given
+ * before (another front end's) go: the last registration wins, as in the map. */
+void mods_models_color_handler(int kind, int id, int owner) {
+    if (kind == 0) {
+        if (id <= 0 || id >= 4096) return;
+        if (g_block_tints[id]) for (int i = 0; i < 16 * MOD_TINTS; i++) g_block_tints[id][i] = -1;
+        g_mods_block_color_owner[id] = (uint8_t)owner;
+        g_mods_block_color_hook = mods_block_color;
+    } else {
+        if (id <= 0 || id >= 32000) return;
+        for (int i = 0; i < g_item_tint_count; i++)
+            if (g_item_tints[i].item == id) for (int t = 0; t < MOD_TINTS; t++) g_item_tints[i].c[t] = -1;
+        g_mods_item_color_owner[id] = (uint8_t)owner;
+        g_mods_item_color_hook = mods_item_color;
+    }
+}
+
+/* a front end went (its mods closed): vanilla's handlers are back where its handlers were */
+void mods_models_color_handlers_drop(int owner) {
+    for (int i = 0; i < 4096; i++) if (g_mods_block_color_owner[i] == owner) g_mods_block_color_owner[i] = 0;
+    for (int i = 0; i < 32000; i++) if (g_mods_item_color_owner[i] == owner) g_mods_item_color_owner[i] = 0;
+}
+
 void mods_models_item_tint(int item_id, int damage, int tint, int color) {
     ModItemTint *e = NULL;
     if (tint < 0 || tint >= MOD_TINTS) return;
@@ -408,7 +461,7 @@ void mods_models_item_tint(int item_id, int damage, int tint, int color) {
 
 /* ---- the front ends' hooks ---------------------------------------------------------------------------------- */
 
-ModModelHooks g_mods_model_hooks[4];
+ModModelHooks g_mods_model_hooks[8];
 int g_mods_model_hook_count;
 
 extern int (*g_models_mod_owns_block)(int block_id);
@@ -418,9 +471,19 @@ static int mods_owns_block(int block_id) {
     return d && d->java > 0;
 }
 
+/* model.c: the front ends' model of one stack, the first answer winning (ItemOverrideList.handleItemState) */
+static const BakedModel *mods_models_item_stack(const ItemStack *st) {
+    for (int i = 0; i < g_mods_model_hook_count; i++) {
+        const BakedModel *m = g_mods_model_hooks[i].item_stack ? g_mods_model_hooks[i].item_stack(g_mods_model_hooks[i].ctx, st) : NULL;
+        if (m) return m;
+    }
+    return NULL;
+}
+
 void mods_models_hooks(const ModModelHooks *h) {
     g_models_mod_owns_block = mods_owns_block;
-    if (g_mods_model_hook_count < 4) g_mods_model_hooks[g_mods_model_hook_count++] = *h;
+    if (g_mods_model_hook_count < 8) g_mods_model_hooks[g_mods_model_hook_count++] = *h;
+    if (h->item_stack) g_models_mod_item_stack = mods_models_item_stack;
     g_models_mod_before_atlas = mods_models_before_atlas;
     g_models_mod_after_atlas = mods_models_after_atlas;
     g_models_mod_bake = mods_models_bake;
@@ -469,7 +532,30 @@ static void resolve_list(World *w, const PosList *l) {
     }
 }
 
-/* a block changed in the world being drawn, or its tile entity did: the dynamic blocks around it are resolved again */
+/* [luasys] RenderChunk.rebuildChunk: BlockModelRenderer asks every tinted block of the render chunk (16^3 section)
+ * its IBlockColor, on Forge's chunk-render worker threads, at each rebuild whatever set it off - a block change
+ * (markBlockRangeForRenderUpdate(x - 1 .. x + 1)), a light change (notifyLightSet, RenderGlobal.updateClouds' pass),
+ * a renderer reload (F3+A, the resource packs, the settings), the chunk's arrival. A Lua handler cannot be entered
+ * from the engine's mesher threads, so render_chunks.c calls this on the client's thread as it hands each section
+ * to them (job_new, g_chunks_section_build_hook): the blocks whose colours are resolved per position are asked
+ * there, every rebuild, and the build reads those answers - what Forge's workers would have been told. */
+void mods_models_section_rebuilt(World *w, int cx, int sy, int cz) {
+    static PosList l;   /* the client's thread only */
+    if (!w || !w->is_remote || !g_any_positional || sy < 0 || sy >= CHUNK_SECTIONS) return;
+    Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+    ChunkSection *s = c ? c->sections[sy] : NULL;
+    if (!s || !s->block_ref_count) return;
+    l.n = 0;
+    for (int i = 0; i < 4096; i++) {
+        int id = s->blocks[i] >> 4;
+        if (!id || id >= 4096 || !g_blocks[id] || !(g_blocks[id]->positional >> (s->blocks[i] & 15) & 1)) continue;
+        pos_list_add(&l, cx * 16 + (i & 15), sy * 16 + (i >> 8), cz * 16 + ((i >> 4) & 15));
+    }
+    resolve_list(w, &l);
+}
+
+/* a block changed in the world being drawn, or its tile entity did: the dynamic blocks around it are resolved again
+ * (the colours that follow the position are asked as the sections it marks are rebuilt: mods_models_section_rebuilt) */
 void mods_models_touch(World *w, int x, int y, int z) {
     int xyz[27 * 3];
     PosList l = {xyz, 0, 27};   /* the 27 positions at most: never grown */
@@ -482,7 +568,7 @@ void mods_models_touch(World *w, int x, int y, int z) {
                 if (py < 0 || py > 255) continue;
                 uint32_t st = world_get_state(w, px, py, pz);
                 ModBlockModels *b = block_models(BS_ID(st), 0);
-                if (!b || !((b->dynamic | b->positional) >> (block_state_to_legacy(st, &lid) & 15) & 1)) continue;
+                if (!b || !(b->dynamic >> (block_state_to_legacy(st, &lid) & 15) & 1)) continue;
                 pos_list_add(&l, px, py, pz);
             }
     resolve_list(w, &l);
@@ -499,7 +585,7 @@ void mods_models_chunk(World *w, Chunk *c) {
         if (!s || !s->block_ref_count) continue;
         for (int i = 0; i < 4096; i++) {
             int id = s->blocks[i] >> 4;
-            if (!id || id >= 4096 || !g_blocks[id] || !((g_blocks[id]->dynamic | g_blocks[id]->positional) >> (s->blocks[i] & 15) & 1)) continue;
+            if (!id || id >= 4096 || !g_blocks[id] || !(g_blocks[id]->dynamic >> (s->blocks[i] & 15) & 1)) continue;
             pos_list_add(&l, c->cx * 16 + (i & 15), sy * 16 + (i >> 8), c->cz * 16 + ((i >> 4) & 15));
         }
     }

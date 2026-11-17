@@ -34,6 +34,10 @@ local function cur_dim()
     return d or 0
 end
 
+-- sc.random(seed | hi, lo): a java.util.Random of the mod's own, new Random(seed) - a seed past 2^53 given whole as
+-- its halves (hi signed, lo the unsigned low 32 bits), as sc.world.seed and random:long_parts give them
+function sc.random(a, b) return S.random(a, b) end
+
 -- what other parts of this file want told: lifecycle phases, worlds, bus events
 local listeners = {lifecycle = {}, world = {}, bus = {}}
 local function on(kind, fn) listeners[kind][#listeners[kind] + 1] = fn end
@@ -54,19 +58,24 @@ local function color_value(v, biome_ok)
 end
 
 sc.colors = {}
--- sc.colors.block(blocks, fn(state, ctx, tint) [, {positional = true}]): IBlockColor.colorMultiplier. ctx is nil when the
--- models are baked (Forge's handler asked with no world), {x, y, z, dimension, biome} at a position. A colour, -1 or
--- nil for none, or "grass" / "foliage" / "water" for the biome's own there.
+-- sc.colors.block(blocks, fn(state, ctx, tint) [, {positional = false}]): IBlockColor.colorMultiplier, asked as
+-- BlockModelRenderer asks it - ctx {x, y, z, dimension, biome}, each tinted block of the client's world when its
+-- chunk arrives and again whenever a change makes Forge rebuild its render chunk - and once per state with ctx nil
+-- when the models are baked (the answer for an item or wherever no world is at hand, as a Forge handler is asked with
+-- no world). positional = false says the colour is the state's alone: the bake-time answer then stands everywhere.
+-- A colour, -1 or nil for none, or "grass" / "foliage" / "water" for the biome's own there.
 function sc.colors.block(blocks, fn, opts)
     need_loading("sc.colors.block")
     if type(blocks) == "string" then blocks = {blocks} end
     if type(fn) ~= "function" then error("sc.colors.block: a function(state, ctx, tint) expected", 2) end
     for _, b in ipairs(blocks) do
-        block_colors[full(b)] = {fn = fn, mod = mod_of(), positional = opts and opts.positional or false}
+        block_colors[full(b)] = {fn = fn, mod = mod_of(), positional = not (opts and opts.positional == false)}
     end
     S.colors_hook()
 end
--- sc.colors.item(items, fn(stack, tint) [, {damages = {...}}]): IItemColor.colorMultiplier, per damage value
+-- sc.colors.item(items, fn(stack, tint) [, {damages = {...}}]): IItemColor.colorMultiplier, asked with the whole stack
+-- (its tag too) each time one is drawn, as RenderItem asks; per damage value at bake time as well (`damages`, or
+-- 0..15 for an item with subtypes), for what knows only the item and its damage
 function sc.colors.item(items, fn, opts)
     need_loading("sc.colors.item")
     if type(items) == "string" then items = {items} end
@@ -75,11 +84,17 @@ function sc.colors.item(items, fn, opts)
     S.colors_hook()
 end
 
+-- BlockColors.colorMultiplier(state, nil, nil, tint) and ItemColors.colorMultiplier(new ItemStack(item, 1, damage),
+-- tint) as the client has them - vanilla's handlers, or the mod's that replaced one: a colour, -1 for none
+function sc.colors.block_multiplier(block, meta, tint) return S.color_of(0, full(block), meta or 0, tint or 0) end
+function sc.colors.item_multiplier(item, damage, tint) return S.color_of(1, full(item), damage or 0, tint or 0) end
+
 function G.colors_bake()
     for _, name in ipairs(sorted_keys(block_colors)) do
         local h = block_colors[name]
         local id, states = S.block_states(name)
         if id then
+            S.color_handler(0, id)   -- the block's handler now, vanilla's own replaced (BlockColors' map)
             for _, st in ipairs(states) do
                 for tint = 0, 3 do
                     local ok, c = call(h.mod, nil, h.fn, st.state, nil, tint)
@@ -97,6 +112,7 @@ function G.colors_bake()
         local h = item_colors[name]
         local id, subtypes = S.item_info(name)
         if id then
+            S.color_handler(1, id)   -- the item's handler now, vanilla's own replaced (ItemColors' map)
             local damages = h.damages
             if not damages then
                 damages = {0}
@@ -110,10 +126,20 @@ function G.colors_bake()
                     if c ~= -1 then S.tint_item(id, d, tint, c) end
                 end
             end
+            S.item_stack_colors(id)
         else
             S.warn("sc.colors.item: no item " .. name)
         end
     end
+end
+
+-- a stack being drawn (mod_lua_sys.c item_stack_color): its handler's colour for the tint, -1 for none
+function G.colors_item_stack(stack, tint)
+    local h = item_colors[stack.item]
+    if not h then return -1 end
+    local ok, c = call(h.mod, nil, h.fn, stack, tint)
+    if not ok then return -1 end
+    return color_value(c, false)
 end
 
 function G.colors_resolve(name, state, ctx)
@@ -307,6 +333,7 @@ function Ticket:force(cx, cz)
     local have = false
     for _, c in ipairs(self.list) do if c[1] == cx and c[2] == cz then have = true; break end end
     if not have then self.list[#self.list + 1] = {cx, cz} end
+    S.ticket_event(self, self.dim, cx, cz, true)   -- ForceChunkEvent ([luagui] mod_lua.c)
     forced_add(self.dim, cx, cz, self)
     if self.max_depth > 0 and #self.list > self.max_depth then
         local first = self.list[1]
@@ -316,6 +343,7 @@ end
 function Ticket:unforce(cx, cz)
     cx, cz = math.floor(cx), math.floor(cz)
     for i, c in ipairs(self.list) do if c[1] == cx and c[2] == cz then table.remove(self.list, i); break end end
+    S.ticket_event(self, self.dim, cx, cz, false)   -- UnforceChunkEvent ([luagui] mod_lua.c)
     forced_remove(self.dim, cx, cz, self)
 end
 function Ticket:reorder(cx, cz)
@@ -612,16 +640,26 @@ function sc.datafixers.init(version)
     return f
 end
 -- ModFixs.registerFix(type, fix): fn(tag, version) changes the compound (an sc.nbt view) from data older than
--- fix_version; types: level, player, chunk, block_entity, entity, item_instance, structure
+-- fix_version - or returns a compound of its own (a view, or a table as sc.nbt.new takes), which the data becomes, as
+-- fixTagCompound's return value is; types: level, player, chunk, block_entity, entity, item_instance, structure.
+-- A fix past the mod's version is ignored with a warning, as Forge ignores it; the fixes of a type run by version,
+-- one registered with a lower version than the last going before the first of a higher one (ModFixs.registerFix)
 function ModFixs:register_fix(ftype, fix_version, fn)
     if not FIX_TYPES[ftype] or ftype == "options" then error("no fix type \"" .. tostring(ftype) .. "\"", 2) end
     if type(fix_version) ~= "number" or type(fn) ~= "function" then error("fixs:register_fix(type, version, function(tag))", 2) end
     if fix_version > self.ver then
-        error("Specified fixer data version is higher than the maximum allowed by this mod. (" .. fix_version .. " > " .. self.ver .. ")", 2)
+        S.warn("[" .. self.mod .. "] Ignored fix registered for version: " .. fix_version .. " as the DataVersion of the game is: " .. self.ver)
+        return
     end
     local l = self.fixes[ftype] or {}
     self.fixes[ftype] = l
-    l[#l + 1] = {version = fix_version, fn = fn}
+    local fix = {version = fix_version, fn = fn}
+    if #l > 0 and l[#l].version > fix_version then
+        for x = 1, #l do
+            if l[x].version > fix_version then table.insert(l, x, fix); return end
+        end
+    end
+    l[#l + 1] = fix
 end
 function ModFixs:version() return self.ver end
 function ModFixs:mod() return self.mod end
@@ -636,18 +674,42 @@ function sc.datafixers.register_walker(ftype, fn)
 end
 function sc.datafixers.process(ftype, view) return S.datafix_nested(ftype, view) end
 function sc.datafixers.version(mod) local f = fixers[mod or mod_of()]; return f and f.ver or -1 end
+-- IDataFixerData.getVersion: inside a fix or walker, the version the data being fixed was written with for the mod
+-- ("minecraft": its DataVersion), -1 when it names none
+function sc.datafixers.data_version(mod) return S.datafix_data_version(mod or mod_of()) end
 
+-- a fix or walker that raises an error fails the load (false back to the engine), as the exception leaving
+-- CompoundDataFixer.process does in Forge; the mod is not disabled for it (Forge's mod goes on), so the error is caught
+-- here rather than at the mod's boundary
+local function run_fix(mod, fn, view, ...)
+    local ran, ok = call(mod, nil, function(...)
+        local good, err = pcall(fn, view, ...)
+        if not good then S.warn("a data fix of " .. mod .. " threw; the data is not loaded: " .. tostring(err)) return false end
+        -- a compound of its own handed back: the data from now on (nbt = fix.fixTagCompound(nbt))
+        if err ~= nil and err ~= view and (type(err) == "table" or type(err) == "userdata") then
+            local copied, why = pcall(S.nbt_assign, view, err)
+            if not copied then S.warn("a data fix of " .. mod .. " returned no compound: " .. tostring(why)) return false end
+        end
+        return true
+    end, ...)
+    return ran and ok
+end
 function G.datafix(mod, ftype, ver, view)
     local f = fixers[mod]
-    if not f then return end
+    if not f then return true end
     for _, fix in ipairs(f.fixes[ftype] or {}) do
         if fix.version > ver then
-            if not call(mod, nil, fix.fn, view, ver) then break end
+            if not run_fix(mod, fix.fn, view, ver) then return false end
         end
     end
+    return true
 end
-function G.datawalk(ftype, view)
-    for _, w in ipairs(walkers[ftype] or {}) do call(w.mod, nil, w.fn, view) end
+-- IDataWalker.process(holder, tag, version): fn(view, version), version the data's DataVersion
+function G.datawalk(ftype, view, version)
+    for _, w in ipairs(walkers[ftype] or {}) do
+        if not run_fix(w.mod, w.fn, view, version) then return false end
+    end
+    return true
 end
 
 -- sc.nbt.new([table]): a compound of the mod's own (an NBT view), for building data to hand to the engine
@@ -900,26 +962,63 @@ end)
 ------------------------------------------------------------------------------------------------------------------------
 -- loot: LootTableList, LootFunctionManager, LootConditionManager, LootTableLoadEvent's pools and entries
 ------------------------------------------------------------------------------------------------------------------------
-local loot_tables, loot_functions, loot_conditions = {}, {}, {}
+local loot_tables, loot_order, loot_functions, loot_conditions = {}, {}, {}, {}
+-- LootTableList's own, as its static fields register them
+for _, n in ipairs({"empty", "chests/spawn_bonus_chest", "chests/end_city_treasure", "chests/simple_dungeon",
+        "chests/village_blacksmith", "chests/abandoned_mineshaft", "chests/nether_bridge", "chests/stronghold_library",
+        "chests/stronghold_crossing", "chests/stronghold_corridor", "chests/desert_pyramid", "chests/jungle_temple",
+        "chests/jungle_temple_dispenser", "chests/igloo_chest", "chests/woodland_mansion", "entities/witch", "entities/blaze",
+        "entities/creeper", "entities/spider", "entities/cave_spider", "entities/giant", "entities/silverfish",
+        "entities/enderman", "entities/guardian", "entities/elder_guardian", "entities/shulker", "entities/iron_golem",
+        "entities/snowman", "entities/rabbit", "entities/chicken", "entities/pig", "entities/polar_bear", "entities/horse",
+        "entities/donkey", "entities/mule", "entities/zombie_horse", "entities/skeleton_horse", "entities/cow",
+        "entities/mushroom_cow", "entities/wolf", "entities/ocelot", "entities/sheep", "entities/sheep/white",
+        "entities/sheep/orange", "entities/sheep/magenta", "entities/sheep/light_blue", "entities/sheep/yellow",
+        "entities/sheep/lime", "entities/sheep/pink", "entities/sheep/gray", "entities/sheep/silver", "entities/sheep/cyan",
+        "entities/sheep/purple", "entities/sheep/blue", "entities/sheep/brown", "entities/sheep/green", "entities/sheep/red",
+        "entities/sheep/black", "entities/bat", "entities/slime", "entities/magma_cube", "entities/ghast", "entities/squid",
+        "entities/endermite", "entities/zombie", "entities/zombie_pigman", "entities/skeleton", "entities/wither_skeleton",
+        "entities/stray", "entities/husk", "entities/zombie_villager", "entities/villager", "entities/evocation_illager",
+        "entities/vindication_illager", "entities/llama", "entities/parrot", "entities/vex", "entities/ender_dragon",
+        "gameplay/fishing", "gameplay/fishing/junk", "gameplay/fishing/treasure", "gameplay/fishing/fish"}) do
+    loot_tables["minecraft:" .. n] = true
+    loot_order[#loot_order + 1] = "minecraft:" .. n
+end
+local VANILLA_LOOT_TABLES = #loot_order
 sc.loot = {}
--- LootTableList.register: the mod's table (assets/<mod>/loot_tables/<path>.json), by its full name
+-- LootTableList.register: the mod's table (assets/<mod>/loot_tables/<path>.json), by its full name (a
+-- ResourceLocation's, lower case); a name already in the set - vanilla's own included - is refused
 function sc.loot.register(name)
-    name = full(name)
-    if loot_tables[name] then error("Loot table " .. name .. " is already registered", 2) end
+    name = full(name):lower()
+    if loot_tables[name] then error(name .. " is already a registered built-in loot table", 2) end
     loot_tables[name] = true
+    loot_order[#loot_order + 1] = name
     return name
 end
+-- LootTableList.getAll: vanilla's and the mods' tables, in the order its HashSet<ResourceLocation> iterates them
+-- (ResourceLocation.hashCode, 31 * namespace + path; the names added in registration order)
+function sc.loot.all()
+    return S.resource_set_order(loot_order)
+end
+-- the mods' own tables alone, in registration order
 function sc.loot.registered()
-    local out = sorted_keys(loot_tables)
+    local out = {}
+    for i = VANILLA_LOOT_TABLES + 1, #loot_order do out[#out + 1] = loot_order[i] end
     return out
 end
+-- the serializers LootFunctionManager and LootConditionManager register themselves (loot.c VANILLA_*): taken names
+local VANILLA_LOOT_FUNCTIONS, VANILLA_LOOT_CONDITIONS = {}, {}
+for _, n in ipairs({"set_count", "enchant_with_levels", "enchant_randomly", "set_nbt", "furnace_smelt", "looting_enchant",
+                    "set_damage", "set_attributes", "set_data"}) do VANILLA_LOOT_FUNCTIONS["minecraft:" .. n] = true end
+for _, n in ipairs({"random_chance", "random_chance_with_looting", "entity_properties", "killed_by_player",
+                    "entity_scores"}) do VANILLA_LOOT_CONDITIONS["minecraft:" .. n] = true end
 -- LootFunctionManager.registerFunction: {apply = fn(stack, random, ctx, json) -> stack, validate = fn(json) -> bool}
 -- or the function alone; a table's "function": "mod:name" reaches it
 function sc.loot.register_function(name, def)
     name = full(name):lower()
     if type(def) == "function" then def = {apply = def} end
     if type(def) ~= "table" or type(def.apply) ~= "function" then error("sc.loot.register_function(name, {apply = fn})", 2) end
-    if loot_functions[name] then error("Can't register item function " .. name .. ", name is already taken", 2) end
+    if loot_functions[name] or VANILLA_LOOT_FUNCTIONS[name] then error("Can't register item function " .. name .. ", name is already taken", 2) end
     loot_functions[name] = {apply = def.apply, validate = def.validate, mod = mod_of()}
     S.loot_hook()
 end
@@ -928,7 +1027,7 @@ function sc.loot.register_condition(name, def)
     name = full(name):lower()
     if type(def) == "function" then def = {test = def} end
     if type(def) ~= "table" or type(def.test) ~= "function" then error("sc.loot.register_condition(name, {test = fn})", 2) end
-    if loot_conditions[name] then error("Can't register item condition class " .. name .. ", name is already taken", 2) end
+    if loot_conditions[name] or VANILLA_LOOT_CONDITIONS[name] then error("Can't register item condition class " .. name .. ", name is already taken", 2) end
     loot_conditions[name] = {test = def.test, validate = def.validate, mod = mod_of()}
     S.loot_hook()
 end
@@ -964,17 +1063,39 @@ end
 -- vanilla table), entries by name ("entryName", or the item's or table's name, "empty"; "#n" on a repeat)
 local LootTable, LootPool = {}, {}
 LootTable.__index, LootPool.__index = LootTable, LootPool
-local function pool_names(t)
-    for i, p in ipairs(t.pools) do
-        if type(p.name) ~= "string" then p.name = i == 1 and "main" or ("pool" .. (i - 1)) end
+-- ForgeHooks.readPoolName / readLootEntryName (LootTableContext) as the table deserializes: a pool's own name, else -
+-- in minecraft's namespace - "main" for the first unnamed pool and "pool<n>" for the n+1th; an entry's entryName, else
+-- the item's or table's name or "empty", with "#<x>" (the first free) on a name the pool already has. Outside
+-- minecraft's namespace an unnamed pool or a repeated name throws, as Forge's JsonParseException fails such a table
+-- (loot.c forge_loot_names_ok keeps it from loading at all). Returns nil or that message.
+local function pool_names(t, table_name)
+    local vanilla = not table_name or (table_name:match("^([^:]*):") or "minecraft") == "minecraft"
+    local unnamed = 0
+    for pi, p in ipairs(t.pools) do
+        if p.name == nil then
+            unnamed = unnamed + 1
+            if not vanilla then return 'Loot Table "' .. table_name .. '" Missing `name` entry for pool #' .. (unnamed - 1) end
+            p.name = unnamed == 1 and "main" or ("pool" .. (unnamed - 1))
+        elseif type(p.name) ~= "string" then
+            p.name = tostring(p.name)   -- JsonUtils.getString: a primitive's text
+        end
         local seen = {}
-        for _, e in ipairs(p.entries or {}) do
+        for ei, e in ipairs(p.entries or {}) do
             local n = e.entryName
-            if type(n) ~= "string" then
-                n = (e.type == "empty" and "empty") or e.name or "empty"
-                if seen[n] then local x = 0; while seen[n .. "#" .. x] do x = x + 1 end; n = n .. "#" .. x end
-                e.entryName = n
+            if n == nil then
+                if e.type == "item" or e.type == "loot_table" then n = e.name elseif e.type == "empty" then n = "empty" end
             end
+            if n ~= nil then n = tostring(n) end
+            if n == nil or seen[n] then
+                if not vanilla then
+                    return 'Loot Table "' .. table_name .. '" Duplicate entry name "' .. tostring(n) .. '" for pool #' ..
+                        (unnamed - 1) .. ' entry #' .. (ei - 1)
+                end
+                local base, x = tostring(n), 0
+                while seen[base .. "#" .. x] do x = x + 1 end
+                n = base .. "#" .. x
+            end
+            e.entryName = n
             seen[n] = true
         end
     end
@@ -983,7 +1104,8 @@ function sc.loot.table(json, name)
     local t = type(json) == "string" and sc.json.decode(json) or json
     if type(t) ~= "table" then error("sc.loot.table: a loot table's JSON expected", 2) end
     t.pools = t.pools or {}
-    pool_names(t)
+    local bad = pool_names(t, name and full(name))
+    if bad then error(bad, 2) end
     return setmetatable({data = t, table_name = name}, LootTable)
 end
 function LootTable:pool(name)
@@ -1000,7 +1122,7 @@ function LootTable:add_pool(p)
     p.rolls = p.rolls or 1
     p.entries = p.entries or {}
     table.insert(self.data.pools, p)
-    pool_names(self.data)
+    pool_names(self.data)   -- its entries' names, as a LootPool's are given them when it is made
     return setmetatable({data = p}, LootPool)
 end
 function LootTable:remove_pool(name)

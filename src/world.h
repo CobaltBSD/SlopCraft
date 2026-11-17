@@ -175,6 +175,7 @@ struct World {
     int block_event_count[2], block_event_cap[2], block_event_index;
     WorldBorder border;     /* World.worldBorder: read it through world_border() */
     int update_entity_tick; /* WorldServer.updateEntityTick: ticks since the last player left (server_net.c) */
+    struct GameRuleCache *rule_cache;   /* world.c: a root World's game rules, parsed (gamerule_bool/_int) */
 };
 
 /* ------------------------------------------------------------------ the world border (WorldBorder, world.c) */
@@ -349,6 +350,14 @@ World *world_create_with(const char *dir, const char *name, const WorldSettings 
 extern World *g_world_creating;
 void   world_request_chunks(World *w, int cx, int cz, int radius, int max_per_call);
 int    gamerule_int(World *w, const char *name, int def);   /* "true"/"false" -> 1/0, numbers as is */
+/* GameRules (world.c): the root World's rules (DerivedWorldInfo); gamerule_bool / gamerule_int are getBoolean /
+ * getInt with def for a rule the world does not have; gamerule_set is setOrCreateGameRule, the only writer;
+ * gamerule_value_bool / _int parse a rule's string as GameRules.Value.setValue does */
+int    gamerule_bool(World *w, const char *name, int def);
+void   gamerule_set(World *w, const char *name, const char *value);
+int    gamerule_value_bool(const char *v);
+int    gamerule_value_int(const char *v);
+int    gamerule_int_value(World *w, const char *name, int def);   /* the same as gamerule_int (an older name) */
 /* Autosave a few chunks at a time (see world.c); call once per frame while playing. */
 int    world_save_incremental(World *w, double budget_seconds);
 /* Same, but gives up once budget_seconds of wall time has been spent loading/generating (0 = no limit). */
@@ -504,5 +513,21 @@ typedef struct {
     Entity *entity;
 } RayHit;
 RayHit world_ray_trace(World *w, Vec3d from, Vec3d to, int stop_on_liquid, int ignore_no_box, int return_last_uncollidable);
+
+/* biome_colors.c */
+int biome_grass_color(World *w, int x, int y, int z);
+int biome_foliage_color(World *w, int x, int y, int z);
+int biome_water_color(World *w, int x, int y, int z);
+void biome_colors_init(void);   /* GrassColorReloadListener / FoliageColorReloadListener */
+
+/* region.c */
+void region_prewarm(void);   /* its file and queue mutexes, forced on this thread */
+
+/* render_entities.c */
+void world_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress);
+
+/* world.c */
+int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list);
+void world_random_ticks(World *w, int pcx, int pcz, int radius);
 
 #endif

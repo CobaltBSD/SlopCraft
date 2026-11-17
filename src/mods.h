@@ -417,6 +417,29 @@ enum {
     MOD_EV_POTENTIAL_SPAWNS,  /* WorldEvent.PotentialSpawns, server: w, x/y/z, i0 = the creature type (0 monster, 1
                                * creature, 2 ambient, 3 water), data = the ModSpawnList (rw). Cancellable (nothing
                                * spawns there). */
+    /* [luagui] the rest of the events, screens and client */
+    MOD_EV_GUI_ACTION_PRE,    /* GuiScreenEvent.ActionPerformedEvent.Pre, client: s0 = the screen, data = its ModGuiButtons
+                               * (the buttonList, rw), i0 = the index of the button pressed in it (rw: setButton).
+                               * Cancellable (no press sound, no Post). */
+    MOD_EV_GUI_ACTION_POST,   /* ActionPerformedEvent.Post: the same, after the press sound, while the screen is up. */
+    MOD_EV_RENDER_WORLD_LAST, /* RenderWorldLastEvent, client: f0 = partial; what a Lua handler draws is recorded with the
+                               * world pass (mod_lua_ext.c) and drawn where Forge posts it, before the hand. */
+    MOD_EV_INIT_MAP_GEN,      /* InitMapGenEvent, server: w, i0 = the type (EVM_*), i1 = 1 when the Forge layer's handlers
+                               * replaced it already; a Lua handler's new_gen becomes the type's replacement in that
+                               * dimension (the structures API, sc.structures.replace). */
+    MOD_EV_FORCE_CHUNK,       /* ForgeChunkManager.ForceChunkEvent, server: w (NULL when not loaded), x / z = the chunk,
+                               * i0 = the dimension, s0 = the ticket's mod, i2 = the ticket (a Lua registry ref, or
+                               * LUA_NOREF for a Forge mod's: then i1 = its ForgeChunkManager.Type). */
+    MOD_EV_UNFORCE_CHUNK,     /* UnforceChunkEvent: the same. */
+    /* [luasys] net.minecraftforge.fluids.FluidEvent, as FluidEvent.fireEvent posts it on MinecraftForge.EVENT_BUS:
+     * w, x / y / z = getPos, s0 = the FluidStack's fluid, i0 = its amount, data = its tag (const Nbt *, NULL for
+     * none), i1 = getAmount (filling, draining), i2 = the tank (a Lua registry ref, LUA_NOREF for none: a Java mod's
+     * tank, or none at all for motion and spilled). Not cancellable. f0 = 1 when the Forge layer posted it on its own
+     * bus already (a Java mod's FluidTank). */
+    MOD_EV_FLUID_MOTION,      /* FluidEvent.FluidMotionEvent */
+    MOD_EV_FLUID_FILLING,     /* FluidEvent.FluidFillingEvent */
+    MOD_EV_FLUID_DRAINING,    /* FluidEvent.FluidDrainingEvent */
+    MOD_EV_FLUID_SPILLED,     /* FluidEvent.FluidSpilledEvent */
     MOD_EV_COUNT
 };
 /* the first of the events above that reach the Forge layer only while it listens for them */
@@ -673,9 +696,75 @@ int  mods_event_screenshot(const char *path, char **file, char **message);
  * answer in taken), and DrawScreenEvent.Pre (mods_event_gui_draw_pre: 0 = cancelled, the screen is not drawn) */
 int  mods_event_gui_screen(const char *screen, int what, int a, int b, int c, float partial, int width, int height, int taken);
 int  mods_event_gui_draw_pre(const char *screen, int mouse_x, int mouse_y, float partial);
+/* [luagui] the buttons the Lua mods added to an engine screen (GuiScreen.buttonList: the engine's own buttons are its
+ * screen's), laid out by InitGuiEvent's handlers, drawn by mods_event_gui_screen(GSE_DRAW) between
+ * BackgroundDrawnEvent and DrawScreenEvent.Post as GuiScreen.drawScreen draws its list */
+/* [forgegui] serial: 0 for a mod's button, else the engine screen's own button it stands for (game.h ScreenButton):
+ * the list a handler gets is the screen's own buttons, then the mods', and what it does to the screen's own (moves,
+ * relabels, hides, removes) is done to them */
+typedef struct ModGuiButton { int id, x, y, w, h, enabled, visible; char label[128]; unsigned serial; } ModGuiButton;
+typedef struct ModGuiButtons { ModGuiButton *b; int n, cap; } ModGuiButtons;
+/* GuiScreen.setWorldAndResolution's InitGuiEvent.Pre (phase 0: the list as it stands; 0 = cancelled, initGui is not
+ * called and the list not cleared, else it is cleared) and .Post (phase 1, after initGui); _ex with the Forge layer's
+ * answer to its own Pre (cancelled: the Lua handlers' event starts cancelled) */
+int  mods_event_gui_init(const char *screen, int phase, int width, int height);
+int  mods_event_gui_init_ex(const char *screen, int phase, int width, int height, int cancelled);
+/* [forgegui] GuiScreen.mouseClicked's ActionPerformedEvent for the engine screen's own button *serial: phase 0 Pre (0 =
+ * cancelled; *serial the button setButton left, 0 a mod's), phase 1 Post */
+int  mods_event_gui_action(const char *screen, int phase, unsigned *serial);
+/* [forgegui3] GuiScreen.mouseClicked's loop over the Lua mods' buttons in the list (a left press at x, y; game.c
+ * screen_mods_press): the first the press is on - ActionPerformedEvent.Pre, 0 when cancelled (the loop ends), else its
+ * press sound and 1 with the button the screen's actionPerformed gets (*serial one of the screen's own a handler's
+ * setButton picked, else 0 and the mod's button: game.h screen_action_mod_button) and .Post owed after it
+ * (mods_event_gui_action phase 1 with that serial); -1 when the press is on none of them */
+int  mods_gui_buttons_press(const char *screen, int x, int y, unsigned *serial);
+/* [forgegui4] the same from the mods' button *from on (by its place among them), *from then the place after the one
+ * pressed: GuiScreen.mouseClicked's loop goes on past it, every button the press is on */
+int  mods_gui_buttons_press_from(const char *screen, int x, int y, unsigned *serial, int *from);
+/* [luagui] RenderGameOverlayEvent's subclasses: the Text event's line lists (each malloc'd; a handler may change them),
+ * Chat's corner, and BossInfo's bar (increment rw) */
+typedef struct ModHudInfo {
+    char **left, **right;
+    int nleft, nright;
+    int pos_x, pos_y;
+    const char *boss_name;
+    float boss_percent;
+    int boss_color, boss_overlay, boss_x, boss_y, boss_increment;
+    int boss_darken, boss_music, boss_fog;
+    uint8_t boss_uuid[16];   /* [forgegui] BossInfo.getUniqueId (all 0 for the integrated world's own bar) */
+} ModHudInfo;
+/* [forgegui] RenderGameOverlayEvent.BossInfo on the Forge layer's bus: the bars the HUD went through this frame (each
+ * BOSSINFO Pre with its info), which the layer's HUD pass - after the engine's HUD - posts the event for, and its
+ * answers, which the next frame's bar of that uuid starts from (cancelled: not drawn; getIncrement), as a cancelled
+ * element's Pre is left out of the next frame */
+typedef struct ModBossBar { uint8_t uuid[16]; char name[256]; float percent; int color, overlay, flags; } ModBossBar;
+int  mods_boss_bars(ModBossBar *out, int max);
+void mods_boss_answers(const int *cancel_increment, int n);   /* (cancelled, increment) for each bar mods_boss_bars gave */
+int  mods_event_render_overlay_ex(int element, int phase, float partial, int width, int height, ModHudInfo *info);
+void mods_hud_info_free(ModHudInfo *info);
+/* [luagui] ScreenShotHelper's ScreenshotEvent with the image (rgba, w x h, top row first) a handler may read and change */
+int  mods_event_screenshot_image(const char *path, uint8_t *rgba, int w, int h, char **file, char **message);
+/* [luagui] ForgeChunkManager.forceChunk / unforceChunk's events: ticket a Lua registry ref (LUA_NOREF for none) */
+void mods_event_chunk_force(int force, struct World *w, int dim, int cx, int cz, const char *mod, int ticket_ref, int type);
+/* [luagui] gen.c: InitMapGenEvent for the Lua mods, before the map generators are asked (a handler's replacement joins
+ * them); NULL without mods */
+extern void (*g_mods_init_map_gen_hook)(struct World *w, int kind);
+struct Nbt;
+/* [luasys] level.dat's Forge compound: read as the world opens (NULL when it has none), written with level.dat */
+extern void (*g_mods_forge_data_load_hook)(const struct Nbt *forge);
+extern void (*g_mods_forge_data_save_hook)(struct Nbt *forge);
+/* [luagui] gui_chat.c: ClientCommandHandler.autoComplete for the line left of the cursor ("/..."): the client commands'
+ * completions as TabCompleter merges them in front of the server's; NULL without Lua mods */
+extern int (*g_mods_client_complete_hook)(const char *line, char out[][64], int max);
+/* [luagui] world.c: a Lua dimension's WorldProvider.calculateCelestialAngle(worldTime, partial) (what 0) and
+ * getMoonPhase(worldTime) (what 1) given as functions, asked when the world asks: 1 with *out set */
+extern int (*g_mods_provider_fn_hook)(struct World *w, int what, float partial, float *out);
 /* render_world.c: EntityViewRenderEvent.CameraSetup (yaw / pitch / roll in and out) and FOVModifier (the fov) */
 extern void  (*g_rw_camera_hook)(float partial, float *yaw, float *pitch, float *roll);
 extern float (*g_rw_fov_hook)(float partial, float fov);
+/* [luagui] their Forge-layer half (forge_ext.c: Sky.cameraSetup / fovModifier), which mods.c asks before the Lua mods */
+extern void  (*g_mods_forge_camera)(float partial, float *yaw, float *pitch, float *roll);
+extern float (*g_mods_forge_fov)(float partial, float fov);
 /* sound.c: a sound has started on a channel (Forge's PlaySoundSourceEvent / PlayStreamingSourceEvent); NULL without
  * mods */
 extern void (*g_sound_source_hook)(const char *event, int category, double x, double y, double z, int stream);
@@ -685,6 +774,12 @@ extern void (*g_sound_source_hook)(const char *event, int category, double x, do
 struct ModSpawnEntry;
 extern int (*g_mods_potential_spawns_hook)(struct World *w, int cat, int x, int y, int z, struct ModSpawnEntry *e, int *orig,
                                            int n, int max);
+/* [forgegui] spawner.c: the Forge layer's PotentialSpawns for a vanilla world's lists, before the Lua mods' (forge_ext.c) */
+extern int (*g_forge_potential_spawns_hook)(struct World *w, int cat, int x, int y, int z, struct ModSpawnEntry *e, int *orig,
+                                            int n, int max);
+/* [forgegui] a Lua mod's ticket forced (1) or unforced a chunk: the Forge layer's ForceChunkEvent / UnforceChunkEvent
+ * (ChunkLoading.luaTicket), before the Lua mods' own; NULL without the layer */
+extern void (*g_forge_ticket_event_hook)(int force, int dim, int cx, int cz, const char *mod, int type);
 /* the hooks mods.c now owns, whose Forge-layer half forge_ext.c / forge_sim.inc set here instead of on the engine's
  * pointer: mods.c hands each call on to the Forge layer and then fires the Lua mods' event (render_mobs.c's
  * RenderLivingEvent, render_entities.c's hand, gen*.c's terrain events, gen_biome.c's colours, commands.c's game
@@ -742,12 +837,15 @@ typedef struct ModOreDef {
 } ModOreDef;
 int  mods_worldgen_ore_add(const ModOreDef *def, const char **err);
 /* a front end's world generators (Forge's GameRegistry.generateWorld), run at the end of every populate, before the
- * ores above */
-void mods_populate_listener(void (*fn)(struct World *w, int cx, int cz));
+ * ores above: fn runs those whose weight (registerWorldGenerator's modGenerationWeight) is in lo .. hi - called
+ * once per populate with INT_MIN .. INT_MAX, or in several ranges around the Lua mods' generators' weights */
+void mods_populate_listener(void (*fn)(struct World *w, int cx, int cz, int lo, int hi));
 extern void (*g_mods_populate_hook)(struct World *w, int cx, int cz);   /* gen.c calls it; NULL without mods */
-/* [luastruct] work that waits as the Lua ores do (Chunk.mod_ores_pending): fn(w, cx, cz) once chunk (cx, cz) and its
- * eight neighbours are populated, in the worlds wants(w) says yes for (mod_lua_struct.c: the Lua mods' structures) */
-void mods_settle_listener(int (*wants)(const struct World *w), void (*fn)(struct World *w, int cx, int cz));
+/* [luastruct] the Lua mods' world generators (their own structures, mod_lua_struct.c), in the same list as the
+ * Forge mods' by weight: weights(w, out, max) the distinct weights they have in w, ascending; fn(w, cx, cz, weight)
+ * runs those of that weight. NULLs: none */
+void mods_lua_generators(int (*weights)(const struct World *w, int *out, int max),
+                         void (*fn)(struct World *w, int cx, int cz, int weight));
 /* world.c calls it when a server chunk has been loaded and the chunks around it populated; NULL without mods */
 extern void (*g_mods_chunk_loaded_hook)(struct World *w, int cx, int cz);
 /* world.c calls it as a chunk loads (ChunkEvent.Load) and unloads (Unload), on both sides; NULL without mods */
@@ -909,7 +1007,8 @@ void mods_tile_item_extract(struct World *w, int x, int y, int z, int side, int 
  * blockstate or model JSON describes. The front ends register hooks; model.c calls them while it builds the atlas
  * and bakes, and the front ends answer with the calls below. A quad is MODS_QUAD_FLOATS floats: 4 x (x, y, z)
  * block-local, 4 x (u, v) atlas UVs, then face (Facing), tint index, shade (0/1), cull face (-1 or Facing), sprite
- * index (models_find_sprite). See mods_models.c. */
+ * index (models_find_sprite). See mods_models.c. A quad's vertex colours, where a front end has them (the _c calls
+ * below), come apart from the floats: 4 ARGB values per quad, 0xFFFFFFFF (white, opaque) for none. */
 #define MODS_QUAD_FLOATS 25
 struct World;
 typedef struct ModModelHooks {
@@ -919,6 +1018,9 @@ typedef struct ModModelHooks {
     void (*resolve)(void *ctx, struct World *w, int x, int y, int z);   /* a dynamic block's model here, now */
     /* the same for n positions (xyz: x, y, z each) in one call into the front end; NULL: resolve one by one */
     void (*resolve_many)(void *ctx, struct World *w, const int *xyz, int n);
+    /* [luasys4] ItemOverrideList.handleItemState: the model of this stack (drawn with
+     * RenderItem.getItemModelWithOverrides), NULL for the item's own; the front ends are asked in turn */
+    const struct BakedModel *(*item_stack)(void *ctx, const struct ItemStack *st);
     void *ctx;
 } ModModelHooks;
 void mods_models_hooks(const ModModelHooks *h);
@@ -933,13 +1035,27 @@ void mods_models_block_by_index(int block_id);   /* [luaent] its models are by t
 void mods_models_block_positional(int block_id); /* [luasys] its tints are resolved per position (mods_models.c) */
 void mods_models_position(int x, int y, int z, const float *quads, int quad_count, int ao, int particle);
 void mods_models_positions_clear(void);
+struct BakedModel *mods_models_new(const float *quads, int quad_count, int ao, int gui3d, int particle);   /* [luasys4] */
+void mods_models_release(struct BakedModel *m);
 void mods_models_item(int item_id, int damage, const float *quads, int quad_count, int gui3d, int particle,
                       const float *display /* [8][9] */, const uint8_t *has_display /* [8] */);
 void mods_models_touch(struct World *w, int x, int y, int z);
+/* [luasys] mods_models_block_state / _position with the quads' vertex colours (colors: 4 ARGB per quad) */
+void mods_models_block_state_c(int block_id, int index, const float *quads, int quad_count, int ao, int particle,
+                               const uint32_t *colors);
+void mods_models_position_c(int x, int y, int z, const float *quads, int quad_count, int ao, int particle,
+                            const uint32_t *colors);
+/* [luasys] section (cx, sy, cz) of the client's world is about to be built (render_chunks.c job_new, through
+ * g_chunks_section_build_hook): the colour handlers that read the world are asked for its blocks */
+void mods_models_section_rebuilt(struct World *w, int cx, int sy, int cz);
 /* a mod block state's or item's colour for a quad's tint index (Forge's IBlockColor / IItemColor, asked at bake time
  * without a world); -1 or absent: untinted. tint 0..3. */
 void mods_models_block_tint(int block_id, int meta, int tint, int color);
 void mods_models_item_tint(int item_id, int damage, int tint, int color);
+/* a front end's colour handler on a block (kind 0) or item (1), vanilla's included: it replaces the one there before */
+enum { MODS_COLOR_LUA = 1, MODS_COLOR_FORGE = 2 };
+void mods_models_color_handler(int kind, int id, int owner);
+void mods_models_color_handlers_drop(int owner);
 void mods_models_position_tints(int x, int y, int z, const int32_t *tints);
 /* n positions (xyz) whose model is the block state's own and only the colours follow the position: their tints
  * (4 per position), and no model of their own any more */
@@ -955,6 +1071,7 @@ extern void (*g_models_mod_after_atlas)(void);
 extern void (*g_models_mod_bake)(void);
 extern const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);
 extern const struct BakedModel *(*g_models_mod_item)(int item_id, int damage);
+extern const struct BakedModel *(*g_models_mod_item_stack)(const struct ItemStack *st);   /* model.c [luasys4] */
 extern int (*g_models_mod_sprite_pixels)(const char *name, int *w, int *h, int *frames, int *frametime, const uint8_t **rgba);
 /* the client world's hooks: a block or a tile entity changed, a chunk arrived, the world went (world.c, net_client.c) */
 extern void (*g_mods_models_touch_hook)(struct World *w, int x, int y, int z);
@@ -1161,6 +1278,7 @@ typedef struct ModBlockDef {
     int fluid;                    /* MOD_FLUID_*: a BlockLiquid subclass or a Forge IFluidBlock */
     int render_layer;             /* the Java block's BlockRenderLayer + 1; 0: not given */
     int leaves_layer;             /* its layer follows the graphics setting, as BlockLeaves' does */
+    int fluid_light;              /* [luasys] a BlockFluidBase: 1, | 2 when its densityDir is 1 (BF_FLUID_LIGHT*) */
     void *foreign;                /* its Java properties and their values per metadata (mods.c ForeignProps) */
     /* [luaent] beyond the 16 metadata values and the full cube (mods_blocks.c): */
     struct ModBlockShapes *shapes;   /* per state: its boxes, opacity and faces; NULL: the full cube / opaque rules */
@@ -1173,8 +1291,27 @@ enum { MOD_FLUID_NONE, MOD_FLUID_LIQUID, MOD_FLUID_FORGE };
  * metadata value that is no state), per-metadata MSF_* flags, fluid kind | (render layer + 1) << 4 */
 void mods_block_extra(int want_id, const char *props, const char *values, const int *flags, int fluid);
 /* a Forge fluid, as an entity asks of it: op 0 IFluidBlock.getFilledPercentage (out[0]), 1 modifyAcceleration of a
- * zero motion (out[0..2]); 0 when there is no answer. NULL without the Forge layer. */
+ * zero motion (out[0..2]), 2 the view from inside it (BlockFluidBase.getFogColor / getStateAtViewpoint: out[0] the
+ * fluid's colour 0xRRGGBB, out[1] densityDir); 0 when there is no answer. NULL without the Forge layer. */
 extern int (*g_forge_fluid_hook)(int op, const struct Block *b, struct World *w, int x, int y, int z, double *out);
+/* a Forge-layer fluid block as the Lua API's FluidBlockWrapper asks it (slopcraft.forge.Blocks.fluidBlock, its
+ * IFluidBlock): op 0 getFluid's name into out, 1 canDrain ("1" / "0"), 2 drain(doit) ("name\tamount", then "\t" and
+ * the FluidStack's tag as NBTTagCompound.toString when it has one; "" for none), 3 place(new FluidStack(fluid,
+ * amount, tag), doit) (the amount placed), 4 a BlockFluidBase's own density and temperature ("d\tt", "" for another
+ * kind; w may be NULL); 0 when the block is no Java mod's IFluidBlock. And FluidRegistry.getRegisteredFluids of the
+ * layer: a line per fluid, "name\tdensity\ttemperature\tviscosity\tluminosity\tgaseous\tblock id\tstill\tbucket\t
+ * lighter than air\tdoesVaporize", malloc'd. Both NULL without the Forge layer; the server's thread. */
+extern int (*g_forge_fluid_block_hook)(int op, const struct Block *b, struct World *w, int x, int y, int z, const char *fluid,
+                                       int amount, const struct Nbt *tag, int doit, char *out, int out_n);
+extern char *(*g_forge_fluids_hook)(void);
+/* [luasys] the other way: the Lua mods' FluidRegistry for the Forge layer's (forge_ext.c n_lua_registry, "F" lines):
+ * one fluid a line, tab separated - name, mod, still, flowing, overlay, density, temperature, viscosity, luminosity,
+ * gaseous, colour (ARGB), its block's registry name, whether it has a bucket, its unlocalized name; then a line
+ * "U" when a Lua mod enabled the universal bucket. Malloc'd, or NULL without Lua fluids (mod_lua_fluid.c) */
+extern char *(*g_lua_fluids_hook)(void);
+/* ForgeChunkManager.saveWorld of the Forge layer wrote w's forcedchunks.dat from its own tickets alone: the Lua mods'
+ * last tickets go back into it (src/mod_lua_sys.c). NULL without Lua mods' tickets. Any thread. */
+extern void (*g_mods_forced_merge_hook)(struct World *w);
 
 /* ---- block behaviour -----------------------------------------------------------------------------------------
  * What Block's overridable methods do for a mod block: the front end that registered it answers (the Lua API's

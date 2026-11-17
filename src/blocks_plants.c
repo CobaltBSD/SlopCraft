@@ -12,10 +12,10 @@
 #include "gen.h"
 #include "mods.h"
 #include "player.h"
+#include "gen_biome.h"
 #include <math.h>
 #include <stdlib.h>
 
-void entity_set_in_web(Entity *e);
 int treegen_generate(World *w, JRandom *rand, int x, int y, int z, int kind, int wood_variant, int notify, int param1, int param2);
 int block_try_bonemeal(World *w, int x, int y, int z, JRandom *rand);
 int block_plants_drop_with_chance(const Block *b, World *w, int x, int y, int z, BState s, float chance, int fortune);
@@ -1507,7 +1507,6 @@ static const BlockClass CHORUS_FLOWER = {
 };
 
 /* ------------------------------------------------------------------ IGrowable (ItemDye.applyBonemeal) */
-int gen_pick_random_flower(int biome, JRandom *rand, int x, int z);   /* gen_features.c: Biome.pickRandomFlower */
 
 /* BlockGrass.grow: 128 random walks from the block above, walk i taking i/16 steps that must stay on top of grass
  * and out of normal cubes; a walk ending in air plants grass (tall grass type) or, 1 time in 8, the biome's

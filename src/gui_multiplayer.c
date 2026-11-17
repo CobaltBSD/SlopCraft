@@ -539,11 +539,15 @@ static void mp_draw(Screen *s, Game *g, int mx, int my, float partial) {
     }
 }
 
+static void mp_closed(Screen *s, Game *g) {
+    (void)g;
+    if (s->data) lan_detector_stop();   /* onGuiClosed: lanServerDetector.interrupt() */
+}
+
 static void mp_close(Screen *s, Game *g) {
     (void)g;
     MultiplayerData *d = s->data;
     if (!d) return;
-    lan_detector_stop();   /* onGuiClosed: lanServerDetector.interrupt() */
     s->data = NULL;
     if (g_mp_keep) {       /* kept for the screens that come back to it */
         g_mp_keep = 0;
@@ -593,30 +597,33 @@ static void mp_delete_confirm(Game *g, int yes, int id, const char *arg) {
     game_display_screen(g, screen_multiplayer_resume());
 }
 
+static void mp_action(Screen *s, Game *g, Button *b) {   /* GuiMultiplayer.actionPerformed */
+    MultiplayerData *d = s->data;
+    int sel = d->list.selected;
+    switch (b->id) {
+    case 0: game_display_screen(g, screen_main_menu_resume()); return;   /* parentScreen */
+    case 1: mp_join(g, d, sel); return;
+    case 2:
+        if (mp_entry_kind(d, sel) == ENTRY_NORMAL) {
+            char q[256], warn[512];
+            snprintf(q, sizeof q, "%s", i18n("selectServer.deleteQuestion"));
+            snprintf(warn, sizeof warn, "'%s' %s", d->servers.items[sel].name, i18n("selectServer.deleteWarning"));
+            mp_to_sub_screen(g, screen_yes_no(mp_delete_confirm, q, warn, i18n("selectServer.deleteButton"), i18n("gui.cancel"), sel, NULL, 0));
+        }
+        return;
+    case 3: mp_to_sub_screen(g, screen_add_server(-1, NULL)); return;
+    case 4: mp_to_sub_screen(g, screen_direct_connect()); return;
+    case 7: if (mp_entry_kind(d, sel) == ENTRY_NORMAL) mp_to_sub_screen(g, screen_add_server(sel, &d->servers.items[sel])); return;
+    case 8: game_display_screen(g, screen_multiplayer(NULL)); return;   /* refreshServerList: a new GuiMultiplayer */
+    default: return;
+    }
+}
+
 static void mp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     MultiplayerData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    int sel = d->list.selected;
-    if (b) {
-        switch (b->id) {
-        case 0: game_display_screen(g, screen_main_menu_resume()); return;   /* parentScreen */
-        case 1: mp_join(g, d, sel); return;
-        case 2:
-            if (mp_entry_kind(d, sel) == ENTRY_NORMAL) {
-                char q[256], warn[512];
-                snprintf(q, sizeof q, "%s", i18n("selectServer.deleteQuestion"));
-                snprintf(warn, sizeof warn, "'%s' %s", d->servers.items[sel].name, i18n("selectServer.deleteWarning"));
-                mp_to_sub_screen(g, screen_yes_no(mp_delete_confirm, q, warn, i18n("selectServer.deleteButton"), i18n("gui.cancel"), sel, NULL, 0));
-            }
-            return;
-        case 3: mp_to_sub_screen(g, screen_add_server(-1, NULL)); return;
-        case 4: mp_to_sub_screen(g, screen_direct_connect()); return;
-        case 7: if (mp_entry_kind(d, sel) == ENTRY_NORMAL) mp_to_sub_screen(g, screen_add_server(sel, &d->servers.items[sel])); return;
-        case 8: game_display_screen(g, screen_multiplayer(NULL)); return;   /* refreshServerList: a new GuiMultiplayer */
-        default: return;
-        }
-    }
-    /* GuiListExtended.mouseClicked -> IGuiListEntry.mousePressed(slot, x, y, button, relX, relY) */
+    /* GuiMultiplayer.mouseClicked: super.mouseClicked, then - [forgegui5] whatever the loop did -
+     * GuiListExtended.mouseClicked -> IGuiListEntry.mousePressed(slot, x, y, button, relX, relY) */
+    if (bl_press(&d->buttons, x, y, button, mp_action) == 2) return;
     ScrollList *l = &d->list;
     l->mouse_x = x;
     if (!sl_mouse_in_bounds(l, y)) return;
@@ -710,7 +717,7 @@ static void mp_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 static const ScreenClass MULTIPLAYER_CLASS = {"GuiMultiplayer", mp_init, mp_draw, mp_tick, mp_key, mp_mouse_down, mp_mouse_up,
-                                              NULL, mp_wheel, mp_close, 1};
+                                              NULL, mp_wheel, mp_close, 1, mp_closed};
 
 Screen *screen_multiplayer(Screen *parent) {
     (void)parent;   /* screens are freed when replaced; "Cancel" returns to the main menu like GuiMultiplayer's parent */
@@ -937,17 +944,21 @@ static void add_commit(Game *g, AddServerData *d) {
     game_display_screen(g, screen_multiplayer_resume());
 }
 
+static void add_action(Screen *s, Game *g, Button *b) {   /* GuiScreenAddServer.actionPerformed */
+    AddServerData *d = s->data;
+    if (b->id == 1) { game_display_screen(g, screen_multiplayer_resume()); return; }
+    if (b->id == 0) { add_commit(g, d); return; }
+    if (b->id == 2) { d->accept_textures = d->accept_textures < 0 ? 1 : d->accept_textures == 1 ? 0 : -1; add_update(d); }
+    return;
+}
+
 static void add_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     AddServerData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        if (b->id == 1) { game_display_screen(g, screen_multiplayer_resume()); return; }
-        if (b->id == 0) { add_commit(g, d); return; }
-        if (b->id == 2) { d->accept_textures = d->accept_textures < 0 ? 1 : d->accept_textures == 1 ? 0 : -1; add_update(d); }
-        return;
-    }
-    textfield_click(&d->name, x, y, button);
+    /* GuiScreenAddServer.mouseClicked: super.mouseClicked, serverIPField's, serverNameField's - [forgegui5] in that
+     * order, the fields whatever the loop did */
+    if (bl_press(&d->buttons, x, y, button, add_action) == 2) return;
     textfield_click(&d->ip, x, y, button);
+    textfield_click(&d->name, x, y, button);
 }
 
 /* GuiScreenAddServer.keyTyped: no ESC; Tab flips both fields' focus; Enter presses "Done" with the enabled state from
@@ -965,7 +976,7 @@ static void add_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void generic_free(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
 static const ScreenClass ADD_SERVER_CLASS = {"GuiScreenAddServer", add_init, add_draw, add_tick, add_key, add_mouse_down,
-                                             NULL, NULL, NULL, generic_free, 1};
+                                             NULL, NULL, NULL, generic_free, 1, NULL};
 
 static Screen *screen_add_server(int edit_index, const ServerData *initial) {
     AddServerData *d = xcalloc(1, sizeof *d);
@@ -1024,14 +1035,17 @@ static void direct_go(Game *g, DirectData *d) {
     net_connect(g, host, port);
 }
 
+static void direct_action(Screen *s, Game *g, Button *b) {   /* GuiScreenServerList.actionPerformed */
+    DirectData *d = s->data;
+    if (b->id == 1) { game_display_screen(g, screen_multiplayer_resume()); return; }
+    if (b->id == 0) { direct_go(g, d); return; }
+    return;
+}
+
 static void direct_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     DirectData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b) {
-        if (b->id == 1) { game_display_screen(g, screen_multiplayer_resume()); return; }
-        if (b->id == 0) { direct_go(g, d); return; }
-        return;
-    }
+    /* GuiScreenServerList.mouseClicked: super.mouseClicked, then ipEdit's - [forgegui5] whatever the loop did */
+    if (bl_press(&d->buttons, x, y, button, direct_action) == 2) return;
     textfield_click(&d->ip, x, y, button);
 }
 
@@ -1047,18 +1061,24 @@ static void direct_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 /* GuiScreenServerList.onGuiClosed: gameSettings.lastServer = the field, saveOptions */
-static void direct_close(Screen *s, Game *g) {
+/* GuiScreenServerList.onGuiClosed: lastServer and saveOptions */
+static void direct_closed(Screen *s, Game *g) {
     DirectData *d = s->data;
     if (d) {
         snprintf(g_options.last_server, sizeof g_options.last_server, "%s", d->ip.text);
         gui_save_options(g);
     }
+}
+
+static void direct_close(Screen *s, Game *g) {
+    DirectData *d = s->data;
+    (void)g;
     free(d);
     s->data = NULL;
 }
 
 static const ScreenClass DIRECT_CLASS = {"GuiScreenServerList", direct_init, direct_draw, direct_tick, direct_key,
-                                         direct_mouse_down, NULL, NULL, NULL, direct_close, 1};
+                                         direct_mouse_down, NULL, NULL, NULL, direct_close, 1, direct_closed};
 
 static Screen *screen_direct_connect(void) { return screen_new(&DIRECT_CLASS, xcalloc(1, sizeof(DirectData))); }
 
@@ -1091,10 +1111,13 @@ static void connecting_cancel(Game *g) {
     game_display_screen(g, screen_multiplayer_resume());   /* previousGuiScreen */
 }
 
+static void connecting_action(Screen *s, Game *g, Button *b) {   /* GuiConnecting.actionPerformed */
+    if (b->id == 0) connecting_cancel(g);
+}
+
 static void connecting_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     ConnectingData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b && b->id == 0) connecting_cancel(g);
+    bl_press(&d->buttons, x, y, button, connecting_action);
 }
 
 static void connecting_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -1102,7 +1125,7 @@ static void connecting_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 static const ScreenClass CONNECTING_CLASS = {"GuiConnecting", connecting_init, connecting_draw, NULL, connecting_key,
-                                             connecting_mouse_down, NULL, NULL, NULL, generic_free, 0};
+                                             connecting_mouse_down, NULL, NULL, NULL, generic_free, 0, NULL};
 
 static Screen *screen_connecting(const char *address) {
     ConnectingData *d = xcalloc(1, sizeof *d);
@@ -1150,10 +1173,13 @@ static void disconnected_draw(Screen *s, Game *g, int mx, int my, float partial)
     bl_draw(&d->buttons, mx, my);
 }
 
+static void disconnected_action(Screen *s, Game *g, Button *b) {   /* GuiDisconnected.actionPerformed */
+    if (b->id == 0) game_display_screen(g, screen_multiplayer_resume());   /* GuiDisconnected.parentScreen */
+}
+
 static void disconnected_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     DisconnectedData *d = s->data;
-    Button *b = bl_press(&d->buttons, x, y, button);
-    if (b && b->id == 0) game_display_screen(g, screen_multiplayer_resume());   /* GuiDisconnected.parentScreen */
+    bl_press(&d->buttons, x, y, button, disconnected_action);
 }
 
 static void disconnected_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -1161,7 +1187,7 @@ static void disconnected_key(Screen *s, Game *g, int key, uint32_t chr) {
 }
 
 static const ScreenClass DISCONNECTED_CLASS = {"GuiDisconnected", disconnected_init, disconnected_draw, NULL, disconnected_key,
-                                               disconnected_mouse_down, NULL, NULL, NULL, generic_free, 0};
+                                               disconnected_mouse_down, NULL, NULL, NULL, generic_free, 0, NULL};
 
 static Screen *screen_disconnected(const char *title, const char *reason) {
     DisconnectedData *d = xcalloc(1, sizeof *d);
@@ -1293,7 +1319,7 @@ static void working_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);     /* GuiScreen.keyTyped */
 }
 
-static const ScreenClass WORKING_CLASS = {"GuiScreenWorking", NULL, working_draw, NULL, working_key, NULL, NULL, NULL, NULL, NULL, 1};
+static const ScreenClass WORKING_CLASS = {"GuiScreenWorking", NULL, working_draw, NULL, working_key, NULL, NULL, NULL, NULL, NULL, 1, NULL};
 
 static void hook_resource_pack_working(Game *g) { game_display_screen(g, screen_new(&WORKING_CLASS, NULL)); }
 

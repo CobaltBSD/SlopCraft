@@ -74,6 +74,18 @@ public final class Models {
     static native void nPosition(int x, int y, int z, float[] quads, int count, boolean ao, int particle);
     static native void nBlockTint(int block, int meta, int tint, int color);
     static native void nItemTint(int item, int damage, int tint, int color);
+    static native void nColorHandler(int kind, int id, boolean positional);
+    static native int nVanillaItemColor(int item, int damage, byte[] tag, int tint);
+
+    /** ItemColors.init's handlers (net.minecraft.client.renderer.color.ItemColors): the engine's own colour for the
+     *  stack, which render_colors.c works out as vanilla's lambdas do */
+    public static int vanillaItemColor(ItemStack st, int tint) {
+        if (st == null || st.isEmpty()) return -1;
+        int id = Registrar.engineItemId(st.getItem());
+        if (id <= 0) return -1;
+        net.minecraft.nbt.NBTTagCompound tag = st.getTagCompound();
+        return nVanillaItemColor(id, st.getMetadata(), tag == null ? null : slopcraft.forge.Tiles.bytes(tag), tint);
+    }
     static native void nItemBuiltin(int item, int damage);
     static native void nPositionTints(int x, int y, int z, int[] tints);
     static native void nPositionTintsOnly(int[] xyz, int[] tints, int n);
@@ -410,8 +422,26 @@ public final class Models {
         BlockPos p1 = new BlockPos(0, 64, 0), p2 = new BlockPos(37, 71, -93);
         for (Block b : ForgeRegistries.BLOCKS.getValuesCollection()) {
             net.minecraft.client.renderer.color.IBlockColor h = bc.sc_handler(b);
-            if (h == null) continue;
+            boolean vanillaBlock = b.getRegistryName() != null && b.getRegistryName().getNamespace().equals("minecraft");
+            if (vanillaBlock) TINT_ONLY.remove(b);
+            // vanilla's own handler on its own block: the engine's (render_colors.c)
+            if (h == null || bc.sc_vanilla(b)) continue;
             int id = Block.getIdFromBlock(b);
+            // the mod's handler is the block's now - on one of vanilla's tinted blocks too, in place of vanilla's
+            // (BlockColors' map: the last registration wins); its answers follow
+            boolean positional = false;
+            if (vanillaBlock && probeBiome != null) {
+                // vanilla's block keeps the engine's model; a handler that answers by position is asked there for
+                // tint index 0, the one vanilla's models (and its fluid renderer) use
+                for (int meta = 0; meta < 16 && !positional; meta++) {
+                    IBlockState s;
+                    try { s = b.getStateFromMeta(meta); } catch (Throwable t) { continue; }
+                    Integer a = ask(h, s, new ProbeWorld(s, p1), p1, 0), c = ask(h, s, new ProbeWorld(s, p2), p2, 0);
+                    positional = a != null && c != null && !a.equals(c);
+                }
+                if (positional) TINT_ONLY.put(b, 1);
+            }
+            nColorHandler(0, id, positional);
             for (int meta = 0; meta < 16; meta++) {
                 IBlockState s;
                 try { s = b.getStateFromMeta(meta); } catch (Throwable t) { continue; }
@@ -445,9 +475,10 @@ public final class Models {
         net.minecraft.client.renderer.color.ItemColors ic = Minecraft.getMinecraft().getItemColors();
         for (Item it : ForgeRegistries.ITEMS.getValuesCollection()) {
             net.minecraft.client.renderer.color.IItemColor h = ic.sc_handler(it);
-            if (h == null) continue;
+            if (h == null || ic.sc_vanilla(it)) continue;   // vanilla's own handler: the engine colours the item itself
             int id = Registrar.engineItemId(it);
             if (id <= 0) continue;
+            nColorHandler(1, id, false);   // the item's handler now, vanilla's own replaced (ItemColors' map)
             NonNullList<ItemStack> sub = NonNullList.create();
             try { it.getSubItems(CreativeTabs.SEARCH, sub); } catch (Throwable t) { /* none */ }
             if (sub.isEmpty()) sub.add(new ItemStack(it));
@@ -775,7 +806,12 @@ public final class Models {
             Block b = s.getBlock();
             Integer mask = TINT_ONLY.get(b);
             net.minecraft.client.renderer.color.IBlockColor h = mask == null ? null : bc.sc_handler(b);
-            if (h == null) { resolve(w, pos, s, x, y, z); continue; }
+            if (h == null) {
+                // a block whose model the engine draws (vanilla's, a Lua mod's) is another front end's to resolve
+                if (b.getRegistryName() == null || b.getRegistryName().getNamespace().equals("minecraft") || Registrar.isEngineThing(b)) continue;
+                resolve(w, pos, s, x, y, z);
+                continue;
+            }
             if (tp == null) { tp = new int[n * 3]; tv = new int[n * 4]; }
             tp[tn * 3] = x; tp[tn * 3 + 1] = y; tp[tn * 3 + 2] = z;
             for (int t = 0; t < 4; t++) {

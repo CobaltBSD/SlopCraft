@@ -16,8 +16,12 @@ void    bl_clear(ButtonList *l);
 Button *bl_add(ButtonList *l, int id, int x, int y, int w, int h, const char *label);
 Button *bl_find(ButtonList *l, int id);
 void    bl_draw(ButtonList *l, int mx, int my);
-/* GuiScreen.mouseClicked: returns the pressed button (click sound played) or NULL */
-Button *bl_press(ButtonList *l, int mx, int my, int button);
+/* GuiScreen.mouseClicked's loop (Forge's): [forgegui4] every button of l the press is on, in its order - Pre
+ * (game.c screen_button_pre; cancelled, the loop ends), the click, the screen's actionPerformed (act) with the button
+ * Pre left, Post - then, when l is the screen's buttonList and it keeps no button elsewhere, the mods' (game.c
+ * screen_mods_press). 0 when no button was acted on, 1 when one was, 2 when the screen is no longer up (its data
+ * gone: do not touch it). */
+int bl_press(ButtonList *l, int mx, int my, int button, ScreenAction act);
 
 /* ---- GuiSlot / GuiListExtended ---- */
 typedef struct ScrollList ScrollList;
@@ -55,6 +59,18 @@ Screen *screen_startup_query(YesNoCallback cb, const char *text, const char *arg
 /* GuiConfirmOpenLink: "Yes" / "Copy to Clipboard" / "No" (trusted: "Open in browser" / copy / "Cancel" without the
  * security warning); the callback gets yes = 1 only for the first button. Nothing is opened here. */
 Screen *screen_confirm_open_link(YesNoCallback cb, const char *link, int id, const char *arg, int trusted);
+
+/* ---- a text component's events on any screen (gui_chat.c) ---- */
+struct NetTextEvent;
+/* GuiScreen.handleComponentClick for the component whose events are ev (NULL: none): shift held gives the insertion
+ * to set_text(s, text, 0) and is not used; OPEN_URL (with "Web Links" on) goes through GuiConfirmOpenLink when
+ * "Prompt on Links" is on, whose answer shows reopen(arg) again (confirmClicked's displayGuiScreen(this)), OPEN_FILE
+ * opens, SUGGEST_COMMAND is set_text(s, value, 1), RUN_COMMAND is sendChatMessage(value, false). set_text NULL is
+ * GuiScreen.setText (nothing). 1 when the click was used. */
+int  gui_component_click(Screen *s, Game *g, const struct NetTextEvent *ev, void (*set_text)(Screen *s, const char *text, int replace),
+                         Screen *(*reopen)(const char *arg), const char *arg);
+/* GuiScreen.handleComponentHover: show_text, show_item, show_entity (advanced tooltips only) at mx, my */
+void gui_component_hover(Screen *s, Game *g, const struct NetTextEvent *ev, int mx, int my);
 
 /* ---- navigation: recreate a screen of a known class (screens are freed when replaced) ---- */
 extern const ScreenClass MAIN_MENU_CLASS, WORLD_SELECT_CLASS, CREATE_WORLD_CLASS, PAUSE_CLASS, GAME_OVER_CLASS;

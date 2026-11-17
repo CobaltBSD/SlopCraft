@@ -25,8 +25,6 @@
 #include <math.h>
 
 void living_swing_arm(Entity *e, int hand);   /* entity_living.c: EntityLivingBase.swingArm */
-void horse_set_jump_power(Entity *e, int n);  /* mobs_passive2.c: IJumpingMount.setJumpPower */
-void entity_handle_falling(Entity *e, double dy, int on_ground);   /* entity.c: EntityPlayerMP.handleFalling */
 void player_jump(Player *p);                  /* player.c: EntityLivingBase.jump */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1171,8 +1169,7 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
                 World *ow = sv_world(0);
                 if (sp->p && ow && ow->info.hardcore) {
                     sv_player_set_game_type(sp, 3);
-                    if (sp->p->e.world && sp->p->e.world->info.game_rules)
-                        nbt_set_string(sp->p->e.world->info.game_rules, "spectatorsGenerateChunks", "false");
+                    if (sp->p->e.world) gamerule_set(sp->p->e.world, "spectatorsGenerateChunks", "false");
                 }
             }
         } else if (action == 1) {

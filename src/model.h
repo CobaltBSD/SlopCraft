@@ -16,6 +16,10 @@ typedef struct BakedQuad {
     uint8_t shade;           /* apply directional diffuse shading */
     int8_t cull_face;        /* -1 = none, else Facing: skip when that neighbour side is hidden */
     uint16_t sprite;         /* sprite index in the atlas */
+    uint8_t has_color;       /* the vertices carry a colour of their own (Forge's UnpackedBakedQuad, a vertex format's
+                              * COLOR element: ModelFluid's fluid colour), which the tint and the shading multiply and
+                              * whose alpha is the vertex's; 0 for every vanilla quad (white, opaque: drawn as before) */
+    uint32_t color[4];       /* ARGB per vertex, when has_color */
 } BakedQuad;
 
 typedef struct BakedModel {
@@ -98,5 +102,8 @@ int  models_find_sprite(const char *name);        /* "blocks/water_still" -> ind
 const Sprite *models_missing_sprite(void);
 /* Particle sprite for a state (for breaking particles / digging) */
 const Sprite *models_particle_sprite(BState actual);
+
+/* item_models.c */
+void item_models_init(void);
 
 #endif
