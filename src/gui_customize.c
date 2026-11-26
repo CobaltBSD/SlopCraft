@@ -161,7 +161,7 @@ static FlatGenInfo g_flat;
 static int g_flat_selected = -1;
 static char g_custom_json[4096];
 
-Screen *screen_flat_presets(void);
+static Screen *screen_flat_presets(void);
 
 /* ================================================================== GuiCreateFlatWorld */
 typedef struct {
@@ -290,8 +290,9 @@ static void gcf_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void gcf_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((FlatData *)s->data)->list, delta); }
 static void customize_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass FLAT_WORLD_CLASS = {"GuiCreateFlatWorld", gcf_init, gcf_draw, NULL, gcf_key,
-                                             gcf_mouse_down, gcf_mouse_up, NULL, gcf_wheel, customize_close, 1, NULL};
+static const ScreenClass FLAT_WORLD_CLASS = {.name = "GuiCreateFlatWorld", .init = gcf_init, .draw = gcf_draw,
+    .key = gcf_key, .mouse_down = gcf_mouse_down, .mouse_up = gcf_mouse_up, .wheel = gcf_wheel,
+    .close = customize_close, .pauses_game = 1};
 
 Screen *screen_create_flat_world(const char *preset) {
     flat_from_string(&g_flat, preset);
@@ -434,10 +435,11 @@ static void fp_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void fp_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((FlatPresetsData *)s->data)->list, delta); }
 
-static const ScreenClass FLAT_PRESETS_CLASS = {"GuiFlatPresets", fp_init, fp_draw, fp_tick, fp_key,
-                                               fp_mouse_down, fp_mouse_up, NULL, fp_wheel, customize_close, 1, NULL};
+static const ScreenClass FLAT_PRESETS_CLASS = {.name = "GuiFlatPresets", .init = fp_init, .draw = fp_draw,
+    .tick = fp_tick, .key = fp_key, .mouse_down = fp_mouse_down, .mouse_up = fp_mouse_up, .wheel = fp_wheel,
+    .close = customize_close, .pauses_game = 1};
 
-Screen *screen_flat_presets(void) {
+static Screen *screen_flat_presets(void) {
     FlatPresetsData *d = xcalloc(1, sizeof *d);
     d->list.selected = -1;
     return screen_new(&FLAT_PRESETS_CLASS, d);
@@ -704,7 +706,6 @@ typedef struct {
     char subtitle[64];
 } CustomData;
 
-Screen *screen_customize_presets(void);
 /* the customize screen the presets were opened from (GuiCustomizeWorldScreen: the same object comes back to its page,
  * its scroll and its "modified" flag) */
 static struct { int valid, page, modified; float amount; } g_cs_parent;
@@ -1027,8 +1028,9 @@ static void cs_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void cs_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((CustomData *)s->data)->list, delta); }
 
-static const ScreenClass CUSTOMIZE_CLASS = {"GuiCustomizeWorldScreen", cs_init, cs_draw, cs_tick, cs_key,
-                                            cs_mouse_down, cs_mouse_up, NULL, cs_wheel, customize_close, 1, NULL};
+static const ScreenClass CUSTOMIZE_CLASS = {.name = "GuiCustomizeWorldScreen", .init = cs_init, .draw = cs_draw,
+    .tick = cs_tick, .key = cs_key, .mouse_down = cs_mouse_down, .mouse_up = cs_mouse_up, .wheel = cs_wheel,
+    .close = customize_close, .pauses_game = 1};
 
 Screen *screen_customize_world(const char *settings) {
     CustomData *d = xcalloc(1, sizeof *d);
@@ -1248,8 +1250,9 @@ static void cp_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void cp_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((CustomPresetsData *)s->data)->list, delta); }
 
-static const ScreenClass CUSTOM_PRESETS_CLASS = {"GuiScreenCustomizePresets", cp_init, cp_draw, cp_tick, cp_key,
-                                                 cp_mouse_down, cp_mouse_up, NULL, cp_wheel, customize_close, 1, NULL};
+static const ScreenClass CUSTOM_PRESETS_CLASS = {.name = "GuiScreenCustomizePresets", .init = cp_init, .draw = cp_draw,
+    .tick = cp_tick, .key = cp_key, .mouse_down = cp_mouse_down, .mouse_up = cp_mouse_up, .wheel = cp_wheel,
+    .close = customize_close, .pauses_game = 1};
 
 Screen *screen_customize_presets(void) {
     static int named;

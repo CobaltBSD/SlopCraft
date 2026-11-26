@@ -23,8 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
-
 #define RB_TEX "textures/gui/recipe_book.png"
 #define RB_W 147
 #define RB_H 166
@@ -1001,17 +999,6 @@ void recipe_book_draw_tooltip(RecipeBook *rb, ContainerScreen *cs, Game *g, int 
     }
     stack_free(&out);
 }
-
-/* the GuiButtonImage that opens the book, drawn by the container screen
- * (GuiInventory uses u/v 178,0 of inventory.png; GuiCrafting 0,168 of crafting_table.png) */
-void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, int u, int v, int mx, int my) {
-    (void)rb;
-    tex_bind(texture);
-    glColor4f(1, 1, 1, 1);
-    gui_draw_tex(x, y, u, v + (hit(x, y, 20, 18, mx, my) ? 19 : 0), 20, 18);
-}
-
-int recipe_book_button_hit(int x, int y, int mx, int my) { return hit(x, y, 20, 18, mx, my); }
 
 /* [forgegui2] gui_container.h: "this.recipeButton = new GuiButtonImage(10, x, y, 20, 18, ...);
  * this.buttonList.add(this.recipeButton)" */

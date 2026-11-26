@@ -54,10 +54,7 @@ void  gen_prewarm(void);
 /* Chunk.populate(IChunkProvider, IChunkGenerator) logic: called after chunk (cx,cz) is loaded; populates
  * any chunk in the 2x2 neighbourhoods that now has all neighbours loaded and is not terrain_populated. */
 void  gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz);
-/* Forge's Chunk.populating: how many populates are in progress on this thread (a populate that reads an unloaded
- * chunk loads it, and that load can populate another chunk: cascading worldgen), and whether chunk (cx, cz) of w is
- * one of them - its population started, and so its terrain_populated is set, but has not finished. */
-int   gen_populate_depth(void);
+
 /* ChunkGenerator*.populate alone, as IChunkGenerator.populate(x, z) (a mod may call it): the decoration, without the
  * populated flag, the light pass or the mods' generators Chunk.populate adds */
 void  gen_populate_raw(ChunkGenerator *g, struct World *w, int cx, int cz);
@@ -79,6 +76,11 @@ extern void (*g_gen_between_populates_hook)(void);
  * and fortress spawn lists). Call it right after a saved chunk is loaded, before gen_populate_around. */
 void  gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz);
 int   gen_biome_at(ChunkGenerator *g, int x, int z);          /* BiomeProvider.getBiome */
+/* render_lod.c (a mod's horizon): the terrain's height (top solid block's y + 1, or the sea's surface), its top block
+ * (legacy id << 4 | meta) and its biome at `count` points (x, z), from the overworld's density field and biomes at the
+ * points' 4-block grid points, or a flat world's layers - nothing generated, nothing written. 0 for a generator that
+ * cannot say without generating (the Nether's, the End's, a mod's). Thread-safe on a generator of the caller's own. */
+int   gen_lod_heights(ChunkGenerator *g, const int *xs, const int *zs, int count, int *heights, uint16_t *tops, int *biomes);
 int   gen_sea_level(const ChunkGenerator *g);              /* World.getSeaLevel as the generator set it; 63 without */
 /* BiomeProvider.getBiomes at block resolution; a 16x16 request aligned to a chunk takes the batched path */
 void  gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out);

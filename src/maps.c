@@ -7,15 +7,12 @@
 #include "stats.h"       /* stat.useItem of the empty map and the books */
 #include "tile_tick.h"
 #include "server_internal.h"
+#include "container.h"
+#include "lang.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);    /* item.c */
-Nbt *nbt_clone(const Nbt *t);                                     /* item.c */
-void player_toss_stack(Player *p, ItemStack st, int trace);       /* gui_inventory.c: EntityPlayer.dropItem */
-static void nbt_remove_child(Nbt *c, const char *name);
 
 #define PLAYER_NAME "Player"
 
@@ -378,7 +375,7 @@ typedef struct {
  * store: the client's copy of a map is whatever SPacketMaps has told it, the server's is the file on disk. So the
  * store hangs on the World (World.map_store, freed by maps_free) and store_bind points g_store at it. */
 static MapStore g_store_none;                   /* w == NULL: a scratch store bound to no directory */
-static __thread MapStore *g_store_cur = &g_store_none;   /* per thread: the client's and the server's binds */
+static SC_THREAD_LOCAL MapStore *g_store_cur = &g_store_none;   /* per thread: the client's and the server's binds */
 #define g_store (*g_store_cur)
 
 void (*g_maps_texture_free)(unsigned gl_texture);   /* set by render_map.c */
@@ -616,7 +613,7 @@ void maps_add_target_decoration(ItemStack *st, int x, int z, const char *key, in
     if (!st->tag) st->tag = nbt_new(TAG_COMPOUND, "tag");
     Nbt *list = nbt_get(st->tag, "Decorations");
     if (!list || list->type != TAG_LIST) {
-        if (list) nbt_remove_child(st->tag, "Decorations");
+        if (list) nbt_remove(st->tag, "Decorations");
         list = nbt_new(TAG_LIST, "Decorations");
         list->list_type = TAG_COMPOUND;
         nbt_add(st->tag, list);
@@ -632,7 +629,7 @@ void maps_add_target_decoration(ItemStack *st, int x, int z, const char *key, in
     if (color >= 0) {
         Nbt *disp = nbt_get(st->tag, "display");
         if (!disp || disp->type != TAG_COMPOUND) {
-            if (disp) nbt_remove_child(st->tag, "display");
+            if (disp) nbt_remove(st->tag, "display");
             disp = nbt_new(TAG_COMPOUND, "display");
             nbt_add(st->tag, disp);
         }
@@ -820,17 +817,6 @@ void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStac
     }
 }
 
-static void nbt_remove_child(Nbt *c, const char *name) {
-    if (!c || c->type != TAG_COMPOUND) return;
-    for (int i = 0; i < c->count; i++) {
-        if (!c->children[i]->name || strcmp(c->children[i]->name, name)) continue;
-        nbt_free(c->children[i]);
-        memmove(c->children + i, c->children + i + 1, sizeof(Nbt *) * (size_t)(c->count - i - 1));
-        c->count--;
-        return;
-    }
-}
-
 static int is_numeric_tag(const Nbt *t) { return t && t->type >= TAG_BYTE && t->type <= TAG_DOUBLE; }
 
 /* ItemMap.onCreated (ItemStack.onCrafting, when the crafted map is taken): map_scale_direction scales it, else
@@ -851,7 +837,7 @@ void maps_on_crafted(World *w, ItemStack *st) {
             d->dirty = 1;
             maps_put(w, d);
         }
-        nbt_remove_child(st->tag, "map_scale_direction");
+        nbt_remove(st->tag, "map_scale_direction");
     } else if (nbt_int(st->tag, "map_tracking_position", 0)) {
         MapData *old = maps_data_for_stack(w, st);   /* ItemMap.enableMapTracking */
         st->damage = maps_unique_id(w);
@@ -867,7 +853,7 @@ void maps_on_crafted(World *w, ItemStack *st) {
         } else {
             mapdata_free(d);
         }
-        nbt_remove_child(st->tag, "map_tracking_position");
+        nbt_remove(st->tag, "map_tracking_position");
     }
 }
 
@@ -919,7 +905,6 @@ void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t 
 }
 
 /* ================================================================== item hooks */
-void book_open(Player *p, int hand, int is_unsigned);   /* gui_book.c */
 
 int item_extra_right_click(const Item *it, World *w, Entity *player, int hand) {
     if (!it || !player || player->kind != ENT_PLAYER || !player->player) return 0;
@@ -1061,8 +1046,6 @@ int maps_crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *rema
 }
 
 /* ================================================================== tooltips */
-const char *i18n_fmt(const char *key, ...);   /* gui.c */
-const char *i18n(const char *key);
 
 int maps_item_tooltip(const ItemStack *st, int advanced, char lines[][128], int max) {
     int n = 0;

@@ -14,26 +14,16 @@
 #include "gen.h"
 #include "blocks_internal.h"
 #include "datafix.h"
-#include "cpu.h"        /* sky_light_map's SSE2 path */
+#include "simd.h"       /* sky_light_map's vector path */
+#include "gen_biome.h"
+#include "tile_tick.h"
+#include "entity_internal.h"
 #include <ctype.h>
 #include <math.h>
 #include <limits.h>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
-#if SC_X86_SIMD
-#include <immintrin.h>
-#endif
-
-void section_recalc_refs(ChunkSection *s);
-void tile_on_block_changed(World *w, int x, int y, int z, BState old_state, BState new_state);
-void tile_order_chunk_loaded(World *w, Chunk *c);   /* tileentity.c */
-void tile_spawners_chunk_read(World *w, Chunk *c);   /* tile_tick.c */
-Nbt *tile_get(World *w, int x, int y, int z);        /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);
-void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s);   /* pathfinding.c */
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
-void block_observer_notify(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
 
 #define SEA_LEVEL 63
 /* World.lightUpdateBlockList. Vanilla's is a field of each World; here it is scratch, one per thread, because the
@@ -41,7 +31,12 @@ void block_observer_notify(World *w, int x, int y, int z, const Block *changed, 
  * integrated server's thread relights the server's - one shared array had the two floods writing into each other's
  * queue, which could leave wrong light in the world the server saves. Allocated on a thread's first light update. */
 #define LIGHT_UPDATE_CAP 32768
-static __thread int *light_update_list;
+static SC_THREAD_LOCAL int *light_update_list;
+
+void world_thread_exit(void) {
+    free(light_update_list);
+    light_update_list = NULL;
+}
 
 /* ------------------------------------------------------------------ world info (level.dat) */
 static void copy_str(char *dst, size_t n, const char *src) { snprintf(dst, n, "%s", src ? src : ""); }
@@ -150,7 +145,7 @@ static const char *const DEFAULT_RULES[][2] = {
  * root World keeps (GameRuleCache) are for one generation. Atomic: the client's and the server's threads each have
  * their own Worlds, but both may write. */
 static unsigned g_gamerule_gen = 1;
-static void gamerules_changed(void) { __atomic_add_fetch(&g_gamerule_gen, 1, __ATOMIC_RELEASE); }
+static void gamerules_changed(void) { sc_atomic_add_fetch(&g_gamerule_gen, 1, SC_ATOMIC_RELEASE); }
 
 static Nbt *ensure_game_rules(Nbt *data) {
     Nbt *r = nbt_get(data, "GameRules");
@@ -209,12 +204,12 @@ static int default_rule_index(const char *name) {
     return -1;
 }
 static const struct GameRuleCache *rules_cache(World *root) {
-    unsigned gen = __atomic_load_n(&g_gamerule_gen, __ATOMIC_ACQUIRE);
-    struct GameRuleCache *c = __atomic_load_n(&root->rule_cache, __ATOMIC_ACQUIRE);
-    if (c && __atomic_load_n(&c->gen, __ATOMIC_ACQUIRE) == gen) return c;
+    unsigned gen = sc_atomic_load_n(&g_gamerule_gen, SC_ATOMIC_ACQUIRE);
+    struct GameRuleCache *c = sc_atomic_load_n(&root->rule_cache, SC_ATOMIC_ACQUIRE);
+    if (c && sc_atomic_load_n(&c->gen, SC_ATOMIC_ACQUIRE) == gen) return c;
     if (!c) {   /* (the client's and the server's thread may both read one World: one cache wins) */
         struct GameRuleCache *mine = xcalloc(1, sizeof *mine), *none = NULL;
-        if (__atomic_compare_exchange_n(&root->rule_cache, &none, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) c = mine;
+        if (sc_atomic_compare_exchange_n(&root->rule_cache, &none, mine, 0, SC_ATOMIC_ACQ_REL, SC_ATOMIC_ACQUIRE)) c = mine;
         else { free(mine); c = none; }
     }
     for (int k = 0; k < DEFAULT_RULE_COUNT; k++) {
@@ -223,7 +218,7 @@ static const struct GameRuleCache *rules_cache(World *root) {
         c->b[k] = (unsigned char)gamerule_value_bool(v);
         c->i[k] = gamerule_value_int(v);
     }
-    __atomic_store_n(&c->gen, gen, __ATOMIC_RELEASE);
+    sc_atomic_store_n(&c->gen, gen, SC_ATOMIC_RELEASE);
     return c;
 }
 
@@ -1012,9 +1007,35 @@ static uint32_t chunk_hash(int cx, int cz) { return (uint32_t)cx * 0x9E3779B1u ^
  * the same boundary for the same reason: RenderChunk reads through a ChunkCache built from world.getChunk() calls on
  * the calling thread, and ChunkCache.getBlockState returns air for anything outside its array. */
 typedef WorldChunkView ChunkView;
-static __thread const ChunkView *tls_view;
+static SC_THREAD_LOCAL const ChunkView *tls_view;
+
+/* SC_CHUNKCACHE=0 goes back to the lookup as it was before the lookup cache (a measuring arm; both find the same
+ * chunk). Read once, when the first World is made. */
+static int g_chunk_cache_on = 1;
 
 static Chunk *chunk_find(World *w, int cx, int cz) {
+    if (g_chunk_cache_on) {
+        /* A view is only ever installed by a mesh build of the World the renderer draws (render_chunks.c), so any
+         * other World skips the thread-local read. */
+        if (w->rendered) {
+            const ChunkView *v = tls_view;
+            if (v) {
+                int dx = cx - v->cx0, dz = cz - v->cz0;
+                if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return NULL;
+                return v->c[dz * 3 + dx];
+            }
+        }
+        /* Block and light access come in runs over a few neighbouring chunks (a populate's 2x2, a light flood's 3x3,
+         * a mob's surroundings), so the chunks found last are kept by position: a hit is one compare, against the
+         * hash walk's two or three cache lines per chunk it passes. Only the thread that owns this World gets here,
+         * as for chunk_last below, and world_unload_chunk clears the slot of a chunk it takes out. */
+        struct WorldChunkSlot *s = &w->chunk_slots[(cx & 7) | (cz & 7) << 3];
+        if (s->c && s->cx == cx && s->cz == cz) return s->c;
+        if (!w->chunk_hash_cap) return NULL;
+        for (Chunk *c = w->chunk_hash[chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1)]; c; c = c->hash_next)
+            if (c->cx == cx && c->cz == cz) { s->cx = cx; s->cz = cz; s->c = c; return c; }
+        return NULL;
+    }
     const ChunkView *v = tls_view;
     if (v) {
         int dx = cx - v->cx0, dz = cz - v->cz0;
@@ -1030,6 +1051,23 @@ static Chunk *chunk_find(World *w, int cx, int cz) {
     for (Chunk *c = w->chunk_hash[chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1)]; c; c = c->hash_next)
         if (c->cx == cx && c->cz == cz) { w->chunk_last = c; return c; }
     return NULL;
+}
+
+/* chunk_find's slot hit, inline, for the per-block paths below (world_get_state's, the area tests): for a World no
+ * view is ever installed for it is exactly chunk_find's first step, and a miss (or a World the renderer draws, or
+ * SC_FASTPATH=0, or SC_CHUNKCACHE=0, which fills no slot) takes the call */
+static inline Chunk *chunk_find_fast(World *w, int cx, int cz) {
+    if (g_block_fastpath && g_chunk_cache_on && !w->rendered) {
+        const struct WorldChunkSlot *s = &w->chunk_slots[(cx & 7) | (cz & 7) << 3];
+        if (s->c && s->cx == cx && s->cz == cz) return s->c;
+    }
+    return chunk_find(w, cx, cz);
+}
+/* world_get_chunk_if_loaded through chunk_find_fast (the same chunk, the same unloadQueued) */
+static inline Chunk *chunk_loaded_fast(World *w, int cx, int cz) {
+    Chunk *c = chunk_find_fast(w, cx, cz);
+    if (c && c->unload_queued) c->unload_queued = 0;
+    return c;
 }
 
 /* ChunkProviderServer.getLoadedChunk: a chunk asked for is no longer on its way out (chunk.unloadQueued = false).
@@ -1057,6 +1095,11 @@ void world_chunk_view_begin(void *view) { tls_view = view; }
 void world_chunk_view_end(void) { tls_view = NULL; }
 int world_chunk_view_active(void) { return tls_view != NULL; }
 
+static uint64_t g_chunk_set_epochs;
+static void chunk_set_changed(World *w) {
+    w->chunk_set_epoch = sc_atomic_add_fetch(&g_chunk_set_epochs, 1, SC_ATOMIC_RELAXED);
+}
+
 static void chunk_insert(World *w, Chunk *c) {
     if ((w->chunk_count + 1) * 2 > w->chunk_hash_cap) {
         int ncap = w->chunk_hash_cap ? w->chunk_hash_cap * 2 : 1024;
@@ -1079,6 +1122,7 @@ static void chunk_insert(World *w, Chunk *c) {
     c->hash_next = w->chunk_hash[k];
     w->chunk_hash[k] = c;
     w->chunk_count++;
+    chunk_set_changed(w);
     w->chunk_loads++;
     /* ChunkProviderServer.loadedChunks.put: the order queueUnloadAll and saveAllChunks will find it in */
     if (!w->is_remote) {
@@ -1089,8 +1133,8 @@ static void chunk_insert(World *w, Chunk *c) {
      * (the value only has to be unique; a single-threaded run gets the same sequence as before) */
     static volatile uint32_t next_load_id;
 #if defined(__GNUC__) || defined(__clang__)
-    c->load_id = (uint32_t)__sync_add_and_fetch(&next_load_id, 1);
-    if (!c->load_id) c->load_id = (uint32_t)__sync_add_and_fetch(&next_load_id, 1);
+    c->load_id = (uint32_t)sc_sync_add_and_fetch(&next_load_id, 1);
+    if (!c->load_id) c->load_id = (uint32_t)sc_sync_add_and_fetch(&next_load_id, 1);
 #else
     c->load_id = ++next_load_id;
     if (!c->load_id) c->load_id = ++next_load_id;   /* 0 stands for "not loaded" in light_retry_key */
@@ -1098,7 +1142,7 @@ static void chunk_insert(World *w, Chunk *c) {
 }
 
 /* WorldServer.isChunkLoaded: ChunkProviderServer.chunkExists, which leaves unloadQueued alone */
-int world_is_chunk_loaded(World *w, int cx, int cz) { return chunk_find(w, cx, cz) != NULL; }
+int world_is_chunk_loaded(World *w, int cx, int cz) { return chunk_find_fast(w, cx, cz) != NULL; }
 Chunk *world_chunk_peek(World *w, int cx, int cz) { return chunk_find(w, cx, cz); }
 
 static void region_dir(World *w, char *out, size_t n) {
@@ -1251,8 +1295,8 @@ void (*g_mods_chunk_data_hook)(World *w, int cx, int cz, Nbt *root, int op);
 /* The chunks being generated on this thread (ChunkGenerator.generateChunk, before the chunk is in the world): a mod's
  * generator that reads the world may ask for the very chunk it is making, which must not start generating it again */
 #define GENERATING_MAX 16
-static __thread struct { World *w; int cx, cz; } g_generating[GENERATING_MAX];
-static __thread int g_generating_depth;
+static SC_THREAD_LOCAL struct { World *w; int cx, cz; } g_generating[GENERATING_MAX];
+static SC_THREAD_LOCAL int g_generating_depth;
 
 int world_chunk_generating(World *w, int cx, int cz) {
     for (int i = 0; i < g_generating_depth; i++)
@@ -1261,7 +1305,7 @@ int world_chunk_generating(World *w, int cx, int cz) {
 }
 
 Chunk *world_get_chunk(World *w, int cx, int cz) {
-    Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+    Chunk *c = chunk_loaded_fast(w, cx, cz);
     if (c) return c;
     /* Only the outermost call is timed: populate loads its own neighbours through here, and a nested load's cost
      * belongs to the populate that asked for it, not beside it. The depth is only counted for a world that has a
@@ -1323,6 +1367,7 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
     if (w->dimension != 0) c->queued_light_checks = 0;
     c->loaded = 1;
     for (int i = 0; i < CHUNK_SECTIONS; i++) c->dirty_sections[i] = 1;
+    w->render_dirty_gen++;
     chunk_insert(w, c);
     if (!generated) tile_spawners_chunk_read(w, c);   /* AnvilChunkLoader.loadEntities' TileEntity.create */
     tile_order_chunk_loaded(w, c);   /* [blocks] Chunk.onLoad: World.addTileEntities, before the entities */
@@ -1422,7 +1467,11 @@ void world_unload_chunk(World *w, int cx, int cz) {
     if (!*pp) return;
     *pp = c->hash_next;
     w->chunk_count--;
+    chunk_set_changed(w);
+    w->chunk_unload_epoch = w->chunk_set_epoch;
     if (w->chunk_last == c) w->chunk_last = NULL;
+    struct WorldChunkSlot *slot = &w->chunk_slots[(cx & 7) | (cz & 7) << 3];
+    if (slot->c == c) slot->c = NULL;
     if (w->loaded_order) fu_remove(w->loaded_order, chunk_pos_long(cx, cz));
     if (w->on_chunk_unload) w->on_chunk_unload(w, cx, cz);
     chunk_release(w, c);
@@ -1583,8 +1632,6 @@ void world_request_chunks(World *w, int pcx, int pcz, int radius, int max_per_ca
     world_request_chunks_budget(w, pcx, pcz, radius, max_per_call, 0.0);
 }
 
-int world_is_valid(int y) { return y >= 0 && y < 256; }
-
 static int pos_valid(int x, int y, int z) {
     return x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000 && y >= 0 && y < 256;
 }
@@ -1606,7 +1653,8 @@ static BState chunk_get_state(const Chunk *c, int lx, int y, int lz) {
     ChunkSection *s = c->sections[y >> 4];
     if (!s) return BS_AIR;
     uint16_t v = s->blocks[((y & 15) << 8) | (lz << 4) | lx];
-    return v ? block_state_from_legacy(v >> 4, v & 15) : BS_AIR;
+    if (!v) return BS_AIR;
+    return g_block_fastpath ? block_state_from_legacy_inl(v >> 4, v & 15) : block_state_from_legacy(v >> 4, v & 15);
 }
 
 static int chunk_light_opacity(const Chunk *c, int lx, int y, int lz) { return blk_light_opacity(chunk_get_state(c, lx, y, lz)); }
@@ -1638,93 +1686,66 @@ static void notify_light_set(World *w, int x, int y, int z) {
     if (w->on_light_change) w->on_light_change(w->listener_ctx, x, y, z);
 }
 
-#if SC_X86_SIMD
-/* sky_light_map with SSE2, all 256 columns of the chunk a layer at a time instead of one column top to bottom. Each
- * column's answer is its own and depends only on the layers above it, so walking the layers for all columns at once
- * gives every column the same heights and the same nibbles as walking it alone; the walk ends when the last column
- * has found its height and run out of light. A layer's opacities are read once, a run of equal blocks asking
- * light_opacity once (the changes found eight entries at a time). Used where nothing is told of the nibbles written
- * (gen_pool.c's workers, the server's worlds: the order of those notifications would differ), and given up for the
- * per-column loop if any block's opacity is outside 0..255, which only a mod could make it. tests/test_saves.c
- * compares the two over every chunk of the test worlds. Returns 0 when it gave up. */
+/* sky_light_map with all 256 columns of the chunk a layer at a time instead of one column top to bottom, a layer per
+ * call of the vector kernel simd_sky_layer (src/simd.c: SSE2, NEON or RVV). Each column's answer is its own and
+ * depends only on the layers above it, so walking the layers for all columns at once gives every column the same
+ * heights and the same nibbles as walking it alone; the walk ends when the last column has found its height and run
+ * out of light. A layer's opacities are read once, a run of equal blocks asking light_opacity once (the runs found by
+ * simd_changes16). Used where nothing is told of the nibbles written (gen_pool.c's workers, the server's worlds: the
+ * order of those notifications would differ), and given up for the per-column loop if any block's opacity is outside
+ * 0..255, which only a mod could make it. tests/test_saves.c compares the two over every chunk of the test worlds.
+ * Returns 0 when it gave up. */
 static int layer_opacity(const ChunkSection *s, int y, int air_op, uint8_t op[256]) {
     if (!s) { memset(op, air_op, 256); return 1; }
     const uint16_t *v = s->blocks + ((y & 15) << 8);
-    int cur = 0;
-    for (int i = 0; i < 256; i += 8) {
-        __m128i a = _mm_loadu_si128((const __m128i *)(v + i));
-        __m128i prev = i ? _mm_loadu_si128((const __m128i *)(v + i - 1)) : _mm_slli_si128(a, 2);
-        unsigned m = (~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(a, prev)) | (i ? 0u : 1u)) & 0x5555u;
-        _mm_storel_epi64((__m128i *)(op + i), _mm_set1_epi8((char)cur));
-        for (; m; m &= m - 1) {
-            int p = i + (__builtin_ctz(m) >> 1);
+    uint64_t ch[4];
+    int start = 0, cur = 0;
+    simd_changes16(v, 256, ch);
+    for (int w = 0; w < 4; w++)
+        for (uint64_t m = ch[w]; m; m &= m - 1) {
+            int p = w * 64 + sc_ctzll(m);
+            memset(op + start, cur, (size_t)(p - start));   /* the run before this one */
+            start = p;
             cur = v[p] ? blk_light_opacity(block_state_from_legacy(v[p] >> 4, v[p] & 15)) : air_op;
             if (cur < 0 || cur > 255) return 0;
-            if (p <= 256 - 8) _mm_storel_epi64((__m128i *)(op + p), _mm_set1_epi8((char)cur));   /* what follows overwrites */
-            else for (int q = p; q < 256; q++) op[q] = (uint8_t)cur;
         }
-    }
+    memset(op + start, cur, (size_t)(256 - start));
     return 1;
 }
 
-static int sky_light_map_sse2(Chunk *c, int has_sky_light) {
+static int sky_light_map_layers(Chunk *c, int has_sky_light) {
     int air_op = blk_light_opacity(BS_AIR);
     if (air_op < 0 || air_op > 255) return 0;
     int top = chunk_top_filled_segment(c);
-    uint8_t op[256] = {0};
-    __m128i light[16], found[16];   /* per z row: the light going down each column, and 0xFF once it has a height */
-    for (int z = 0; z < 16; z++) { light[z] = _mm_set1_epi8(has_sky_light ? 15 : 0); found[z] = _mm_setzero_si128(); }
-    const __m128i zero = _mm_setzero_si128(), ones = _mm_set1_epi8(-1), one = _mm_set1_epi8(1), fifteen = _mm_set1_epi8(15);
+    uint8_t op[256], light[256], found[256];   /* per column (z * 16 + x): the light going down it, 0xFF once found */
+    memset(light, has_sky_light ? 15 : 0, sizeof light);
+    memset(found, 0, sizeof found);
     for (int y = top + 16 - 1; y >= 0; y--) {
         ChunkSection *s = c->sections[y >> 4];
         if (!layer_opacity(s, y, air_op, op)) return 0;
-        __m128i live = zero;
-        for (int z = 0; z < 16; z++) {
-            __m128i o = _mm_loadu_si128((const __m128i *)(op + z * 16));
-            /* the height: the first layer from the top (y + 1 in height_map terms) with a nonzero opacity */
-            __m128i opaque = _mm_xor_si128(_mm_cmpeq_epi8(o, zero), ones);
-            unsigned nf = (unsigned)_mm_movemask_epi8(_mm_andnot_si128(found[z], opaque));
-            for (unsigned m = nf; m; m &= m - 1) {
-                int lx = __builtin_ctz(m);
-                c->height_map[(z << 4) | lx] = y + 1;
+        uint64_t newly[4];
+        uint8_t *nib = s ? s->sky_light + ((y & 15) << 8) / 2 : NULL;
+        int live = simd_sky_layer(op, light, found, newly, nib, has_sky_light && y >= 1);
+        /* the height: the first layer from the top (y + 1 in height_map terms) with a nonzero opacity */
+        for (int k = 0; k < 4; k++)
+            for (uint64_t m = newly[k]; m; m &= m - 1) {
+                c->height_map[k * 64 + sc_ctzll(m)] = y + 1;
                 if (y + 1 < c->height_map_min) c->height_map_min = y + 1;
             }
-            found[z] = _mm_or_si128(found[z], opaque);
-            live = _mm_or_si128(live, _mm_xor_si128(found[z], ones));
-            if (!has_sky_light || y < 1) continue;
-            /* if (op == 0 && light != 15) op = 1; light -= op (to 0 at most: a column stops at 0) */
-            __m128i l = light[z];
-            __m128i bump = _mm_andnot_si128(_mm_cmpeq_epi8(l, fifteen), _mm_and_si128(_mm_cmpeq_epi8(o, zero), one));
-            l = _mm_subs_epu8(l, _mm_or_si128(o, bump));
-            light[z] = l;
-            __m128i lit = _mm_xor_si128(_mm_cmpeq_epi8(l, zero), ones);
-            live = _mm_or_si128(live, lit);
-            if (!s || !_mm_movemask_epi8(lit)) continue;
-            /* the row's sixteen nibbles: the new light where it is above 0, what was there elsewhere */
-            uint8_t *row = s->sky_light + (((y & 15) << 8) | (z << 4)) / 2;
-            __m128i old = _mm_loadl_epi64((const __m128i *)row);
-            old = _mm_unpacklo_epi8(_mm_and_si128(old, fifteen), _mm_and_si128(_mm_srli_epi16(old, 4), fifteen));
-            __m128i nv = _mm_or_si128(_mm_and_si128(lit, l), _mm_andnot_si128(lit, old));
-            nv = _mm_or_si128(_mm_and_si128(nv, _mm_set1_epi16(0x0F)), _mm_and_si128(_mm_srli_epi16(nv, 4), _mm_set1_epi16(0xF0)));
-            _mm_storel_epi64((__m128i *)row, _mm_packus_epi16(nv, zero));
-        }
-        if (!_mm_movemask_epi8(live)) break;
+        if (!live) break;
     }
     return 1;
 }
-#endif
 
 /* Chunk.generateSkylightMap, which ChunkGenerator*.generateChunk runs last. w may be NULL: then nothing is notified
  * (gen_pool.c runs it on a worker, for a chunk no World holds yet). */
 static void sky_light_map(World *w, Chunk *c, int has_sky_light) {
     c->light_count++;
-#if SC_X86_SIMD
-    if ((!w || !w->on_light_change) && (cpu_features() & CPU_SSE2)) {
+    if ((!w || !w->on_light_change) && simd_active()) {
         c->height_map_min = INT_MAX;
         for (int i = 0; i < 256; i++) c->precipitation_height[i] = -999;
-        if (sky_light_map_sse2(c, has_sky_light)) { c->is_modified = 1; return; }
+        if (sky_light_map_layers(c, has_sky_light)) { c->is_modified = 1; return; }
     }
-#endif
     int top = chunk_top_filled_segment(c);
     c->height_map_min = INT_MAX;   /* Integer.MAX_VALUE: no column has a block */
     for (int lx = 0; lx < 16; lx++) {
@@ -1924,6 +1945,7 @@ static BState chunk_set_state(World *w, Chunk *c, int x, int y, int z, BState s)
     int old_air = ob->material == &MAT_AIR, new_air = nb->material == &MAT_AIR;
     if (!old_air) { sec->block_ref_count--; if (ob->flags & BF_TICKS_RANDOMLY) sec->tick_ref_count--; }
     if (!new_air) { sec->block_ref_count++; if (nb->flags & BF_TICKS_RANDOMLY) sec->tick_ref_count++; }
+    sec->observer_count += (id == 218) - (*cell >> 4 == 218);
     *cell = (uint16_t)((id << 4) | meta);
     if (ob != nb && !w->is_remote) ob->cls->break_block(ob, w, x, y, z, old);
     if (ob != nb) tile_on_block_changed(w, x, y, z, old, s);
@@ -1960,16 +1982,31 @@ static BState chunk_set_state(World *w, Chunk *c, int x, int y, int z, BState s)
  * The answers are the ones the uncached path gives at the moment the cache was filled; the build already reads
  * live chunks without a lock (render_chunks.c), so a block changed while it runs was already a matter of timing,
  * and the change marks the section for another build either way. */
-static __thread WorldSectionCache *tls_scache;
+static SC_THREAD_LOCAL WorldSectionCache *tls_scache;
+
+static SC_THREAD_LOCAL World *tls_load_on_read;   /* world_load_on_read */
+
+World *world_load_on_read(World *w) {
+    World *was = tls_load_on_read;
+    tls_load_on_read = w;
+    return was;
+}
 
 /* kept out of line so that world_get_state's cached path stays a handful of instructions with no spills */
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
+SC_NOINLINE
 #endif
 static BState world_get_state_direct(World *w, int x, int y, int z) {
     if (!pos_valid(x, y, z)) return BS_AIR;
-    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
-    if (!c) return BS_AIR;
+    Chunk *c = chunk_loaded_fast(w, x >> 4, z >> 4);
+    if (!c) {
+        /* World.getBlockState on a WorldServer: provideChunk, the chunk's own loading and populating run as usual
+         * (with this off). A world with no generator - a client's - has nothing to load a chunk from. */
+        if (tls_load_on_read != w || !w->generator) return BS_AIR;
+        tls_load_on_read = NULL;
+        c = world_get_chunk(w, x >> 4, z >> 4);
+        tls_load_on_read = w;
+    }
     return chunk_get_state(c, x & 15, y, z & 15);
 }
 
@@ -1977,6 +2014,58 @@ static inline int scache_index(const WorldSectionCache *sc, int x, int y, int z)
     unsigned dx = (unsigned)x - (unsigned)sc->x0, dy = (unsigned)y - (unsigned)sc->y0, dz = (unsigned)z - (unsigned)sc->z0;
     if (dx >= WORLD_SCACHE_N || dy >= WORLD_SCACHE_N || dz >= WORLD_SCACHE_N) return -1;
     return (int)((dy * WORLD_SCACHE_N + dz) * WORLD_SCACHE_N + dx);
+}
+
+/* The window's light, both kinds, read in bulk when the cache is installed rather than position by position on first
+ * use: every byte is what world_get_light_for_direct answers for its position - y below 0 read at 0, above 255 or
+ * outside the world or in a chunk the view does not have sky 15 and block 0, a missing section chunk_get_light_for's
+ * can-see-sky rule, a section its nibbles (sky 0 in a world without sky light) - read through the same chunk lookup,
+ * so the values are the uncached path's at the moment the cache is filled, the moment its block states are copied.
+ * A section's rows of sixteen nibbles go through simd_nibble_rows (SSE2 / NEON / RVV). SC_LIGHTPREFILL=0 leaves the
+ * light to be read on first use (the measuring arm; the meshes are the same either way, see the manual's ch. 16). */
+static int g_light_prefill = 1;
+
+static void scache_fill_light(World *w, WorldSectionCache *sc) {
+    enum { N = WORLD_SCACHE_N };
+    uint8_t tsky[256], tblk[256];
+    for (int ccz = sc->z0 >> 4; ccz <= (sc->z0 + N - 1) >> 4; ccz++)
+        for (int ccx = sc->x0 >> 4; ccx <= (sc->x0 + N - 1) >> 4; ccx++) {
+            int ax = ccx * 16 > sc->x0 ? ccx * 16 : sc->x0, bx = ccx * 16 + 16 < sc->x0 + N ? ccx * 16 + 16 : sc->x0 + N;
+            int az = ccz * 16 > sc->z0 ? ccz * 16 : sc->z0, bz = ccz * 16 + 16 < sc->z0 + N ? ccz * 16 + 16 : sc->z0 + N;
+            int nx = bx - ax, nz = bz - az, lx0 = ax & 15, lz0 = az & 15, dx0 = ax - sc->x0, dz0 = az - sc->z0;
+            /* the world's edge is a chunk boundary (30 000 000 = 16 * 1 875 000): a chunk is inside or outside */
+            Chunk *c = pos_valid(ccx * 16, 0, ccz * 16) ? world_get_chunk_if_loaded(w, ccx, ccz) : NULL;
+            for (int dy = 0; dy < N; dy++) {
+                int y = sc->y0 + dy, yy = y < 0 ? 0 : y;
+                size_t base = ((size_t)dy * N + (size_t)dz0) * N + (size_t)dx0;
+                uint8_t *osky = sc->sky + base, *oblk = sc->blk + base;
+                ChunkSection *s = c && yy < 256 ? c->sections[yy >> 4] : NULL;
+                if (!c || yy >= 256 || !s) {
+                    for (int z = 0; z < nz; z++) {
+                        for (int x = 0; x < nx; x++) {
+                            int see = !c || yy >= 256 ? 1 : yy >= c->height_map[((lz0 + z) << 4) | (lx0 + x)];
+                            osky[(size_t)z * N + (size_t)x] = (uint8_t)(c && yy < 256 ? (see ? 15 : 0) : 15);
+                        }
+                        memset(oblk + (size_t)z * N, 0, (size_t)nx);
+                    }
+                    continue;
+                }
+                size_t row = (size_t)((yy & 15) << 7 | lz0 << 3);   /* byte of nibble SIDX(0, yy, lz0) */
+                if (nx == 16) {   /* the window's middle column of chunks: straight into the cache's rows */
+                    simd_nibble_rows(s->block_light + row, nz, oblk, N);
+                    if (w->has_sky_light) simd_nibble_rows(s->sky_light + row, nz, osky, N);
+                    else for (int z = 0; z < nz; z++) memset(osky + (size_t)z * N, 0, 16);
+                    continue;
+                }
+                simd_nibble_rows(s->block_light + row, nz, tblk, 16);
+                if (w->has_sky_light) simd_nibble_rows(s->sky_light + row, nz, tsky, 16);
+                else memset(tsky, 0, sizeof tsky);
+                for (int z = 0; z < nz; z++) {
+                    memcpy(oblk + (size_t)z * N, tblk + z * 16 + lx0, (size_t)nx);
+                    memcpy(osky + (size_t)z * N, tsky + z * 16 + lx0, (size_t)nx);
+                }
+            }
+        }
 }
 
 void world_section_cache_begin(World *w, WorldSectionCache *sc, int x0, int y0, int z0) {
@@ -1992,8 +2081,11 @@ void world_section_cache_begin(World *w, WorldSectionCache *sc, int x0, int y0, 
                 out[dy * WORLD_SCACHE_N * WORLD_SCACHE_N] = c && y >= 0 && y < 256 ? chunk_get_state(c, x & 15, y, z & 15) : BS_AIR;
             }
         }
-    memset(sc->sky, 0xFF, sizeof sc->sky);
-    memset(sc->blk, 0xFF, sizeof sc->blk);
+    if (g_light_prefill) scache_fill_light(w, sc);
+    else {
+        memset(sc->sky, 0xFF, sizeof sc->sky);
+        memset(sc->blk, 0xFF, sizeof sc->blk);
+    }
     /* Block.isOpaqueCube depends on the state alone (and, for leaves, the graphics setting), so runs of one state
      * - most of a section - ask it once */
     BState last = (BState)-1;
@@ -2007,8 +2099,11 @@ void world_section_cache_begin(World *w, WorldSectionCache *sc, int x0, int y0, 
 
 void world_section_cache_end(void) { tls_scache = NULL; }
 
+WorldSectionCache *world_section_cache_for(const World *w) { return w->rendered || !g_chunk_cache_on ? tls_scache : NULL; }
+
 BState world_get_state(World *w, int x, int y, int z) {
-    const WorldSectionCache *sc = tls_scache;
+    /* only a mesh build installs the cache, and only for the World the renderer draws (as chunk_find's view) */
+    const WorldSectionCache *sc = w->rendered || !g_chunk_cache_on ? tls_scache : NULL;
     if (sc) {
         int i = scache_index(sc, x, y, z);
         if (i >= 0) return sc->state[i];
@@ -2029,11 +2124,28 @@ void world_check_light(World *w, int x, int y, int z) {
     check_light_for(w, LIGHT_BLOCK, x, y, z);
 }
 
+/* World.updateObservingBlocksAt: the six neighbours read, each observer among them told. A neighbour in a loaded
+ * chunk whose section holds no observer (ChunkSection.observer_count) is passed over after the chunk's look-up -
+ * which is the read's one side effect there, taking the chunk off the unload queue - and every other neighbour is
+ * read as before, a chunk not loaded through world_get_state, which may load it. Not where a mesh build's section
+ * cache answers the reads. SC_OBSERVER_SKIP=0 reads all six; SC_OBSERVER_CHECK=1 reads the skipped ones too and logs
+ * an observer found there. */
+static int g_observer_skip = 1, g_observer_check;
 static void observers_at(World *w, int x, int y, int z, const Block *changed) {
+    int fast = g_observer_skip && !w->rendered && !tls_scache;
     for (int f = 0; f < 6; f++) {
         static const Facing order[6] = {FACE_WEST, FACE_EAST, FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH};
         Facing o = order[f];
         int nx = x + FACE_DX[o], ny = y + FACE_DY[o], nz = z + FACE_DZ[o];
+        if (fast && pos_valid(nx, ny, nz)) {
+            Chunk *c = chunk_loaded_fast(w, nx >> 4, nz >> 4);
+            const ChunkSection *s = c ? c->sections[ny >> 4] : NULL;
+            if (c && (!s || s->observer_count <= 0)) {
+                if (g_observer_check && BS_ID(chunk_get_state(c, nx & 15, ny, nz & 15)) == 218)
+                    log_warn("SC_OBSERVER_CHECK: an observer at %d %d %d in a section counted without one", nx, ny, nz);
+                continue;
+            }
+        }
         if (BS_ID(world_get_state(w, nx, ny, nz)) == 218) block_observer_notify(w, nx, ny, nz, changed, x, y, z);
     }
 }
@@ -2110,6 +2222,7 @@ int world_set_state_raw(World *w, int x, int y, int z, BState s) {
     const Block *ob = bs_block(old);
     if (ob->material != &MAT_AIR) { sec->block_ref_count--; if (ob->flags & BF_TICKS_RANDOMLY) sec->tick_ref_count--; }
     if (nb->material != &MAT_AIR) { sec->block_ref_count++; if (nb->flags & BF_TICKS_RANDOMLY) sec->tick_ref_count++; }
+    sec->observer_count += (v >> 4 == 218) - (*cell >> 4 == 218);
     *cell = v;
     /* the light retry memo counts what Chunk.checkLight reads, as chunk_set_state does: a light opacity, a light
      * value, a new section - not a change of metadata alone */
@@ -2129,8 +2242,12 @@ int world_destroy_block(World *w, int x, int y, int z, int drop) {
     return world_set_state(w, x, y, z, BS_AIR, 3);
 }
 
+/* render_world.c's DebugRendererNeighborsUpdate feed (--debug-render neighbors only): each block an update reaches */
+void (*g_debug_neighbor_hook)(World *w, int x, int y, int z);
+
 void world_neighbor_changed(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz) {
     if (w->is_remote) return;
+    if (g_debug_neighbor_hook) g_debug_neighbor_hook(w, x, y, z);
     BState s = world_get_state(w, x, y, z);
     const Block *b = bs_block(s);
     b->cls->neighbor_changed(b, s, w, x, y, z, changed, fx, fy, fz);
@@ -2203,12 +2320,12 @@ void world_ensure_biomes(World *w, Chunk *c) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
+SC_NOINLINE
 #endif
 static int world_get_light_for_direct(World *w, LightType t, int x, int y, int z);
 
 int world_get_light_for(World *w, LightType t, int x, int y, int z) {
-    WorldSectionCache *sc = tls_scache;
+    WorldSectionCache *sc = w->rendered || !g_chunk_cache_on ? tls_scache : NULL;
     if (sc) {
         int i = scache_index(sc, x, y, z);
         if (i >= 0) {
@@ -2228,10 +2345,17 @@ static int world_get_light_for_direct(World *w, LightType t, int x, int y, int z
     return chunk_get_light_for(w, c, t, x & 15, y, z & 15);
 }
 
+static void chunk_set_light_for(World *w, Chunk *c, LightType t, int x, int y, int z, int v);
+
 void world_set_light_for(World *w, LightType t, int x, int y, int z, int v) {
     if (!pos_valid(x, y, z)) return;
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (!c) return;
+    chunk_set_light_for(w, c, t, x, y, z, v);
+}
+
+/* World.setLightFor once the chunk is found (x, y, z are world coordinates, valid) */
+static void chunk_set_light_for(World *w, Chunk *c, LightType t, int x, int y, int z, int v) {
     ChunkSection *s = c->sections[y >> 4];
     if (!s) {
         s = c->sections[y >> 4] = new_section(w, y >> 4);
@@ -2269,7 +2393,182 @@ static int get_raw_light(World *w, int x, int y, int z, LightType t) {
     return light;
 }
 
+/* ---- the flood on a window of chunks
+ * Every position World.checkLightFor reads or writes lies within 18 blocks of its origin along each axis (an entry is
+ * queued at most 17 away, and its raw light reads the six next to it), so within a window of 4x4 chunks. The window
+ * resolves those chunks once per call and the reads and writes below go to them directly, each one the plain
+ * accessor's code with the chunk already found: the same values in the same order, so the same flood. The chunks of
+ * the area check (world_is_area_loaded's, made by the same lookups) are filled in first; the ring beyond it on first
+ * use. Each cell is touched as world_get_chunk_if_loaded touches a chunk - its unload_queued cleared - the first
+ * time an accessor that looks the chunk up reaches it, which is what the plain path does at its first lookup there.
+ * SC_LIGHTWIN=0 is the plain path (a measuring arm). */
+static int g_light_win_on = 1;
+
+typedef struct LightWin {
+    World *w;
+    int cx0, cz0;           /* the window's corner chunk */
+    Chunk *c[16];           /* [dz * 4 + dx] */
+    uint8_t state[16];      /* 0 not looked up, 1 looked up (the area check), 2 touched */
+} LightWin;
+
+#if defined(__GNUC__) || defined(__clang__)
+SC_NOINLINE
+#endif
+static Chunk *lw_touch(LightWin *lw, int i) {
+    if (lw->state[i] == 0) lw->c[i] = chunk_find(lw->w, lw->cx0 + (i & 3), lw->cz0 + (i >> 2));
+    lw->state[i] = 2;
+    Chunk *c = lw->c[i];
+    if (c && c->unload_queued) c->unload_queued = 0;
+    return c;
+}
+
+/* the last area check's result on this thread (check_light_for_win) */
+typedef struct LightWinMemo {
+    const World *w;
+    uint64_t epoch;
+    int x0, z0, loaded;
+    Chunk *c[16];
+    uint8_t state[16];
+} LightWinMemo;
+static SC_THREAD_LOCAL LightWinMemo t_light_memo;
+
+/* world_get_chunk_if_loaded(w, x >> 4, z >> 4); *out set when the column is outside the window */
+static inline Chunk *lw_chunk(LightWin *lw, int x, int z, int *out) {
+    unsigned dx = (unsigned)((x >> 4) - lw->cx0), dz = (unsigned)((z >> 4) - lw->cz0);
+    if ((dx | dz) > 3) { *out = 1; return NULL; }
+    int i = (int)(dz * 4 + dx);
+    return lw->state[i] == 2 ? lw->c[i] : lw_touch(lw, i);
+}
+
+static int lw_get_light(LightWin *lw, LightType t, int x, int y, int z) {   /* world_get_light_for */
+    if (y < 0) y = 0;
+    if (!pos_valid(x, y, z)) return t == LIGHT_SKY ? 15 : 0;
+    int out = 0;
+    Chunk *c = lw_chunk(lw, x, z, &out);
+    if (out) return world_get_light_for_direct(lw->w, t, x, y, z);
+    if (!c) return t == LIGHT_SKY ? 15 : 0;
+    return chunk_get_light_for(lw->w, c, t, x & 15, y, z & 15);
+}
+
+static BState lw_get_state(LightWin *lw, int x, int y, int z) {   /* world_get_state */
+    if (!pos_valid(x, y, z)) return BS_AIR;
+    int out = 0;
+    Chunk *c = lw_chunk(lw, x, z, &out);
+    if (out) return world_get_state_direct(lw->w, x, y, z);
+    return c ? chunk_get_state(c, x & 15, y, z & 15) : BS_AIR;
+}
+
+static void lw_set_light(LightWin *lw, LightType t, int x, int y, int z, int v) {   /* world_set_light_for */
+    if (!pos_valid(x, y, z)) return;
+    int out = 0;
+    Chunk *c = lw_chunk(lw, x, z, &out);
+    if (out) { world_set_light_for(lw->w, t, x, y, z, v); return; }
+    if (c) chunk_set_light_for(lw->w, c, t, x, y, z, v);
+}
+
+static int lw_raw_light(LightWin *lw, int x, int y, int z, LightType t) {   /* get_raw_light */
+    if (t == LIGHT_SKY) {
+        int out = 0;
+        Chunk *c = lw_chunk(lw, x, z, &out);
+        if (out ? world_can_see_sky(lw->w, x, y, z) : c && chunk_can_see_sky(c, x & 15, y, z & 15)) return 15;
+    }
+    BState s = lw_get_state(lw, x, y, z);
+    int lv = blk_light_value(s);
+    int light = t == LIGHT_SKY ? 0 : lv;
+    int op = blk_light_opacity(s);
+    if (op >= 15 && lv > 0) op = 1;
+    if (op < 1) op = 1;
+    if (op >= 15) return 0;
+    if (light >= 14) return light;
+    static const Facing order[6] = {FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST};
+    for (int i = 0; i < 6; i++) {
+        Facing f = order[i];
+        int v = lw_get_light(lw, t, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f]) - op;
+        if (v > light) light = v;
+        if (light >= 14) return light;
+    }
+    return light;
+}
+
+/* check_light_for on the window: the plain one below, line for line, with the window's accessors */
+static int check_light_for_win(World *w, LightType t, int x0, int y0, int z0) {
+    LightWin lw;
+    lw.w = w;
+    lw.cx0 = (x0 - 18) >> 4;
+    lw.cz0 = (z0 - 18) >> 4;
+    /* world_is_area_loaded(w, x0 - 17, y0 - 17, z0 - 17, x0 + 17, y0 + 17, z0 + 17). Its answer and the chunks it
+     * found depend on the column and on which chunks are loaded, not on y: a run of checks down one column (a
+     * height change's, Chunk.checkLight's) reuses the last call's while no chunk has come or gone since. */
+    if (y0 + 17 < 0 || y0 - 17 >= 256) return 0;
+    LightWinMemo *m = &t_light_memo;
+    if (m->w != w || m->epoch != w->chunk_set_epoch || m->x0 != x0 || m->z0 != z0) {
+        m->w = w; m->epoch = w->chunk_set_epoch; m->x0 = x0; m->z0 = z0;
+        m->loaded = 1;
+        memset(m->state, 0, sizeof m->state);
+        for (int cx = (x0 - 17) >> 4; cx <= (x0 + 17) >> 4 && m->loaded; cx++)
+            for (int cz = (z0 - 17) >> 4; cz <= (z0 + 17) >> 4; cz++) {
+                Chunk *c = chunk_find(w, cx, cz);
+                if (!c) { m->loaded = 0; break; }
+                int i = (cz - lw.cz0) * 4 + (cx - lw.cx0);
+                m->c[i] = c;
+                m->state[i] = 1;
+            }
+    }
+    if (!m->loaded) return 0;
+    memcpy(lw.c, m->c, sizeof lw.c);
+    memcpy(lw.state, m->state, sizeof lw.state);
+    const int cap = LIGHT_UPDATE_CAP;
+    if (!light_update_list) light_update_list = xmalloc(sizeof(int) * LIGHT_UPDATE_CAP);
+    int *list = light_update_list;
+    int head = 0, tail = 0;
+    int cur = lw_get_light(&lw, t, x0, y0, z0);
+    int raw = lw_raw_light(&lw, x0, y0, z0, t);
+    if (raw > cur) {
+        list[tail++] = 133152;
+    } else if (raw < cur) {
+        list[tail++] = 0x20820 | cur << 18;
+        while (head < tail) {
+            int e = list[head++];
+            int x = (e & 63) - 32 + x0, y = (e >> 6 & 63) - 32 + y0, z = (e >> 12 & 63) - 32 + z0;
+            int level = e >> 18 & 15;
+            if (lw_get_light(&lw, t, x, y, z) != level) continue;
+            lw_set_light(&lw, t, x, y, z, 0);
+            if (level <= 0 || abs(x - x0) + abs(y - y0) + abs(z - z0) >= 17) continue;
+            for (int f = 0; f < 6; f++) {
+                int nx = x + FACE_DX[f], ny = y + FACE_DY[f], nz = z + FACE_DZ[f];
+                int op = blk_light_opacity(lw_get_state(&lw, nx, ny, nz));
+                if (op < 1) op = 1;
+                if (lw_get_light(&lw, t, nx, ny, nz) != level - op || tail >= cap) continue;
+                list[tail++] = (nx - x0 + 32) | (ny - y0 + 32) << 6 | (nz - z0 + 32) << 12 | (level - op) << 18;
+            }
+        }
+        head = 0;
+    }
+    while (head < tail) {
+        int e = list[head++];
+        int x = (e & 63) - 32 + x0, y = (e >> 6 & 63) - 32 + y0, z = (e >> 12 & 63) - 32 + z0;
+        int stored = lw_get_light(&lw, t, x, y, z);
+        int want = lw_raw_light(&lw, x, y, z, t);
+        if (want == stored) continue;
+        lw_set_light(&lw, t, x, y, z, want);
+        if (want <= stored) continue;
+        if (abs(x - x0) + abs(y - y0) + abs(z - z0) >= 17 || tail >= cap - 6) continue;
+#define ENQ(dx, dy, dz) list[tail++] = (x + (dx) - x0 + 32) + ((y + (dy) - y0 + 32) << 6) + ((z + (dz) - z0 + 32) << 12)
+        if (lw_get_light(&lw, t, x - 1, y, z) < want) ENQ(-1, 0, 0);
+        if (lw_get_light(&lw, t, x + 1, y, z) < want) ENQ(1, 0, 0);
+        if (lw_get_light(&lw, t, x, y - 1, z) < want) ENQ(0, -1, 0);
+        if (lw_get_light(&lw, t, x, y + 1, z) < want) ENQ(0, 1, 0);
+        if (lw_get_light(&lw, t, x, y, z - 1) < want) ENQ(0, 0, -1);
+        if (lw_get_light(&lw, t, x, y, z + 1) < want) ENQ(0, 0, 1);
+#undef ENQ
+    }
+    return 1;
+}
+
 static int check_light_for(World *w, LightType t, int x0, int y0, int z0) {
+    /* the window stands in for the plain accessors only where they read the chunks themselves: not inside a mesh
+     * build, whose view and section cache answer them instead (no build relights, but the plain path is the rule) */
+    if (g_light_win_on && (!w->rendered || (!tls_view && !tls_scache))) return check_light_for_win(w, t, x0, y0, z0);
     if (!world_is_area_loaded(w, x0 - 17, y0 - 17, z0 - 17, x0 + 17, y0 + 17, z0 + 17)) return 0;
     const int cap = LIGHT_UPDATE_CAP;
     if (!light_update_list) light_update_list = xmalloc(sizeof(int) * LIGHT_UPDATE_CAP);
@@ -2445,19 +2744,78 @@ static int tick_block_equal(int a, int b) {
     return hi == lo + 1 && (lo == 75 || lo == 93 || lo == 149);   /* unlit/lit torch, repeater, comparator */
 }
 
-/* WorldServer.isUpdateScheduled: the entry is in pendingTickListEntriesHashSet (NextTickListEntry.equals) */
-int world_is_update_scheduled(World *w, int x, int y, int z, const Block *b) {
-    for (int i = 0; i < w->tick_count; i++) {
-        ScheduledTick *t = &w->ticks[i];
-        if (t->x == x && t->y == y && t->z == z && tick_block_equal(b->id, t->block_id)) return 1;
+/* WorldServer.pendingTickListEntriesHashSet. NextTickListEntry.equals is the position and Block.isEqualTo, which
+ * tick_block_equal makes an equivalence (each id with itself, and the three lit/unlit pairs with each other), so a
+ * key is the position and the lower id of its pair, and the set holds exactly one key per entry in w->ticks: an add
+ * equal to a pending entry is refused (tick_add), and tickUpdates takes every due entry out of both at once. It
+ * replaces a scan of every pending tick on each add, which was quadratic in the pending count - population schedules
+ * a tick for every falling block and liquid it places, and those ran into the thousands while travelling (tick_add
+ * was 8 % of the server thread there). Open addressing, linear probing, deletion by backward shift. */
+typedef struct TickKey { int x, y, z, id; } TickKey;   /* id 0 (air, never scheduled) marks an empty slot */
+
+static int tick_canon(int id) { return id == 76 || id == 94 || id == 150 ? id - 1 : id; }
+static uint32_t tick_key_hash(int x, int y, int z, int id) {
+    uint32_t h = (uint32_t)x * 0x9E3779B1u ^ (uint32_t)z * 0x85EBCA77u ^ (uint32_t)y * 0xC2B2AE3Du ^ (uint32_t)id * 0x27D4EB2Fu;
+    return h ^ (h >> 16);
+}
+static int tick_set_slot(const World *w, int x, int y, int z, int id) {   /* the key's slot, or the empty one it would go in */
+    uint32_t mask = (uint32_t)w->tick_set_cap - 1, i = tick_key_hash(x, y, z, id) & mask;
+    for (;; i = (i + 1) & mask) {
+        const TickKey *k = &w->tick_set[i];
+        if (!k->id || (k->x == x && k->y == y && k->z == z && k->id == id)) return (int)i;
     }
-    return 0;
+}
+static int tick_set_has(const World *w, int x, int y, int z, int block_id) {
+    if (!w->tick_set_count) return 0;
+    return w->tick_set[tick_set_slot(w, x, y, z, tick_canon(block_id))].id != 0;
+}
+static void tick_set_add(World *w, int x, int y, int z, int block_id) {
+    if ((w->tick_set_count + 1) * 2 > w->tick_set_cap) {
+        TickKey *old = w->tick_set;
+        int ocap = w->tick_set_cap;
+        w->tick_set_cap = ocap ? ocap * 2 : 1024;
+        w->tick_set = xcalloc((size_t)w->tick_set_cap, sizeof *w->tick_set);
+        for (int i = 0; i < ocap; i++)
+            if (old[i].id) w->tick_set[tick_set_slot(w, old[i].x, old[i].y, old[i].z, old[i].id)] = old[i];
+        free(old);
+    }
+    int id = tick_canon(block_id);
+    TickKey *k = &w->tick_set[tick_set_slot(w, x, y, z, id)];
+    if (k->id) return;
+    k->x = x; k->y = y; k->z = z; k->id = id;
+    w->tick_set_count++;
+}
+static void tick_set_remove(World *w, int x, int y, int z, int block_id) {
+    if (!w->tick_set_count) return;
+    uint32_t mask = (uint32_t)w->tick_set_cap - 1, i = (uint32_t)tick_set_slot(w, x, y, z, tick_canon(block_id));
+    if (!w->tick_set[i].id) return;
+    w->tick_set[i].id = 0;
+    w->tick_set_count--;
+    /* backward shift: pull each later key of the run into the hole when its home slot does not lie after the hole */
+    for (uint32_t j = (i + 1) & mask; w->tick_set[j].id; j = (j + 1) & mask) {
+        const TickKey *k = &w->tick_set[j];
+        uint32_t home = tick_key_hash(k->x, k->y, k->z, k->id) & mask;
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            w->tick_set[i] = *k;
+            w->tick_set[j].id = 0;
+            i = j;
+        }
+    }
+}
+
+/* WorldServer.isUpdateScheduled: the entry is in pendingTickListEntriesHashSet (NextTickListEntry.equals) */
+int world_is_update_scheduled(World *w, int x, int y, int z, const Block *b) { return tick_set_has(w, x, y, z, b->id); }
+
+void world_truncate_scheduled_ticks(World *w, int n) {
+    if (n < 0) n = 0;
+    for (int i = n; i < w->tick_count; i++) tick_set_remove(w, w->ticks[i].x, w->ticks[i].y, w->ticks[i].z, w->ticks[i].block_id);
+    if (n < w->tick_count) w->tick_count = n;
 }
 
 /* [blocks] WorldServer.pendingTickListEntriesThisTick: the entries tickUpdates took this tick and has not run yet */
-static __thread const World *g_run_world;   /* per thread: another thread's tickUpdates is not this one's */
-static __thread const ScheduledTick *g_run;
-static __thread int g_run_pos, g_run_count;
+static SC_THREAD_LOCAL const World *g_run_world;   /* per thread: another thread's tickUpdates is not this one's */
+static SC_THREAD_LOCAL const ScheduledTick *g_run;
+static SC_THREAD_LOCAL int g_run_pos, g_run_count;
 
 /* WorldServer.isBlockTickPending (BlockRedstoneDiode.updateState, BlockRedstoneComparator.onStateChange): only
  * entries of the batch tickUpdates is running that have not been ticked yet; false outside tickUpdates */
@@ -2471,10 +2829,8 @@ int world_is_block_tick_pending(World *w, int x, int y, int z, const Block *b) {
 }
 
 static void tick_add(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
-    for (int i = 0; i < w->tick_count; i++) {             /* pendingTickListEntriesHashSet.contains */
-        ScheduledTick *t = &w->ticks[i];
-        if (t->x == x && t->y == y && t->z == z && tick_block_equal(b->id, t->block_id)) return;
-    }
+    if (tick_set_has(w, x, y, z, b->id)) return;          /* pendingTickListEntriesHashSet.contains */
+    tick_set_add(w, x, y, z, b->id);
     if (w->tick_count == w->tick_cap) {
         w->tick_cap = w->tick_cap ? w->tick_cap * 2 : 256;
         w->ticks = xrealloc(w->ticks, sizeof(ScheduledTick) * (size_t)w->tick_cap);
@@ -2523,23 +2879,43 @@ void world_schedule_block_update(World *w, int x, int y, int z, const Block *b, 
     tick_add(w, x, y, z, b, delay, priority);
 }
 
-/* WorldServer.getPendingBlockUpdates(chunk, false) for AnvilChunkLoader.writeChunkToNBT: every pending tick with
- * x in [cx*16 - 2, cx*16 + 16) and z likewise (the chunk plus the two block columns west and north of it, which the
- * neighbouring chunk saves as well), in pendingTickListEntriesTreeSet order (time, priority, tickEntryID) */
-static int collect_cmp(const void *a, const void *b) { return tick_cmp(*(ScheduledTick *const *)a, *(ScheduledTick *const *)b); }
-
-int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list) {
-    int n = 0, x0 = cx * 16 - 2, z0 = cz * 16 - 2, x1 = cx * 16 + 16, z1 = cz * 16 + 16;
-    ScheduledTick **sel = NULL;
-    for (int i = 0; i < w->tick_count; i++) {
-        ScheduledTick *t = &w->ticks[i];
-        if (t->x < x0 || t->x >= x1 || t->z < z0 || t->z >= z1) continue;
-        if (n % 64 == 0) sel = xrealloc(sel, sizeof(ScheduledTick *) * (size_t)(n + 64));
-        sel[n++] = t;
+/* WorldServer.getPendingBlockUpdates(box, false): every pending tick with x in [x0, x1) and z in [z0, z1) (no test on
+ * y) - first pendingTickListEntriesTreeSet's, in its order (NextTickListEntry.compareTo: the time, the priority, then
+ * tickEntryID), then pendingTickListEntriesThisTick's: the entries of the batch tickUpdates is running (when this is
+ * called from one of its ticks - a command block's /clone or /save-all) that it has not run yet, in the batch's order.
+ * Copies, as the caller may schedule more; *out is malloc'd (NULL when there are none). */
+int world_pending_ticks_in(World *w, int x0, int z0, int x1, int z1, ScheduledTick **out) {
+    int n = 0, cap = 0;
+    ScheduledTick *sel = NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        const ScheduledTick *src = pass == 0 ? w->ticks : g_run;
+        int from = pass == 0 ? 0 : g_run_pos, to = pass == 0 ? w->tick_count : g_run_count;
+        if (pass == 1 && w != g_run_world) break;
+        int first = n;
+        for (int i = from; i < to; i++) {
+            const ScheduledTick *t = &src[i];
+            if (t->x < x0 || t->x >= x1 || t->z < z0 || t->z >= z1) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 64;
+                sel = xrealloc(sel, sizeof(ScheduledTick) * (size_t)cap);
+            }
+            sel[n++] = *t;
+        }
+        /* w->ticks is kept in insertion order between two tickUpdates; the TreeSet iterates sorted */
+        if (pass == 0 && n - first > 1) qsort(sel + first, (size_t)(n - first), sizeof *sel, tick_qsort_cmp);
     }
-    if (n > 1) qsort(sel, (size_t)n, sizeof *sel, collect_cmp);
+    *out = sel;
+    return n;
+}
+
+/* WorldServer.getPendingBlockUpdates(chunk, false) for AnvilChunkLoader.writeChunkToNBT: x in [cx*16 - 2, cx*16 + 16)
+ * and z likewise (the chunk plus the two block columns west and north of it, which the neighbouring chunk saves as
+ * well), in world_pending_ticks_in's order */
+int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list) {
+    ScheduledTick *sel;
+    int n = world_pending_ticks_in(w, cx * 16 - 2, cz * 16 - 2, cx * 16 + 16, cz * 16 + 16, &sel);
     for (int k = 0; k < n; k++) {
-        const ScheduledTick *t = sel[k];
+        const ScheduledTick *t = &sel[k];
         Nbt *e = nbt_new(TAG_COMPOUND, NULL);
         char name[128];
         snprintf(name, sizeof name, "minecraft:%s", block_by_id(t->block_id)->name);
@@ -2563,6 +2939,7 @@ static void tick_updates(World *w) {
     if (!due) return;
     ScheduledTick *run = xmalloc(sizeof(ScheduledTick) * (size_t)due);
     memcpy(run, w->ticks, sizeof(ScheduledTick) * (size_t)due);
+    for (int i = 0; i < due; i++) tick_set_remove(w, run[i].x, run[i].y, run[i].z, run[i].block_id);
     memmove(w->ticks, w->ticks + due, sizeof(ScheduledTick) * (size_t)(w->tick_count - due));
     w->tick_count -= due;
     const World *prev_world = g_run_world;
@@ -2604,8 +2981,6 @@ int world_get_precipitation_height(World *w, int x, int z) {
     return found;
 }
 
-float gen_biome_temperature_at(int id, int x, int y, int z);   /* gen_biome.c: Biome.getTemperature(BlockPos) */
-int   gen_biome_can_rain(int id);                                /* gen_biome.c: Biome.canRain */
 static int legacy_meta(BState s) { int id; return block_state_to_legacy(s, &id); }
 
 /* Biome.getTemperature(pos) at the biome of the column */
@@ -2631,9 +3006,6 @@ static int can_snow_at(World *w, int x, int y, int z) {
     const Block *snow = block_by_id(ID_SNOW_LAYER);
     return snow->cls->can_place_at(snow, w, x, y, z);
 }
-
-void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thundering);   /* mobs_misc.c: thunder */
-void cauldron_fill_with_rain(World *w, int x, int y, int z);                           /* blocks_containers.c */
 
 /* Chunk.enqueueRelightChecks: eight 16-block columns per tick, 4096 in all, re-running World.checkLight over the
  * chunk's air blocks. queued_light_checks starts at 4096 (nothing queued) and only ChunkGeneratorHell resets it,
@@ -2790,18 +3162,31 @@ void world_update_blocks_chunks(World *w, Chunk **chunks, int n, void (*between)
     }
 }
 
-void world_tick(World *w) {
-    /* DerivedWorldInfo.setWorldTotalTime / setWorldTime are empty: a WorldServerMulti cannot advance the clock,
-     * the overworld does it for every dimension (the server copies the result across before this call). */
-    if (!w->derived_from) {
-        w->info.total_time++;
-        if (gamerule_int(w, "doDaylightCycle", 1)) w->info.world_time++;
-    }
-    /* World.updateWeather: the clear-weather timer pins both timers to 1 or 2 so an active storm ends on the next
-     * decrement, and the regular timers then run in the same tick (no else). Strengths step in double precision. */
+/* World.tick = World.updateWeather, the first thing WorldServer.tick does (super.tick()): before the sleep check,
+ * the mob spawner and the chunk unloading, whose World.rand draws come after its timer draws */
+void world_update_weather(World *w) {
+    /* World.updateWeather returns at once for a provider without sky light: WorldProviderHell's and WorldProviderEnd's
+     * init() never call WorldProvider.init, which is what sets hasSkyLight. Their strengths are what
+     * calculateInitialWeather gave them when they were opened (world_initial_weather), for as long as they stay open,
+     * and the previous strengths are never written either. */
+    if (!w->has_sky_light) return;
+    /* the clear-weather timer pins both timers to 1 or 2 so an active storm ends on the next decrement, and the
+     * regular timers then run in the same tick (no else). Strengths step in double precision. */
     w->prev_rain_strength = w->rain_strength;
     w->prev_thunder_strength = w->thunder_strength;
-    if (w->has_sky_light && w->dimension == 0) {
+    if (w->derived_from) {
+        /* a WorldServerMulti with sky light (a mod's dimension): DerivedWorldInfo's getters are the overworld's and its
+         * setters are empty, so of the timers only the draws are left; the strengths follow the overworld's flags */
+        const WorldInfo *in = &w->derived_from->info;
+        if (gamerule_int(w, "doWeatherCycle", 1)) {
+            if (in->thunder_time <= 0) jr_next_int_n(&w->rand, in->thundering ? 12000 : 168000);
+            if (in->rain_time <= 0) jr_next_int_n(&w->rand, in->raining ? 12000 : 168000);
+        }
+        w->thunder_strength = clampf((float)((double)w->thunder_strength + (in->thundering ? 0.01 : -0.01)), 0, 1);
+        w->rain_strength = clampf((float)((double)w->rain_strength + (in->raining ? 0.01 : -0.01)), 0, 1);
+        return;
+    }
+    {
         if (gamerule_int(w, "doWeatherCycle", 1)) {
             if (w->info.clear_weather_time > 0) {
                 w->info.clear_weather_time--;
@@ -2822,8 +3207,24 @@ void world_tick(World *w) {
         w->thunder_strength = clampf((float)((double)w->thunder_strength + (w->info.thundering ? 0.01 : -0.01)), 0, 1);
         w->rain_strength = clampf((float)((double)w->rain_strength + (w->info.raining ? 0.01 : -0.01)), 0, 1);
     }
+}
+
+/* the rest of WorldServer.tick's clock: calculateSkylightSubtracted(1.0f) from the time as it was, then the clock moves,
+ * then tickUpdates */
+void world_tick_after_weather(World *w) {
     world_calculate_skylight_subtracted(w, 1.0f);
+    /* DerivedWorldInfo.setWorldTotalTime / setWorldTime are empty: a WorldServerMulti cannot advance the clock,
+     * the overworld does it for every dimension (the server copies the result across before this call). */
+    if (!w->derived_from) {
+        w->info.total_time++;
+        if (gamerule_int(w, "doDaylightCycle", 1)) w->info.world_time++;
+    }
     tick_updates(w);
+}
+
+void world_tick(World *w) {
+    world_update_weather(w);
+    world_tick_after_weather(w);
 }
 
 /* ------------------------------------------------------------------ redstone queries */
@@ -2872,8 +3273,6 @@ int world_get_indirect_power(World *w, int x, int y, int z) {
     }
     return n;
 }
-
-int world_is_block_indirectly_powered(World *w, int x, int y, int z) { return world_get_indirect_power(w, x, y, z) > 0; }
 
 /* ------------------------------------------------------------------ the world border
  * net.minecraft.world.border.WorldBorder, one per World (world.h). The arithmetic is vanilla's to the cast: the
@@ -3062,12 +3461,19 @@ int world_border_allows(World *w, int x, int z) {
 }
 
 /* ------------------------------------------------------------------ collision / ray tracing */
-void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
-    int x0 = floor_i(area.minX) - 1, x1 = (int)ceil(area.maxX) + 1;
-    int y0 = floor_i(area.minY) - 1, y1 = (int)ceil(area.maxY) + 1;
-    int z0 = floor_i(area.minZ) - 1, z1 = (int)ceil(area.maxZ) + 1;
-    Entity *saved_entity = g_block_collision_entity;   /* Block.addCollisionBoxToList receives the entity */
-    g_block_collision_entity = e;
+/* SC_COLLIDE=0 gathers the boxes block by block through world_get_state as before (a measuring arm);
+ * SC_COLLIDE_CHECK=1 gathers every list both ways and logs any call whose lists differ. */
+static int g_collide_fast = 1, g_collide_check = 0;
+
+/* World.getCollisionBoxes' block half. A column's blocks are read from its chunk's sections directly - the chunk
+ * looked up once, as world_get_state's first read in it would - and a block stored as air, or every block of a
+ * section that does not exist, is passed over without the call: air's addCollisionBoxToList adds nothing anywhere
+ * (block_collides_never), and nothing else happens for it. Every other block is asked as before, in the same order,
+ * so the list is the same list. */
+static void collision_blocks(World *w, Entity *e, AABB area, BoxList *out, int fast) {
+    int x0 = floor_i(area.minX) - 1, x1 = ceil_i(area.maxX) + 1;
+    int y0 = floor_i(area.minY) - 1, y1 = ceil_i(area.maxY) + 1;
+    int z0 = floor_i(area.minZ) - 1, z1 = ceil_i(area.maxZ) + 1;
     /* the world border: an entity inside it (isInsideWorldBorder, with a block of slack by isOutsideBorder) meets
      * every block position the border excludes as stone, which is the whole of how the border stops anything.
      * isOutsideBorder is brought up to date on the way, for every block visited (as vanilla does it). */
@@ -3078,13 +3484,43 @@ void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
     /* WorldBorder.contains(BlockPos) per block, with the extents read once for the call */
     double bx0 = inside ? wb_min_x(wb) : 0, bx1 = inside ? wb_max_x(wb) : 0;
     double bz0 = inside ? wb_min_z(wb) : 0, bz1 = inside ? wb_max_z(wb) : 0;
+    /* the plain accessors are what a mesh build's view and section cache stand in for; no build gathers boxes, but
+     * the fast path is taken only where world_get_state reads the chunks itself */
+    if (fast && w->rendered && (tls_view || tls_scache)) fast = 0;
+    const Block *air = bs_block(BS_AIR);
+    if (fast && !block_collides_never(air)) fast = 0;
+    const Block *unit_last = NULL;
+    int unit = 0;
     for (int x = x0; x < x1; x++) {
         for (int z = z0; z < z1; z++) {
             int edge_x = x == x0 || x == x1 - 1, edge_z = z == z0 || z == z1 - 1;
             if ((edge_x && edge_z) || !is_block_loaded(w, x, z)) continue;
             int walled = inside && !((double)(x + 1) > bx0 && (double)x < bx1 && (double)(z + 1) > bz0 && (double)z < bz1);
-            for (int y = y0; y < y1; y++) {
-                if ((edge_x || edge_z) && y == y1 - 1) continue;
+            int ytop = (edge_x || edge_z) ? y1 - 1 : y1;   /* the edge columns stop a block short */
+            if (fast && !walled) {
+                if (y0 < ytop && e && was_outside == inside) e->outside_border = !inside;
+                /* world_get_state: positions outside the world are air without a look-up; the first one inside
+                 * looks the chunk up (and so takes it off the unload queue) */
+                int ya = y0 < 0 ? 0 : y0, yb = ytop > 256 ? 256 : ytop;
+                if (ya >= yb || x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000) continue;
+                Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+                if (!c) continue;
+                int lx = x & 15, lz = z & 15;
+                for (int y = ya; y < yb; y++) {
+                    const ChunkSection *sec = c->sections[y >> 4];
+                    if (!sec) { y |= 15; continue; }   /* the rest of this section is air */
+                    uint16_t v = sec->blocks[SIDX(lx, y, lz)];
+                    if (!v) continue;
+                    BState s = block_state_from_legacy(v >> 4, v & 15);
+                    const Block *b = bs_block(s);
+                    /* a whole-block box (stone, dirt, planks): the default calls' own box and test, made here */
+                    if (b != unit_last) { unit_last = b; unit = block_collision_unit_cube(b); }
+                    if (unit) block_add_box_if_intersects(x, y, z, area, out, aabb(0, 0, 0, 1, 1, 1));
+                    else b->cls->add_collision_boxes(b, s, w, x, y, z, area, out);
+                }
+                continue;
+            }
+            for (int y = y0; y < ytop; y++) {
                 if (e && was_outside == inside) e->outside_border = !inside;
                 if (walled) { stone->cls->add_collision_boxes(stone, stone->default_state, w, x, y, z, area, out); continue; }
                 BState s = world_get_state(w, x, y, z);
@@ -3092,6 +3528,30 @@ void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
                 b->cls->add_collision_boxes(b, s, w, x, y, z, area, out);
             }
         }
+    }
+}
+
+static int boxlists_equal(const BoxList *a, const BoxList *b) {
+    if (a->count != b->count) return 0;
+    for (int i = 0; i < a->count; i++)
+        if (memcmp(&a->boxes[i], &b->boxes[i], sizeof(AABB))) return 0;
+    return 1;
+}
+
+void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
+    Entity *saved_entity = g_block_collision_entity;   /* Block.addCollisionBoxToList receives the entity */
+    g_block_collision_entity = e;
+    if (g_collide_check) {
+        BoxList plain = {0}, fast = {0};
+        collision_blocks(w, e, area, &plain, 0);
+        collision_blocks(w, e, area, &fast, 1);
+        if (!boxlists_equal(&plain, &fast))
+            log_warn("SC_COLLIDE_CHECK: %d boxes against %d at %.3f %.3f %.3f", fast.count, plain.count, area.minX, area.minY, area.minZ);
+        for (int i = 0; i < plain.count; i++) boxlist_add(out, plain.boxes[i]);
+        free(plain.boxes);
+        free(fast.boxes);
+    } else {
+        collision_blocks(w, e, area, out, g_collide_fast);
     }
     g_block_collision_entity = saved_entity;
     entity_collect_collision_boxes(w, e, area, out);
@@ -3107,8 +3567,8 @@ int world_collides_with_any(World *w, Entity *e, AABB area) {
 
 /* World.checkBlockCollision: any block that is not air in the box */
 int world_check_block_collision(World *w, AABB bb) {
-    int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
-    int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
+    int x0 = floor_i(bb.minX), x1 = ceil_i(bb.maxX), y0 = floor_i(bb.minY), y1 = ceil_i(bb.maxY);
+    int z0 = floor_i(bb.minZ), z1 = ceil_i(bb.maxZ);
     for (int x = x0; x < x1; x++)
         for (int y = y0; y < y1; y++)
             for (int z = z0; z < z1; z++)
@@ -3117,8 +3577,8 @@ int world_check_block_collision(World *w, AABB bb) {
 }
 
 int world_is_material_in_bb(World *w, AABB bb, const Material *m) {
-    int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
-    int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
+    int x0 = floor_i(bb.minX), x1 = ceil_i(bb.maxX), y0 = floor_i(bb.minY), y1 = ceil_i(bb.maxY);
+    int z0 = floor_i(bb.minZ), z1 = ceil_i(bb.maxZ);
     for (int x = x0; x < x1; x++)
         for (int y = y0; y < y1; y++)
             for (int z = z0; z < z1; z++)
@@ -3126,11 +3586,9 @@ int world_is_material_in_bb(World *w, AABB bb, const Material *m) {
     return 0;
 }
 
-int world_contains_material(World *w, AABB bb, const Material *m) { return world_is_material_in_bb(w, bb, m); }
-
 int world_is_flammable_within(World *w, AABB bb) {
-    int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
-    int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
+    int x0 = floor_i(bb.minX), x1 = ceil_i(bb.maxX), y0 = floor_i(bb.minY), y1 = ceil_i(bb.maxY);
+    int z0 = floor_i(bb.minZ), z1 = ceil_i(bb.maxZ);
     if (!world_is_area_loaded(w, x0, y0, z0, x1, y1, z1)) return 0;
     for (int x = x0; x < x1; x++)
         for (int y = y0; y < y1; y++)
@@ -3230,6 +3688,7 @@ void world_mark_render_dirty(World *w, int x0, int y0, int z0, int x1, int y1, i
                 for (int sy = (y0 - 1) >> 4; sy <= (y1 + 1) >> 4; sy++)
                     if (sy >= 0 && sy < CHUNK_SECTIONS) c->dirty_sections[sy] = 1;
             }
+        w->render_dirty_gen++;
     }
 }
 
@@ -3477,8 +3936,8 @@ static World **g_open_worlds;
 static int g_open_world_count, g_open_world_cap;
 static volatile int g_open_worlds_lock;
 
-static void open_worlds_lock(void) { while (__atomic_exchange_n(&g_open_worlds_lock, 1, __ATOMIC_ACQUIRE)) {} }
-static void open_worlds_unlock(void) { __atomic_store_n(&g_open_worlds_lock, 0, __ATOMIC_RELEASE); }
+static void open_worlds_lock(void) { while (sc_atomic_exchange_n(&g_open_worlds_lock, 1, SC_ATOMIC_ACQUIRE)) {} }
+static void open_worlds_unlock(void) { sc_atomic_store_n(&g_open_worlds_lock, 0, SC_ATOMIC_RELEASE); }
 
 void world_adopt(World *w) {
     if (!w) return;
@@ -3513,6 +3972,22 @@ static World *world_alloc(const char *dir, int dimension) {
     gw_notify_neighbors_fn = gen_notify_neighbors;
     gw_tile_mark_dirty_fn = gen_tile_mark_dirty;
     gw_immediate_tick_fn = gen_immediate_tick;
+    static int switches_read;
+    if (!switches_read) {
+        switches_read = 1;
+        const char *e = getenv("SC_CHUNKCACHE");
+        if (e) g_chunk_cache_on = atoi(e) != 0;
+        e = getenv("SC_LIGHTWIN");
+        if (e) g_light_win_on = atoi(e) != 0;
+        e = getenv("SC_COLLIDE");
+        if (e) g_collide_fast = atoi(e) != 0;
+        e = getenv("SC_OBSERVER_SKIP");
+        if (e) g_observer_skip = atoi(e) != 0;
+        g_observer_check = getenv("SC_OBSERVER_CHECK") != NULL;
+        g_collide_check = getenv("SC_COLLIDE_CHECK") != NULL;
+        e = getenv("SC_LIGHTPREFILL");
+        if (e) g_light_prefill = atoi(e) != 0;
+    }
     World *w = xcalloc(1, sizeof *w);
     world_adopt(w);
     snprintf(w->dir, sizeof w->dir, "%s", dir ? dir : "");
@@ -3530,7 +4005,13 @@ World *world_open(const char *dir, int dimension) {
     gen_prewarm();          /* nothing lazily initialised in the generator may first run on a worker */
     World *w = world_alloc(dir, dimension);
     if (!world_load_info(dir, &w->info)) {
-        log_warn("no readable level.dat in %s", dir);
+        /* SaveHandler.loadWorldInfo: no level.dat (nor level.dat_old) is simply no world yet - the caller is about to
+         * create one (--new-world, a new single-player world, a dedicated server's first start) - and returns null
+         * quietly; only a file that is there and cannot be read is worth a warning */
+        char ld[1100], lo[1100];
+        snprintf(ld, sizeof ld, "%s/level.dat", dir ? dir : "");
+        snprintf(lo, sizeof lo, "%s/level.dat_old", dir ? dir : "");
+        if (file_exists(ld) || file_exists(lo)) log_warn("no readable level.dat in %s", dir);
         world_disown(w);
         free(w);
         return NULL;
@@ -3549,13 +4030,25 @@ World *world_open(const char *dir, int dimension) {
         snprintf(dd, sizeof dd, "%s/DIM%d", dir, dimension);
         dir_create_all(dd);
     }
-    w->rain_strength = w->prev_rain_strength = w->info.raining ? 1.0f : 0.0f;
-    w->thunder_strength = w->prev_thunder_strength = w->info.thundering ? 1.0f : 0.0f;
+    world_initial_weather(w);
     w->generator = gen_create(w->info.generator_name, w->info.generator_options, w->info.seed, dimension, w->info.map_features);
     world_calculate_skylight_subtracted(w, 1.0f);
     world_border(w);   /* WorldServer.init: the overworld's border from level.dat, its resize timed from now */
+    if (g_world_portal_load_hook) g_world_portal_load_hook(w);   /* portal.h: a save's portals, when it has any */
     log_info("opened world '%s' (seed %lld, generator %s)", w->info.level_name, (long long)w->info.seed, w->info.generator_name);
     return w;
+}
+
+/* World.calculateInitialWeather, from the WorldServer constructor: full rain when WorldInfo says it rains, and full
+ * thunder only when it also rains. The previous strengths are Java's 0 - which only a world without sky light keeps
+ * (World.updateWeather never writes them there), so one with sky light starts with them equal, as its first
+ * updateWeather leaves them. A WorldServerMulti reads the flags through DerivedWorldInfo: the overworld's. */
+void world_initial_weather(World *w) {
+    const WorldInfo *in = w->derived_from ? &w->derived_from->info : &w->info;
+    w->rain_strength = in->raining ? 1.0f : 0.0f;
+    w->thunder_strength = in->raining && in->thundering ? 1.0f : 0.0f;
+    w->prev_rain_strength = w->has_sky_light ? w->rain_strength : 0.0f;
+    w->prev_thunder_strength = w->has_sky_light ? w->thunder_strength : 0.0f;
 }
 
 World *g_world_creating;   /* world.h */
@@ -3579,10 +4072,10 @@ World *world_open_from(const char *dir, int dimension, const World *base) {
         snprintf(dd, sizeof dd, "%s/DIM%d", dir, dimension);
         dir_create_all(dd);
     }
-    w->rain_strength = w->prev_rain_strength = w->info.raining ? 1.0f : 0.0f;
-    w->thunder_strength = w->prev_thunder_strength = w->info.thundering ? 1.0f : 0.0f;
+    world_initial_weather(w);
     w->generator = gen_create(w->info.generator_name, w->info.generator_options, w->info.seed, dimension, w->info.map_features);
     world_calculate_skylight_subtracted(w, 1.0f);
+    if (g_world_portal_load_hook) g_world_portal_load_hook(w);
     log_info("opened dimension %d of '%s' (seed %lld, generator %s)", dimension, w->info.level_name, (long long)w->info.seed, w->info.generator_name);
     return w;
 }
@@ -3639,6 +4132,7 @@ void world_save_all(World *w) {
     structs_file_writer = world_write_nbt_file;
     structs_save_data(w->generator, w);     /* WorldServer.saveLevel: mapStorage.saveAllData() (structure starts) */
     if (g_mods_world_hook) g_mods_world_hook(w, 1);   /* WorldEvent.Save: the mods' saved data */
+    if (w->portals && g_world_portal_save_hook) g_world_portal_save_hook(w);   /* portal.h */
 }
 
 /* Autosave without the frame hitch of writing every loaded chunk at once: continues where the last call stopped and
@@ -3668,9 +4162,15 @@ int world_save_incremental(World *w, double budget_seconds) {
     save_level_dat(w);
     structs_file_writer = world_write_nbt_file;
     structs_save_data(w->generator, w);
+    if (w->portals && g_world_portal_save_hook) g_world_portal_save_hook(w);
     return saved;
 }
 
+/* portal.h: a world's portals read from its save as it opens (set at start-up: portal_init), written with it, and
+ * freed with it (set with the first portal set made) */
+void (*g_world_portal_load_hook)(World *w);
+void (*g_world_portal_save_hook)(World *w);
+void (*g_world_portals_free_hook)(World *w);
 /* mods.h: a world is going away (the mods' tile entities in it are forgotten); NULL without the mod layer */
 void (*g_mods_world_closed_hook)(World *w);
 /* mods.h: WorldEvent.Load / Save / Unload (0, 1, 2); NULL without the mod layer */
@@ -3701,8 +4201,12 @@ void world_close(World *w) {
     if (w->dropped) { jls_free(w->dropped); free(w->dropped); }
     if (w->loaded_order) { free(w->loaded_order->key); free(w->loaded_order); }
     free(w->ticks);
+    free(w->tick_set);
+    if (w->nav_cache) { free(w->nav_cache->v); free(w->nav_cache); }
     free(w->block_events[0]);
     free(w->block_events[1]);
+    free(w->teleporter.cache);
+    if (w->portals && g_world_portals_free_hook) g_world_portals_free_hook(w);
     gen_destroy(w->generator);
     nbt_free(w->info.raw);
     free(w->rule_cache);

@@ -2,10 +2,8 @@
  * (Minecraft 1.12.2), bit-exact with the Java double arithmetic. */
 #include "gen_biome.h"
 #include "cpu.h"
+#include "simd.h"
 #include <string.h>
-#if SC_X86_SIMD
-#include <immintrin.h>
-#endif
 
 #ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
@@ -129,80 +127,15 @@ static void improved_populate_plain(const NoiseImproved *g, double *arr, double 
  * last_py"), so every k of a run that shares a cell reuses the lerps made with the dy of the run's first k. Those
  * runs are fixed by k alone, so they are worked out once per call ("lead").
  *
- * The y loop's tail - two lerps in y, one in z, the scaled add into arr - is then a straight run over k, which the
- * SIMD versions below do two (SSE2) or four (AVX) elements at a time with the identical sequence of IEEE
- * operations (no FMA anywhere: Java rounds the multiply and the add separately). */
+ * The y loop's tail - two lerps in y, one in z, the scaled add into arr - is then a straight run over k: a kernel of
+ * src/simd.c (simd_noise_tail), whose versions do two (SSE2, NEON), four (AVX) or a vector's worth (RVV) of
+ * elements at a time with the identical sequence of IEEE operations (no FMA anywhere: Java rounds the multiply and
+ * the add separately). */
 #define NOISE_TAB_Y 64
 #define NOISE_TAB_Z 32
 
-typedef void (*NoiseTail)(double *arr, const double *l1, const double *l2, const double *l3, const double *l4,
-                          const double *fy, double fz, double inv, int n);
-
-static void noise_tail_c(double *arr, const double *l1, const double *l2, const double *l3, const double *l4,
-                         const double *fy, double fz, double inv, int n) {
-    for (int k = 0; k < n; k++) {
-        double m1 = lerp(fy[k], l1[k], l2[k]);
-        double m2 = lerp(fy[k], l3[k], l4[k]);
-        double v = lerp(fz, m1, m2);
-        arr[k] = arr[k] + v * inv;
-    }
-}
-
-#if SC_X86_SIMD
-/* lerp(t, a, b) = a + t * (b - a): subtract, multiply, add, each rounded, as in Java */
-#define LERP2(t, a, b) _mm_add_pd((a), _mm_mul_pd((t), _mm_sub_pd((b), (a))))
-#define LERP4(t, a, b) _mm256_add_pd((a), _mm256_mul_pd((t), _mm256_sub_pd((b), (a))))
-
-static void noise_tail_sse2(double *arr, const double *l1, const double *l2, const double *l3, const double *l4,
-                            const double *fy, double fz, double inv, int n) {
-    __m128d vfz = _mm_set1_pd(fz), vinv = _mm_set1_pd(inv);
-    int k = 0;
-    for (; k + 2 <= n; k += 2) {
-        __m128d t = _mm_loadu_pd(fy + k);
-        __m128d a = _mm_loadu_pd(l1 + k);
-        __m128d m1 = LERP2(t, a, _mm_loadu_pd(l2 + k));
-        __m128d c = _mm_loadu_pd(l3 + k);
-        __m128d m2 = LERP2(t, c, _mm_loadu_pd(l4 + k));
-        __m128d v = LERP2(vfz, m1, m2);
-        _mm_storeu_pd(arr + k, _mm_add_pd(_mm_loadu_pd(arr + k), _mm_mul_pd(v, vinv)));
-    }
-    noise_tail_c(arr + k, l1 + k, l2 + k, l3 + k, l4 + k, fy + k, fz, inv, n - k);
-}
-
-CPU_TARGET("avx")
-static void noise_tail_avx(double *arr, const double *l1, const double *l2, const double *l3, const double *l4,
-                           const double *fy, double fz, double inv, int n) {
-    __m256d vfz = _mm256_set1_pd(fz), vinv = _mm256_set1_pd(inv);
-    int k = 0;
-    for (; k + 4 <= n; k += 4) {
-        __m256d t = _mm256_loadu_pd(fy + k);
-        __m256d a = _mm256_loadu_pd(l1 + k);
-        __m256d m1 = LERP4(t, a, _mm256_loadu_pd(l2 + k));
-        __m256d c = _mm256_loadu_pd(l3 + k);
-        __m256d m2 = LERP4(t, c, _mm256_loadu_pd(l4 + k));
-        __m256d v = LERP4(vfz, m1, m2);
-        _mm256_storeu_pd(arr + k, _mm256_add_pd(_mm256_loadu_pd(arr + k), _mm256_mul_pd(v, vinv)));
-    }
-    for (; k < n; k++) {
-        double m1 = lerp(fy[k], l1[k], l2[k]);
-        double m2 = lerp(fy[k], l3[k], l4[k]);
-        double v = lerp(fz, m1, m2);
-        arr[k] = arr[k] + v * inv;
-    }
-}
-#endif
-
-static NoiseTail noise_tail_pick(void) {
-#if SC_X86_SIMD
-    unsigned f = cpu_features();
-    if (f & CPU_AVX) return noise_tail_avx;
-    if (f & CPU_SSE2) return noise_tail_sse2;
-#endif
-    return noise_tail_c;
-}
-
 static void improved_populate3(const NoiseImproved *g, double *arr, double x, double y, double z, int xs, int ys, int zs,
-                               double sx, double sy, double sz, double amp, NoiseTail tail) {
+                               double sx, double sy, double sz, double amp, SimdNoiseTail tail) {
     const int *p = g->p;
     double inv = 1.0 / amp;
     int pyv[NOISE_TAB_Y];
@@ -267,7 +200,7 @@ static void improved_populate3(const NoiseImproved *g, double *arr, double x, do
 }
 
 static void improved_populate(const NoiseImproved *g, double *arr, double x, double y, double z, int xs, int ys, int zs,
-                              double sx, double sy, double sz, double amp, NoiseTail tail) {
+                              double sx, double sy, double sz, double amp, SimdNoiseTail tail) {
     if (ys == 1 || ys > NOISE_TAB_Y || zs > NOISE_TAB_Z)
         improved_populate_plain(g, arr, x, y, z, xs, ys, zs, sx, sy, sz, amp);
     else
@@ -282,7 +215,7 @@ void noise_octaves_init(NoiseOctaves *o, JRandom *r, int octaves) {
 
 void noise_octaves_gen3(const NoiseOctaves *o, double *arr, int x, int y, int z, int xs, int ys, int zs, double sx, double sy, double sz) {
     memset(arr, 0, sizeof(double) * (size_t)xs * (size_t)ys * (size_t)zs);
-    NoiseTail tail = noise_tail_pick();
+    SimdNoiseTail tail = simd_noise_tail();
     double amp = 1.0;
     for (int i = 0; i < o->count; i++) {
         double dx = (double)x * amp * sx;

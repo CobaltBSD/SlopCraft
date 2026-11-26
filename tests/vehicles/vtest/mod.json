@@ -1,0 +1,7 @@
+{
+    "id": "vtest",
+    "name": "Bodies API test",
+    "version": "1.0.0",
+    "description": "The checks of sc.bodies, sc.physics and the world queries behind them (tests/test_vehicles.c).",
+    "entry": "init.lua"
+}

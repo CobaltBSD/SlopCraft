@@ -88,6 +88,7 @@ void options_defaults(Options *o) {
     o->fbo_enable = o->snooper_enabled = o->use_vbo = o->use_native_transport = o->realms_notifications = 1;
     for (int i = 0; i < 7; i++) o->model_parts[i] = 1;   /* setModelParts starts with every part */
     o->tutorial_step = TUTORIAL_MOVEMENT;
+    o->memory_profile = 1;   /* balanced */
     for (int i = 0; i < KB_COUNT; i++) {
         o->keys[i].name = KEY_DEFAULTS[i].name;
         o->keys[i].category = KEY_DEFAULTS[i].category;
@@ -189,6 +190,10 @@ int options_set(Options *o, const char *k, const char *v) {
     else if (!strcmp(k, "enableWeakAttacks")) o->enable_weak_attacks = parse_bool(v);
     else if (!strcmp(k, "autoJump")) o->auto_jump = parse_bool(v);
     else if (!strcmp(k, "narrator")) o->narrator = atoi(v);
+    else if (!strcmp(k, "slopcraftMemoryProfile")) {   /* SlopCraft's own line (memprofile.h), not vanilla's */
+        o->memory_profile = !strcmp(v, "low") ? 0 : !strcmp(v, "high") ? 2 : 1;
+        known = 0;
+    }
     else if (!strncmp(k, "key_", 4)) {
         int found = 0;
         for (int i = 0; i < o->key_count; i++)
@@ -232,7 +237,42 @@ void options_load(Options *o, const char *path) {
     }
     free(text);
     if (o->render_distance < 2) o->render_distance = 2;
-    if (o->render_distance > 32) o->render_distance = 32;
+    /* what the file asked for, up to the most a mod can raise the maximum to (options_set_view_max), then held to
+     * the maximum in force - vanilla's 32 until a mod has said otherwise */
+    g_view_wanted = o->render_distance > OPT_VIEW_MAX_LIMIT ? OPT_VIEW_MAX_LIMIT : o->render_distance;
+    if (o->render_distance > g_view_max) o->render_distance = g_view_max;
+}
+
+/* options.h: the render distance's maximum (sc.view.set_max_distance, mod_lua_view.c) */
+int g_view_max = OPT_VIEW_VANILLA_MAX;
+int g_view_wanted;
+int g_view_sim = OPT_VIEW_VANILLA_MAX;
+volatile int g_view_pending;
+
+int options_set_view_distance(Options *o, int n) {
+    if (n < 2) n = 2;
+    if (n > g_view_max) n = g_view_max;
+    g_view_wanted = 0;          /* a distance chosen now replaces what options.txt asked for */
+    if (n == o->render_distance) return 0;
+    o->render_distance = n;
+    g_view_pending = 1;
+    return 1;
+}
+
+int options_set_view_max(Options *o, int n) {
+    if (n < OPT_VIEW_VANILLA_MAX) n = OPT_VIEW_VANILLA_MAX;
+    if (n > OPT_VIEW_MAX_LIMIT) n = OPT_VIEW_MAX_LIMIT;
+    int old = o->render_distance;
+    g_view_max = n;
+    /* the distance options.txt asked for, the first time a maximum lets it in: a game started with a mod that raises
+     * the maximum comes back at the distance it was left at, not at 32 (the file is read before the mods load) */
+    if (g_view_wanted > o->render_distance) {
+        o->render_distance = g_view_wanted < n ? g_view_wanted : n;
+        if (o->render_distance == g_view_wanted) g_view_wanted = 0;
+    }
+    if (o->render_distance > n) o->render_distance = n;
+    if (o->render_distance != old) g_view_pending = 1;
+    return o->render_distance != old;
 }
 
 /* Float.toString: the shortest decimal that reads back as the same float, "1.0" style between 1e-3 and 1e7, else
@@ -393,6 +433,10 @@ char *options_text(const Options *o) {
         ot_printf(f, "soundCategory_%s:%s\n", SOUND_CATEGORY_NAMES[i], f1);
     }
     for (int i = 0; i < 7; i++) ot_printf(f, "modelPart_%s:%s\n", MODEL_PART_NAMES[i], B(o->model_parts[i]));
+    /* SlopCraft's memory profile, after everything vanilla writes and only when it was chosen: a file the player
+     * never changed it in stays line for line what vanilla's saveOptions produces */
+    if (o->memory_profile == 0 || o->memory_profile == 2)
+        ot_printf(f, "slopcraftMemoryProfile:%s\n", o->memory_profile == 0 ? "low" : "high");
     #undef B
     return t.s;
 }

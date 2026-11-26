@@ -3,7 +3,7 @@
  * Covers the invariants a save file depends on (getStateFromMeta / getMetaFromState round-trips for every
  * registered block) plus hand-checked behaviour ported from the decompiled 1.12.2 client.
  * World: flat_test, the generated superflat world declared in tests/testworlds.h, opened read-only - never
- * 1.12.2/saves. It is created on demand; tools/testworlds.sh makes the whole of build/testgame.
+ * the user's saves. It is created on demand; tests/testworlds.sh makes the whole of build/testgame.
  *
  * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
@@ -19,6 +19,8 @@
 #include "../src/tile_tick.h"
 #include "testworlds.h"
 #include "../src/crafting.h"
+#include "../src/ultrafps.h"
+#include <time.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1110,7 +1112,7 @@ static void test_tile_items(World *w, Player *p) {
     CHECK("scheduled tick next to an unloaded chunk kept; powered/unpowered repeater equal; none in an unloaded chunk",
           edge == 1 && assoc == 1 && unloaded == 1 && world_is_update_scheduled(w, ex, Y, ez, block_by_id(94)) &&
           !world_is_block_tick_pending(w, ex, Y, ez, block_by_id(93)), "edge %d assoc %d unloaded %d", edge, assoc, unloaded);
-    w->tick_count = saved;
+    world_truncate_scheduled_ticks(w, saved);
 
     /* EntityPlayer.canPlayerEdit in adventure mode: CanPlaceOn names the block the item is placed against */
     set_block(w, X, Y - 1, Z, 1, 0);
@@ -1408,6 +1410,104 @@ static void test_parity_sweep_blocks(World *w, Player *p) {
     clear_area(w, EX, EY, EZ, EX, EY, EZ);
 }
 
+/* ------------------------------------------------------------------ UltraFPS Turbo Redstone */
+/* The same random layout of wire, raised wire, redstone blocks and stone built twice - with vanilla's wire and with
+ * Turbo Redstone (ultrafps.h) - then its sources switched on and off many times: every wire must come to rest at the
+ * same power both ways (Turbo changes the transient, never where the wire settles). Then a 32 x 32 sheet of wire fed
+ * from one corner, switched, timed both ways. */
+enum { TW_X = 24, TW_Z = 24, TW_N = 20, TW_Y = 5 };
+static unsigned tw_rng;
+static unsigned tw_next(void) { tw_rng = tw_rng * 1103515245u + 12345u; return tw_rng >> 16; }
+static uint64_t tw_powers(World *w, int n) {   /* FNV-1a over the power (or -1) of every wire cell */
+    uint64_t h = 1469598103934665603ull;
+    for (int x = 0; x < n; x++)
+        for (int z = 0; z < n; z++)
+            for (int y = TW_Y; y <= TW_Y + 1; y++) {
+                BState s = world_get_state(w, TW_X + x, y, TW_Z + z);
+                int v = BS_ID(s) == ID_REDSTONE_WIRE ? bs_get(s, &PROP_POWER15) : -1;
+                h ^= (uint64_t)(v + 1);
+                h *= 1099511628211ull;
+            }
+    return h;
+}
+static void tw_clear(World *w, int n) {
+    clear_area(w, TW_X - 1, TW_Y, TW_Z - 1, TW_X + n, TW_Y + 2, TW_Z + n);
+    floor_at(w, TW_X - 1, TW_Z - 1, TW_X + n, TW_Z + n, TW_Y - 1);
+}
+/* the random layout and its switching; the hashes after the build and after each round of switching */
+static void tw_random_run(World *w, uint64_t out[6]) {
+    BState wire = block_by_id(ID_REDSTONE_WIRE)->default_state, rblock = block_by_id(152)->default_state;
+    BState stone = block_by_id(1)->default_state;
+    tw_clear(w, TW_N);
+    tw_rng = 12345;
+    for (int x = 0; x < TW_N; x++)
+        for (int z = 0; z < TW_N; z++) {
+            unsigned r = tw_next() % 100;
+            if (r < 55) world_set_state(w, TW_X + x, TW_Y, TW_Z + z, wire, SET_DEFAULT);
+            else if (r < 68) {
+                world_set_state(w, TW_X + x, TW_Y, TW_Z + z, stone, SET_DEFAULT);
+                world_set_state(w, TW_X + x, TW_Y + 1, TW_Z + z, wire, SET_DEFAULT);
+            } else if (r < 71) world_set_state(w, TW_X + x, TW_Y, TW_Z + z, rblock, SET_DEFAULT);
+        }
+    out[0] = tw_powers(w, TW_N);
+    for (int round = 1; round < 6; round++) {
+        for (int k = 0; k < 12; k++) {
+            int x = (int)(tw_next() % TW_N), z = (int)(tw_next() % TW_N);
+            int id = BS_ID(world_get_state(w, TW_X + x, TW_Y, TW_Z + z));
+            if (id == 152) world_set_air(w, TW_X + x, TW_Y, TW_Z + z);
+            else if (id == 0 || id == ID_REDSTONE_WIRE) world_set_state(w, TW_X + x, TW_Y, TW_Z + z, rblock, SET_DEFAULT);
+        }
+        out[round] = tw_powers(w, TW_N);
+    }
+}
+static double tw_sheet_run(World *w, uint64_t *on, uint64_t *off) {   /* CPU seconds of 20 switchings */
+    BState wire = block_by_id(ID_REDSTONE_WIRE)->default_state, rblock = block_by_id(152)->default_state;
+    tw_clear(w, 32);
+    for (int x = 0; x < 32; x++)
+        for (int z = 0; z < 32; z++) world_set_state(w, TW_X + x, TW_Y, TW_Z + z, wire, SET_DEFAULT);
+    clock_t c0 = clock();
+    for (int i = 0; i < 10; i++) {
+        world_set_state(w, TW_X - 1, TW_Y, TW_Z, rblock, SET_DEFAULT);
+        if (i == 0) *on = tw_powers(w, 32);
+        world_set_air(w, TW_X - 1, TW_Y, TW_Z);
+        if (i == 0) *off = tw_powers(w, 32);
+    }
+    double secs = (double)(clock() - c0) / CLOCKS_PER_SEC;
+    tw_clear(w, 32);
+    clear_area(w, TW_X - 1, TW_Y - 1, TW_Z - 1, TW_X + 32, TW_Y - 1, TW_Z + 32);
+    return secs;
+}
+static void test_turbo_wire(World *w) {
+    int saved_flag = g_ultrafps;
+    UltraSettings saved = g_ultra;
+    uint64_t van[6], tur[6], off[6];
+    g_ultrafps = 0;
+    tw_random_run(w, van);
+    g_ultrafps = 1;
+    ultra_defaults(&g_ultra);
+    g_ultra.turbo_wire = 1;
+    tw_random_run(w, tur);
+    g_ultra.turbo_wire = 0;     /* the mode on, the setting off: vanilla's wire */
+    tw_random_run(w, off);
+    int same = 1, same_off = 1;
+    for (int i = 0; i < 6; i++) { same &= van[i] == tur[i]; same_off &= van[i] == off[i]; }
+    CHECK("turbo redstone: a random layout rests at vanilla's powers", same, "%016llx %016llx",
+          (unsigned long long)van[5], (unsigned long long)tur[5]);
+    CHECK("turbo redstone: the setting off is vanilla's wire", same_off, "");
+    uint64_t von, voff, ton, toff;
+    g_ultrafps = 0;
+    double tv = tw_sheet_run(w, &von, &voff);
+    g_ultrafps = 1;
+    g_ultra.turbo_wire = 1;
+    double tt = tw_sheet_run(w, &ton, &toff);
+    CHECK("turbo redstone: a 32x32 sheet fed from a corner rests at vanilla's powers", von == ton && voff == toff, "");
+    printf("turbo redstone: 32x32 sheet, 10 on/off switchings: vanilla %.1f ms, turbo %.1f ms CPU\n", tv * 1e3, tt * 1e3);
+    tw_clear(w, TW_N);
+    clear_area(w, TW_X - 1, TW_Y - 1, TW_Z - 1, TW_X + TW_N, TW_Y - 1, TW_Z + TW_N);
+    g_ultra = saved;
+    g_ultrafps = saved_flag;
+}
+
 World *g_test_world;
 
 int main(int argc, char **argv) {
@@ -1452,6 +1552,7 @@ int main(int argc, char **argv) {
     test_tile_items(w, p);
     test_cauldron_full_inventory(w, p);
     test_parity_sweep_blocks(w, p);
+    test_turbo_wire(w);
 
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

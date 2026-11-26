@@ -44,73 +44,7 @@
 #include "util.h"
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <pthread.h>
-#include <unistd.h>
-#endif
-
-#ifdef _WIN32
-typedef CRITICAL_SECTION Mutex;
-typedef CONDITION_VARIABLE Cond;
-static void mutex_init(Mutex *m) { InitializeCriticalSection(m); }
-static void mutex_free(Mutex *m) { DeleteCriticalSection(m); }
-static void mutex_lock(Mutex *m) { EnterCriticalSection(m); }
-static void mutex_unlock(Mutex *m) { LeaveCriticalSection(m); }
-static void cond_init(Cond *c) { InitializeConditionVariable(c); }
-static void cond_wait(Cond *c, Mutex *m) { SleepConditionVariableCS(c, m, INFINITE); }
-static void cond_wait_ms(Cond *c, Mutex *m, int ms) { SleepConditionVariableCS(c, m, (DWORD)ms); }
-static void cond_broadcast(Cond *c) { WakeAllConditionVariable(c); }
-typedef HANDLE Thread;
-static double mono_time(void) {
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER now;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart / (double)freq.QuadPart;
-}
-#else
-#include <time.h>
-#include <errno.h>
-typedef pthread_mutex_t Mutex;
-typedef pthread_cond_t Cond;
-static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
-static void mutex_free(Mutex *m) { pthread_mutex_destroy(m); }
-static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
-static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
-/* the timed waits run on the monotonic clock where pthreads can be told so (Linux, the BSDs): a wall clock stepped
- * back would stretch a short wait into hours */
-#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
-#define COND_CLOCK CLOCK_MONOTONIC
-static void cond_init(Cond *c) {
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, COND_CLOCK);
-    pthread_cond_init(c, &a);
-    pthread_condattr_destroy(&a);
-}
-#else
-#define COND_CLOCK CLOCK_REALTIME
-static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
-#endif
-static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
-static void cond_wait_ms(Cond *c, Mutex *m, int ms) {
-    struct timespec ts;
-    clock_gettime(COND_CLOCK, &ts);
-    ts.tv_nsec += (long)ms * 1000000L;
-    ts.tv_sec += ts.tv_nsec / 1000000000L;
-    ts.tv_nsec %= 1000000000L;
-    pthread_cond_timedwait(c, m, &ts);
-}
-static void cond_broadcast(Cond *c) { pthread_cond_broadcast(c); }
-typedef pthread_t Thread;
-static double mono_time(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-#endif
+#include "sc_thread.h"
 
 #define POOL_MAX_WORKERS 4
 #define POOL_MAX_JOBS 160         /* queued + finished; a finished chunk is ~100 KB */
@@ -140,31 +74,20 @@ typedef struct GenJob {
 } GenJob;
 
 struct GenPool {
-    Mutex lock;
-    Cond work, done;
+    ScMutex lock;
+    ScCond work, done;
     GenJob *jobs;                 /* newest first */
     int count, quit, nthreads;
     char region_dir[1100];        /* the World's region directory, for KIND_READ */
     int has_sky;                  /* the World's sky light, for gen_pool_light_fn; -1 before anyone said */
     unsigned round;
     ChunkGenerator *gens[POOL_MAX_WORKERS];
-    Thread threads[POOL_MAX_WORKERS];
+    ScThread threads[POOL_MAX_WORKERS];
     struct WorkerArg { ChunkGenerator *g; struct GenPool *pool; } args[POOL_MAX_WORKERS];
     /* counters since the last gen_pool_stats */
     int hits, stolen, waited, missed, dropped, orphaned, reads;
     double wait_s;
 };
-
-static int cpu_count(void) {
-#ifdef _WIN32
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    return (int)si.dwNumberOfProcessors;
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int)n : 1;
-#endif
-}
 
 static int pool_worker_count(void) {
     static int n = -1;
@@ -172,7 +95,7 @@ static int pool_worker_count(void) {
     const char *e = getenv("SC_GEN_WORKERS");
     if (e && *e) n = atoi(e);
     else {
-        int c = cpu_count();
+        int c = sc_cpu_count();
         n = c >= 4 ? 2 : c >= 3 ? 1 : 0;
     }
     if (n < 0) n = 0;
@@ -226,15 +149,10 @@ static void run_job(GenPool *p, ChunkGenerator *g, GenJob *j, int has_sky) {
         if (g->surf_touched[i]) { j->ids[j->ntouched] = (uint8_t)i; j->vals[j->ntouched] = g->surf[i]; j->ntouched++; }
 }
 
-#ifdef _WIN32
-static DWORD WINAPI worker_main(LPVOID arg)
-#else
-static void *worker_main(void *arg)
-#endif
-{
+static void worker_main(void *arg) {
     ChunkGenerator *g = ((struct WorkerArg *)arg)->g;
     GenPool *p = ((struct WorkerArg *)arg)->pool;
-    mutex_lock(&p->lock);
+    sc_mutex_lock(&p->lock);
     for (;;) {
         GenJob *best = NULL;
         while (!p->quit) {
@@ -244,28 +162,23 @@ static void *worker_main(void *arg)
             for (GenJob *j = p->jobs; j; j = j->next)
                 if (j->state == JOB_QUEUED && (!best || j->stamp >= best->stamp)) best = j;
             if (best) break;
-            cond_wait(&p->work, &p->lock);
+            sc_cond_wait(&p->work, &p->lock);
         }
         if (p->quit) break;
         best->state = JOB_RUNNING;
         int has_sky = p->has_sky;
-        mutex_unlock(&p->lock);
+        sc_mutex_unlock(&p->lock);
         run_job(p, g, best, has_sky);
-        mutex_lock(&p->lock);
+        sc_mutex_lock(&p->lock);
         if (best->state == JOB_ORPHANED) {      /* the server gave up waiting and generated it itself */
             unlink_job(p, best);
             job_free(best);
         } else {
             best->state = JOB_DONE;
         }
-        cond_broadcast(&p->done);
+        sc_cond_broadcast(&p->done);
     }
-    mutex_unlock(&p->lock);
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
+    sc_mutex_unlock(&p->lock);
 }
 
 static GenPool *pool_start(ChunkGenerator *g) {
@@ -273,9 +186,9 @@ static GenPool *pool_start(ChunkGenerator *g) {
     if (n <= 0 || !pool_eligible(g) || !g->create_name) return NULL;
     GenPool *p = xcalloc(1, sizeof *p);
     p->has_sky = -1;
-    mutex_init(&p->lock);
-    cond_init(&p->work);
-    cond_init(&p->done);
+    sc_mutex_init(&p->lock);
+    sc_cond_init(&p->work);
+    sc_cond_init(&p->done);
     for (int i = 0; i < n; i++) {
         /* the same arguments as the server's generator: gen_create runs gen_prewarm, on this thread, first */
         ChunkGenerator *wg = gen_create(g->create_name, g->options, g->seed, g->create_dimension, g->map_features);
@@ -283,17 +196,11 @@ static GenPool *pool_start(ChunkGenerator *g) {
         p->gens[i] = wg;
         p->args[i].g = wg;
         p->args[i].pool = p;
-#ifdef _WIN32
-        HANDLE h = CreateThread(NULL, 0, worker_main, &p->args[i], 0, NULL);
-        if (!h) { gen_destroy(wg); p->gens[i] = NULL; break; }
-        p->threads[i] = h;
-#else
-        if (pthread_create(&p->threads[i], NULL, worker_main, &p->args[i]) != 0) { gen_destroy(wg); p->gens[i] = NULL; break; }
-#endif
+        if (!sc_thread_start(&p->threads[i], worker_main, &p->args[i])) { gen_destroy(wg); p->gens[i] = NULL; break; }
         p->nthreads++;
     }
     if (!p->nthreads) {
-        mutex_free(&p->lock);
+        sc_mutex_free(&p->lock);
         free(p);
         return NULL;
     }
@@ -304,17 +211,12 @@ static GenPool *pool_start(ChunkGenerator *g) {
 void gen_pool_free(ChunkGenerator *g) {
     GenPool *p = g->pool;
     if (!p) return;
-    mutex_lock(&p->lock);
+    sc_mutex_lock(&p->lock);
     p->quit = 1;
-    cond_broadcast(&p->work);
-    mutex_unlock(&p->lock);
+    sc_cond_broadcast(&p->work);
+    sc_mutex_unlock(&p->lock);
     for (int i = 0; i < p->nthreads; i++) {
-#ifdef _WIN32
-        WaitForSingleObject(p->threads[i], INFINITE);
-        CloseHandle(p->threads[i]);
-#else
-        pthread_join(p->threads[i], NULL);
-#endif
+        sc_thread_join(&p->threads[i]);
         gen_destroy(p->gens[i]);
     }
     while (p->jobs) {
@@ -322,7 +224,7 @@ void gen_pool_free(ChunkGenerator *g) {
         p->jobs = j->next;
         job_free(j);
     }
-    mutex_free(&p->lock);
+    sc_mutex_free(&p->lock);
     free(p);
     g->pool = NULL;
 }
@@ -330,7 +232,7 @@ void gen_pool_free(ChunkGenerator *g) {
 void gen_prefetch_round(ChunkGenerator *g) {
     if (!g || !g->pool) return;
     GenPool *p = g->pool;
-    mutex_lock(&p->lock);
+    sc_mutex_lock(&p->lock);
     p->round++;
     /* drop what nobody has asked for in a while: queued work that is no longer wanted, and chunks that were
      * generated for a turn the player did not take */
@@ -345,7 +247,7 @@ void gen_prefetch_round(ChunkGenerator *g) {
         }
         pp = &j->next;
     }
-    mutex_unlock(&p->lock);
+    sc_mutex_unlock(&p->lock);
 }
 
 static void prefetch(ChunkGenerator *g, int cx, int cz, int kind, const char *region_dir) {
@@ -356,7 +258,7 @@ static void prefetch(ChunkGenerator *g, int cx, int cz, int kind, const char *re
         if (!g->pool) { g->pool_failed = 1; return; }
     }
     GenPool *p = g->pool;
-    mutex_lock(&p->lock);
+    sc_mutex_lock(&p->lock);
     if (region_dir && strcmp(p->region_dir, region_dir)) snprintf(p->region_dir, sizeof p->region_dir, "%s", region_dir);
     if (kind == KIND_GENERATE) p->has_sky = g->pool_has_sky;
     GenJob *j = find_job(p, cx, cz);
@@ -372,9 +274,9 @@ static void prefetch(ChunkGenerator *g, int cx, int cz, int kind, const char *re
         j->next = p->jobs;
         p->jobs = j;
         p->count++;
-        cond_broadcast(&p->work);
+        sc_cond_broadcast(&p->work);
     }
-    mutex_unlock(&p->lock);
+    sc_mutex_unlock(&p->lock);
 }
 
 void gen_prefetch(ChunkGenerator *g, int cx, int cz) {
@@ -389,37 +291,37 @@ void gen_prefetch_read(ChunkGenerator *g, const char *region_dir, int cx, int cz
 /* the job for (cx, cz) once it is finished, unlinked; NULL (and the job dropped, or left to its worker) when the caller
  * is better off doing the work itself */
 static GenJob *take_job(GenPool *p, int cx, int cz, int kind) {
-    mutex_lock(&p->lock);
+    sc_mutex_lock(&p->lock);
     GenJob *j = find_job(p, cx, cz);
-    if (!j || j->kind != kind) { if (kind == KIND_GENERATE) p->missed++; mutex_unlock(&p->lock); return NULL; }
+    if (!j || j->kind != kind) { if (kind == KIND_GENERATE) p->missed++; sc_mutex_unlock(&p->lock); return NULL; }
     if (j->state == JOB_QUEUED) {
         /* no worker has started it: doing it here is quicker than waking one and waiting */
         unlink_job(p, j);
         p->stolen++;
-        mutex_unlock(&p->lock);
+        sc_mutex_unlock(&p->lock);
         job_free(j);
         return NULL;
     }
     if (j->state == JOB_RUNNING) {
-        double t0 = mono_time(), left = POOL_WAIT_MS;
+        double t0 = sc_mono_time(), left = POOL_WAIT_MS;
         while (j->state == JOB_RUNNING && left > 0) {
-            cond_wait_ms(&p->done, &p->lock, (int)left + 1);
-            left = POOL_WAIT_MS - (mono_time() - t0) * 1000.0;
+            sc_cond_wait_ms(&p->done, &p->lock, (int)left + 1);
+            left = POOL_WAIT_MS - (sc_mono_time() - t0) * 1000.0;
         }
         p->waited++;
-        p->wait_s += mono_time() - t0;
+        p->wait_s += sc_mono_time() - t0;
         if (j->state == JOB_RUNNING) {
             /* a starved worker: do it here, and let the worker throw its copy away */
             j->state = JOB_ORPHANED;
             p->orphaned++;
-            mutex_unlock(&p->lock);
+            sc_mutex_unlock(&p->lock);
             return NULL;
         }
     }
     unlink_job(p, j);
     if (kind == KIND_GENERATE) p->hits++;
     else p->reads++;
-    mutex_unlock(&p->lock);
+    sc_mutex_unlock(&p->lock);
     return j;
 }
 
@@ -453,10 +355,10 @@ void gen_pool_stats(ChunkGenerator *g, int *hits, int *stolen, int *waited, int 
     *hits = *stolen = *waited = *missed = *dropped = 0;
     *wait_s = 0;
     if (!p) return;
-    mutex_lock(&p->lock);
+    sc_mutex_lock(&p->lock);
     *hits = p->hits + p->reads; *stolen = p->stolen; *waited = p->waited; *missed = p->missed; *dropped = p->dropped;
     *wait_s = p->wait_s;
     p->hits = p->stolen = p->waited = p->missed = p->dropped = p->orphaned = p->reads = 0;
     p->wait_s = 0;
-    mutex_unlock(&p->lock);
+    sc_mutex_unlock(&p->lock);
 }

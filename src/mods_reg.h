@@ -50,7 +50,6 @@ typedef struct ModPotionDef {
 
 int  mods_reg_potion(ModPotionDef *d, const char **err);        /* gives d->id; 0 and *err on failure */
 int  mods_reg_potion_count(void);
-const ModPotionDef *mods_reg_potion_at(int i);
 const ModPotionDef *mods_reg_potion_by_id(int id);
 const ModPotionDef *mods_reg_potion_by_name(const char *full);
 int  mods_reg_potion_cured_by(int potion, const struct ItemStack *st);   /* isCurativeItem */
@@ -66,7 +65,6 @@ typedef struct ModPotionTypeDef {
 } ModPotionTypeDef;
 int  mods_reg_potion_type(ModPotionTypeDef *d, const char **err);
 int  mods_reg_potion_type_count(void);
-const ModPotionTypeDef *mods_reg_potion_type_at(int i);
 const ModPotionTypeDef *mods_reg_potion_type_by_name(const char *full);   /* "mod:name"; NULL for vanilla's */
 
 /* PotionHelper.addMix (a type and an ingredient to another type), addContainerRecipe (an item and an ingredient to
@@ -150,8 +148,6 @@ typedef struct ModProfessionDef {
     char career_display[16][128];
 } ModProfessionDef;
 int  mods_reg_profession(ModProfessionDef *d, const char **err);
-int  mods_reg_profession_count(void);
-const ModProfessionDef *mods_reg_profession_at(int i);
 /* a trade a mod adds to a career: VillagerCareer.addTrade(level, ITradeList). profession and career are names
  * ("minecraft:librarian", "cartographer"); kind one of MOD_TRADE_*, or MOD_TRADE_FN for the mod's own code */
 enum { MOD_TRADE_FN, MOD_TRADE_EMERALD_FOR_ITEMS, MOD_TRADE_ITEM_FOR_EMERALDS, MOD_TRADE_ITEM_AND_EMERALD,
@@ -174,8 +170,6 @@ int  mods_reg_trade(const ModTradeDef *t, const char **err);
 
 /* ================================================================== sound events */
 int  mods_reg_sound(const char *full, const char **err);         /* SoundEvent registered: its id, -1 on failure */
-int  mods_reg_sound_count(void);
-const char *mods_reg_sound_at(int i);
 int  mods_reg_sound_id(const char *full);                        /* -1 when no mod registered it */
 
 /* ================================================================== biomes */
@@ -203,7 +197,6 @@ typedef struct ModBiomeDef {
 } ModBiomeDef;
 int  mods_reg_biome(ModBiomeDef *d, const char **err);
 int  mods_reg_biome_count(void);
-const ModBiomeDef *mods_reg_biome_at(int i);
 const ModBiomeDef *mods_reg_biome_by_id(int id);
 int  mods_reg_biome_id(const char *name);       /* a Lua biome's or vanilla's ("minecraft:plains", "plains"), -1 */
 /* EntityRegistry.addSpawn / removeSpawn on any biome, the mods' biomes and vanilla's alike */
@@ -218,7 +211,6 @@ float mods_reg_biome_spawning_chance(int biome, float vanilla);
 /* BiomeDictionary */
 int  mods_reg_biome_type_index(const char *name);   /* "HOT", "forest" (case does not matter); -1 unknown */
 const char *mods_reg_biome_type_name(int index);
-int  mods_reg_biome_type_count(void);
 uint64_t mods_reg_biome_types(int biome);           /* getTypes, with makeBestGuess for a biome with none */
 int  mods_reg_biome_add_types(int biome, uint64_t types);   /* addTypes, with their supertypes (WATER) */
 /* the decorator's hooks: Biome.decorate's override (after the base class's) and getRandomTreeFeature, the mod's own

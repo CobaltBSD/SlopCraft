@@ -8,7 +8,7 @@
  * MouseEvent or InputEvent.MouseInputEvent handler reads, and a mod's own next() takes the next one before the engine
  * does, as under LWJGL. slopcraft.forge.Guis also sets the event it hands a mod's screen (sc_event: GuiScreen.
  * handleMouseInput). setCursorPosition moves the pointer, setGrabbed takes or lets go of it.
- * Keyboard.java is its generated companion (java/tools/gen_lwjgl_input.py). */
+ * Keyboard.java is its generated companion (tools/gen/gen_lwjgl_input.py). */
 package org.lwjgl.input;
 
 public class Mouse {

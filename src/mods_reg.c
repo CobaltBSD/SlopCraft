@@ -24,6 +24,7 @@
 #include "textures.h"
 #include "util.h"
 #include "world.h"
+#include "net.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -94,7 +95,7 @@ static void lp_attributes(Entity *e, int p, int amp, int apply) {
     for (int i = 0; i < d->attr_count; i++) {
         const ModPotionAttr *a = &d->attrs[i];
         int64_t most, least;
-        if (a->attr < 0 || !uuid_from_string(a->uuid, &most, &least)) continue;
+        if (a->attr < 0 || !uuid_parse_java(a->uuid, &most, &least)) continue;
         Living *lv = entity_living(e);
         if (!lv || a->attr >= ATTR_COUNT || !lv->attr[a->attr].registered) continue;   /* getAttributeInstance null */
         living_remove_modifier(e, a->attr, most, least);
@@ -151,7 +152,6 @@ int mods_reg_potion(ModPotionDef *d, const char **err) {
     return 1;
 }
 int mods_reg_potion_count(void) { return g_potion_count; }
-const ModPotionDef *mods_reg_potion_at(int i) { return i >= 0 && i < g_potion_count ? g_potion_list[i] : NULL; }
 const ModPotionDef *mods_reg_potion_by_id(int id) { return id >= 0 && id < 256 ? g_potion_by_id[id] : NULL; }
 /* PotionEffect.isCurativeItem: a Lua potion's own list (by item, any metadata unless one was given), else Forge's
  * default of the milk bucket alone; 1 for every other potion (vanilla's and a Forge mod's: milk) */
@@ -191,7 +191,6 @@ int mods_reg_potion_type(ModPotionTypeDef *d, const char **err) {
     return 1;
 }
 int mods_reg_potion_type_count(void) { return g_ptype_count; }
-const ModPotionTypeDef *mods_reg_potion_type_at(int i) { return i >= 0 && i < g_ptype_count ? g_ptypes[i] : NULL; }
 const ModPotionTypeDef *mods_reg_potion_type_by_name(const char *full) {
     char c[160];
     if (!full || !g_ptype_count) return NULL;
@@ -529,8 +528,6 @@ static char **g_sounds;
 static int g_sound_count;
 static int g_vanilla_sounds = -1;      /* SoundEvent.REGISTRY's size: the mods' ids come after */
 
-const char *net_sound_name(int id);    /* net_client.c: vanilla's SoundEvent ids */
-
 static int vanilla_sound_count(void) {
     if (g_vanilla_sounds < 0) { int n = 0; while (net_sound_name(n)) n++; g_vanilla_sounds = n; }
     return g_vanilla_sounds;
@@ -546,8 +543,6 @@ int mods_reg_sound(const char *full, const char **err) {
     g_sounds[g_sound_count++] = xstrdup(c);
     return vanilla_sound_count() + g_sound_count - 1;
 }
-int mods_reg_sound_count(void) { return g_sound_count; }
-const char *mods_reg_sound_at(int i) { return i >= 0 && i < g_sound_count ? g_sounds[i] : NULL; }
 int mods_reg_sound_id(const char *full) {
     char c[160];
     if (!full || !g_sound_count) return -1;
@@ -750,8 +745,6 @@ int mods_reg_profession(ModProfessionDef *d, const char **err) {
     villager_hooks_install();
     return 1;
 }
-int mods_reg_profession_count(void) { return g_prof_count; }
-const ModProfessionDef *mods_reg_profession_at(int i) { return i >= 0 && i < g_prof_count ? g_profs[i] : NULL; }
 
 int mods_reg_trade(const ModTradeDef *t, const char **err) {
     if (t->level < 1) { *err = "a trade's career level is 1 or more"; return 0; }
@@ -852,7 +845,6 @@ int mods_reg_biome(ModBiomeDef *d, const char **err) {
     return 1;
 }
 int mods_reg_biome_count(void) { return g_biome_count; }
-const ModBiomeDef *mods_reg_biome_at(int i) { return i >= 0 && i < g_biome_count ? g_biomes[i] : NULL; }
 const ModBiomeDef *mods_reg_biome_by_id(int id) {
     for (int i = 0; i < g_biome_count; i++) if (g_biomes[i]->id == id) return g_biomes[i];
     return NULL;
@@ -947,7 +939,6 @@ const char *mods_reg_biome_type_name(int i) {
     if (i >= N_BUILTIN_TYPES && i < N_BUILTIN_TYPES + g_custom_type_count) return g_custom_types[i - N_BUILTIN_TYPES];
     return NULL;
 }
-int mods_reg_biome_type_count(void) { return N_BUILTIN_TYPES + g_custom_type_count; }
 
 /* BiomeDictionary.registerVanillaBiomes */
 static void types_ready(void) {

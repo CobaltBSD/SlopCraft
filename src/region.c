@@ -5,22 +5,12 @@
 #include "mods.h"
 #include "world.h"
 #include "entity.h"
-#include "cpu.h"    /* the SIMD paths of the section conversion */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#else
-#include <pthread.h>
-#include <unistd.h>
-#endif
-#if SC_X86_SIMD
-#include <immintrin.h>
-#endif
+#include "sc_thread.h"
+#include "simd.h"
 
 #define SECTOR 4096
 #define MAX_OPEN_REGIONS 64
@@ -49,61 +39,25 @@ static void put_be32(uint8_t *p, int32_t v) {
     p[0] = (uint8_t)((uint32_t)v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
 }
 
-/* ------------------------------------------------------------------ locking */
-#ifdef _WIN32
-typedef CRITICAL_SECTION Mutex;
-typedef CONDITION_VARIABLE Cond;
-static void mutex_init(Mutex *m) { InitializeCriticalSection(m); }
-static void mutex_lock(Mutex *m) { EnterCriticalSection(m); }
-static void mutex_unlock(Mutex *m) { LeaveCriticalSection(m); }
-static void cond_init(Cond *c) { InitializeConditionVariable(c); }
-static void cond_wait(Cond *c, Mutex *m) { SleepConditionVariableCS(c, m, INFINITE); }
-static void cond_wait_ms(Cond *c, Mutex *m, int ms) { SleepConditionVariableCS(c, m, (DWORD)ms); }
-static void cond_broadcast(Cond *c) { WakeAllConditionVariable(c); }
-#else
-typedef pthread_mutex_t Mutex;
-typedef pthread_cond_t Cond;
-static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
-static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
-static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
-/* the timed waits run on the monotonic clock where pthreads can be told so (Linux, the BSDs): a wall clock stepped
- * back would stretch a short wait into hours */
-#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
-#define COND_CLOCK CLOCK_MONOTONIC
-static void cond_init(Cond *c) {
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, COND_CLOCK);
-    pthread_cond_init(c, &a);
-    pthread_condattr_destroy(&a);
-}
-#else
-#define COND_CLOCK CLOCK_REALTIME
-static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
-#endif
-static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
-static void cond_wait_ms(Cond *c, Mutex *m, int ms) {
-    struct timespec ts;
-    clock_gettime(COND_CLOCK, &ts);
-    ts.tv_nsec += (long)ms * 1000000L;
-    ts.tv_sec += ts.tv_nsec / 1000000000L;
-    ts.tv_nsec %= 1000000000L;
-    pthread_cond_timedwait(c, m, &ts);
-}
-static void cond_broadcast(Cond *c) { pthread_cond_broadcast(c); }
-#endif
-
+/* ------------------------------------------------------------------ locking (sc_thread.h) */
 /* files_lock guards the open region files (both threads use them); queue_lock guards the save queue. Lock order:
  * queue_lock is never held while taking files_lock. */
-static Mutex files_lock, queue_lock;
-static Cond queue_cond;                 /* signalled when work arrives and when an entry has been written */
+static ScMutex files_lock, queue_lock;
+static ScCond queue_cond;                 /* the writer's and region_flush's: work arrives, an entry is compressed or written */
+/* the compressors' own, signalled once for each chunk that becomes theirs to take (compress_again). They used to wait
+ * on queue_cond, so every chunk saved woke the writer and every compressor at once to find one of them had work:
+ * while travelling, a hundred chunks can be saved in one tick, and the server's thread spent 7 % of its time in
+ * those wake-ups and in the lock convoy they set off. */
+static ScCond comp_cond;
+static int writer_waiting;              /* the writer is in its wait for a chunk to take (under queue_lock) */
 static int locks_ready, writer_started;
 
 static void locks_init(void) {
     if (locks_ready) return;
-    mutex_init(&files_lock);
-    mutex_init(&queue_lock);
-    cond_init(&queue_cond);
+    sc_mutex_init(&files_lock);
+    sc_mutex_init(&queue_lock);
+    sc_cond_init(&queue_cond);
+    sc_cond_init(&comp_cond);
     locks_ready = 1;
 }
 
@@ -119,10 +73,10 @@ static void region_free(RegionFile *r) {
 void region_close_all(void) {
     locks_init();
     region_flush();
-    mutex_lock(&files_lock);
+    sc_mutex_lock(&files_lock);
     for (int i = 0; i < MAX_OPEN_REGIONS; i++) { region_free(regions[i]); regions[i] = NULL; }
     missing_count = missing_next = 0;
-    mutex_unlock(&files_lock);
+    sc_mutex_unlock(&files_lock);
 }
 
 static int region_load_header(RegionFile *r) {
@@ -316,34 +270,32 @@ static void compress_again(PendingSave *e) {
     if (e->in_flight) return;
     idle_n++;
     if (!zscan || e->seq < zscan->seq) zscan = e;
+    sc_cond_signal(&comp_cond);                /* one more chunk for one compressor */
 }
 static int compressors_started;
 #ifdef _WIN32
-static HANDLE compressor_handles[8];
+static ScThread compressor_handles[8];
 static int compressor_n;
 #endif
 
 static int region_write_compressed(const char *region_dir, int cx, int cz, const uint8_t *z, size_t zlen,
                                    char *why, size_t whyn);
 
-#ifdef _WIN32
-static DWORD WINAPI writer_main(LPVOID arg)
-#else
-static void *writer_main(void *arg)
-#endif
-{
+static void writer_main(void *arg) {
     (void)arg;
     for (;;) {
-        mutex_lock(&queue_lock);
+        sc_mutex_lock(&queue_lock);
         PendingSave *e = queue_head;
         while (e && e->in_flight) e = e->next;
         while (!e) {
-            cond_wait(&queue_cond, &queue_lock);
+            writer_waiting = 1;
+            sc_cond_wait(&queue_cond, &queue_lock);
+            writer_waiting = 0;
             for (e = queue_head; e && e->in_flight; e = e->next) {}
         }
         e->in_flight = 1;
         if (!e->job && e->zstate == Z_NONE) idle_n--;
-        mutex_unlock(&queue_lock);
+        sc_mutex_unlock(&queue_lock);
 
         if (e->job) {
             e->job(e->job_arg);
@@ -351,23 +303,23 @@ static void *writer_main(void *arg)
             /* a compressor may have it (taken entries are never replaced, so its result is for these bytes): wait
              * for one that is working on it, but not for long - the compressors run below the game's priority, and
              * on a machine busy with something else one may not get a core for seconds */
-            mutex_lock(&queue_lock);
+            sc_mutex_lock(&queue_lock);
             for (int64_t end = util_wall_millis() + 50, left; e->zstate == Z_BUSY && (left = end - util_wall_millis()) > 0; )
-                cond_wait_ms(&queue_cond, &queue_lock, (int)left);
+                sc_cond_wait_ms(&queue_cond, &queue_lock, (int)left);
             uint8_t *z = NULL;
             size_t zlen = 0;
             if (e->zstate == Z_DONE && e->zver == e->version) { z = e->z; zlen = e->zlen; e->z = NULL; }
-            mutex_unlock(&queue_lock);
+            sc_mutex_unlock(&queue_lock);
             if (!z) z = zlib_compress(e->raw, e->len, &zlen);
             char why[1400] = "compression failed";
-            mutex_lock(&files_lock);
+            sc_mutex_lock(&files_lock);
             if (!z || !region_write_compressed(e->dir, e->cx, e->cz, z, zlen, why, sizeof why))
                 log_warn("failed to save chunk %d,%d: %s", e->cx, e->cz, why);
-            mutex_unlock(&files_lock);
+            sc_mutex_unlock(&files_lock);
             free(z);
         }
 
-        mutex_lock(&queue_lock);
+        sc_mutex_lock(&queue_lock);
         PendingSave **pp = &queue_head, *prev = NULL;
         while (*pp && *pp != e) { prev = *pp; pp = &(*pp)->next; }
         if (*pp) {
@@ -381,33 +333,23 @@ static void *writer_main(void *arg)
         e->raw = NULL;
         int orphan = e->zstate == Z_BUSY;   /* a compressor still holds it: that thread frees it */
         e->orphan = orphan;
-        cond_broadcast(&queue_cond);
-        mutex_unlock(&queue_lock);
+        sc_cond_broadcast(&queue_cond);
+        sc_mutex_unlock(&queue_lock);
         if (!orphan) {
             free(e->z);
             free(e);
         }
     }
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
 }
 
 /* A compressor: the oldest queued chunk nobody has compressed or taken, deflated from a copy of its bytes (made
  * under the lock, since a newer save may replace them meanwhile). */
-#ifdef _WIN32
-static DWORD WINAPI compressor_main(LPVOID arg)
-#else
-static void *compressor_main(void *arg)
-#endif
-{
+static void compressor_main(void *arg) {
     (void)arg;
     for (;;) {
-        mutex_lock(&queue_lock);
+        sc_mutex_lock(&queue_lock);
         PendingSave *e;
-        while (!idle_n) cond_wait(&queue_cond, &queue_lock);
+        while (!idle_n) sc_cond_wait(&comp_cond, &queue_lock);
         for (e = zscan; e; e = e->next)
             if (!e->job && !e->in_flight && e->zstate == Z_NONE) break;
         zscan = e;                          /* (one is there, as idle_n says) */
@@ -417,24 +359,19 @@ static void *compressor_main(void *arg)
         size_t len = e->len;
         uint8_t *copy = xmalloc(len ? len : 1);
         memcpy(copy, e->raw, len);
-        mutex_unlock(&queue_lock);
+        sc_mutex_unlock(&queue_lock);
 
         size_t zlen;
         uint8_t *z = zlib_compress(copy, len, &zlen);
         free(copy);
 
-        mutex_lock(&queue_lock);
+        sc_mutex_lock(&queue_lock);
         if (e->orphan) { free(z); free(e->z); free(e); }      /* written meanwhile by the writer, which left it to us */
         else if (z && e->version == ver) { free(e->z); e->z = z; e->zlen = zlen; e->zver = ver; e->zstate = Z_DONE; }
         else { free(z); compress_again(e); }
-        cond_broadcast(&queue_cond);
-        mutex_unlock(&queue_lock);
+        sc_cond_broadcast(&queue_cond);
+        sc_mutex_unlock(&queue_lock);
     }
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
 }
 
 static int compressor_count(void) {
@@ -442,14 +379,8 @@ static int compressor_count(void) {
     int n;
     if (e && *e) n = atoi(e);
     else {
-#ifdef _WIN32
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        int c = (int)si.dwNumberOfProcessors;
-#else
-        long c = sysconf(_SC_NPROCESSORS_ONLN);
-#endif
-        n = c >= 3 ? (int)c - 1 : 0;
+        int c = sc_cpu_count();
+        n = c >= 3 ? c - 1 : 0;
     }
     return n < 0 ? 0 : n > 4 && !(e && *e) ? 4 : n > 8 ? 8 : n;
 }
@@ -460,32 +391,29 @@ static void compressors_start(void) {
     compressors_started = 1;
     int n = compressor_count();
     for (int i = 0; i < n; i++) {
+        ScThread t;
+        if (!sc_thread_start(&t, compressor_main, NULL)) break;
 #ifdef _WIN32
-        HANDLE h = CreateThread(NULL, 0, compressor_main, NULL, 0, NULL);
-        if (!h) break;
-        /* below the game thread, as the chunk batcher's are: a frame never waits for one, and the writer
-         * compresses an entry itself when they are behind */
-        SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
-        compressor_handles[compressor_n++] = h;
+        /* below the game thread (util.h, thread_priority_raised): at normal priority while the game and server
+         * threads run above it, below normal in the earlier scheme - a frame never waits for one, and the writer
+         * compresses an entry itself when they are behind. Only a lowered one's handle is kept, for region_flush. */
+        if (!thread_priority_raised()) {
+            SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+            compressor_handles[compressor_n++] = t;
+        } else {
+            sc_thread_detach(&t);
+        }
 #else
-        pthread_t t;
-        if (pthread_create(&t, NULL, compressor_main, NULL) != 0) break;
-        pthread_detach(t);
+        sc_thread_detach(&t);
 #endif
     }
 }
 
 static void writer_start(void) {
     if (writer_started) return;
-#ifdef _WIN32
-    HANDLE h = CreateThread(NULL, 0, writer_main, NULL, 0, NULL);
-    if (!h) fatal("could not start the chunk writer thread");
-    CloseHandle(h);
-#else
-    pthread_t t;
-    if (pthread_create(&t, NULL, writer_main, NULL) != 0) fatal("could not start the chunk writer thread");
-    pthread_detach(t);
-#endif
+    ScThread t;
+    if (!sc_thread_start(&t, writer_main, NULL)) fatal("could not start the chunk writer thread");
+    sc_thread_detach(&t);
     writer_started = 1;
 }
 
@@ -497,44 +425,44 @@ void region_submit_job(void (*fn)(void *arg), void *arg) {
     e->cx = e->cz = 0x7FFFFFFF;         /* never matches a chunk lookup */
     e->job = fn;
     e->job_arg = arg;
-    mutex_lock(&queue_lock);
+    sc_mutex_lock(&queue_lock);
     e->seq = ++queue_seq;
     if (queue_tail) queue_tail->next = e; else queue_head = e;
     queue_tail = e;
     queue_n++;
     writer_start();
-    cond_broadcast(&queue_cond);
-    mutex_unlock(&queue_lock);
+    sc_cond_broadcast(&queue_cond);
+    sc_mutex_unlock(&queue_lock);
 }
 
 /* ThreadedFileIOBase.waitForFinish: returns once every queued chunk and job is done */
 void region_flush(void) {
     locks_init();
-    mutex_lock(&queue_lock);
+    sc_mutex_lock(&queue_lock);
 #ifdef _WIN32
     /* somebody now waits for the compressors (a world being closed, "Saving world"): for the wait they run at the
      * waiter's priority, or a machine busy with something else would starve them and the waiter with them */
     int boost = queue_head != NULL && compressor_n > 0;
     if (boost) for (int i = 0; i < compressor_n; i++) SetThreadPriority(compressor_handles[i], THREAD_PRIORITY_NORMAL);
 #endif
-    while (queue_head) cond_wait(&queue_cond, &queue_lock);
+    while (queue_head) sc_cond_wait(&queue_cond, &queue_lock);
 #ifdef _WIN32
     if (boost) for (int i = 0; i < compressor_n; i++) SetThreadPriority(compressor_handles[i], THREAD_PRIORITY_BELOW_NORMAL);
 #endif
-    mutex_unlock(&queue_lock);
+    sc_mutex_unlock(&queue_lock);
 }
 
 int region_pending_saves(void) {
     locks_init();
-    mutex_lock(&queue_lock);
+    sc_mutex_lock(&queue_lock);
     int n = queue_n;
-    mutex_unlock(&queue_lock);
+    sc_mutex_unlock(&queue_lock);
     return n;
 }
 
 /* the newest queued copy of a chunk (malloc'd), or NULL */
 static uint8_t *queued_copy(const char *region_dir, int cx, int cz, size_t *len) {
-    mutex_lock(&queue_lock);
+    sc_mutex_lock(&queue_lock);
     PendingSave *found = index_find(region_dir, cx, cz, 0);
     uint8_t *copy = NULL;
     if (found) {
@@ -542,7 +470,7 @@ static uint8_t *queued_copy(const char *region_dir, int cx, int cz, size_t *len)
         memcpy(copy, found->raw, found->len);
         *len = found->len;
     }
-    mutex_unlock(&queue_lock);
+    sc_mutex_unlock(&queue_lock);
     return copy;
 }
 
@@ -553,15 +481,15 @@ static Nbt *region_read_from_file(const char *region_dir, int cx, int cz);
 int region_chunk_exists(const char *region_dir, int cx, int cz) {
     locks_init();
     int found = 0;
-    mutex_lock(&queue_lock);
+    sc_mutex_lock(&queue_lock);
     found = index_find(region_dir, cx, cz, 0) != NULL;
-    mutex_unlock(&queue_lock);
+    sc_mutex_unlock(&queue_lock);
     if (found) return 1;
     char path[1100];
     snprintf(path, sizeof path, "%s/r.%d.%d.mca", region_dir, region_dir_coord(cx), region_dir_coord(cz));
-    mutex_lock(&files_lock);
+    sc_mutex_lock(&files_lock);
     for (int i = 0; i < missing_count; i++)
-        if (!strcmp(missing_paths[i], path)) { mutex_unlock(&files_lock); return 0; }
+        if (!strcmp(missing_paths[i], path)) { sc_mutex_unlock(&files_lock); return 0; }
     RegionFile *r = region_get(region_dir, region_dir_coord(cx), region_dir_coord(cz), 0, NULL, 0);
     if (r) found = r->offsets[(cx & 31) + (cz & 31) * 32] != 0;
     else {
@@ -569,7 +497,7 @@ int region_chunk_exists(const char *region_dir, int cx, int cz) {
         missing_next = (missing_next + 1) % MISSING_CACHE;
         if (missing_count < MISSING_CACHE) missing_count++;
     }
-    mutex_unlock(&files_lock);
+    sc_mutex_unlock(&files_lock);
     return found;
 }
 
@@ -612,9 +540,9 @@ static uint8_t *region_read_compressed(const char *region_dir, int cx, int cz, s
 static Nbt *region_read_from_file(const char *region_dir, int cx, int cz) {
     size_t clen;
     int fmt = 0;
-    mutex_lock(&files_lock);
+    sc_mutex_lock(&files_lock);
     uint8_t *data = region_read_compressed(region_dir, cx, cz, &clen, &fmt);
-    mutex_unlock(&files_lock);
+    sc_mutex_unlock(&files_lock);
     if (!data) return NULL;
     size_t ulen;
     uint8_t *raw = fmt == 1 ? gzip_decompress(data, clen, &ulen)
@@ -633,16 +561,17 @@ int region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk)
     size_t rawlen;
     uint8_t *raw = nbt_serialize(chunk, &rawlen);
     if (!raw) return 0;
-    mutex_lock(&queue_lock);
+    sc_mutex_lock(&queue_lock);
     PendingSave *e = index_find(region_dir, cx, cz, 1);
     if (e) {
         free(e->raw);
         e->raw = raw;
         e->len = rawlen;
         e->version++;                       /* what a compressor made (or is making) is for the old bytes */
+        /* the entry is not the writer's (waiting_only), so nothing on queue_cond waits for this: a compressor is
+         * told by compress_again when the new bytes are its to take */
         if (e->zstate == Z_DONE) { free(e->z); e->z = NULL; compress_again(e); }
-        cond_broadcast(&queue_cond);
-        mutex_unlock(&queue_lock);
+        sc_mutex_unlock(&queue_lock);
         return 1;
     }
     e = xcalloc(1, sizeof *e);
@@ -660,8 +589,8 @@ int region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk)
     compress_again(e);                      /* (new: Z_NONE, for a compressor to take) */
     writer_start();
     compressors_start();
-    cond_broadcast(&queue_cond);
-    mutex_unlock(&queue_lock);
+    if (writer_waiting) sc_cond_broadcast(&queue_cond);   /* (broadcast: region_flush may be waiting there as well) */
+    sc_mutex_unlock(&queue_lock);
     return 1;
 }
 
@@ -733,11 +662,6 @@ static int region_write_compressed(const char *region_dir, int cx, int cz, const
 }
 
 /* ------------------------------------------------------------------ chunk <-> NBT */
-static int nib_get(const uint8_t *a, int i) { return (a[i >> 1] >> ((i & 1) << 2)) & 15; }
-static void nib_set(uint8_t *a, int i, int v) {
-    int sh = (i & 1) << 2;
-    a[i >> 1] = (uint8_t)((a[i >> 1] & ~(15 << sh)) | ((v & 15) << sh));
-}
 
 /* What a section's entry adds to ExtendedBlockStorage's blockRefCount and tickRefCount */
 static void section_entry_refs(uint16_t v, int *blocks, int *ticks) {
@@ -753,42 +677,27 @@ static void section_entry_refs(uint16_t v, int *blocks, int *ticks) {
 /* A section's 4096 entries are runs of the same block far more often than not (stone, air, water: over the
  * halloween save's 21136 sections, one entry in eight differs from the one before it), and every per-entry
  * question below has the same answer along a run. So each loop asks it where an entry differs from the one before
- * and adds or writes the answer for the whole run. The SSE2 versions find those places eight entries at a time
- * (PCMPEQW against the entries shifted by one). Same counts, same blocks: tests/test_saves.c compares every path
- * with the per-entry loop over every chunk of the test worlds and over random sections. */
-#if SC_X86_SIMD
-static unsigned section_changes8(const uint16_t *v, int i);
-#endif
-
+ * and adds or writes the answer for the whole run. simd_changes16 (src/simd.c) finds those places, sixteen entries
+ * or more at a time where the CPU has vectors, as a bitmap; the loops walk its set bits. Same counts, same blocks:
+ * tests/test_saves.c compares every path with the per-entry loop over every chunk of the test worlds and over
+ * random sections, and tests/test_simd.c the kernels with their portable C. */
 void section_recalc_refs(ChunkSection *s) {
-    int nb = 0, nt = 0, pb = 0, pt = 0, pos = 0;
-#if SC_X86_SIMD
-    if (cpu_features() & CPU_SSE2) {
-        for (int i = 0; i < 4096; i += 8)
-            for (unsigned m = section_changes8(s->blocks, i); m; m &= m - 1) {
-                int p = i + (__builtin_ctz(m) >> 1);
-                nb += (p - pos) * pb;
-                nt += (p - pos) * pt;
-                pos = p;
-                section_entry_refs(s->blocks[p], &pb, &pt);
-            }
-        s->block_ref_count = nb + (4096 - pos) * pb;
-        s->tick_ref_count = nt + (4096 - pos) * pt;
-        return;
-    }
-#endif
-    int prev = -1;
-    for (int i = 0; i < 4096; i++) {
-        if (s->blocks[i] != prev) {
-            prev = s->blocks[i];
-            section_entry_refs(s->blocks[i], &pb, &pt);
+    uint64_t ch[64];
+    int nb = 0, nt = 0, no = 0, pb = 0, pt = 0, po = 0, pos = 0;
+    simd_changes16(s->blocks, 4096, ch);
+    for (int w = 0; w < 64; w++)
+        for (uint64_t m = ch[w]; m; m &= m - 1) {
+            int p = w * 64 + sc_ctzll(m);
+            nb += (p - pos) * pb;
+            nt += (p - pos) * pt;
+            no += (p - pos) * po;
+            pos = p;
+            section_entry_refs(s->blocks[p], &pb, &pt);
+            po = s->blocks[p] >> 4 == 218;
         }
-        nb += pb;
-        nt += pt;
-    }
-    (void)pos;
-    s->block_ref_count = nb;
-    s->tick_ref_count = nt;
+    s->block_ref_count = nb + (4096 - pos) * pb;
+    s->tick_ref_count = nt + (4096 - pos) * pt;
+    s->observer_count = no + (4096 - pos) * po;
 }
 
 /* AnvilChunkLoader.readChunkFromNBT's ExtendedBlockStorage.getData().setDataFromNBT: the stored legacy value of a
@@ -802,126 +711,33 @@ static uint16_t section_stored_legacy(int in) {
     return (uint16_t)((sid << 4) | smeta);
 }
 
-/* The saved (id << 4 | meta) of the 4096 entries, from Blocks and the Add and Data nibble arrays (NULL: absent) */
-static void section_from_arrays_c(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t *out) {
-    for (int k = 0; k < 4096; k++) {
-        int id = blocks[k] | (add ? nib_get(add, k) << 8 : 0);
-        int meta = data ? nib_get(data, k) : 0;
-        out[k] = (uint16_t)(id << 4 | meta);
-    }
-}
-
-/* the reverse, for writeChunkToNBT; data and add are zeroed by the caller. Returns whether any id needs Add. */
-static int section_to_arrays_c(const uint16_t *in, uint8_t *blocks, uint8_t *data, uint8_t *add) {
-    int any_add = 0;
-    for (int k = 0; k < 4096; k++) {
-        int id = in[k] >> 4;
-        blocks[k] = (uint8_t)id;
-        nib_set(data, k, in[k] & 15);
-        if (id > 255) { nib_set(add, k, id >> 8); any_add = 1; }
-    }
-    return any_add;
-}
-
 /* saved values to stored ones, once per run */
-static void section_convert_c(const uint16_t *in, uint16_t *out) {
-    int last_in = -1;
-    uint16_t last_out = 0;
-    for (int k = 0; k < 4096; k++) {
-        if (in[k] != last_in) {
-            last_in = in[k];
-            last_out = section_stored_legacy(in[k]);
+static void section_convert(const uint16_t *in, uint16_t *out) {
+    uint64_t ch[64];
+    int start = 0;
+    uint16_t cur = 0;
+    simd_changes16(in, 4096, ch);
+    for (int w = 0; w < 64; w++)
+        for (uint64_t m = ch[w]; m; m &= m - 1) {
+            int p = w * 64 + sc_ctzll(m);
+            for (int q = start; q < p; q++) out[q] = cur;   /* the run before this one */
+            start = p;
+            cur = section_stored_legacy(in[p]);
         }
-        out[k] = last_out;
-    }
+    for (int q = start; q < 4096; q++) out[q] = cur;
 }
 
-#if SC_X86_SIMD
-/* One bit (the even bits of a PMOVMSKB mask) per entry i..i+7 that differs from the one before it; entry 0 always
- * does. */
-static unsigned section_changes8(const uint16_t *v, int i) {
-    __m128i cur = _mm_loadu_si128((const __m128i *)(v + i));
-    __m128i prev = i ? _mm_loadu_si128((const __m128i *)(v + i - 1)) : _mm_slli_si128(cur, 2);
-    unsigned m = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(cur, prev));
-    return (m | (i ? 0u : 1u)) & 0x5555u;
-}
-
-static void section_convert_sse2(const uint16_t *in, uint16_t *out) {
-    uint16_t last_out = 0;
-    for (int i = 0; i < 4096; i += 8) {
-        _mm_storeu_si128((__m128i *)(out + i), _mm_set1_epi16((short)last_out));
-        for (unsigned m = section_changes8(in, i); m; m &= m - 1) {
-            int p = i + (__builtin_ctz(m) >> 1);
-            last_out = section_stored_legacy(in[p]);
-            if (p <= 4096 - 8) _mm_storeu_si128((__m128i *)(out + p), _mm_set1_epi16((short)last_out));   /* what follows overwrites */
-            else for (int q = p; q < 4096; q++) out[q] = last_out;
-        }
-    }
-}
-
-/* Sixteen entries a step: the Data and Add nibbles split and interleaved into entry order, widened beside Blocks */
-static void section_from_arrays_sse2(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t *out) {
-    const __m128i z = _mm_setzero_si128(), m = _mm_set1_epi8(15);
-    for (int k = 0; k < 4096; k += 16) {
-        __m128i b = _mm_loadu_si128((const __m128i *)(blocks + k)), meta = z, hi = z;
-        if (data) {
-            __m128i d = _mm_loadl_epi64((const __m128i *)(data + k / 2));
-            meta = _mm_unpacklo_epi8(_mm_and_si128(d, m), _mm_and_si128(_mm_srli_epi16(d, 4), m));
-        }
-        if (add) {
-            __m128i a = _mm_loadl_epi64((const __m128i *)(add + k / 2));
-            hi = _mm_unpacklo_epi8(_mm_and_si128(a, m), _mm_and_si128(_mm_srli_epi16(a, 4), m));
-        }
-        __m128i v0 = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(_mm_unpacklo_epi8(b, z), 4), _mm_unpacklo_epi8(meta, z)),
-                                  _mm_slli_epi16(_mm_unpacklo_epi8(hi, z), 12));
-        __m128i v1 = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(_mm_unpackhi_epi8(b, z), 4), _mm_unpackhi_epi8(meta, z)),
-                                  _mm_slli_epi16(_mm_unpackhi_epi8(hi, z), 12));
-        _mm_storeu_si128((__m128i *)(out + k), v0);
-        _mm_storeu_si128((__m128i *)(out + k + 8), v1);
-    }
-}
-
-/* 16 bytes, each under 16, to 8: the odd entry of every pair in the high nibble */
-static __m128i nibbles_pack(__m128i x) {
-    x = _mm_or_si128(_mm_and_si128(x, _mm_set1_epi16(0x0F)), _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi16(0xF0)));
-    return _mm_packus_epi16(x, _mm_setzero_si128());
-}
-
-static int section_to_arrays_sse2(const uint16_t *in, uint8_t *blocks, uint8_t *data, uint8_t *add) {
-    const __m128i ff = _mm_set1_epi16(0xFF), f = _mm_set1_epi16(15);
-    __m128i any = _mm_setzero_si128();
-    for (int k = 0; k < 4096; k += 16) {
-        __m128i v0 = _mm_loadu_si128((const __m128i *)(in + k)), v1 = _mm_loadu_si128((const __m128i *)(in + k + 8));
-        _mm_storeu_si128((__m128i *)(blocks + k), _mm_packus_epi16(_mm_and_si128(_mm_srli_epi16(v0, 4), ff),
-                                                                   _mm_and_si128(_mm_srli_epi16(v1, 4), ff)));
-        _mm_storel_epi64((__m128i *)(data + k / 2), nibbles_pack(_mm_packus_epi16(_mm_and_si128(v0, f), _mm_and_si128(v1, f))));
-        __m128i a = _mm_packus_epi16(_mm_srli_epi16(v0, 12), _mm_srli_epi16(v1, 12));
-        any = _mm_or_si128(any, a);
-        _mm_storel_epi64((__m128i *)(add + k / 2), nibbles_pack(a));
-    }
-    return _mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF;
-}
-#endif
-
-/* The dispatch, and the hooks tests/test_saves.c compares the paths through */
+/* The saved (id << 4 | meta) of the 4096 entries, from Blocks and the Add and Data nibble arrays (NULL: absent),
+ * turned into stored values; and the reverse, for writeChunkToNBT, which returns whether any id needs Add (the
+ * arrays' splitting and joining are simd.c's kernels). tests/test_saves.c compares them with the per-entry loops. */
 void section_from_arrays(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t out[4096]) {
     uint16_t raw[4096];
-#if SC_X86_SIMD
-    if (cpu_features() & CPU_SSE2) {
-        section_from_arrays_sse2(blocks, add, data, raw);
-        section_convert_sse2(raw, out);
-        return;
-    }
-#endif
-    section_from_arrays_c(blocks, add, data, raw);
-    section_convert_c(raw, out);
+    simd_section_join(blocks, add, data, raw);
+    section_convert(raw, out);
 }
 
 int section_to_arrays(const uint16_t in[4096], uint8_t blocks[4096], uint8_t data[2048], uint8_t add[2048]) {
-#if SC_X86_SIMD
-    if (cpu_features() & CPU_SSE2) return section_to_arrays_sse2(in, blocks, data, add);
-#endif
-    return section_to_arrays_c(in, blocks, data, add);
+    return simd_section_split(in, blocks, data, add);
 }
 
 Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz) {
@@ -1031,7 +847,7 @@ Nbt *chunk_to_nbt(World *w, const Chunk *c) {
         if (!s) continue;
         Nbt *sn = nbt_new(TAG_COMPOUND, NULL);
         nbt_set_int(sn, TAG_BYTE, "Y", y);
-        uint8_t blocks[4096], data[2048] = {0}, add[2048] = {0};
+        uint8_t blocks[4096], data[2048], add[2048];   /* section_to_arrays writes every byte */
         int any_add = section_to_arrays(s->blocks, blocks, data, add);
         nbt_add(sn, byte_array("Blocks", blocks, 4096));
         nbt_add(sn, byte_array("Data", data, 2048));

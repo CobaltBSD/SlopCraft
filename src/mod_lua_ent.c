@@ -42,33 +42,20 @@
 #include <lua.h>
 #include <lualib.h>
 #include "mod_lua_internal.h"
+#include "server_internal.h"
+#include "tile_tick.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-World *sv_world(int dim);                  /* server_net.c */
-int server_is_running(void);
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
-void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st);   /* tileentity.c */
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c */
-void nbt_remove(Nbt *c, const char *name);                      /* entity.c */
-Nbt *nbt_clone(const Nbt *t);                                   /* item.c */
-
 static const char K_SCREENS = 0;     /* "mod:name" -> the screen's definition table (sc.gui.register's) */
 static const char K_STACK_CAPS = 0;  /* capability -> {items = {name = true}, attach, default, sync, mod} */
 static const char K_PENDING = 0;     /* array of {ref, uid, name, data}: stack capabilities read in this call */
-static const char K_ORIG = 0;        /* the API functions this file wraps: "cap_get", "gui_open", ... */
 
 static const char *const FACES[6] = {"down", "up", "north", "south", "west", "east"};
 static const char *const FACE_SHAPES[] = {"solid", "bowl", "center_small", "middle_pole_thin", "center", "middle_pole",
                                           "center_big", "middle_pole_thick", "undefined", NULL};
-
-static void orig_get(const char *name) {
-    reg_get(&K_ORIG);
-    lua_getfield(L, -1, name);
-    lua_remove(L, -2);
-}
 
 /* a stack as a table: {item, count, damage}, and its capabilities when it has any */
 static void push_stack_t(lua_State *ls, const ItemStack *s) {
@@ -421,7 +408,7 @@ static uint32_t lb_actual(void *ctx, const ModBlockDef *d, World *w, int x, int 
     if (!modlua_block_field(d, "actual_state")) return 0;
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return 0; }
     modlua_push_block_ctx(w, x, y, z, s);
-    if (modlua_run_as(d->mod, w, 1, 1)) {
+    if (run_as(d->mod, w, 1, 1)) {
         const char *bad;
         if (lua_istable(L, -1)) r = modlua_with_props(L, s, -1, &bad);
         lua_pop(L, 1);
@@ -446,7 +433,7 @@ static int lb_comparator(void *ctx, const ModBlockDef *d, World *w, int x, int y
     }
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return 0; }
     modlua_push_block_ctx(w, x, y, z, s);
-    if (modlua_run_as(d->mod, w, 1, 1)) { r = (int)lua_tonumber(L, -1); lua_pop(L, 1); }
+    if (run_as(d->mod, w, 1, 1)) { r = (int)lua_tonumber(L, -1); lua_pop(L, 1); }
     return r;
 }
 
@@ -458,7 +445,7 @@ void modlua_ent_push_extended(uint32_t s, World *w, int x, int y, int z) {
     if (!d || !modlua_block_field(d, "extended_state")) { lua_pushnil(L); return; }
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); lua_pushnil(L); return; }
     modlua_push_block_ctx(w, x, y, z, s);
-    if (!modlua_run_as(d->mod, w, 1, 1)) lua_pushnil(L);
+    if (!run_as(d->mod, w, 1, 1)) lua_pushnil(L);
 }
 
 /* ================================================================== tile entities' inventories
@@ -567,7 +554,7 @@ static int inv_call_bool(LuaInv *inv, const char *field, int nargs, int def) {
     if (!lua_isfunction(L, -1) || !modlua_tile_get_obj(inv->w, inv->x, inv->y, inv->z)) { lua_settop(L, base); return def; }
     lua_insert(L, base + 1);              /* tile, args..., fn */
     lua_insert(L, base + 1);              /* fn, tile, args... */
-    if (modlua_run_as(tile_mod(inv->tile_id, mod, sizeof mod), inv->w, 1 + nargs, 1)) {
+    if (run_as(tile_mod(inv->tile_id, mod, sizeof mod), inv->w, 1 + nargs, 1)) {
         if (!lua_isnil(L, -1)) r = lua_toboolean(L, -1);
     }
     lua_settop(L, base);
@@ -630,7 +617,7 @@ static void inv_changed(LuaInv *inv) {
         lua_getfield(L, -1, "on_change");
         lua_remove(L, -2);
         if (lua_isfunction(L, -1) && modlua_tile_get_obj(inv->w, inv->x, inv->y, inv->z))
-            modlua_run_as(tile_mod(inv->tile_id, mod, sizeof mod), inv->w, 1, 0);
+            run_as(tile_mod(inv->tile_id, mod, sizeof mod), inv->w, 1, 0);
         lua_settop(L, base);
     }
 }
@@ -951,7 +938,7 @@ static void win_changed(void *p, Entity *player) {
             }
             lua_pushstring(L, r->screen); lua_setfield(L, -2, "screen");
             lua_pushboolean(L, 0); lua_setfield(L, -2, "remote");
-            modlua_run_as(modbuf, r->w, 1, 0);
+            run_as(modbuf, r->w, 1, 0);
         } else lua_pop(L, 1);
     } else lua_pop(L, 1);
     mods_unlock();
@@ -1015,8 +1002,8 @@ static int on_server_side(void) {
 /* sc.gui.open(name [, player [, x, y, z]]): on the server (a callback whose world is the server's, or with a player
  * named) the screen opens as a server window for that player - over the tile's inventory at x, y, z, or the screen's
  * own storage - which is FML's openGui for an EntityPlayerMP; on the client, without a player, the local screen as
- * before (openGui on the client side shows the GUI there and nowhere else) */
-static int l_gui_open(lua_State *ls) {
+ * before (openGui on the client side shows the GUI there and nowhere else: mod_lua.c's modlua_l_gui_open) */
+int modlua_ent_l_gui_open(lua_State *ls) {
     if (lua_gettop(ls) >= 2 && lua_isstring(ls, 2) && (on_server_side() || lua_gettop(ls) >= 5)) {
         ServerPlayer *sp = NULL;
         const char *name = luaL_checkstring(ls, 1), *c = strchr(name, ':');
@@ -1029,18 +1016,15 @@ static int l_gui_open(lua_State *ls) {
                                             has_pos ? (int)lua_tonumber(ls, 4) : 0, has_pos ? (int)lua_tonumber(ls, 5) : 0));
         return 1;
     }
-    orig_get("gui_open");
-    lua_insert(ls, 1);
-    lua_call(ls, lua_gettop(ls) - 1, LUA_MULTRET);
+    modlua_call_c(ls, modlua_l_gui_open, lua_gettop(ls), LUA_MULTRET);
     return lua_gettop(ls);
 }
 
-/* sc.gui.register: the original, and the definition kept for the server's windows (on_click) */
-static int l_gui_register(lua_State *ls) {
+/* sc.gui.register: mod_lua.c's, and the definition kept for the server's windows (on_click) */
+int modlua_ent_l_gui_register(lua_State *ls) {
     luaL_checktype(ls, 1, LUA_TTABLE);
-    orig_get("gui_register");
     lua_pushvalue(ls, 1);
-    lua_call(ls, 1, 1);                   /* "mod:name" */
+    modlua_call_c(ls, modlua_l_gui_register, 1, 1);   /* "mod:name" */
     reg_get(&K_SCREENS);
     lua_createtable(ls, 0, 2);
     lua_getfield(ls, 1, "on_click"); lua_setfield(ls, -2, "on_click");
@@ -1414,8 +1398,9 @@ static Nbt *share_tag(const ItemStack *s) {
     return t;
 }
 
-/* sc.capabilities.register{..., items = {...} | attach = fn, sync}: also an item stack capability */
-static int l_cap_register(lua_State *ls) {
+/* sc.capabilities.register{..., items = {...} | attach = fn, sync}: also an item stack capability (the rest is
+ * mod_lua_ext.c's modlua_l_cap_*) */
+int modlua_ent_l_cap_register(lua_State *ls) {
     luaL_checktype(ls, 1, LUA_TTABLE);
     lua_getfield(ls, 1, "items");
     int items = lua_istable(ls, -1);
@@ -1423,9 +1408,8 @@ static int l_cap_register(lua_State *ls) {
     lua_getfield(ls, 1, "attach");
     int attach = lua_isfunction(ls, -1);
     lua_pop(ls, 1);
-    orig_get("cap_register");
     lua_pushvalue(ls, 1);
-    lua_call(ls, 1, 1);                            /* the full name */
+    modlua_call_c(ls, modlua_l_cap_register, 1, 1);   /* the full name */
     if (items || attach) {
         const char *name = lua_tostring(ls, -1);
         lua_createtable(ls, 0, 5);
@@ -1459,15 +1443,13 @@ static int l_cap_register(lua_State *ls) {
 
 static int is_stack_kind(lua_State *ls) { return lua_isstring(ls, 2) && !strcmp(lua_tostring(ls, 2), "stack"); }
 
-static int l_cap_get(lua_State *ls) {
+int modlua_ent_l_cap_get(lua_State *ls) {
     if (is_stack_kind(ls)) return stack_cap_get(ls);
-    orig_get("cap_get");
-    lua_insert(ls, 1);
-    lua_call(ls, lua_gettop(ls) - 1, 1);
+    modlua_call_c(ls, modlua_l_cap_get, lua_gettop(ls), 1);
     return 1;
 }
 
-static int l_cap_has(lua_State *ls) {
+int modlua_ent_l_cap_has(lua_State *ls) {
     if (is_stack_kind(ls)) {
         const char *name = luaL_checkstring(ls, 1);
         ItemStack *s = ref_resolve(ls, 3);
@@ -1475,13 +1457,11 @@ static int l_cap_has(lua_State *ls) {
         lua_pushboolean(ls, r);
         return 1;
     }
-    orig_get("cap_has");
-    lua_insert(ls, 1);
-    lua_call(ls, lua_gettop(ls) - 1, 1);
+    modlua_call_c(ls, modlua_l_cap_has, lua_gettop(ls), 1);
     return 1;
 }
 
-static int l_cap_remove(lua_State *ls) {
+int modlua_ent_l_cap_remove(lua_State *ls) {
     if (is_stack_kind(ls)) {
         const char *name = luaL_checkstring(ls, 1);
         ItemStack *s = ref_resolve(ls, 3);
@@ -1493,54 +1473,34 @@ static int l_cap_remove(lua_State *ls) {
         }
         return 0;
     }
-    orig_get("cap_remove");
-    lua_insert(ls, 1);
-    lua_call(ls, lua_gettop(ls) - 1, 0);
+    modlua_call_c(ls, modlua_l_cap_remove, lua_gettop(ls), 0);
     return 0;
 }
 
 /* ================================================================== the API, put into sc.* */
-
-static void wrap(const char *table, const char *field, const char *orig_key, lua_CFunction fn) {
-    lua_getglobal(L, "sc");
-    lua_getfield(L, -1, table);
-    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setfield(L, -3, table); }
-    if (orig_key) {
-        reg_get(&K_ORIG);
-        lua_getfield(L, -2, field);
-        lua_setfield(L, -2, orig_key);
-        lua_pop(L, 1);
-    }
-    lua_pushcfunction(L, fn);
-    lua_setfield(L, -2, field);
-    lua_pop(L, 2);
-}
 
 void modlua_ent_open(ModBlockHooks *bh) {
     static const luaL_Reg TILE_M[] = {
         {"size", l_tile_size}, {"get_item", l_tile_get_item}, {"set_item", l_tile_set_item}, {"items", l_tile_items},
         {"insert", l_tile_insert}, {"extract", l_tile_extract}, {"comparator", l_tile_comparator}, {"open", l_tile_open},
         {"stack", l_tile_stack}, {NULL, NULL}};
+    /* sc.items' stack references (sc.gui.open / register and sc.capabilities.* are registered with their tables, in
+     * mod_lua.c and mod_lua_ext.c: modlua_ent_l_*) */
+    static const luaL_Reg ITEMS_F[] = {{"stack", l_items_stack}, {"held", l_items_held}, {"read", l_items_read}, {NULL, NULL}};
     bh->actual = lb_actual;
     bh->comparator = lb_comparator;
     lua_newtable(L); reg_set(&K_SCREENS);
     lua_newtable(L); reg_set(&K_STACK_CAPS);
     lua_newtable(L); reg_set(&K_PENDING);
-    lua_newtable(L); reg_set(&K_ORIG);
     /* the tiles' methods, beside mod_lua_ext.c's mark_dirty and sync */
     modlua_push_tile_mt();
     lua_getfield(L, -1, "__index");
-    for (const luaL_Reg *r = TILE_M; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, TILE_M);
     lua_pop(L, 2);
-    wrap("gui", "open", "gui_open", l_gui_open);
-    wrap("gui", "register", "gui_register", l_gui_register);
-    wrap("capabilities", "register", "cap_register", l_cap_register);
-    wrap("capabilities", "get", "cap_get", l_cap_get);
-    wrap("capabilities", "has", "cap_has", l_cap_has);
-    wrap("capabilities", "remove", "cap_remove", l_cap_remove);
-    wrap("items", "stack", NULL, l_items_stack);
-    wrap("items", "held", NULL, l_items_held);
-    wrap("items", "read", NULL, l_items_read);
+    lua_getglobal(L, "sc");
+    lua_getfield(L, -1, "items");
+    set_fns(L, ITEMS_F);
+    lua_pop(L, 2);
     g_stack_share_tag_hook = share_tag;
     g_synced_count = 0;
     mods_listen(MOD_EV_WORLD_LOAD, MOD_PRIO_HIGHEST, 1, screens_listener, NULL);

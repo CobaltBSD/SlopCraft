@@ -1,5 +1,12 @@
-/* entity_internal.h - shared internals of the entity system (not for use outside entity*.c, mobs_*.c, projectiles.c,
- * combat.c, potion.c, loot.c, pathfinding.c, spawner.c). */
+/* entity_internal.h - the entity system's shared internals: what entity*.c, mobs_*.c, projectiles.c, combat.c,
+ * potion.c, loot.c, leash.c, pathfinding.c and spawner.c call of each other (entity.h is the public half). Not
+ * private to them in practice: server_internal.h includes it (every server_*.c file), and so does the rest of the
+ * simulation that reaches into entities - world.c, the item code (item.c, item_props.c, item_use.c, player.c),
+ * commands.c, crafting.c, dispense.c, dimension.c, dragon_fight.c, end_gateway.c, explosion.c, glue.c, tile_tick.c,
+ * village.c, stats.c, scoreboard.c, advancements.c, structure_block.c, block_patterns.c, blocks_redstone.c - the
+ * client side (game.c, gui.c, net_client.c, net_gui.c, particles.c, and the renderers that ask an entity what it is
+ * in or carries: render_entities.c, render_mobs.c, render_world.c) and the mod front ends (mods.c, mods_reg.c,
+ * mod_lua*.c, the Forge layer). */
 #ifndef SC_ENTITY_INTERNAL_H
 #define SC_ENTITY_INTERNAL_H
 
@@ -12,19 +19,11 @@
 #include <string.h>
 #include <stdio.h>
 
-/* item.c public extras */
-void  stack_damage_item(ItemStack *s, int amount, Entity *entity);
-void  stack_hit_entity(ItemStack *s, Entity *attacker);
-float item_attack_speed(const Item *it);
-float item_armor_toughness(const Item *it);
-int   item_use_duration(const ItemStack *s);
-int   item_use_action(const ItemStack *s);
+/* the item queries the entity code uses (stack_damage_item, item_use_duration, ...) are item.h's */
 int   living_attempt_teleport(Entity *e, double x, double y, double z);
 int   potion_is_instant(int p);
-int   potion_id_by_name(const char *n);
 int   potion_lookup(const char *n, int *id);   /* 1 and *id: a vanilla or a mod's potion of that name */
 double follow_range(Entity *e);
-void  villages_free(World *w);
 
 /* ------------------------------------------------------------------ Java helpers */
 static inline float mhf_sqrt(double v) { return (float)sqrt(v); }
@@ -37,6 +36,16 @@ static inline double mh_next_double(JRandom *r, double lo, double hi) { return l
 static inline float wrapf(float v) { return wrap_degrees(v); }
 static inline double wrapd(double v) { v = fmod(v, 360.0); if (v >= 180.0) v -= 360.0; if (v < -180.0) v += 360.0; return v; }
 static inline float absf(float v) { return v < 0 ? -v : v; }
+/* EntityMoveHelper.limitAngle / EntityLookHelper.updateRotation: cur turned towards target by at most max degrees */
+static inline float limit_angle(float cur, float target, float max) {
+    float d = wrapf(target - cur);
+    if (d > max) d = max;
+    if (d < -max) d = -max;
+    float r = cur + d;
+    if (r < 0.0f) r += 360.0f;
+    else if (r > 360.0f) r -= 360.0f;
+    return r;
+}
 #define RAD (float)(M_PI / 180.0)
 
 /* ------------------------------------------------------------------ attributes / potions */
@@ -48,7 +57,6 @@ typedef struct { int potion, duration, amplifier, ambient, particles; } Effect;
 
 const char *attribute_name(int attr);          /* "generic.maxHealth" */
 int    attribute_by_name(const char *name);    /* -1 unknown */
-double attribute_default(int attr);
 void   living_register_attr(Entity *e, int attr, double base);
 void   living_set_base(Entity *e, int attr, double base);
 double living_attr_base(const Entity *e, int attr);
@@ -151,6 +159,11 @@ void    ai_remove(Entity *e, const AITaskClass *cls, int target_list);
 AITask *ai_find(Entity *e, const AITaskClass *cls, int target_list);
 void    ai_tasks_update(Entity *e, int target_list);                      /* EntityAITasks.onUpdateTasks */
 void    ai_set_control_flag(Entity *e, int flag, int enabled);
+/* the common task constructors (entity_ai.c), named after the vanilla classes; each adds one task, as `new` does */
+AITask *ai_watch_closest(Entity *e, int pri, const char *type, float dist);          /* EntityAIWatchClosest */
+AITask *ai_wander_avoid_water(Entity *e, int pri, double speed);                     /* EntityAIWanderAvoidWater */
+AITask *ai_nearest_attackable_target(Entity *e, int pri, const char *type, int sight);  /* (target) */
+AITask *ai_hurt_by_target(Entity *e, int pri, int help, const char *excluded);       /* (target) */
 
 /* task classes (entity_ai.c). Parameters listed as field: meaning */
 extern const AITaskClass AI_SWIMMING;          /* - */
@@ -395,13 +408,17 @@ struct EntityVT {
      * ticked, saved or tracked on their own, take the ids after their parent's and are found by id and by the
      * entity-excluding box queries (world_entities_in_aabb_parts); NULL / 0 for every other entity */
     int   (*parts)(Entity *e, Entity ***out);
+    /* [bodies] a body of several boxes (mod_lua_body.c): every box of it that meets area into out, in place of the one
+     * solid_box (which it also has, for the list's count of solid entities); and where a passenger is put as it gets
+     * off (after the default placement); NULL for every vanilla type */
+    void  (*solid_boxes)(Entity *e, AABB area, BoxList *out);
+    void  (*dismount_at)(Entity *e, Entity *passenger);
 };
 
 int   entity_parts(Entity *e, Entity ***out);                          /* Entity.getParts: count, 0 for none */
 /* World.getEntitiesWithinAABBExcludingEntity / getEntitiesInAABBexcluding: world_entities_in_aabb plus the parts of
  * every entity whose own box meets `box` (Chunk.getEntitiesWithinAABBForEntity), each part tested on its own box */
 int   world_entities_in_aabb_parts(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **out, int max);
-int   entity_next_id(void);                                            /* Entity.nextEntityID++ */
 void  entity_chunk_refile(World *w, Entity *e);   /* World.updateEntityWithOptionalForce's chunk / section step */
 Entity *entity_part_parent(const Entity *e);   /* dragon_fight.c: MultiPartEntityPart.parent, NULL for others */
 
@@ -412,10 +429,22 @@ Living *entity_living(Entity *e);                /* creates the Living block for
 static inline Living *LV(const Entity *e) { return e->lv; }
 #define DATA(e, T) ((T *)(e)->data)
 
+/* class members several mob files share (each file that uses one gets its own copy, as the vtables take the address) */
+static inline Entity *entity_first_passenger(Entity *e) { return e->passenger_count ? e->passengers[0] : NULL; }
+static inline void entity_no_fall(Entity *e, float dist, float mult) { (void)e; (void)dist; (void)mult; }
+static inline int living_undead_attribute(const Entity *e) { (void)e; return CREATURE_UNDEAD; }
+/* if (!player.capabilities.isCreativeMode) stack.shrink(1) */
+static inline void stack_shrink_unless_creative(Entity *player, ItemStack *st) {
+    if (entity_is_creative(player)) return;
+    st->count--;
+    if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
+}
+
 /* ------------------------------------------------------------------ living core (entity_living.c) */
 void  living_construct(Entity *e);               /* EntityLivingBase + EntityLiving base constructor */
 void  living_construct_player(Entity *e);
 void  living_tick(Entity *e);                    /* EntityLiving.onUpdate (full) */
+void  living_update_body(Entity *e);             /* EntityLivingBase.onUpdate's tail: the body yaw (updateDistance) */
 void  living_base_update(Entity *e);             /* EntityLivingBase.onEntityUpdate (+ Entity.onEntityUpdate) */
 void  living_on_living_update(Entity *e);        /* EntityLiving.onLivingUpdate chain for the type's flags */
 void  living_on_living_update_base(Entity *e);   /* EntityLivingBase.onLivingUpdate only */
@@ -434,7 +463,6 @@ void  living_knock_back(Entity *e, Entity *src, float strength, double dx, doubl
 int   living_attack_entity_as_mob(Entity *e, Entity *target);   /* EntityMob.attackEntityAsMob */
 void  living_set_health(Entity *e, float h);
 void  living_heal(Entity *e, float amount);
-float living_health(const Entity *e);
 void  living_swing_arm(Entity *e, int hand);
 void  living_update_arm_swing(Entity *e);
 void  living_jump(Entity *e);
@@ -454,7 +482,6 @@ int   living_total_armor(Entity *e);
 ItemStack *living_slot(Entity *e, int slot);     /* EQ_* (players map to their inventory) */
 void  living_set_slot(Entity *e, int slot, ItemStack st);  /* takes ownership; setItemStackToSlot incl. on_set_slot */
 int   living_replace_item_default(Entity *e, int slot, ItemStack *st);   /* EntityLiving.replaceItemInInventory */
-void  living_set_drop_chance(Entity *e, int slot, float chance);   /* EntityLiving.setDropChance */
 int   living_slot_for_item(const ItemStack *s);  /* EntityLiving.getSlotForItemStack */
 void  living_set_equipment_based_on_difficulty(Entity *e, float clamped);
 void  living_set_enchantment_based_on_difficulty(Entity *e, float clamped);
@@ -526,19 +553,14 @@ void  living_update_active_hand(Entity *e);              /* EntityLivingBase.upd
 ItemStack *living_active_stack(Entity *e);               /* getActiveItemStack: NULL for ItemStack.EMPTY */
 int   living_item_in_use_max_count(Entity *e);
 void  living_enable_persistence(Entity *e);
-void  living_spawn_explosion_particles(Entity *e);
 int   living_is_undead(const Entity *e);
 float difficulty_clamped_at(World *w, int x, int y, int z);      /* DifficultyInstance.getClampedAdditionalDifficulty */
 float difficulty_additional_at(World *w, int x, int y, int z);   /* getAdditionalDifficulty */
-int   gamerule_bool(World *w, const char *name, int def);
-int   gamerule_int_value(World *w, const char *name, int def);
 int   world_is_daytime(World *w);
-int   world_is_raining_at(World *w, int x, int y, int z);
 int   world_can_see_sky_at(World *w, int x, int y, int z);
 float world_light_brightness(World *w, int x, int y, int z);    /* getLightBrightness */
 int   world_light_from_neighbors(World *w, int x, int y, int z);
 int   living_is_valid_light_level(Entity *e);                     /* EntityMob.isValidLightLevel */
-int   world_is_air(World *w, int x, int y, int z);
 int   world_contains_any_liquid(World *w, AABB bb);
 /* World.checkNoEntityCollision(box, except): 1 if no live entity that preventEntitySpawning intersects (glue.c) */
 int   world_check_no_entity_collision(World *w, AABB box, Entity *except);
@@ -566,8 +588,6 @@ DamageSource ds_indirect_magic(Entity *immediate, Entity *source);
 DamageSource ds_explosion(Entity *exploder);
 float combat_damage_after_absorb(float damage, float armor, float toughness);
 float combat_damage_after_magic_absorb(float damage, float modifiers);
-int   ench_level(const ItemStack *s, int id);
-int   ench_max_level_armor(Entity *e, int id);       /* over armor slots */
 int   ench_max_level_held(Entity *e, int id);        /* mainhand (+ offhand for applicable enchantments) */
 int   ench_protection_modifier(Entity *e, const DamageSource *s);
 float ench_modifier_for_creature(const ItemStack *s, int creature_attribute);
@@ -577,7 +597,6 @@ void  combat_apply_thorns(Entity *victim, Entity *attacker);
 int   ds_is_fire(const DamageSource *s);
 int   ds_is_creative_player(const DamageSource *s);                  /* DamageSource.isCreativePlayer */
 int   entity_invulnerable_to(const Entity *e, const DamageSource *s); /* Entity.isEntityInvulnerable */
-int   player_is_creative(const Entity *e);
 void  entity_add_exhaustion(Entity *e, float f);
 void  xp_orb_tick_pickup(Entity *orb, Entity *player);
 
@@ -605,19 +624,13 @@ extern int (*g_loot_mod_condition_hook)(const char *name, const struct JVal *c, 
                                         int validate);
 
 /* ------------------------------------------------------------------ entity.c internals */
-Nbt  *nbt_clone(const Nbt *t);                  /* item.c */
 Nbt  *nbt_list(const char *name, TagType t);
 Nbt  *nbt_double_list(const char *name, double a, double b, double c);
 Nbt  *nbt_float_list(const char *name, float a, float b);
 void  nbt_set_uuid(Nbt *c, const char *prefix, int64_t most, int64_t least);   /* <prefix>Most / <prefix>Least */
 int   nbt_get_uuid(const Nbt *c, const char *prefix, int64_t *most, int64_t *least);
-int   nbt_has(const Nbt *c, const char *name);
-float nbt_float(const Nbt *c, const char *name, float def);
-void  nbt_remove(Nbt *c, const char *name);
-int   uuid_from_string(const char *s, int64_t *most, int64_t *least);
 /* EnchantmentHelper.applyArthropodEnchantments(user, target) (combat.c): bane of arthropods and the mods' own */
 void  combat_apply_arthropod(Entity *user, Entity *target);
-void  uuid_to_string(int64_t most, int64_t least, char *out);          /* 37 bytes */
 void  entity_random_uuid(Entity *e);
 void  entity_base_update(Entity *e);            /* Entity.onEntityUpdate */
 int   entity_is_in_opaque_block(Entity *e);
@@ -645,7 +658,6 @@ void  entity_update_item_use(Entity *e, const ItemStack *st, int particles);   /
 extern void (*g_server_particles_hook)(World *w, Entity *only, int type, int long_distance, double x, double y, double z,
                                        int count, double dx, double dy, double dz, double speed, int param);
 void  entity_forget_references(World *w, Entity *gone);
-int   entity_is_player(const Entity *e);
 struct Player *entity_player(Entity *e);
 int   entity_can_be_collided_with(const Entity *e);
 int   entity_can_be_pushed(const Entity *e);
@@ -661,8 +673,6 @@ void  entity_after_spawn_init_group(Entity *e, SpawnGroupData *g);   /* onInitia
 SpawnGroupData *entity_spawn_group(void);      /* g of the onInitialSpawn running now (NULL = null data) */
 int   entity_is_entity_mob(const Entity *e);    /* instanceof EntityMob (IMob minus slimes, ghast, shulker, dragon) */
 typedef struct TntData { int placer_id; } TntData;   /* EntityTNTPrimed.tntPlacedBy (by id) */
-int   world_difficulty(World *w);
-double entity_center_y(const Entity *e);
 Entity *world_player_by_uuid(World *w, int64_t most, int64_t least);
 Entity *world_entity_by_uuid(World *w, int64_t most, int64_t least);
 void  world_set_entity_state(Entity *e, int state);                    /* World.setEntityState client effects */
@@ -681,16 +691,11 @@ void  projectiles_register(void (*reg)(const EntityType *t));
 
 /* shared between mob files */
 void  zombie_convert_villager(Entity *villager, Entity *zombie);        /* villager killed by zombie */
-void  villager_random_profession(Entity *e);
 void  villager_set_profession(Entity *e, int profession);
 void  villager_set_looking_for_home(Entity *e);   /* audit: EntityVillager.setLookingForHome (zombie villager cure) */
 Entity *projectile_shoot_arrow(Entity *shooter, Entity *target, float velocity_factor, int kind);  /* kind 0 normal 1 tipped(slowness stray) 2 spectral */
 Entity *arrow_create(World *w, Entity *shooter, int kind);                /* 0 arrow 1 tipped 2 spectral */
 void  arrow_set_from_item(Entity *arrow, const ItemStack *st);
-/* EntityArrow.setPickupStatus: 0 DISALLOWED, 1 ALLOWED, 2 CREATIVE_ONLY */
-void  arrow_set_pickup(Entity *e, int status);
-/* java.lang.Math.random(): a shared stream separate from every World.rand (entity.c) */
-double java_math_random(void);
 void  projectile_shoot(Entity *p, double x, double y, double z, float velocity, float inaccuracy);  /* IProjectile.shoot */
 void  projectile_shoot_from(Entity *p, Entity *shooter, float pitch, float yaw, float pitch_offset, float velocity, float inaccuracy);
 Entity *throwable_create(World *w, const char *name, Entity *thrower);
@@ -774,8 +779,6 @@ void  leash_update_state(Entity *e);                                /* per-tick,
 Nbt  *leash_write_nbt(Entity *e);                                   /* the "Leash" compound, or NULL */
 /* EntityLiving.processInitialInteract leash part: unleash from / leash to the player. 1 = handled. */
 int   leash_process_interact(Entity *target, Entity *player, int hand);
-/* ItemLead.attachToFence: moves every mob the player is holding onto a knot at the fence. 1 = any moved. */
-int   leash_attach_to_fence(Entity *player, World *w, int x, int y, int z);
 /* EntityLeashKnot (an EntityHanging in mobs_misc.c) */
 Entity *leash_knot_at(World *w, int x, int y, int z);               /* getKnotForPosition */
 /* audit: the client's MovingSounds (ITickableSound, repeat with repeatDelay 0), mobs_misc.c. Each is played where
@@ -840,7 +843,6 @@ Entity *boat_create(World *w, double x, double y, double z, int type);
 int minecart_loot_pending(Entity *e);   /* */   /* gui_enchant.h (pulling in gui.h is not wanted here) */
 ItemStack *minecart_inventory(Entity *e, int *count);   /* EntityMinecartContainer's slots (addLoot first) */
 void minecart_handle_status(Entity *e, int state);
-Entity *minecart_container_at(World *w, int x, int y, int z);
 int minecart_spectator_open(Entity *e, Entity *player);
 int hanging_set_position(Entity *e, double x, double y, double z);
 void hanging_broken_by_move(Entity *e);
@@ -889,5 +891,7 @@ Entity *shulker_bullet_create(World *w, Entity *owner, Entity *target, int axis)
 float fishing_hook_liquid_height(World *w, int x, int y, int z);
 void fishing_hook_handle_status(Entity *e, int state);
 int ender_eye_launch(World *w, Entity *player);
+
+void spawner_order_chunks(World *w, int *xz, int n);   /* HashSet<ChunkPos> iteration order (spawner.c) */
 
 #endif

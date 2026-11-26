@@ -19,10 +19,12 @@
  * than "read from disk without generating", and the tile entity update tag is the tile's full NBT rather than
  * TileEntity.getUpdateTag's per-class subset. */
 #include "mods.h"
+#include "options.h"   /* g_view_max */
 #include "server_internal.h"
 #include "world.h"
 #include "gen.h"
 #include "util.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,6 +39,9 @@ typedef struct SvChunkEntry {
     struct SvChunkEntry *hash_next;
     int dirty_listed;
     int64_t last_inhabited;         /* lastUpdateInhabitedTime */
+    /* the view past the simulation distance (sv_chunkmap_release, a mod's view only): the chunk went out to every
+     * watcher and was let go again - the client keeps it, the server does not hold or tick it */
+    uint8_t released;
 } SvChunkEntry;
 
 typedef struct SvChunkMap {
@@ -51,6 +56,7 @@ typedef struct SvChunkMap {
     SvChunkEntry **unlit;      int unlit_count, unlit_cap;         /* sent before Chunk.checkLight succeeded */
     ServerPlayer **players;    int player_count, player_cap;
     int sort_missing, sort_send;
+    int release_cursor;             /* sv_chunkmap_release's place in entries: a slice of the list a tick */
     int64_t prev_total_time;
     unsigned removals;              /* entries freed so far: an entry held across a yield is still there if unchanged */
 } SvChunkMap;
@@ -139,9 +145,15 @@ static void entry_unhash(SvChunkMap *m, SvChunkEntry *e) {
 /* mods_tiles.c: a mod tile entity's getUpdateTag for the chunk packet; NULL without the mod layer */
 struct Nbt *(*g_mods_tile_update_tag_hook)(World *w, const struct Nbt *record);
 
+/* The sections' bytes are written first, to put their length in front: into this thread's buffer, kept from packet
+ * to packet, rather than one that grows from nothing by doubling (nbt_presize: SC_PRESIZE=0 is that). */
+static SC_THREAD_LOCAL Buf t_data;
+void sv_chunk_packet_thread_exit(void) { buf_free(&t_data); }
+
 void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask) {
     int full = mask == 65535;
     Buf data = {0};
+    if (nbt_presize()) { data = t_data; data.len = 0; }
     int avail = 0;
     for (int i = 0; i < CHUNK_SECTIONS; i++) {
         ChunkSection *s = c->sections[i];
@@ -152,13 +164,15 @@ void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask) {
         if (w->has_sky_light) pw_bytes(&data, s->sky_light, 2048);
     }
     if (full) pw_bytes(&data, c->biomes, 256);
+    if (nbt_presize()) buf_reserve(b, 4 + 4 + 1 + 5 + 5 + data.len + 5);   /* the fields below up to the tile count */
     pw_i32(b, c->cx);
     pw_i32(b, c->cz);
     pw_bool(b, full);
     pw_varint(b, avail);
     pw_varint(b, (int32_t)data.len);
     pw_bytes(b, data.data, data.len);
-    buf_free(&data);
+    if (nbt_presize()) t_data = data;   /* kept for the next packet (its size: the largest chunk's sections) */
+    else buf_free(&data);
     /* the tile entities of the sections that went out (Chunk.getTileEntityMap, filtered by the mask) */
     Nbt *list = c->tile_entities_nbt;
     int n = 0;
@@ -393,7 +407,7 @@ static void sv_chunk_unloaded(World *w, int cx, int cz) {
     SvChunkMap *m = map_of(w);
     if (!m) return;
     SvChunkEntry *e = entry_get(m, cx, cz);
-    if (!e || !e->chunk) return;
+    if (!e || !e->chunk || e->released) return;
     e->chunk = NULL;
     e->changes = 0;
     e->changed_filter = 0;
@@ -414,7 +428,7 @@ void sv_chunkmap_init(World *w, int view) {
         if (g_maps[i]) continue;
         SvChunkMap *m = xcalloc(1, sizeof *m);
         m->w = w;
-        m->view = view < 3 ? 3 : view > 32 ? 32 : view;
+        m->view = view < 3 ? 3 : view > g_view_max ? g_view_max : view;   /* g_view_max: 32 unless a mod raised it */
         m->sort_missing = m->sort_send = 1;
         g_maps[i] = m;
         w->on_chunk_unload = sv_chunk_unloaded;
@@ -524,7 +538,7 @@ void sv_chunkmap_update_moving(ServerPlayer *sp) {
 void sv_chunkmap_set_view(World *w, int n) {
     SvChunkMap *m = map_of(w);
     if (!m) return;
-    n = n < 3 ? 3 : n > 32 ? 32 : n;
+    n = n < 3 ? 3 : n > g_view_max ? g_view_max : n;
     if (n == m->view) return;
     int grew = n - m->view > 0;
     for (int k = 0; k < m->player_count; k++) {
@@ -552,6 +566,12 @@ void sv_chunkmap_block_changed(World *w, int x, int y, int z) {
     SvChunkMap *m = map_of(w);
     SvChunkEntry *e = m ? entry_get(m, x >> 4, z >> 4) : NULL;
     if (!e || !e->sent) return;
+    if (e->released) {              /* whatever changed it loaded it: the entry holds it again until it is let go */
+        Chunk *c = world_get_chunk_if_loaded(w, e->cx, e->cz);
+        if (!c) return;
+        e->chunk = c;
+        e->released = 0;
+    }
     if (e->changes == 0 && !e->dirty_listed) {
         e->dirty_listed = 1;
         vec_push(&m->dirty, &m->dirty_count, &m->dirty_cap, e);
@@ -672,14 +692,101 @@ static int cmp_closest(const void *a, const void *b) {
     return da < db ? -1 : da > db ? 1 : 0;
 }
 
-/* gen_pool.c: the chunks the loop below is about to load, named to the terrain workers in the order it will get to
- * them - each entry's own chunk and the three ensure_populated asks for beside it - so that their terrain is being
- * generated (or, saved, read) while the chunks before them are populated. The order the loop loads them in does not
- * change. */
+/* The two lists' sort. With a view past 32 (a mod's maximum) the lists hold tens of thousands of entries, and the
+ * comparison above works the distance out twice for each of their n log n comparisons: each entry's is worked out
+ * once instead, and the pairs sorted. Up to 32 the sort is vanilla's, comparison for comparison. */
+typedef struct KeyedEntry { double d; SvChunkEntry *e; } KeyedEntry;
+static int cmp_keyed(const void *a, const void *b) {
+    double da = ((const KeyedEntry *)a)->d, db = ((const KeyedEntry *)b)->d;
+    return da < db ? -1 : da > db ? 1 : 0;
+}
+static void sort_closest(SvChunkMap *m, SvChunkEntry **v, int n) {
+    if (m->view <= OPT_VIEW_VANILLA_MAX || n < 2) { qsort(v, (size_t)n, sizeof *v, cmp_closest); return; }
+    KeyedEntry *k = xmalloc(sizeof *k * (size_t)n);
+    for (int i = 0; i < n; i++) { k[i].d = entry_closest(v[i]); k[i].e = v[i]; }
+    qsort(k, (size_t)n, sizeof *k, cmp_keyed);
+    for (int i = 0; i < n; i++) v[i] = k[i].e;
+    free(k);
+}
+
+/* The view past the simulation distance (g_view_sim, options.h; only a mod's maximum makes a view that large): an
+ * entry farther than it from every player watching it is there to be seen, not simulated. Once its chunk has gone out
+ * to its watchers lit, and nothing around it still needs it loaded - every chunk within two of it is lit as well (or
+ * never can be: the view's outer two rings, whose own light would need chunks past the view), which is what
+ * Chunk.checkLight's isAreaLoaded asks of a neighbour, and covers the -x / -z neighbours whose population needs it -
+ * the chunk is queued for unloading like any chunk nobody watches, saved, and the entry keeps nothing but its
+ * watchers: the client still has the chunk, and a 128-chunk view is not 66 000 chunks held and ticked. An entry that
+ * comes back inside the distance (its player moved) goes back on entriesWithoutChunks and its chunk is loaded again,
+ * without being sent again. A slice of the entries a tick, the whole list every twenty ticks or so. */
+static int entry_far(SvChunkMap *m, SvChunkEntry *e) {
+    int sim = g_view_sim;
+    for (int i = 0; i < e->player_count; i++) {
+        Entity *en = &e->players[i]->p->e;
+        int pcx = (int)floor(en->posX / 16.0), pcz = (int)floor(en->posZ / 16.0);
+        if (abs(e->cx - pcx) <= sim && abs(e->cz - pcz) <= sim) return 0;
+    }
+    return e->player_count > 0;
+}
+/* in the view's outer two rings for every watcher: its light can never be checked (it needs chunks past the view) */
+static int entry_edge(SvChunkMap *m, SvChunkEntry *e) {
+    int ring = m->view - 2;
+    for (int i = 0; i < e->player_count; i++) {
+        Entity *en = &e->players[i]->p->e;
+        int pcx = (int)floor(en->posX / 16.0), pcz = (int)floor(en->posZ / 16.0);
+        if (abs(e->cx - pcx) <= ring && abs(e->cz - pcz) <= ring) return 0;
+    }
+    return 1;
+}
+/* the entry at (cx, cz) needs no neighbour loaded any more for its light: none there, let go already, or sent and lit
+ * (or never to be lit) */
+static int entry_light_done(SvChunkMap *m, int cx, int cz) {
+    SvChunkEntry *n = entry_get(m, cx, cz);
+    if (!n || n->released) return 1;
+    if (!n->sent || !n->chunk) return 0;
+    return n->chunk->light_populated || entry_edge(m, n);
+}
+static void sv_chunkmap_release(SvChunkMap *m) {
+    if (m->view <= g_view_sim || !m->entry_count) return;
+    int n = m->entry_count / 20 + 64;
+    for (int k = 0; k < n && m->entry_count; k++) {
+        if (m->release_cursor >= m->entry_count) m->release_cursor = 0;
+        SvChunkEntry *e = m->entries[m->release_cursor++];
+        if (e->released) {
+            if (entry_far(m, e)) continue;
+            e->released = 0;            /* simulated again: loaded again, not sent again (the client has it) */
+            vec_push(&m->without, &m->without_count, &m->without_cap, e);
+            m->sort_missing = 1;
+            continue;
+        }
+        Chunk *c = e->chunk;
+        if (!e->sent || !c || e->dirty_listed || e->changes || !entry_far(m, e)) continue;
+        if (!c->light_populated && !entry_edge(m, e)) continue;
+        int done = 1;
+        for (int dz = -2; dz <= 2 && done; dz++)
+            for (int dx = -2; dx <= 2 && done; dx++)
+                if (dx || dz) done = entry_light_done(m, e->cx + dx, e->cz + dz);
+        if (!done) continue;
+        entry_update_inhabited(m, e);
+        e->chunk = NULL;
+        e->released = 1;
+        world_queue_unload(m->w, e->cx, e->cz);   /* saved and let go as an unwatched chunk is */
+    }
+}
+
+/* gen_pool.c: the chunks the loops below are about to load, named to the terrain workers in the order they will get
+ * to them - each entry's own chunk and the three ensure_populated asks for beside it - so that their terrain is being
+ * generated (or, saved, read) while the chunks before them are populated. The order the loops load them in does not
+ * change.
+ * Both lists are named, the second after the first because its loop runs second. While the player travels towards
+ * +x or +z the pending list is where nearly all the generating is: the new row's entries are created with their
+ * chunk already loaded (an earlier row's ensure_populated loaded it as a neighbour), so they never pass through the
+ * without list, and their own ensure_populated generates the row beyond. Naming only the without list left the
+ * workers idle on that heading and every chunk generated on the server's thread (gen pool hit 0, missed ~60 a
+ * second, in SC_TICKLOG's svtick line). */
 #define SV_PREFETCH_ENTRIES 24
 static void prefetch_ahead(SvChunkMap *m) {
     World *w = m->w;
-    if (!w->generator || !m->without_count) return;
+    if (!w->generator || (!m->without_count && !m->pending_count)) return;
     gen_prefetch_round(w->generator);
     int named = 0;
     for (int i = 0; i < m->without_count && named < SV_PREFETCH_ENTRIES; i++) {
@@ -687,6 +794,13 @@ static void prefetch_ahead(SvChunkMap *m) {
         if (e->chunk) continue;
         named++;
         for (int k = 0; k < 4; k++) world_prefetch_chunk(w, e->cx + (k & 1), e->cz + (k >> 1));
+    }
+    named = 0;
+    for (int i = 0; i < m->pending_count && named < SV_PREFETCH_ENTRIES; i++) {
+        SvChunkEntry *e = m->pending[i];
+        if (!e->chunk || e->chunk->terrain_populated) continue;   /* what ensure_populated returns early for */
+        named++;
+        for (int k = 1; k < 4; k++) world_prefetch_chunk(w, e->cx + (k & 1), e->cz + (k >> 1));
     }
 }
 
@@ -723,14 +837,14 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
     }
     if (m->sort_missing && t % 4 == 0) {
         m->sort_missing = 0;
-        qsort(m->without, (size_t)m->without_count, sizeof *m->without, cmp_closest);
+        sort_closest(m, m->without, m->without_count);
     }
     if (m->sort_send && t % 4 == 2) {
         m->sort_send = 0;
-        qsort(m->pending, (size_t)m->pending_count, sizeof *m->pending, cmp_closest);
+        sort_closest(m, m->pending, m->pending_count);
     }
+    prefetch_ahead(m);
     if (m->without_count) {
-        prefetch_ahead(m);
         double deadline = net_time() + (gen_budget_seconds > 0 ? gen_budget_seconds : 0.05);
         int budget = 49;
         for (int i = 0; i < m->without_count; ) {
@@ -769,11 +883,16 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
             break;
         }
     }
+    sv_chunkmap_release(m);         /* a mod's view past the simulation distance (does nothing otherwise) */
     map_queue_when_empty(m, w);
 }
 
 /* WorldServer.saveAllChunks: every loaded chunk no player's map holds is queued for unloading */
-static int map_holds(World *w, int cx, int cz) { return sv_chunkmap_contains(w, cx, cz); }
+static int map_holds(World *w, int cx, int cz) {
+    SvChunkMap *m = map_of(w);
+    SvChunkEntry *e = m ? entry_get(m, cx, cz) : NULL;
+    return e && !e->released;       /* a released entry (the view past the simulation distance) holds nothing */
+}
 void sv_chunkmap_queue_unwatched(World *w) { world_queue_unload_all(w, map_holds); }
 
 /* world.c: is this chunk within radius chunks of a player watching this world (random ticks, unloading)? */
@@ -814,20 +933,6 @@ int sv_chunkmap_tick_chunks(World *w, Chunk ***out) {
     }
     *out = list;
     return n;
-}
-
-int sv_chunkmap_near_player(World *w, int cx, int cz, int radius) {
-    SvChunkMap *m = map_of(w);
-    if (!m) return 0;
-    for (int i = 0; i < m->player_count; i++) {
-        Entity *e = &m->players[i]->p->e;
-        int px = (int)e->posX >> 4, pz = (int)e->posZ >> 4;
-        int dx = px - cx, dz = pz - cz;
-        if (dx < 0) dx = -dx;
-        if (dz < 0) dz = -dz;
-        if (dx <= radius && dz <= radius) return 1;
-    }
-    return 0;
 }
 
 /* ------------------------------------------------------------------ the Forge layer's PlayerChunkMap [fgmisc]

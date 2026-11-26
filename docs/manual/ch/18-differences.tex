@@ -44,18 +44,20 @@ every vanilla class as ported exactly, simplified or missing; the tables of the 
 \section{Exception 1: online services}
 
 \begin{deviation}{no Mojang or Microsoft authentication, no Realms, no telemetry}
-The client never talks to Mojang's or Microsoft's servers. It has no account sign-in: the name a session has is the
+The client asks Mojang's or Microsoft's servers for nothing of its own making. It has no account sign-in: the name a session has is the
 \flag{--username} it was started with, the login never registers a join with the session service, and so a server in
 online mode refuses it with ``Failed to verify username!'' --- every offline-mode server, vanilla or not, is joined
 normally, and the encryption a server or a proxy asks for is done in full (Chapter~\ref{ch:network}). A dedicated
 SlopCraft server writes \texttt{online-mode=false} and refuses to start with \texttt{true} rather than pretend to have
 checked; players are identified by name with the offline UUID, and a profile the cache does not know is the name's
-offline profile rather than one looked up in Mojang's profile repository. Skins and capes are not downloaded from
-\texttt{textures.minecraft.net}: one the vanilla launcher has already cached (\texttt{<assets>/skins}) is shown exactly
-as vanilla shows it, after the same signature check (\src{src/skins.c}, Chapter~\ref{ch:rendering}), and a player whose
-skin is not cached keeps the default Steve or Alex skin of their UUID --- which is what vanilla shows until its download
-completes. Realms does not exist, and the usage snooper sends nothing (its settings screen
-shows what it would report).
+offline profile rather than one looked up in Mojang's profile repository. A skin or cape a server's signed profile
+names is shown as vanilla shows it: from the skin cache (\texttt{<assets>/skins}), or downloaded into it from the URL
+the profile names, exactly as vanilla's \java{ThreadDownloadImageData} does (\src{src/skins.c},
+Chapter~\ref{ch:rendering}); that is a request the server's data asks for, not one of the client's own, and
+\texttt{SC\_SKIN\_DOWNLOAD=0} turns it off. The spectator menu's heads, which vanilla fetches by name from
+\texttt{skins.minecraft.net}, keep the default skin of the name's offline UUID. Realms answers as it does for a player
+without a valid session (Chapter~\ref{ch:gui}) without being asked, and the usage snooper sends nothing (its settings
+screen shows what it would report).
 \end{deviation}
 
 \section{Exception 2: sandboxing}

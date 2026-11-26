@@ -14,6 +14,7 @@
 #include "options.h"
 #include "platform.h"
 #include "textures.h"
+#include "assets.h"     /* assets_generation */
 #include "gui.h"
 #include "util.h"
 #include "particles.h"
@@ -24,8 +25,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
-float tile_shulker_progress(World *w, int x, int y, int z, float partial);
 
 #define PI_F ((float)M_PI)
 #define ID_ENCHANTING_TABLE 116
@@ -82,6 +81,11 @@ typedef struct TileState {
 #define TS_CAP 2048
 static TileState g_ts[TS_CAP];
 static int g_frame;
+/* a bit per slot in use, so that tick_states visits the slots in use - in slot order, as the scan of all 2048 did,
+ * so every client tick a state takes (a spawner's particles and their random numbers) comes in the same order -
+ * without reading 2048 slots of some 600 bytes each every frame (SC_TSBITS=0: the scan) */
+static uint64_t g_ts_bits[TS_CAP / 64];
+static int g_ts_bits_on = -1;
 
 static unsigned ts_hash(int x, int y, int z) { return ((unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)z * 83492791u) & (TS_CAP - 1); }
 
@@ -107,6 +111,7 @@ static TileState *ts_get(int x, int y, int z) {
     if (victim->cached) entity_free(victim->cached);
     memset(victim, 0, sizeof *victim);
     victim->used = 1;
+    g_ts_bits[(victim - g_ts) >> 6] |= 1ull << ((victim - g_ts) & 63);
     victim->x = x; victim->y = y; victim->z = z;
     victim->last_tick = victim->created_tick = g_w ? g_w->info.total_time : 0;
     victim->last_frame = g_frame;
@@ -403,10 +408,12 @@ static void shulker_draw(int color, int facing, float progress, float d, float d
     case FACE_EAST: glTranslatef(1.0f, 1.0f, 0.0f); glRotatef(90.0f, 1.0f, 0.0f, 0.0f); glRotatef(90.0f, 0.0f, 0.0f, 1.0f); break;
     default: break;
     }
+    mp_group_begin();
     mp_render(m->base, 0.0625f);
     glTranslatef(0.0f, -progress * 0.5f, 0.0f);
     glRotatef(270.0f * progress, 0.0f, 1.0f, 0.0f);
     mp_render(m->lid, 0.0625f);
+    mp_group_end();
     glEnable(GL_CULL_FACE);
     glPopMatrix();
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
@@ -844,8 +851,6 @@ static void end_portal_draw(World *w, int x, int y, int z, int gateway, double d
     glColor4f(1, 1, 1, 1);
 }
 
-int *tile_gateway_cooldown(World *w, int x, int y, int z);   /* tile_tick.c: TileEntityEndGateway.teleportCooldown */
-
 static void render_end_gateway(World *w, int x, int y, int z, const Nbt *t, float d, float d2, float d3, float partial) {
     GLboolean fog = glIsEnabled(GL_FOG);
     glDisable(GL_FOG);
@@ -896,7 +901,7 @@ static void enchant_tick(TileState *t) {
     if (is_near) {
         double d = p->posX - (double)((float)t->x + 0.5f);
         double d2 = p->posZ - (double)((float)t->z + 0.5f);
-        t->t_rot = (float)atan2(d2, d);
+        t->t_rot = (float)mh_atan2(d2, d);
         t->spread += 0.1f;
         if (t->spread < 0.5f || jr_next_int_n(&g_ench_rand, 40) == 0) {
             float f2 = t->flip_t;
@@ -1046,40 +1051,48 @@ static void render_spawner(World *w, int x, int y, int z, const Nbt *t, float d,
     glPopMatrix();
 }
 
+static void tick_state(World *w, TileState *t, int64_t now);
 static void tick_states(World *w) {
     int64_t now = w->info.total_time;
-    for (int i = 0; i < TS_CAP; i++) {
-        TileState *t = &g_ts[i];
-        if (!t->used) continue;
-        if (g_frame - t->last_frame > 600) {
-            if (t->cached) entity_free(t->cached);
-            memset(t, 0, sizeof *t);
-            continue;
-        }
-        int64_t steps = now - t->last_tick;
-        if (steps <= 0) { if (steps < 0) t->last_tick = now; continue; }
-        if (steps > 40) steps = 40;
-        t->last_tick = now;
-        BState s = world_get_state(w, t->x, t->y, t->z);
-        int id = BS_ID(s);
-        for (int k = 0; k < steps; k++) {
-            if (id == ID_CHEST || id == ID_TRAPPED_CHEST || id == ID_ENDER_CHEST || (id >= 219 && id <= 234)) {
-                t->prev_lid = t->lid;
-                if ((!t->open && t->lid > 0.0f) || (t->open && t->lid < 1.0f)) {
-                    t->lid += t->open ? 0.1f : -0.1f;
-                    if (t->lid > 1.0f) t->lid = 1.0f;
-                    if (t->lid < 0.0f) t->lid = 0.0f;
-                }
-            } else if (id == ID_ENCHANTING_TABLE) {
-                enchant_tick(t);
-            } else if (id == ID_SKULL) {
-                if (world_is_block_powered(w, t->x, t->y, t->z)) { t->dragon_animated = 1; t->dragon_ticks++; }
-                else t->dragon_animated = 0;
-            } else if (id == ID_BEACON) {
-                if ((now - (steps - 1 - k)) % 80 == 0) beacon_update_segments(w, t);
-            } else if (id == 52) {
-                spawner_client_tick(w, t);
+    if (g_ts_bits_on < 0) g_ts_bits_on = !(getenv("SC_TSBITS") && atoi(getenv("SC_TSBITS")) == 0);
+    if (!g_ts_bits_on) {
+        for (int i = 0; i < TS_CAP; i++) if (g_ts[i].used) tick_state(w, &g_ts[i], now);
+        return;
+    }
+    for (int k = 0; k < TS_CAP / 64; k++)
+        for (uint64_t b = g_ts_bits[k]; b; b &= b - 1) tick_state(w, &g_ts[k * 64 + sc_ctzll((unsigned long long)b)], now);
+}
+
+static void tick_state(World *w, TileState *t, int64_t now) {
+    if (g_frame - t->last_frame > 600) {
+        if (t->cached) entity_free(t->cached);
+        g_ts_bits[(t - g_ts) >> 6] &= ~(1ull << ((t - g_ts) & 63));
+        memset(t, 0, sizeof *t);
+        return;
+    }
+    int64_t steps = now - t->last_tick;
+    if (steps <= 0) { if (steps < 0) t->last_tick = now; return; }
+    if (steps > 40) steps = 40;
+    t->last_tick = now;
+    BState s = world_get_state(w, t->x, t->y, t->z);
+    int id = BS_ID(s);
+    for (int k = 0; k < steps; k++) {
+        if (id == ID_CHEST || id == ID_TRAPPED_CHEST || id == ID_ENDER_CHEST || (id >= 219 && id <= 234)) {
+            t->prev_lid = t->lid;
+            if ((!t->open && t->lid > 0.0f) || (t->open && t->lid < 1.0f)) {
+                t->lid += t->open ? 0.1f : -0.1f;
+                if (t->lid > 1.0f) t->lid = 1.0f;
+                if (t->lid < 0.0f) t->lid = 0.0f;
             }
+        } else if (id == ID_ENCHANTING_TABLE) {
+            enchant_tick(t);
+        } else if (id == ID_SKULL) {
+            if (world_is_block_powered(w, t->x, t->y, t->z)) { t->dragon_animated = 1; t->dragon_ticks++; }
+            else t->dragon_animated = 0;
+        } else if (id == ID_BEACON) {
+            if ((now - (steps - 1 - k)) % 80 == 0) beacon_update_segments(w, t);
+        } else if (id == 52) {
+            spawner_client_tick(w, t);
         }
     }
 }
@@ -1324,10 +1337,16 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
     glEnable(GL_NORMALIZE);
 
     int rd = g_options.render_distance > 0 ? g_options.render_distance : 8;
+    if (rd > 32) rd = 32;   /* a mod's render distance past 32: the chunk renderer's renderInfos stop at 32 */
     int pcx = floor_i(g_cam_x) >> 4, pcz = floor_i(g_cam_z) >> 4;
+    /* Only a section the renderer has a column for can pass chunks_section_rendered below, so where the chunk
+     * renderer's drop pass has just looked every column's chunk up, its answer is taken instead of a hash look-up
+     * per chunk of the window (no column there: nothing of it can be drawn). SC_CHUNKUPD=0 asks the world. */
     for (int cx = pcx - rd; cx <= pcx + rd; cx++)
         for (int cz = pcz - rd; cz <= pcz + rd; cz++) {
-            Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+            int known;
+            Chunk *c = chunks_column_chunk(w, cx, cz, &known);
+            if (!known) c = world_get_chunk_if_loaded(w, cx, cz);
             if (!c || !c->tile_entities_nbt) continue;
             Nbt *list = c->tile_entities_nbt;
             for (int i = 0; i < list->count; i++) {

@@ -12,8 +12,6 @@
 #include <string.h>
 #include <math.h>
 
-int item_use_action(const ItemStack *s);
-
 static LivingRenderer *g_player_renderer;     /* RenderManager.playerRenderer, skinMap "default" */
 static LivingRenderer *g_slim_renderer;       /* skinMap "slim": new RenderPlayer(renderManager, true) */
 
@@ -381,9 +379,11 @@ void render_player_first_person_arm(Player *p, int right, const float light[3]) 
     model_set_angles(r->model, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0625f, e);
     MPart *arm = right ? mp->b.right_arm : mp->b.left_arm, *wear = right ? mp->right_armwear : mp->left_armwear;
     arm->rx = 0.0f;
+    mp_group_begin();
     mp_render(arm, 0.0625f);
     wear->rx = 0.0f;
     mp_render(wear, 0.0625f);
+    mp_group_end();
     glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);
 }

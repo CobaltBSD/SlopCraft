@@ -1,6 +1,6 @@
 /* test_physics.c - checks player movement against vanilla 1.12.2 reference values on a flat stone platform.
  *
- * World: flat_test (tests/testworlds.h), opened read-only - never 1.12.2/saves. Nothing of the world itself is
+ * World: flat_test (tests/testworlds.h), opened read-only - never the user's saves. Nothing of the world itself is
  * measured: the test lays its own stone platform at y 200 and walks on that, so it only needs chunks to exist.
  *
  * Build + run from the project root (Git Bash), after make:
@@ -122,6 +122,95 @@ static void test_equip(World *w) {
     CHECK_NEAR("equip: rowing lowers the off hand", item_renderer_equipped(1, NULL), clampf_t(oo - 0.4f, 0.0f, 1.0f), 1e-6);
     p->e.riding = NULL;
     p->rowing_boat = 0;
+}
+
+/* ------------------------------------------------------------------ EntityLivingBase.onUpdate's body turn
+ * The local player's renderYawOffset (what the third-person views draw the body at) against vanilla's arithmetic,
+ * worked tick by tick from the player's own moves: updateDistance turns the body toward the way it moved (not for
+ * walking backwards) and keeps it within 75 degrees of the look; the head is the look (updateEntityActionState). */
+static float wrap_t(float f) {   /* MathHelper.wrapDegrees(float) */
+    f = fmodf(f, 360.0f);
+    if (f >= 180.0f) f -= 360.0f;
+    if (f < -180.0f) f += 360.0f;
+    return f;
+}
+
+static float body_ref(float body, float yaw, double dx, double dz) {
+    float f = (float)(dx * dx + dz * dz), f2 = body;
+    if (f > 0.0025000002f) {
+        float f5 = (float)atan2(dz, dx) * 57.295776f - 90.0f;
+        float f6 = fabsf(wrap_t(yaw) - f5);
+        f2 = 95.0f < f6 && f6 < 265.0f ? f5 - 180.0f : f5;
+    }
+    body += wrap_t(f2 - body) * 0.3f;
+    float f4 = wrap_t(yaw - body);
+    if (f4 < -75.0f) f4 = -75.0f;
+    if (f4 >= 75.0f) f4 = 75.0f;
+    body = yaw - f4;
+    if (f4 * f4 > 2500.0f) body += f4 * 0.2f;
+    return body;
+}
+
+static void test_body_yaw(World *w) {
+    /* strafing left with the look south (yaw 0): the body swings toward east (-90) but stops ~49 degrees round */
+    Player *p = setup(w, 201.0);
+    entity_set_position(&p->e, 45.5, 201.0, 12.5);
+    p->e.rotationYaw = p->e.prevRotationYaw = 0.0f;
+    p->e.renderYawOffset = p->e.prevRenderYawOffset = p->e.rotationYawHead = 0.0f;
+    for (int t = 0; t < 3; t++) player_tick(p);
+    float ref = p->e.renderYawOffset;
+    int ok = 1;
+    for (int t = 0; t < 20; t++) {
+        p->input.move_strafe = 1.0f;
+        p->input.move_forward = 0.0f;
+        player_tick(p);
+        ref = body_ref(ref, p->e.rotationYaw, p->e.posX - p->e.prevPosX, p->e.posZ - p->e.prevPosZ);
+        if (fabsf(p->e.renderYawOffset - ref) > 1e-3f) ok = 0;
+    }
+    printf("%-34s %10.5f (vanilla %10.5f) %s\n", "body: strafing left, per tick", p->e.renderYawOffset, ref, ok ? "ok" : "MISMATCH");
+    if (!ok) fails++;
+    /* the fixed point by hand: r = 0.8 (0.7 r - 27) gives r = -21.6 / 0.44 */
+    CHECK_NEAR("body: strafing left turns (deg)", p->e.renderYawOffset, -21.6 / 0.44, 0.01);
+    CHECK_NEAR("body: head follows the look", p->e.rotationYawHead, p->e.rotationYaw, 1e-6);
+    /* walking backwards: the body keeps facing the look */
+    p = setup(w, 201.0);
+    entity_set_position(&p->e, 45.5, 201.0, 12.5);
+    p->e.rotationYaw = p->e.prevRotationYaw = 0.0f;
+    p->e.renderYawOffset = p->e.prevRenderYawOffset = p->e.rotationYawHead = 0.0f;
+    for (int t = 0; t < 20; t++) { p->input.move_strafe = 0.0f; p->input.move_forward = -1.0f; player_tick(p); }
+    CHECK_NEAR("body: walking backwards stays", p->e.renderYawOffset, 0.0, 1e-4);
+    /* standing still and looking 120 degrees round: the body follows to within 75, then 15 more */
+    p->input.move_forward = 0.0f;
+    for (int t = 0; t < 10; t++) player_tick(p);   /* stopped */
+    p->e.renderYawOffset = p->e.prevRenderYawOffset = 0.0f;
+    p->e.rotationYaw = 120.0f;
+    player_tick(p);
+    CHECK_NEAR("body: turning the look 120", p->e.renderYawOffset, 60.0, 1e-4);
+    CHECK_NEAR("body: head turned with it", p->e.rotationYawHead, 120.0, 1e-6);
+    p->input.move_forward = 0.0f;
+}
+
+/* EntityPlayer.onUpdate's ++ticksSinceLastSwing for the client's own player: getCooledAttackStrength recovers, so
+ * ItemRenderer raises the main hand (it stayed lowered out of view when the count never moved on a WorldClient) */
+static void test_client_cooldown(World *w) {
+    int was_remote = w->is_remote;
+    w->is_remote = 1;
+    Player *p = setup(w, 201.0);
+    entity_set_position(&p->e, 40.5, 201.0, 8.5);
+    p->current_item = 0;
+    stack_free(&p->main[0]);
+    p->ticks_since_last_swing = 0;
+    for (int t = 0; t < 10; t++) player_tick(p);
+    CHECK_NEAR("client: ticksSinceLastSwing counts", p->ticks_since_last_swing, 10, 0);
+    CHECK_NEAR("client: attack strength recovered", player_attack_strength(p, 0.0f), 1.0, 1e-6);
+    p->main[0] = stack_make(item_by_name("stick")->id, 1, 0);
+    player_tick(p);
+    CHECK_NEAR("client: a new item resets it", p->ticks_since_last_swing, 0, 0);
+    player_tick(p);
+    CHECK_NEAR("client: and it counts again", p->ticks_since_last_swing, 1, 0);
+    p->main[0].damage = 0;
+    stack_free(&p->main[0]);
+    w->is_remote = was_remote;
 }
 
 /* ------------------------------------------------------------------ EntityPlayerSP.updateAutoJump */
@@ -246,6 +335,29 @@ int main(int argc, char **argv) {
     printf("%-34s %10.5f (edge at 64.3)  %s\n", "sneak edge x", p->e.posX, p->e.posY == 201.0 && p->e.posX < 64.31 ? "ok" : "MISMATCH");
     if (!(p->e.posY == 201.0 && p->e.posX < 64.31)) fails++;
 
+    /* EntityPlayer.updateSize: 0.6 x 1.65 while sneaking (eye 1.62 - 0.08), 1.8 again once it is let go - but only
+     * where the taller box is clear: on two snow layers (top 201.125) under a closed top-half trapdoor (bottom
+     * 202.8125) there is 1.6875 of room, so the player stays 1.65 tall, and with the lower eye, until it is gone */
+    p = setup(w, 201.0);
+    entity_set_position(&p->e, 40.5, 201.0, 4.5);
+    for (int t = 0; t < 3; t++) { p->input.sneak = 1; player_tick(p); }
+    CHECK_NEAR("sneaking height", p->e.height, 1.65f, 0);
+    CHECK_NEAR("sneaking eye height", p->e.eyeHeight, 1.62f - 0.08f, 0);
+    for (int t = 0; t < 3; t++) { p->input.sneak = 0; player_tick(p); }
+    CHECK_NEAR("standing height again", p->e.height, 1.8f, 0);
+    world_set_state(w, 40, 201, 4, block_state_from_legacy(78, 1), 2);    /* snow_layer, layers=2 */
+    world_set_state(w, 40, 202, 4, block_state_from_legacy(96, 8), 2);    /* trapdoor, half=top, open=false */
+    p = setup(w, 201.125);
+    entity_set_position(&p->e, 40.5, 201.125, 4.5);
+    for (int t = 0; t < 3; t++) { p->input.sneak = 1; player_tick(p); }
+    for (int t = 0; t < 3; t++) { p->input.sneak = 0; player_tick(p); }
+    CHECK_NEAR("no room to stand: still 1.65", p->e.height, 1.65f, 0);
+    CHECK_NEAR("no room to stand: eye 1.54", p->e.eyeHeight, 1.62f - 0.08f, 0);
+    world_set_state(w, 40, 202, 4, BS_AIR, 2);
+    player_tick(p);
+    CHECK_NEAR("room again: 1.8", p->e.height, 1.8f, 0);
+    world_set_state(w, 40, 201, 4, BS_AIR, 2);
+
     /* step up half slab height: walk into a 0.5 high slab */
     BState slab = block_by_name("stone_slab")->default_state;
     world_set_state(w, 20, 201, 12, slab, 2);
@@ -256,6 +368,8 @@ int main(int argc, char **argv) {
 
     test_equip(w);
     test_auto_jump(w);
+    test_body_yaw(w);
+    test_client_cooldown(w);
 
     printf(fails ? "%d MISMATCHES\n" : "all physics checks match vanilla\n", fails);
     return fails != 0;

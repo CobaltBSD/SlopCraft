@@ -7,8 +7,7 @@
  *   int tile_flower_pot_contents(World *w, int x, int y, int z, int *item_damage);  (blocks_containers.c)
  *   uint8_t *assets_load_png(...)  (for ColorizerGrass.getGrassColor(0.5, 1.0) used when there is no world)
  *
- * Internal export used by render_chunks.c:
- *   void render_colors_set_biome_blend(int enabled);
+ * Everything it exports is declared in render.h, render_colors_set_biome_blend (for render_chunks.c) included.
  */
 #include "render.h"
 #include "blocks_internal.h"
@@ -16,9 +15,6 @@
 #include "tile_tick.h"
 #include <stdlib.h>
 #include <string.h>
-
-
-void render_colors_set_biome_blend(int enabled);
 
 /* ColorizerFoliage */
 static const int FOLIAGE_PINE = 0x619961, FOLIAGE_BIRCH = 0x80a755, FOLIAGE_BASIC = 0x48b518;
@@ -231,7 +227,7 @@ int item_color_vanilla_raw(int item_id, int damage, int tint_index) {
 /* ------------------------------------------------------------------ ItemColors with the stack's NBT */
 #include "item.h"
 
-int potion_color_from_stack(const ItemStack *s) __attribute__((weak));   /* potion.c: PotionUtils.getColor */
+int potion_color_from_stack(const ItemStack *s) SC_WEAK;   /* potion.c: PotionUtils.getColor */
 
 /* EntityList.addSpawnInfo egg colours (primary, secondary) */
 static const struct { const char *id; int primary, secondary; } EGG_COLORS[] = {

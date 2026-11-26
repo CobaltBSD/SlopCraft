@@ -4,6 +4,7 @@
 #include "model.h"
 #include "item.h"
 #include "textures.h"
+#include "assets.h"     /* assets_generation */
 #include "platform.h"
 #include "util.h"
 #include <stdio.h>

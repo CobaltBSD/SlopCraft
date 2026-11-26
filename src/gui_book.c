@@ -5,6 +5,7 @@
 #include "net.h"
 #include "textures.h"
 #include "commands.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -538,24 +539,6 @@ const char *book_component_at(Screen *s, int x, int y, const NetTextEvent **ev) 
     return NULL;
 }
 
-/* Integer.parseInt: an optional sign and decimal digits that fit an int; 0 when it throws */
-static int java_parse_int(const char *s, long long *out) {
-    const char *p = s;
-    int neg = *p == '-';
-    if (*p == '-' || *p == '+') p++;
-    if (!*p) return 0;
-    long long v = 0;
-    for (; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
-        v = v * 10 + (*p - '0');
-        if (v > 2147483648LL) return 0;
-    }
-    if (neg) v = -v;
-    if (v > 2147483647LL) return 0;
-    *out = v;
-    return 1;
-}
-
 static Screen *book_screen_at(Player *p, int hand, int slot, int is_unsigned);
 
 /* GuiScreen.confirmClicked's displayGuiScreen(this) after GuiConfirmOpenLink: the book again, at the page it was */
@@ -575,7 +558,7 @@ static int book_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
     if (!ev || ev->click == NET_CLICK_NONE) return 0;
     if (ev->click == NET_CLICK_CHANGE_PAGE) {
         long long v;
-        if (java_parse_int(ev->value, &v) && v - 1 >= 0 && v - 1 < d->total_pages && v - 1 != d->curr_page) {
+        if (java_parse_long_range(ev->value, INT_MIN, INT_MAX, &v) && v - 1 >= 0 && v - 1 < d->total_pages && v - 1 != d->curr_page) {
             d->curr_page = (int)(v - 1);
             update_buttons(d);
             return 1;
@@ -847,7 +830,8 @@ static void book_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass BOOK_CLASS = {"GuiScreenBook", book_init, book_draw, book_tick, book_key, book_mouse_down, NULL, NULL, NULL, book_close, 1, NULL};
+static const ScreenClass BOOK_CLASS = {.name = "GuiScreenBook", .init = book_init, .draw = book_draw,
+    .tick = book_tick, .key = book_key, .mouse_down = book_mouse_down, .close = book_close, .pauses_game = 1};
 
 static Screen *book_screen_at(Player *p, int hand, int slot, int is_unsigned) {
     BookData *d = xcalloc(1, sizeof *d);

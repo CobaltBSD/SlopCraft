@@ -18,12 +18,11 @@
 #include <time.h>
 
 #include "platform.h"
+#include "platform_input.h"
+#include "sc_thread.h"
 #include "util.h"
-#include <pthread.h>
 #include <unistd.h>
 #include <sys/wait.h>
-
-#define EVQ_SIZE 1024
 
 static struct {
     Display *dpy;
@@ -42,19 +41,14 @@ static struct {
 
     int width, height;
     int mapped;
-    int focused;
     int detectable_repeat;
 
-    Event queue[EVQ_SIZE];
-    int q_head, q_count;
+    PlatInput input;        /* 1024 events, the oldest dropped when full; the pointer on key events too */
     int pumped;
 
     unsigned char keycode_map[256];   /* X keycode -> LWJGL code */
-    unsigned char keys[KEY_COUNT];
-    unsigned char buttons[MOUSE_BUTTONS];
     Time press_time[256];
     unsigned char press_time_valid[256];
-    int mouse_x, mouse_y;
 
     int grabbed;        /* grab requested by the game */
     int grab_active;     /* XGrabPointer currently in effect */
@@ -81,66 +75,11 @@ int plat_is_headless(void) { return 0; }
 
 /* ------------------------------------------------------------------ events */
 
-static void push_event(const Event *e) {
-    if (X.q_count == EVQ_SIZE) {
-        X.q_head = (X.q_head + 1) % EVQ_SIZE;
-        X.q_count--;
-    }
-    X.queue[(X.q_head + X.q_count) % EVQ_SIZE] = *e;
-    X.q_count++;
-}
-
-static void emit_key(int code, int down, int repeat) {
-    Event e;
-    if (code <= 0 || code >= KEY_COUNT) return;
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_KEY_DOWN : EV_KEY_UP;
-    e.key = code;
-    e.repeat = repeat;
-    e.x = X.mouse_x; e.y = X.mouse_y;
-    e.focused = X.focused;
-    X.keys[code] = (unsigned char)(down ? 1 : 0);
-    push_event(&e);
-}
-
-static void emit_button(int button, int down) {
-    Event e;
-    if (button < 0 || button >= MOUSE_BUTTONS) return;
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_MOUSE_DOWN : EV_MOUSE_UP;
-    e.key = button;
-    e.x = X.mouse_x; e.y = X.mouse_y;
-    e.focused = X.focused;
-    X.buttons[button] = (unsigned char)(down ? 1 : 0);
-    push_event(&e);
-}
-
-static void emit_wheel(int notches) {
-    Event e;
-    memset(&e, 0, sizeof e);
-    e.type = EV_MOUSE_WHEEL;
-    e.wheel = notches;
-    e.x = X.mouse_x; e.y = X.mouse_y;
-    e.focused = X.focused;
-    push_event(&e);
-}
-
+/* The queue, the key and button state and the pointer are platform_input.h's; text is filtered here: control
+ * characters (C0, DEL, C1) come as key events, and nothing past Unicode is text. */
 static void emit_char(uint32_t cp) {
-    Event e;
     if (cp < 32 || cp == 127 || (cp >= 0x80 && cp < 0xA0) || cp > 0x10FFFF) return;
-    memset(&e, 0, sizeof e);
-    e.type = EV_CHAR;
-    e.chr = cp;
-    e.focused = X.focused;
-    push_event(&e);
-}
-
-static void release_all_input(void) {
-    int i;
-    for (i = 0; i < KEY_COUNT; i++)
-        if (X.keys[i]) emit_key(i, 0, 0);
-    for (i = 0; i < MOUSE_BUTTONS; i++)
-        if (X.buttons[i]) emit_button(i, 0);
+    plat_input_char(&X.input, cp);
 }
 
 /* ------------------------------------------------------------ key mapping */
@@ -300,7 +239,7 @@ static void center_of_window(int *cx, int *cy) {
 }
 
 static void update_grab(void) {
-    int want = X.grabbed && X.focused && X.mapped;
+    int want = X.grabbed && X.input.focused && X.mapped;
     if (want && !X.grab_active) {
         int r = XGrabPointer(X.dpy, X.win, True,
                              (unsigned int)(ButtonPressMask | ButtonReleaseMask | PointerMotionMask),
@@ -316,7 +255,7 @@ static void update_grab(void) {
             XSync(X.dpy, False);
             while (XCheckTypedWindowEvent(X.dpy, X.win, MotionNotify, &junk)) {}
             X.last_x = cx; X.last_y = cy;
-            X.mouse_x = cx; X.mouse_y = cy;
+            X.input.mouse_x = cx; X.input.mouse_y = cy;
             X.warp_pending = 0;
             X.dx = X.dy = 0;
         }
@@ -343,8 +282,8 @@ static void recenter_pointer(void) {
 
 static void handle_motion(int x, int y) {
     if (!X.grab_active) {
-        X.mouse_x = x;
-        X.mouse_y = y;
+        X.input.mouse_x = x;
+        X.input.mouse_y = y;
         return;
     }
     {
@@ -365,19 +304,19 @@ static void handle_motion(int x, int y) {
 static void set_focus(int f) {
     Event e;
     f = f ? 1 : 0;
-    if (f == X.focused) return;
-    X.focused = f;
+    if (f == X.input.focused) return;
+    X.input.focused = f;
     if (X.ic) {
         if (f) XSetICFocus(X.ic);
         else XUnsetICFocus(X.ic);
     }
-    if (!f) release_all_input();
+    if (!f) plat_input_release_all(&X.input);
     X.dx = X.dy = 0;
     update_grab();
     memset(&e, 0, sizeof e);
     e.type = EV_FOCUS;
     e.focused = f;
-    push_event(&e);
+    plat_input_push(&X.input, &e);
 }
 
 /* -------------------------------------------------------------- selection */
@@ -429,7 +368,8 @@ static void handle_event(XEvent *ev) {
             X.press_time[kc] = ev->xkey.time;
             X.press_time_valid[kc] = 1;
         }
-        if (code && report) emit_key(code, 1, X.keys[code] ? 1 : 0);   /* already down => auto-repeat */
+        if (code && report)
+            plat_input_key(&X.input, code, 1, X.input.keys[code] ? 1 : 0);   /* already down => auto-repeat */
         if (filtered) break;
         if (X.ic) {
             char buf[64];
@@ -464,22 +404,22 @@ static void handle_event(XEvent *ev) {
                 next.xkey.keycode == ev->xkey.keycode && (next.xkey.time - ev->xkey.time) < 20)
                 break;
         }
-        if (code && X.keys[code]) emit_key(code, 0, 0);
+        if (code && X.input.keys[code]) plat_input_key(&X.input, code, 0, 0);
         break;
     }
     case ButtonPress:
     case ButtonRelease: {
         int down = ev->type == ButtonPress;
         unsigned int b = ev->xbutton.button;
-        if (!X.grab_active) { X.mouse_x = ev->xbutton.x; X.mouse_y = ev->xbutton.y; }
+        if (!X.grab_active) { X.input.mouse_x = ev->xbutton.x; X.input.mouse_y = ev->xbutton.y; }
         switch (b) {
-        case Button1: emit_button(MOUSE_LEFT, down); break;
-        case Button2: emit_button(MOUSE_MIDDLE, down); break;
-        case Button3: emit_button(MOUSE_RIGHT, down); break;
-        case Button4: if (down) emit_wheel(1); break;
-        case Button5: if (down) emit_wheel(-1); break;
-        case 8: emit_button(3, down); break;
-        case 9: emit_button(4, down); break;
+        case Button1: plat_input_button(&X.input, MOUSE_LEFT, down); break;
+        case Button2: plat_input_button(&X.input, MOUSE_MIDDLE, down); break;
+        case Button3: plat_input_button(&X.input, MOUSE_RIGHT, down); break;
+        case Button4: if (down) plat_input_wheel(&X.input, 1); break;
+        case Button5: if (down) plat_input_wheel(&X.input, -1); break;
+        case 8: plat_input_button(&X.input, 3, down); break;
+        case 9: plat_input_button(&X.input, 4, down); break;
         default: break;   /* 6/7 horizontal scroll ignored */
         }
         break;
@@ -503,8 +443,8 @@ static void handle_event(XEvent *ev) {
             memset(&e, 0, sizeof e);
             e.type = EV_RESIZE;
             e.x = X.width; e.y = X.height;
-            e.focused = X.focused;
-            push_event(&e);
+            e.focused = X.input.focused;
+            plat_input_push(&X.input, &e);
         }
         break;
     case MapNotify:
@@ -530,7 +470,7 @@ static void handle_event(XEvent *ev) {
             Event e;
             memset(&e, 0, sizeof e);
             e.type = EV_CLOSE;
-            push_event(&e);
+            plat_input_push(&X.input, &e);
         }
         break;
     case MappingNotify:
@@ -651,6 +591,7 @@ int plat_init(const char *title, int width, int height) {
     Bool detectable = False;
 
     memset(&X, 0, sizeof X);
+    plat_input_init(&X.input, 1024, PLAT_EVQ_DROP_OLDEST, 1);
     if (width <= 0) width = 854;
     if (height <= 0) height = 480;
     if (!title) title = "";
@@ -792,18 +733,15 @@ void plat_shutdown(void) {
 }
 
 int plat_poll_event(Event *ev) {
-    if (X.q_count == 0 && !X.pumped && X.dpy) {
+    if (X.input.q_count == 0 && !X.pumped && X.dpy) {
         pump_events();
         X.pumped = 1;
     }
-    if (X.q_count == 0) {
+    if (X.input.q_count == 0) {
         X.pumped = 0;
         return 0;
     }
-    *ev = X.queue[X.q_head];
-    X.q_head = (X.q_head + 1) % EVQ_SIZE;
-    X.q_count--;
-    return 1;
+    return plat_input_pop(&X.input, ev);
 }
 
 void plat_swap_buffers(void) {
@@ -818,7 +756,7 @@ void plat_get_size(int *w, int *h) {
 /* An OpenGL entry point above 1.1 (ARB_vertex_buffer_object); glXGetProcAddressARB resolves both core and
  * extension names, so no fallback is needed here. */
 void *plat_gl_proc(const char *name) {
-    return (void *)glXGetProcAddressARB((const GLubyte *)name);
+    return (void *)(uintptr_t)glXGetProcAddressARB((const GLubyte *)name);
 }
 
 void plat_set_vsync(int on) {
@@ -952,22 +890,18 @@ void plat_set_fullscreen(int on) {
 void plat_inject_event(const Event *e) { (void)e; }
 void plat_inject_mouse(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; (void)dy; }
 
-int plat_key_down(int key) {
-    return (key > 0 && key < KEY_COUNT) ? X.keys[key] : 0;
-}
+int plat_key_down(int key) { return plat_input_key_down(&X.input, key); }
 
-int plat_mouse_down(int button) {
-    return (button >= 0 && button < MOUSE_BUTTONS) ? X.buttons[button] : 0;
-}
+int plat_mouse_down(int button) { return plat_input_button_down(&X.input, button); }
 
 void plat_get_mouse(int *x, int *y) {
-    if (x) *x = X.mouse_x;
-    if (y) *y = X.mouse_y;
+    if (x) *x = X.input.mouse_x;
+    if (y) *y = X.input.mouse_y;
 }
 
 void plat_set_mouse(int x, int y) {   /* [fgmisc] Mouse.setCursorPosition (platform.h) */
-    X.mouse_x = x;
-    X.mouse_y = y;
+    X.input.mouse_x = x;
+    X.input.mouse_y = y;
     if (!X.dpy || X.grabbed || !X.mapped) return;
     XWarpPointer(X.dpy, None, X.win, 0, 0, 0, 0, x, y);
     XFlush(X.dpy);
@@ -984,8 +918,8 @@ void plat_grab_mouse(int grab) {
         int rx, ry, wx, wy;
         unsigned int mask;
         if (XQueryPointer(X.dpy, X.win, &r, &c, &rx, &ry, &wx, &wy, &mask)) {
-            X.mouse_x = wx;
-            X.mouse_y = wy;
+            X.input.mouse_x = wx;
+            X.input.mouse_y = wy;
         }
     }
 }
@@ -1001,22 +935,9 @@ void plat_mouse_delta(int *dx, int *dy) {
     X.dx = X.dy = 0;
 }
 
-double plat_time(void) {
-    static struct timespec start;
-    static int have_start;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (!have_start) { start = now; have_start = 1; }
-    return (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9;
-}
+double plat_time(void) { return plat_mono_seconds(); }
 
-void plat_sleep_ms(int ms) {
-    struct timespec ts;
-    if (ms <= 0) return;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-}
+void plat_sleep_ms(int ms) { if (ms > 0) sc_sleep_ms(ms); }
 
 /* -------------------------------------------------------------- a GL thread of its own (platform.h) */
 
@@ -1025,8 +946,8 @@ void plat_sleep_ms(int ms) {
  * and a GLX context of the window's own visual on that connection, made current on the game's window: a window is
  * the server's, whichever connection draws into it. */
 struct PlatGLThread {
-    pthread_t thread;
-    pthread_mutex_t lock;
+    ScThread thread;
+    ScMutex lock;
     Display *dpy;
     GLXContext ctx;
     Window win;
@@ -1034,7 +955,7 @@ struct PlatGLThread {
     void *arg;
 };
 
-static void *gl_thread_main(void *p) {
+static void gl_thread_main(void *p) {
     PlatGLThread *t = (PlatGLThread *)p;
     if (glXMakeCurrent(t->dpy, t->win, t->ctx)) {
         t->fn(t, t->arg);
@@ -1042,7 +963,6 @@ static void *gl_thread_main(void *p) {
     } else {
         log_warn("platform: the GL thread could not make its context current");
     }
-    return NULL;
 }
 
 PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) {
@@ -1072,9 +992,9 @@ PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void 
     t->win = X.win;
     t->fn = fn;
     t->arg = arg;
-    pthread_mutex_init(&t->lock, NULL);
-    if (pthread_create(&t->thread, NULL, gl_thread_main, t) != 0) {
-        pthread_mutex_destroy(&t->lock);
+    sc_mutex_init(&t->lock);
+    if (!sc_thread_start(&t->thread, gl_thread_main, t)) {
+        sc_mutex_free(&t->lock);
         glXDestroyContext(dpy, ctx);
         XCloseDisplay(dpy);
         free(t);
@@ -1097,15 +1017,15 @@ void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) {
 }
 
 void plat_gl_thread_swap(PlatGLThread *t) { if (t) glXSwapBuffers(t->dpy, t->win); }
-void plat_gl_thread_lock(PlatGLThread *t) { if (t) pthread_mutex_lock(&t->lock); }
-void plat_gl_thread_unlock(PlatGLThread *t) { if (t) pthread_mutex_unlock(&t->lock); }
+void plat_gl_thread_lock(PlatGLThread *t) { if (t) sc_mutex_lock(&t->lock); }
+void plat_gl_thread_unlock(PlatGLThread *t) { if (t) sc_mutex_unlock(&t->lock); }
 
 void plat_gl_thread_join(PlatGLThread *t) {
     if (!t) return;
-    pthread_join(t->thread, NULL);
+    sc_thread_join(&t->thread);
     glXDestroyContext(t->dpy, t->ctx);
     XCloseDisplay(t->dpy);
-    pthread_mutex_destroy(&t->lock);
+    sc_mutex_free(&t->lock);
     free(t);
 }
 

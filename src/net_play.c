@@ -14,7 +14,7 @@ static void send_pkt(int id, Buf *b) {
 void net_send_client_settings(void) {
     Buf b = {0};
     pw_string(&b, g_options.lang[0] ? g_options.lang : "en_us");
-    pw_u8(&b, g_options.render_distance > 0 ? g_options.render_distance : 8);
+    pw_u8(&b, g_options.render_distance > 0 ? g_options.render_distance > 127 ? 127 : g_options.render_distance : 8);   /* a signed byte */
     pw_varint(&b, g_options.chat_visibility);        /* EnumChatVisibility: 0 full, 1 system, 2 hidden */
     pw_bool(&b, g_options.chat_colors);
     /* GameSettings.sendSettingsToServer: the mask of the EnumPlayerModelParts shown (getPartMask = 1 << partId) [fgmisc] */

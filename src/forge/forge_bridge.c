@@ -44,20 +44,15 @@
 #include "../net.h"
 #include "../gen_biome.h"
 #include "../render_shader.h"   /* gl_caps / gl_proc_checked */
+#include "../server_internal.h"
 #include <jvmti.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-World *sv_world(int dim);                                   /* server_internal.h */
-void sound_play_ui(const char *name, float pitch);          /* game.c */
-
 /* The client's thread is the one that is not the integrated server's: screens and sounds belong to it. */
 static int forge_on_client_thread(void) { return !g_server.thread || !net_thread_is_current(g_server.thread); }
-void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place);   /* server_internal.h */
-void dimension_place_in_portal(World *w, Entity *e, float yaw);      /* server_internal.h */
-int world_is_raining_at(World *w, int x, int y, int z);     /* entity_internal.h */
 
 static jclass g_bridge;                                     /* slopcraft.forge.Bridge, a global ref */
 static jmethodID m_item_use, m_block_drop, m_entity_created, m_entity_tick;
@@ -644,10 +639,13 @@ static void JNICALL n_entity_kill(JNIEnv *env, jclass c, jint dim, jboolean remo
     if (e) entity_set_dead(e);
 }
 
-/* Entity.changeDimension: a player is the server's EntityPlayerMP.changeDimension (same id); anything else is
- * vanilla's Entity.changeDimension - a copy read from its saved compound, in the new world at the same place (or at
- * a portal), and the old one dead. portal false for a mod's own ITeleporter or a mod's own transfer (IndustrialCraft's
- * teleporter), which places it itself. The id the entity has now; -1 when it did not move. */
+/* Entity.changeDimension: a player is the server's EntityPlayerMP.changeDimension (same id); anything else with
+ * vanilla's Teleporter is the server's Entity.changeDimension (sv_entity_change_dimension_to: the travel event, the
+ * 8:1 scaled and border-clamped position, Teleporter.placeInExistingPortal - Forge's Teleporter.placeEntity, which
+ * builds nothing for a non-player - the End's spawn coordinate, the copy spawned and the old one dead). portal false
+ * for a mod's own ITeleporter or a mod's own transfer (IndustrialCraft's teleporter), which places it itself: a copy
+ * read from its saved compound, in the new world at the same place. The id the entity has now; -1 when it did not
+ * move. */
 static jint JNICALL n_change_dimension(JNIEnv *env, jclass c, jint dim, jint id, jint to, jboolean portal) {
     Entity *e = entity_of(dim, 0, id);
     ServerPlayer *sp;
@@ -659,6 +657,13 @@ static jint JNICALL n_change_dimension(JNIEnv *env, jclass c, jint dim, jint id,
         sv_change_dimension_ex(sp, to, portal ? 1 : 0);
         return e->world && e->world->dimension == to ? e->id : -1;
     }
+    if (portal) {
+        Entity *n = NULL;
+        if (e->world && e->world->dimension == to) return -1;
+        e->isDead = 0;                      /* World.removeEntity came first (a mod's own transfer) */
+        if (!sv_entity_change_dimension_to(e, to, &n) || !n) return -1;
+        return n->id;
+    }
     World *tw = world_of(to, 0);
     if (!tw || tw == e->world || e->riding || e->passenger_count > 0) return -1;
     e->isDead = 0;                          /* World.removeEntity came first (a mod's own transfer) */
@@ -669,7 +674,6 @@ static jint JNICALL n_change_dimension(JNIEnv *env, jclass c, jint dim, jint id,
     nbt_free(tag);
     if (!n) return -1;
     world_add_entity(tw, n);
-    if (portal) dimension_place_in_portal(tw, n, e->rotationYaw);
     entity_set_dead(e);
     return n->id;
 }
@@ -696,6 +700,27 @@ static void JNICALL n_place_in_portal(JNIEnv *env, jclass c, jint dim, jint id, 
     dimension_place_in_portal(e->world, e, yaw);
     sp = e->kind == ENT_PLAYER ? sv_player_of(e) : NULL;
     if (sp) sv_set_player_location(sp, e->posX, e->posY, e->posZ, e->rotationYaw, e->rotationPitch, 0);
+}
+
+/* Teleporter.placeInExistingPortal alone: the search (and destination cache) of the entity's world; false when no
+ * portal is near, and then the entity has not moved */
+static jboolean JNICALL n_place_in_existing_portal(JNIEnv *env, jclass c, jint dim, jint id, jfloat yaw) {
+    Entity *e = entity_of(dim, 0, id);
+    ServerPlayer *sp;
+    (void)env; (void)c;
+    if (!e || !e->world) return JNI_FALSE;
+    if (!dimension_place_in_existing_portal(e->world, e, yaw)) return JNI_FALSE;
+    sp = e->kind == ENT_PLAYER ? sv_player_of(e) : NULL;
+    if (sp) sv_set_player_location(sp, e->posX, e->posY, e->posZ, e->rotationYaw, e->rotationPitch, 0);
+    return JNI_TRUE;
+}
+
+/* Teleporter.makePortal alone: a portal built near the entity, which is not moved; true as vanilla's */
+static jboolean JNICALL n_make_portal(JNIEnv *env, jclass c, jint dim, jint id) {
+    Entity *e = entity_of(dim, 0, id);
+    (void)env; (void)c;
+    if (!e || !e->world) return JNI_FALSE;
+    return dimension_make_portal(e->world, e) ? JNI_TRUE : JNI_FALSE;
 }
 
 /* The stack in a player's hand: [item id, count, damage], item id 0 for an empty hand. */
@@ -851,8 +876,6 @@ static jint JNICALL n_open_window(JNIEnv *env, jclass c, jint dim, jint player, 
     return sv_window_open_forge(sp, handle, jcopy(env, mod, m, sizeof m), gui, x, y, z, lay, (int)n);
 }
 
-void sv_window_close(ServerPlayer *sp, int send);          /* server_internal.h */
-
 /* Minecraft.displayGuiScreen: a plain screen, or a GuiContainer whose Container is window window (slots as
  * Guis.describe gives them: code, x, y per slot) */
 static void JNICALL n_show_screen(JNIEnv *env, jclass c, jint handle, jboolean container, jint window, jint xs, jint ys,
@@ -972,7 +995,7 @@ static jboolean JNICALL n_on_server_thread(JNIEnv *env, jclass c) {
 
 /* ------------------------------------------------------------------ the table */
 
-#define NM(n, s, f) {(char *)(n), (char *)(s), (void *)(void (*)(void))(f)}
+#define NM(n, s, f) {(char *)(n), (char *)(s), (void *)(uintptr_t)(void (*)(void))(f)}
 /* mods.c g_mods_gen_yield_ok_hook (A MOD'S WORLDGEN, LET INTO): may the calling thread's Java stop where it is,
  * inside a native, while the client's thread runs Java? The danger is a lock the stopped thread holds that the client's
  * code then asks for: the client would wait for this thread, which waits for the bus lock the client holds. The layer's
@@ -1084,6 +1107,8 @@ static const JNINativeMethod g_bridge_natives[] = {
     NM("changeDimension", "(IIIZ)I", n_change_dimension),
     NM("teleport", "(IIDDDFF)V", n_teleport),
     NM("placeInPortal", "(IIF)V", n_place_in_portal),
+    NM("placeInExistingPortal", "(IIF)Z", n_place_in_existing_portal),
+    NM("makePortal", "(II)Z", n_make_portal),
     NM("held", "(IZII)[I", n_held),
     NM("translate", "(Ljava/lang/String;)Ljava/lang/String;", n_translate),
     NM("hasTranslation", "(Ljava/lang/String;)Z", n_has_translation),
@@ -1158,8 +1183,6 @@ static int block_harvest(int handle, World *w, int x, int y, int z, uint32_t sta
     mods_unlock();
     return r;
 }
-
-void living_register_attr(Entity *e, int attr, double base);   /* entity_internal.h */
 
 /* The attributes the Java class's applyEntityAttributes set, applied to a new engine entity of its type. The
  * Java side answers NaN for an attribute the class left alone. */
@@ -1483,12 +1506,22 @@ static void c_open(Game *g, int window, const char *mod, int gui, int x, int y, 
             (*env)->DeleteLocalRef(env, a);
             net_client_open_window(g, window, "minecraft:crafting_table", i18n("container.crafting"), 0, 0);
             return;
+        } else if (v[1] == 3) {
+            /* a GuiOpenEvent handler swapped in one of vanilla's own screens, which the engine has put up already */
+            (*env)->ReleaseIntArrayElements(env, a, v, JNI_ABORT);
+            (*env)->DeleteLocalRef(env, a);
+            return;
         }
     }
     if (v) (*env)->ReleaseIntArrayElements(env, a, v, JNI_ABORT);
     (*env)->DeleteLocalRef(env, a);
-    if (s) game_display_screen(g, s);
-    else net_send_close_window(window);
+    if (s) {
+        g_forge_screen_event_posted = 1;   /* Guis.clientOpen posted GuiOpenEvent for this screen already */
+        game_display_screen(g, s);
+        g_forge_screen_event_posted = 0;
+    } else {
+        net_send_close_window(window);     /* no screen: the mod has none, or a GuiOpenEvent handler cancelled it */
+    }
 }
 
 /* A texture a screen bound, as the engine's path: "minecraft:" goes, and another namespace moves after the first
@@ -2206,8 +2239,8 @@ static int it_attributes(const ItemStack *s, int slot, ItemAttrMod *out, int max
 /* drawn every frame for every piece worn: the answer is kept per stack (item, damage, tag), slot and layer */
 #define ARMOR_TEX_CACHE 16
 typedef struct { int id, damage, slot, overlay, ok, rgb, flags; uint64_t tag; char path[160]; } ArmorTexEntry;
-static __thread ArmorTexEntry t_armor_tex[ARMOR_TEX_CACHE];
-static __thread int t_armor_tex_next;
+static SC_THREAD_LOCAL ArmorTexEntry t_armor_tex[ARMOR_TEX_CACHE];
+static SC_THREAD_LOCAL int t_armor_tex_next;
 
 static int it_armor_texture(Entity *e, const ItemStack *s, int slot, int overlay, char *path, int len, int *rgb, int *flags) {
     JNIEnv *env = fj_get_env();

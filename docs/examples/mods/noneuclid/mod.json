@@ -1,0 +1,7 @@
+{
+    "id": "noneuclid",
+    "name": "Non-Euclid",
+    "version": "1.0.0",
+    "description": "Space that does not add up: seamless portals you see and walk through, rooms bigger on the inside, an endless corridor and staircase, a tunnel longer inside than out, a hut with a different room behind each door, a mirror, rooms of low and upside-down gravity, and a wand that joins two doorways.",
+    "entry": "init.lua"
+}

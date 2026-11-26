@@ -1,4 +1,7 @@
-/* server_internal.h - declarations shared by the server_*.c files (see server.h for the overview). */
+/* server_internal.h - declarations shared by the server_*.c files (see server.h for the overview), and the server's
+ * side of the engine the code that drives it reaches for: commands.c, dimension.c, entity.c, glue.c, maps.c,
+ * spawner.c, the mod front ends (mods_net.c, mods_tiles.c, mod_lua*.c), the Forge layer and game.c (the client half
+ * of mods.h's player dimension change) include it too. */
 #ifndef SC_SERVER_INTERNAL_H
 #define SC_SERVER_INTERNAL_H
 
@@ -6,14 +9,10 @@
 #include "entity_internal.h"
 #include "events.h"
 #include "tile_tick.h"
+#include "lang.h"
 
-/* entry points of other modules without a public prototype (project convention: local prototypes) */
-Nbt *nbt_clone(const Nbt *t);                                  /* item.c */
-void nbt_remove(Nbt *c, const char *name);                     /* entity.c */
-void uuid_to_string(int64_t most, int64_t least, char *out);   /* entity.c */
-const char *i18n(const char *key);                             /* gui.c */
-void tile_entities_tick(World *w);
-int  player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event);   /* glue.c: EntityPlayer.trySleep */
+/* Every function another file calls is declared once, in its owner's header (util.h says so at its top): what the
+ * server files use of the rest of the engine comes from the headers above, never from a prototype repeated here. */
 
 /* ChatType */
 enum { CHAT_CHAT = 0, CHAT_SYSTEM = 1, CHAT_GAME_INFO = 2 };
@@ -49,11 +48,13 @@ void sv_chunkmap_block_changed(World *w, int x, int y, int z);
 void sv_chunkmap_send_to_watchers(World *w, int cx, int cz, int id, const Buf *b);
 void sv_chunkmap_tick(World *w, double gen_budget_seconds);
 void sv_bus_yield(void);                                       /* server_net.c: between two chunks, see there */
-int  sv_chunkmap_near_player(World *w, int cx, int cz, int radius);
 int  sv_chunkmap_tick_chunks(World *w, Chunk ***out);        /* PlayerChunkMap.getChunkIterator (malloc'd list) */
 int  sv_chunkmap_player_count(World *w);
+/* the players watching chunk cx cz (PlayerChunkMapEntry), at most max of them copied to out: their count, -1 when the
+ * chunk has no entry; *sent = PlayerChunkMapEntry.isSentToPlayers */
 int  sv_chunkmap_entry_players(World *w, int cx, int cz, int *sent, ServerPlayer **out, int max);
 void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask);
+void sv_chunk_packet_thread_exit(void);   /* the thread's packet buffer (sv_write_chunk_packet), freed */
 Nbt *sv_tile_update_tag(const Nbt *te);
 int  sv_tile_update_packet(Buf *b, World *w, int x, int y, int z);
 void sv_send_block_change(ServerPlayer *sp, World *w, int x, int y, int z);
@@ -130,7 +131,6 @@ void sv_send_scoreboard(ServerPlayer *sp);
 void sv_flush_advancements(ServerPlayer *sp);                  /* PlayerAdvancements.flushDirty */
 void sv_send_recipe_book(ServerPlayer *sp);
 void sv_send_statistics(ServerPlayer *sp);
-void sv_send_tab_complete(ServerPlayer *sp, char (*list)[64], int n);
 int  sv_sound_id(const char *name);                            /* SoundEvent.REGISTRY id, -1 unknown */
 void sv_send_all(int id, const Buf *b);                        /* PlayerList.sendPacketToAllPlayers (remote only) */
 /* ServerWorldEventHandler: chains in front of the client's event hooks (events.h) so that the sounds, world
@@ -219,7 +219,6 @@ void sv_recipe_info(ServerPlayer *sp, int shown, const char *recipe, int gui_ope
 void sv_recipe_info_by_id(ServerPlayer *sp, int registry_id);  /* CPacketRecipeInfo SHOWN (markSeen) */
 void sv_send_place_ghost_recipe(ServerPlayer *sp, int window, int registry_id);
 int  sv_recipe_index_of_id(int registry_id);                   /* CraftingManager.REGISTRY id -> recipe index, -1 */
-int  sv_recipe_registry_id(int index);
 void sv_save_level_data(void);                                 /* WorldServer.saveLevel: maps and the scoreboard */
 void sv_scoreboard_hooks_install(void);                        /* ServerScoreboard's broadcast points */
 void sv_scoreboard_hooks_remove(void);
@@ -236,6 +235,7 @@ ServerUser *sv_userlist_add(ServerUserList *l);
 int  sv_userlist_remove(ServerUserList *l, ServerUser *u);
 void sv_usercache_add(const char *name, const char *uuid);
 void sv_usercache_load(void);   /* PlayerProfileCache's constructor (both servers) */
+void sv_userlists_free(void);   /* server_stop: the five lists' storage, before g_server is cleared */
 int  sv_usercache_lookup(const char *name, char uuid[37], char real_name[17]);
 int  sv_is_banned(const char *uuid, const char *name, char *reason, size_t n);
 int  sv_is_ip_banned(const char *ip, char *reason, size_t n);
@@ -257,6 +257,11 @@ int  sv_kick_player(const char *name, const char *json_reason);
 
 /* dimension.c */
 int dimension_place_in_existing_portal(World *w, Entity *e, float yaw);
+int dimension_make_portal(World *w, Entity *e);   /* Teleporter.makePortal alone: 1 */
+/* Teleporter.removeStalePortalLocations(getTotalWorldTime()), from WorldServer.tick (sv_tick_world) */
+void dimension_remove_stale_portals(World *w, int64_t world_time);
+/* w's Teleporter.destinationCoordinateCache entry for an arrival at block column (x, z): 1 and the portal block */
+int dimension_portal_cached(World *w, int x, int z, int *px, int *py, int *pz);
 
 /* server_send.c */
 void sv_send_open_book(ServerPlayer *sp, int hand, int resolved_main);

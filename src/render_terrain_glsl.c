@@ -182,7 +182,7 @@ int tsh_init(int ultrafps) {
         log_info("UltraFPS: OpenGL below 2.1, terrain drawn by the fixed-function pipeline");
         return 0;
     }
-#define TP(field, type, name) T.field = (type)plat_gl_proc(name)
+#define TP(field, type, name) T.field = (type)(uintptr_t)plat_gl_proc(name)
     TP(create_shader, PFNCreateShader, "glCreateShader");
     TP(shader_source, PFNShaderSource, "glShaderSource");
     TP(compile_shader, PFNCompileShader, "glCompileShader");

@@ -1,10 +1,12 @@
-/* gui.h - FontRenderer, Gui drawing helpers, widgets (GuiButton, GuiSlider, GuiTextField), I18n, and the in-game HUD. */
+/* gui.h - FontRenderer, Gui drawing helpers, widgets (GuiButton, GuiSlider, GuiTextField) and the in-game HUD; I18n
+ * itself is lang.h, included here. */
 #ifndef SC_GUI_H
 #define SC_GUI_H
 
 #include <stddef.h>
 #include <stdint.h>
 #include "game.h"
+#include "lang.h"
 
 #define FONT_HEIGHT 9
 
@@ -12,6 +14,7 @@
 void font_init(int force_unicode);
 int  font_draw(const char *s, float x, float y, uint32_t color);          /* returns end x */
 int  font_draw_shadow(const char *s, float x, float y, uint32_t color);
+void font_keep_run(int on);   /* 1: the next strings share one glyph run (gui.c); 0 before the last of them */
 void font_draw_centered(const char *s, int cx, int y, uint32_t color);   /* drawCenteredString (with shadow) */
 int  font_width(const char *s);
 int  font_char_width(uint32_t cp);
@@ -30,19 +33,14 @@ int  font_get_bidi(void);
 /* FontRenderer.bidiReorder (gui_bidi.c, ICU4J 51.2's ArabicShaping + Bidi): UTF-8 in and out */
 void font_bidi_reorder(const char *in, char *out, size_t out_max);
 
-/* ---- I18n (lang/en_us.lang or selected language) ---- */
-void i18n_load(const char *lang);                                        /* also re-reads on a resource reload */
-int  i18n_is_unicode(void);                                               /* Locale.isUnicode */
+/* ---- the language as the GUI sees it (the translation table itself: lang.h) ---- */
 int  gui_is_unicode(void);                                                /* Minecraft.isUnicode (+ forceUnicodeFont) */
 int  gui_language_bidirectional(const char *code);                         /* Language.isBidirectional (gui_options.c) */
-const char *i18n(const char *key);                                        /* returns key if missing */
-const char *i18n_fallback(const char *key);   /* I18n.translateToFallback: the default en_us string, NULL if missing */
-const char *i18n_fmt(const char *key, ...);                               /* %s/%d/%1$s formats; static rotating buffer */
-void i18n_put(const char *key, const char *value);                        /* mods.c: add or replace one entry */
-int  i18n_has(const char *key);
 
 /* ---- drawing helpers (Gui / GuiScreen) in scaled GUI coordinates ---- */
 void gui_begin_2d(Game *g);                                               /* ortho setup like EntityRenderer.setupOverlayRendering */
+/* the same without its depth clear, where vanilla makes none or it could change no pixel (gui.c) */
+void gui_begin_2d_keep_depth(Game *g);
 void gui_draw_rect(int x0, int y0, int x1, int y1, uint32_t argb);
 void gui_draw_gradient(int x0, int y0, int x1, int y1, uint32_t top, uint32_t bottom);
 void gui_draw_tex(int x, int y, int u, int v, int w, int h);              /* drawTexturedModalRect, 256x256 textures */
@@ -79,7 +77,6 @@ typedef struct Slider {
     int dragging;
 } Slider;
 void slider_draw(Slider *s, int mx, int my);
-void slider_drag(Slider *s, int mx);
 
 #define TEXTFIELD_MAX 32500      /* GuiCommandBlock's setMaxStringLength(32500), the longest field vanilla uses */
 typedef struct TextField {
@@ -113,11 +110,6 @@ float gui_player_absorption(Game *g);        /* EntityLivingBase.getAbsorptionAm
  * load / save toolbar key held (creative, no screen) is GuiContainerCreative.handleHotbarSnapshots ---- */
 void creative_settings_read(Game *g);
 void gui_handle_hotbar_snapshot(Game *g, int n, int load, int save);
-
-/* ---- InventoryEnderChest of the local player (gui_containers.c); player.c persists it as "EnderItems" ---- */
-ItemStack *gui_ender_items(void);                 /* the 27 slots */
-void gui_ender_items_load(const Nbt *player_tag); /* call from player_load(p, tag) */
-void gui_ender_items_save(Nbt *player_tag);       /* call from player_save(p, name) on the returned compound */
 
 /* GuiSleepMP (gui_chat.c). game.c opens it from its tick when no screen is open and the player sleeps:
  *   if (!g->screen && g->player && g->player->sleeping && g->world) game_display_screen(g, screen_sleep_mp());
@@ -220,7 +212,6 @@ void structure_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z
  * Native.progress (op 0 push, returning the handle, 1 step, 2 pop). splash_finish returns 1 when the window was
  * closed during loading. ---- */
 void splash_start(Game *g, int forge, void (*on_event)(Game *g, const Event *ev));
-int  splash_active(void);
 void splash_pump(void);
 int  splash_push(const char *title, int steps);
 void splash_step(int bar, const char *message);
@@ -233,7 +224,6 @@ Screen *screen_error(const char *title, const char *message);
 /* FML's error screen after loading (GuiModsMissing, or a registry that overflowed): severe 0 for the missing mods'
  * lines, 1 for an overflow's. Nothing on it leads on; see gui_menus.c */
 Screen *screen_mod_loading_error(int severe, const char *const *lines, int count);
-int screen_is_mod_loading_error(const Screen *s);
 /* that one, or FML's StartupQuery asking about a world (screen_startup_query): what start-up leaves up */
 int screen_is_startup_screen(const Screen *s);
 
@@ -262,7 +252,6 @@ void hud_chat_clear(Game *g);
 const char *hud_chat_component_at(Game *g, int *out_src);
 /* r4: the drawn lines and the messages as ITextComponent JSON, for a Forge mod's view of GuiNewChat's lists (gui.c) */
 unsigned hud_chat_version(void);
-int  hud_chat_drawn_count(void);
 int  hud_chat_scroll_state(int *scrolled);
 int  hud_chat_drawn_line(int k, int *created, int *id, char *json, size_t n);
 int  hud_chat_message_json(Game *g, int i, char *json, size_t n);

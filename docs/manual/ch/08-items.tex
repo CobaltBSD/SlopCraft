@@ -10,7 +10,8 @@ table, names and tooltips, crafting and smelting, loot tables, and the NBT of ma
 The code lives in \src{item.c} (registry, stacks, mining, placement, right-click behaviour, names and tooltips),
 \src{item\_use.c} (the active hand), \src{item\_props.c} (model property getters), \src{item\_models.c} (the
 generated item-to-model table), \src{render\_glint.c}, \src{crafting.c} (recipes, smelting, fuel, furnace ticking),
-\src{loot.c}, \src{maps.c} and \src{gui\_book.c} (maps and books), and the enchantment half of \src{gui\_enchant.c}.
+\src{loot.c}, \src{maps.c} and \src{gui\_book.c} (maps and books), and \src{enchant.c} (enchantments, the enchanting
+table and the anvil).
 Items whose use creates an entity --- boats, minecarts, spawn eggs, paintings, item frames, armour stands, end
 crystals, leads, throwables, fishing rods, fireworks --- are dispatched to the entity system
 (\src{mobs\_misc.c} and \src{projectiles.c}); only their item half is described here, and the entities themselves are
@@ -625,7 +626,7 @@ DESIGN.md: the closest a driver without the blend factor can draw, with no effec
 
 \subsection{The registry}
 
-The 30 enchantments of \java{Enchantment.registerEnchantments} are a table in \src{gui\_enchant.c}, in registry order
+The 30 enchantments of \java{Enchantment.registerEnchantments} are a table in \src{enchant.c}, in registry order
 (which is id order). $n$ is the level; ``+50'' means the maximum is $1 + 10n + 50$ (\java{Enchantment}'s default
 minimum plus 50).
 
@@ -714,7 +715,7 @@ The random enchantment code of \java{EnchantmentHelper} is ported exactly, inclu
 
 \subsection{The enchanting table}
 
-\java{ContainerEnchantment} is ported in \src{gui\_enchant.c} (the screen itself is in Chapter~\ref{ch:gui}).
+\java{ContainerEnchantment} is ported in \src{enchant.c} (the screen itself is in Chapter~\ref{ch:gui}).
 Bookshelf power counts bookshelves on the ring two blocks out from the table (16 positions), at table height and one
 above; each is counted only if the block between it and the table is air on both levels. When the item slot changes to an enchantable
 item, the table's generator is seeded with the player's \texttt{xpSeed}, the three levels are rolled (a level below

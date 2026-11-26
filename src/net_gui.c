@@ -1,9 +1,11 @@
-/* net_gui.c - the multiplayer client GUI that is driven by the server instead of by local world state:
+/* net_gui.c - the client GUI that is driven by the server instead of by local world state (single player's too: it
+ * plays over the integrated server's loopback connection):
  *
  *   server containers   SPacketOpenWindow -> a GuiContainer whose container slots point into g_net.window_items
  *                       (net_client.c keeps them in sync from SPacketWindowItems / SPacketSetSlot) and whose
  *                       player-inventory slots point into the local InventoryPlayer, exactly like vanilla's
- *                       ContainerChest / ContainerFurnace / ... All clicks go out as CPacketClickWindow with a
+ *                       ContainerChest / ContainerFurnace / ... Each click is predicted with the container's own
+ *                       rules (container.c, the code the server runs) and goes out as CPacketClickWindow with a
  *                       fresh action number, the progress bars read SPacketWindowProperty (g_net.window_props),
  *                       and closing sends CPacketCloseWindow for the real window id.
  *                       GuiMerchant is driven by the MC|TrList payload and selects trades with MC|TrSel.
@@ -15,8 +17,7 @@
  *                       (gui_chat.c runs GuiScreen.handleComponentClick), and CPacketTabComplete driven completion
  *                       for the chat input.
  *
- * Nothing but the chat component lookup is reachable in single player: the other entry points return early unless
- * net_in_play(). */
+ * The entry points return early unless net_in_play(), which a world being played is. */
 #include "net.h"
 #include "skins.h"   /* rendering (rnd) */
 #include "gui.h"
@@ -31,7 +32,8 @@
 #include "maps.h"           /* book_open (MC|BOpen) */
 #include "stats.h"          /* GuiStats.onStatsUpdated */
 #include "scoreboard.h"     /* single player scoreboard mirror and player name (commands agent) */
-#include "gui_enchant.h"     /* ContainerRepair.updateRepairOutput, run on this side too (see the anvil below) */
+#include "gui_enchant.h"     /* the three screens' drawing; ContainerRepair.updateRepairOutput (enchant.h), run on
+                              * this side too (see the anvil below) */
 #include "entity_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -94,7 +96,7 @@ const char *net_gui_vanilla_container(const Screen *s, int geom[4]) {
 }
 
 static int window_type_of(const char *type) {
-    struct { const char *id; int t; } static const MAP[] = {
+    static const struct { const char *id; int t; } MAP[] = {
         {"minecraft:chest", NW_CHEST}, {"minecraft:container", NW_CHEST}, {"minecraft:crafting_table", NW_CRAFTING},
         {"minecraft:furnace", NW_FURNACE}, {"minecraft:dispenser", NW_DISPENSER}, {"minecraft:dropper", NW_DISPENSER},
         {"minecraft:enchanting_table", NW_ENCHANT}, {"minecraft:brewing_stand", NW_BREWING},
@@ -236,6 +238,14 @@ static void craft_handle_click(ContainerScreen *cs, Game *g, int slot, int butto
     if (slot >= 0) recipe_book_slot_clicked(g_craft_book, slot);
 }
 
+/* SlotCrafting.onTake on the client's ContainerWorkbench: the grid is used up on this side too, as vanilla's client
+ * uses up its own copy (the server's SPacketSetSlot brings the next result; the grid's own changes it does not send) */
+static void craft_on_take_client(Container *c, int i, ItemStack *taken) {
+    (void)taken;
+    if (c->slots[i].kind != SK_CRAFT_RESULT || c->count < 10 || c->slots[9].st != c->slots[1].st + 8) return;
+    craft_take_grid(c, c->slots[1].st, 3, 3);   /* the window's slots 1..9, in a row (g_net.window_items or local) */
+}
+
 static int craft_pre_key(ContainerScreen *cs, Game *g, int key, uint32_t chr) {
     return g_craft_book && recipe_book_key(g_craft_book, cs, g, key, chr);
 }
@@ -259,21 +269,6 @@ static void craft_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     recipe_book_draw_ghost(g_craft_book, cs, g);
     recipe_book_draw_tooltip(g_craft_book, cs, g, mx, my);
     glPopMatrix();
-}
-
-/* ---- chest / container / shulker box ---------------------------------------------------------------- */
-static ItemStack transfer_generic(Container *c, int n) {
-    NetWinExt *x = c->owner;
-    return transfer_tile_then_player(c, n, x->container_slots, 0);
-}
-
-static void chest_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)g; (void)mx; (void)my; (void)partial;
-    int rows = (cs->ysize - 114) / 18;
-    tex_bind("textures/gui/container/generic_54.png");
-    glColor4f(1, 1, 1, 1);
-    gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, rows * 18 + 17);
-    gui_draw_tex(cs->left, cs->top + rows * 18 + 17, 0, 126, cs->xsize, 96);
 }
 
 /* ---- furnace ----------------------------------------------------------------------------------------- */
@@ -310,7 +305,7 @@ static void brewing_bg(ContainerScreen *cs, Game *g, int mx, int my, float parti
 /* ---- enchanting table (GuiEnchantment over the client's ContainerEnchantment) ----------------------------------
  * The window properties are the container's fields: 0..2 the levels, 3 the xp seed, 4..6 the clues, 7..9 the clue
  * levels (ContainerEnchantment.updateProgressBar). The book, the offers in the standard galactic alphabet, the
- * tooltips and the click rule are GuiEnchantment's (gui_enchant.c's view, as the local table draws them). */
+ * tooltips and the click rule are GuiEnchantment's (gui_enchant.c's view). */
 static EnchantView g_net_ench;
 
 static void net_ench_sync(void) {
@@ -371,10 +366,12 @@ static void enchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
 /* ContainerRepair lives on both sides in vanilla, and has to here as well: EntityPlayerMP.sendSlotContents drops
  * the SPacketSetSlot for every slot while the server is answering a click (isChangingQuantityOnly), so the output
  * stack never arrives over the wire.  A vanilla client computes it itself from the two inputs, and so does this
- * one - the same updateRepairOutput the single-player screen and the server run (gui_enchant.c). */
+ * one - the same updateRepairOutput the server runs (enchant.c). */
 typedef struct { TextField name; } AnvilState;
 static AnvilState g_anvil;
 static AnvilLogic g_net_anvil;
+
+TextField *net_gui_anvil_field(void) { return &g_anvil.name; }
 
 static void net_anvil_recompute(Container *c) {
     Player *p = c->g ? c->g->player : NULL;
@@ -387,28 +384,7 @@ static void net_anvil_changed(Container *c, int i) {
 }
 
 static int net_anvil_can_take(Container *c, int i) {
-    if (i != 2) return 1;
-    Player *p = c->g ? c->g->player : NULL;
-    return p && (p->is_creative || p->xp_level >= g_net_anvil.maximum_cost) && g_net_anvil.maximum_cost > 0 &&
-           !stack_empty(c->slots[2].st);
-}
-
-/* ContainerRepair.transferStackInSlot (0 left, 1 right, 2 output, 3..38 player) */
-static ItemStack transfer_anvil_net(Container *c, int n) {
-    ItemStack none = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return none;
-    ItemStack ret = stack_copy(s);
-    int ok = 1;
-    if (n == 2) ok = container_merge(c, s, 3, 39, 1);
-    else if (n == 0 || n == 1) ok = container_merge(c, s, 3, 39, 0);
-    else if (n >= 3 && n < 39) ok = container_merge(c, s, 0, 2, 0);
-    if (!ok) { stack_free(&ret); return none; }
-    if (stack_empty(s)) slot_put(c, n, stack_make(0, 0, 0));
-    else { c->dirty = 1; if (c->changed) c->changed(c, n); }
-    if (!stack_empty(s) && s->count == ret.count) { stack_free(&ret); return none; }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
+    return i != 2 || anvil_output_takeable(&g_net_anvil, c->g ? c->g->player : NULL, c->slots[2].st);
 }
 
 /* the output slot's onTake, without the half of it World.isRemote guards (the anvil's own damage) */
@@ -444,14 +420,6 @@ static void anvil_fg(ContainerScreen *cs, Game *g, int mx, int my) {
  * renameItem then sends */
 static ItemStack g_anvil_last_left;
 
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);       /* item.c */
-
-static int anvil_stacks_equal(const ItemStack *a, const ItemStack *b) {   /* ItemStack.areItemStacksEqual */
-    if (stack_empty(a) && stack_empty(b)) return 1;
-    if (stack_empty(a) || stack_empty(b)) return 0;
-    return a->count == b->count && a->id == b->id && a->damage == b->damage && stack_tags_equal(a, b);
-}
-
 static void net_anvil_rename(ContainerScreen *cs) {   /* GuiRepair.renameItem */
     const ItemStack *left = net_window_slot(g_net.window_id, 0);
     char text[256];
@@ -470,7 +438,7 @@ static int anvil_net_tick(ContainerScreen *cs, Game *g) {
     if (net_win_tick(cs, g)) return 1;
     textfield_tick(&g_anvil.name);
     const ItemStack *left = net_window_slot(g_net.window_id, 0);
-    if (left && !anvil_stacks_equal(left, &g_anvil_last_left)) {
+    if (left && !st_equal(left, &g_anvil_last_left)) {
         stack_free(&g_anvil_last_left);
         g_anvil_last_left = stack_copy(left);
         if (stack_empty(left)) {
@@ -588,7 +556,6 @@ static void beacon_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
  * horse that can be saddled and takes one saddle, the armour slot for one that wears armour (horse armour, or a
  * llama's carpet; one item), and a chested donkey, mule or llama shows its columns of chest slots; the screen draws
  * those slots' backgrounds and the animal turning to follow the mouse. */
-enum { NHF_SADDLE = 1, NHF_ARMOR = 2, NHF_LLAMA = 4 };
 static struct { int entity_id, flags, columns, size; } g_net_horse;
 
 static Entity *net_horse_entity(Game *g) {
@@ -596,37 +563,8 @@ static Entity *net_horse_entity(Game *g) {
     return e && !e->isDead ? e : NULL;
 }
 
-/* ContainerHorseInventory's two slot overrides: isItemValid (and getSlotStackLimit 1 for the armour) */
-static int net_horse_valid(Container *c, int i, const ItemStack *st) {
-    if (c->slots[i].inv != INV_TILE) return 1;
-    int idx = c->slots[i].index, f = g_net_horse.flags;
-    if (idx == 0) return !stack_empty(st) && st->id == 329 && stack_empty(c->slots[i].st) && (f & NHF_SADDLE);
-    if (idx == 1) {
-        if (stack_empty(st) || !(f & NHF_ARMOR)) return 0;
-        return (f & NHF_LLAMA) ? st->id == 171 : st->id >= 417 && st->id <= 419;   /* carpet / HorseArmorType */
-    }
-    return 1;
-}
-
-static int net_horse_limit(Container *c, int i) { return c->slots[i].inv == INV_TILE && c->slots[i].index == 1 ? 1 : 64; }
-
-/* ContainerHorseInventory.transferStackInSlot */
-static ItemStack transfer_horse_net(Container *c, int n) {
-    int size = g_net_horse.size;
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s2 = c->slots[n].st;
-    if (stack_empty(s2)) return ret;
-    ret = stack_copy(s2);
-    int fail;
-    if (n < size) fail = !container_merge(c, s2, size, c->count, 1);
-    else if (slot_is_valid(c, 1, s2) && stack_empty(c->slots[1].st)) fail = !container_merge(c, s2, 1, 2, 0);
-    else if (slot_is_valid(c, 0, s2)) fail = !container_merge(c, s2, 0, 1, 0);
-    else fail = size <= 2 || !container_merge(c, s2, 2, size, 0);
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s2);
-    c->dirty = 1;
-    return ret;
-}
+/* ContainerHorseInventory's two slot overrides, for the client's horse */
+static int net_horse_valid(Container *c, int i, const ItemStack *st) { return horse_slot_valid(g_net_horse.flags, c, i, st); }
 
 static void horse_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)partial;
@@ -634,9 +572,9 @@ static void horse_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
     if (g_net_horse.columns > 0) gui_draw_tex(cs->left + 79, cs->top + 17, 0, cs->ysize, g_net_horse.columns * 18, 54);
-    if (g_net_horse.flags & NHF_SADDLE) gui_draw_tex(cs->left + 7, cs->top + 35 - 18, 18, cs->ysize + 54, 18, 18);
-    if (g_net_horse.flags & NHF_ARMOR)
-        gui_draw_tex(cs->left + 7, cs->top + 35, (g_net_horse.flags & NHF_LLAMA) ? 36 : 0, cs->ysize + 54, 18, 18);
+    if (g_net_horse.flags & HF_SADDLE) gui_draw_tex(cs->left + 7, cs->top + 35 - 18, 18, cs->ysize + 54, 18, 18);
+    if (g_net_horse.flags & HF_ARMOR)
+        gui_draw_tex(cs->left + 7, cs->top + 35, (g_net_horse.flags & HF_LLAMA) ? 36 : 0, cs->ysize + 54, 18, 18);
     Entity *e = net_horse_entity(g);
     if (e) draw_entity_on_screen(g, e, cs->left + 51, cs->top + 60, 17, (float)(cs->left + 51) - (float)mx, (float)(cs->top + 75 - 50) - (float)my);
 }
@@ -647,60 +585,15 @@ static void horse_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial
  * selected, SlotMerchantResult.onTake pays from the payment slots and NpcMerchant.useRecipe counts the use (a used-up
  * trade shows its X until the server sends a new list); the server's slot updates still overwrite all three slots. */
 
-int nbt_equal(const Nbt *a, const Nbt *b);   /* item.c */
-
-/* NBTUtil.areNBTEquals(a, b, false): every tag of a is present (recursively) in b; list elements in any order */
-static int merchant_nbt_contained(const Nbt *a, const Nbt *b) {
-    if (a == b || !a) return 1;
-    if (!b || a->type != b->type) return 0;
-    if (a->type == TAG_COMPOUND) {
-        for (int i = 0; i < a->count; i++) {
-            const Nbt *ca = a->children[i];
-            if (!ca->name || !merchant_nbt_contained(ca, nbt_get(b, ca->name))) return 0;
-        }
-        return 1;
-    }
-    if (a->type == TAG_LIST) {
-        if (a->count == 0) return b->count == 0;
-        for (int i = 0; i < a->count; i++) {
-            int found = 0;
-            for (int j = 0; j < b->count && !found; j++) found = merchant_nbt_contained(a->children[i], b->children[j]);
-            if (!found) return 0;
-        }
-        return 1;
-    }
-    return nbt_equal(a, b);
-}
-
-/* MerchantRecipeList.areItemStacksExactlyEqual(input, recipe) */
-static int merchant_exactly_equal(const ItemStack *in, const ItemStack *recipe) {
-    int ein = stack_empty(in), er = stack_empty(recipe);
-    if (ein || er) return ein && er;
-    if (in->id != recipe->id || in->damage != recipe->damage) return 0;
-    return !recipe->tag || (in->tag && merchant_nbt_contained(recipe->tag, in->tag));
-}
-
 /* MerchantRecipe.isRecipeDisabled (a list entry flagged disabled arrives with its uses compensated to the maximum) */
 static int trade_disabled(const NetTrade *t) { return t->disabled || t->uses >= t->max_uses; }
 
 /* MerchantRecipeList.canRecipeBeUsed: the selected recipe only, or (index 0 / out of range) the first that fits */
 static int merchant_can_use(const ItemStack *a, const ItemStack *b, int n) {
     int count = g_net.trade_count;
-    if (n > 0 && n < count) {
-        const NetTrade *r = &g_net.trades[n];
-        int second = !stack_empty(&r->buy2);
-        if (merchant_exactly_equal(a, &r->buy) && ((stack_empty(b) && !second) || (second && merchant_exactly_equal(b, &r->buy2))) &&
-            a->count >= r->buy.count && (!second || b->count >= r->buy2.count))
-            return n;
-        return -1;
-    }
-    for (int i = 0; i < count; i++) {
-        const NetTrade *r = &g_net.trades[i];
-        int second = !stack_empty(&r->buy2);
-        if (!merchant_exactly_equal(a, &r->buy) || a->count < r->buy.count) continue;
-        if ((second || !stack_empty(b)) && (!second || !merchant_exactly_equal(b, &r->buy2) || b->count < r->buy2.count)) continue;
-        return i;
-    }
+    if (n > 0 && n < count) return merchant_recipe_fits(&g_net.trades[n].buy, &g_net.trades[n].buy2, a, b) ? n : -1;
+    for (int i = 0; i < count; i++)
+        if (merchant_recipe_fits(&g_net.trades[i].buy, &g_net.trades[i].buy2, a, b)) return i;
     return -1;
 }
 
@@ -732,24 +625,6 @@ static void merchant_changed(Container *c, int i) {
     if (i == 0 || i == 1) merchant_reset(c);   /* InventoryMerchant.inventoryResetNeededOnSlotChange */
 }
 
-/* SlotMerchantResult.doTrade */
-static int merchant_do_trade(const NetTrade *r, ItemStack *a, ItemStack *b) {
-    if (stack_empty(a) || a->id != r->buy.id || a->count < r->buy.count) return 0;
-    if (!stack_empty(&r->buy2) && !stack_empty(b) && r->buy2.id == b->id && b->count >= r->buy2.count) {
-        a->count -= r->buy.count;
-        b->count -= r->buy2.count;
-        st_normalize(a);
-        st_normalize(b);
-        return 1;
-    }
-    if (stack_empty(&r->buy2) && stack_empty(b)) {
-        a->count -= r->buy.count;
-        st_normalize(a);
-        return 1;
-    }
-    return 0;
-}
-
 /* SlotMerchantResult.onTake: pay, NpcMerchant.useRecipe (incrementToolUses), then reset the slots */
 static void merchant_on_take(Container *c, int i, ItemStack *taken) {
     (void)taken;
@@ -758,31 +633,11 @@ static void merchant_on_take(Container *c, int i, ItemStack *taken) {
     int r = x->current_recipe;
     if (r < 0 || r >= g_net.trade_count) return;
     NetTrade *t = &g_net.trades[r];
-    if (merchant_do_trade(t, c->slots[0].st, c->slots[1].st) || merchant_do_trade(t, c->slots[1].st, c->slots[0].st)) {
+    if (merchant_do_trade(&t->buy, &t->buy2, c->slots[0].st, c->slots[1].st) ||
+        merchant_do_trade(&t->buy, &t->buy2, c->slots[1].st, c->slots[0].st)) {
         t->uses++;
         merchant_reset(c);
     }
-}
-
-/* ContainerMerchant.transferStackInSlot (result to the inventory from the back, payment to the inventory, inventory
- * between main and hotbar) */
-static ItemStack merchant_transfer(Container *c, int n) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s2 = c->slots[n].st;
-    if (stack_empty(s2)) return ret;
-    ret = stack_copy(s2);
-    int fail;
-    if (n == 2) fail = !container_merge(c, s2, 3, 39, 1);
-    else if (n == 0 || n == 1) fail = !container_merge(c, s2, 3, 39, 0);
-    else if (n >= 3 && n < 30) fail = !container_merge(c, s2, 30, 39, 0);
-    else fail = n >= 30 && n < 39 && !container_merge(c, s2, 3, 30, 0);
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s2);
-    c->dirty = 1;
-    if (c->changed) c->changed(c, n);
-    if (s2->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-    if (c->on_take) c->on_take(c, n, s2);
-    return ret;
 }
 
 static void merchant_layout(ContainerScreen *cs, Game *g) {
@@ -900,18 +755,18 @@ static int merchant_tick(ContainerScreen *cs, Game *g) {
 
 static void cs_wheel_noop(Screen *s, Game *g, int delta) { (void)s; (void)g; (void)delta; }
 
-static const ScreenClass MERCHANT_CLASS = {
-    "GuiMerchant", cs_init, merchant_draw, cs_tick, cs_key, merchant_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0, cs_closed};
-static const ScreenClass ENCHANT_CLASS = {
-    "GuiEnchantment", cs_init, enchant_screen_draw, cs_tick, cs_key, enchant_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0, cs_closed};
-static const ScreenClass ANVIL_CLASS = {
-    "GuiRepair", cs_init, anvil_draw, cs_tick, anvil_key, anvil_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0, cs_closed};
-static const ScreenClass BEACON_CLASS = {
-    "GuiBeacon", cs_init, cs_draw, cs_tick, cs_key, beacon_mouse_down, cs_mouse_up, cs_mouse_drag,
-    cs_wheel_noop, cs_close, 0, cs_closed};
+static const ScreenClass MERCHANT_CLASS = {.name = "GuiMerchant", .init = cs_init, .draw = merchant_draw,
+    .tick = cs_tick, .key = cs_key, .mouse_down = merchant_mouse_down, .mouse_up = cs_mouse_up,
+    .mouse_drag = cs_mouse_drag, .wheel = cs_wheel_noop, .close = cs_close, .pauses_game = 0, .closed = cs_closed};
+static const ScreenClass ENCHANT_CLASS = {.name = "GuiEnchantment", .init = cs_init, .draw = enchant_screen_draw,
+    .tick = cs_tick, .key = cs_key, .mouse_down = enchant_mouse_down, .mouse_up = cs_mouse_up,
+    .mouse_drag = cs_mouse_drag, .wheel = cs_wheel_noop, .close = cs_close, .pauses_game = 0, .closed = cs_closed};
+static const ScreenClass ANVIL_CLASS = {.name = "GuiRepair", .init = cs_init, .draw = anvil_draw, .tick = cs_tick,
+    .key = anvil_key, .mouse_down = anvil_mouse_down, .mouse_up = cs_mouse_up, .mouse_drag = cs_mouse_drag,
+    .wheel = cs_wheel_noop, .close = cs_close, .pauses_game = 0, .closed = cs_closed};
+static const ScreenClass BEACON_CLASS = {.name = "GuiBeacon", .init = cs_init, .draw = cs_draw, .tick = cs_tick,
+    .key = cs_key, .mouse_down = beacon_mouse_down, .mouse_up = cs_mouse_up, .mouse_drag = cs_mouse_drag,
+    .wheel = cs_wheel_noop, .close = cs_close, .pauses_game = 0, .closed = cs_closed};
 
 /* ---- the factory -------------------------------------------------------------------------------------- */
 static void add_server_slots(Container *c, int n, const int *xy) {
@@ -931,8 +786,6 @@ static void add_server_slots_kinds(Container *c, int n, const int *xy, const int
         container_add(c, st, INV_TILE, i, xy[i * 2], xy[i * 2 + 1], kinds[i]);
     }
 }
-
-static ItemStack transfer_dispenser_net(Container *c, int n) { return transfer_tile_then_player(c, n, 9, 1); }   /* ContainerDispenser */
 
 static Screen *build_window_local(Game *g, int window_id, const char *type, const char *title, int slots, int local);
 static Screen *build_window(Game *g, int window_id, const char *type, const char *title, int slots) {
@@ -984,10 +837,10 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         }
         add_server_slots_kinds(c, rows * 9, coords, kinds);
         container_add_player_inventory(c, g->player, 8, 103 + (rows - 4) * 18);
-        cs->draw_bg = t == NW_CHEST ? chest_bg : bg_simple;
+        cs->draw_bg = t == NW_CHEST ? gui_chest_bg : bg_simple;
         cs->texture = "textures/gui/container/shulker_box.png";
         cs->draw_fg = fg_left;
-        c->transfer = transfer_generic;
+        c->transfer = transfer_chest;
         break;
     }
     case NW_CRAFTING: {
@@ -996,6 +849,9 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         x->container_slots = 10;
         add_server_slots_kinds(c, 10, XY, KINDS);
         container_add_player_inventory(c, g->player, 8, 84);
+        c->transfer = transfer_workbench;   /* ContainerWorkbench, as vanilla's client predicts it */
+        c->on_take = craft_on_take_client;
+        c->can_merge_slot = craft_can_merge;
         cs->texture = "textures/gui/container/crafting_table.png";
         cs->draw_bg = craft_bg;
         cs->draw_fg = craft_fg;
@@ -1016,7 +872,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/furnace.png";
         cs->draw_bg = furnace_bg;
-        c->transfer = gui_transfer_furnace;
+        c->transfer = transfer_furnace;
         break;
     }
     case NW_DISPENSER: {
@@ -1025,7 +881,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         add_server_slots(c, 9, coords);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/dispenser.png";
-        c->transfer = transfer_dispenser_net;
+        c->transfer = transfer_dispenser;
         break;
     }
     case NW_HOPPER: {
@@ -1036,7 +892,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         container_add_player_inventory(c, g->player, 8, 51);
         cs->texture = "textures/gui/container/hopper.png";
         cs->draw_fg = fg_left;
-        c->transfer = transfer_generic;
+        c->transfer = transfer_chest;
         break;
     }
     case NW_BREWING: {
@@ -1047,7 +903,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/brewing_stand.png";
         cs->draw_bg = brewing_bg;
-        c->transfer = gui_transfer_brewing;
+        c->transfer = transfer_brewing;
         break;
     }
     case NW_ENCHANT: {
@@ -1060,7 +916,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         cs->draw_bg = enchant_bg;
         cs->draw_fg = enchant_fg_net;
         cs->on_tick = enchant_net_tick;
-        c->transfer = ench_transfer_stack;
+        c->transfer = transfer_enchant;
         ench_view_free(&g_net_ench);
         ench_view_init(&g_net_ench);
         cls = &ENCHANT_CLASS;
@@ -1085,7 +941,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         c->changed = net_anvil_changed;
         c->on_take = net_anvil_on_take;
         c->custom_can_take = net_anvil_can_take;
-        c->transfer = transfer_anvil_net;
+        c->transfer = transfer_anvil;
         cls = &ANVIL_CLASS;
         break;
     }
@@ -1096,7 +952,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         cs->xsize = 230;
         cs->ysize = 219;
         add_server_slots_kinds(c, 1, XY, KINDS);
-        c->transfer = gui_transfer_beacon;
+        c->transfer = transfer_beacon;
         container_add_player_inventory(c, g->player, 36, 137);
         cs->draw_bg = beacon_bg;
         cs->draw_fg = beacon_fg;
@@ -1116,7 +972,7 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         container_add_player_inventory(c, g->player, 8, 84);
         c->changed = merchant_changed;      /* [entities] InventoryMerchant / SlotMerchantResult (NpcMerchant) */
         c->on_take = merchant_on_take;
-        c->transfer = merchant_transfer;
+        c->transfer = transfer_merchant;
         cs->draw_bg = merchant_bg;
         cs->draw_fg = merchant_fg;
         cs->layout = merchant_layout;
@@ -1136,15 +992,15 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
             g_net_horse.flags = flags;
             g_net_horse.columns = cols;
         } else {   /* (no such horse here: what the slot count implies) */
-            g_net_horse.flags = NHF_SADDLE | NHF_ARMOR;
+            g_net_horse.flags = HF_SADDLE | HF_ARMOR;
             g_net_horse.columns = (n - 2) / 3;
         }
         /* Slot.isEnabled == false: the slot stays (its index matters) but out of reach */
         for (int i = 0; i < n; i++) {
             ItemStack *st = net_window_slot(g_net.window_id, i);
             if (!st) break;
-            if (i == 0) container_add(c, st, INV_TILE, 0, (g_net_horse.flags & NHF_SADDLE) ? 8 : -10000, 18, SK_CUSTOM);
-            else if (i == 1) container_add(c, st, INV_TILE, 1, (g_net_horse.flags & NHF_ARMOR) ? 8 : -10000, 36, SK_CUSTOM);
+            if (i == 0) container_add(c, st, INV_TILE, 0, (g_net_horse.flags & HF_SADDLE) ? 8 : -10000, 18, SK_CUSTOM);
+            else if (i == 1) container_add(c, st, INV_TILE, 1, (g_net_horse.flags & HF_ARMOR) ? 8 : -10000, 36, SK_CUSTOM);
             else {
                 int k = i - 2, cc = g_net_horse.columns > 0 ? g_net_horse.columns : 5;
                 int on = k < g_net_horse.columns * 3;
@@ -1153,10 +1009,10 @@ static Screen *build_window_local(Game *g, int window_id, const char *type, cons
         }
         container_add_player_inventory(c, g->player, 8, 84);
         c->custom_valid = net_horse_valid;
-        c->custom_limit = net_horse_limit;
+        c->custom_limit = horse_slot_limit;
         cs->draw_bg = horse_bg;
         cs->draw_fg = fg_left;
-        c->transfer = transfer_horse_net;
+        c->transfer = transfer_horse;
         break;
     }
     default: break;
@@ -1305,7 +1161,6 @@ void net_gui_init(void) {
 /* (commands agent) renderPlayerlist port, shared by multiplayer and the single player scoreboard: in single player the
  * NetHandlerPlayClient player info map holds the local player only, and GuiIngame shows the list only while a "list"
  * objective is displayed. */
-int gui_ingame_update_counter(void);   /* gui.c: GuiIngame.getUpdateCounter */
 
 /* NetworkPlayerInfo's health animation state for drawScoreboardValues (per player name) */
 typedef struct { char name[17]; int used; int last_health, display_health; int64_t last_health_time, blink_time; int64_t visibility_id; } TabHealth;
@@ -1707,13 +1562,6 @@ typedef struct {
     ItemStack synced[NET_MAX_WINDOW_SLOTS];   /* what the mod's client Container was last given of its own slots */
 } ForgeWinExt;
 
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);       /* item.c */
-static int same_stack(const ItemStack *a, const ItemStack *b) {   /* ItemStack.areItemStacksEqual */
-    if (stack_empty(a) && stack_empty(b)) return 1;
-    if (stack_empty(a) || stack_empty(b)) return 0;
-    return a->count == b->count && a->id == b->id && a->damage == b->damage && stack_tags_equal(a, b);
-}
-
 /* the window's own slots as the server (and this client's prediction of a click) left them, into the mod's client
  * Container, as vanilla's client puts every SPacketSetSlot into the open Container: a mod's screen that draws from
  * its Container's slots (Twilight Forest's uncrafting table, which shows the uncrafted items in the grid it draws)
@@ -1723,7 +1571,7 @@ static void forge_sync_slots(ContainerScreen *cs) {
     if (!x->h->slot) return;
     for (int i = 0; i < cs->c.count && i < NET_MAX_WINDOW_SLOTS; i++) {
         const ItemStack *st = cs->c.slots[i].st;
-        if (cs->c.slots[i].inv != INV_TILE || !st || same_stack(st, &x->synced[i])) continue;
+        if (cs->c.slots[i].inv != INV_TILE || !st || st_equal(st, &x->synced[i])) continue;
         stack_free(&x->synced[i]);
         x->synced[i] = stack_copy(st);
         x->h->slot(x->handle, i, st);
@@ -1944,11 +1792,13 @@ static void fs_close(Screen *s, Game *g) {
     (void)g;
     free(s->data);
 }
-static const ScreenClass FORGE_SCREEN_CLASS = {
-    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 0, fs_closed};
+static const ScreenClass FORGE_SCREEN_CLASS = {.name = "GuiScreen (Forge)", .init = fs_init, .draw = fs_draw,
+    .tick = fs_tick, .key = fs_key, .mouse_down = fs_down, .mouse_up = fs_up, .mouse_drag = fs_drag, .wheel = fs_wheel,
+    .close = fs_close, .pauses_game = 0, .closed = fs_closed};
 /* the same, for a screen whose doesGuiPauseGame is true (vanilla's default: a mod's options screen) */
-static const ScreenClass FORGE_PAUSE_SCREEN_CLASS = {
-    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 1, fs_closed};
+static const ScreenClass FORGE_PAUSE_SCREEN_CLASS = {.name = "GuiScreen (Forge)", .init = fs_init, .draw = fs_draw,
+    .tick = fs_tick, .key = fs_key, .mouse_down = fs_down, .mouse_up = fs_up, .mouse_drag = fs_drag, .wheel = fs_wheel,
+    .close = fs_close, .pauses_game = 1, .closed = fs_closed};
 
 Screen *net_gui_forge_screen(Game *g, int handle) { return net_gui_forge_screen_hooks(g, handle, &g_net_forge_gui_hooks); }
 

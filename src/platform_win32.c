@@ -15,7 +15,9 @@
 #include <string.h>
 
 #include "platform.h"
+#include "platform_input.h"
 #include "assets.h"
+#include "sc_thread.h"
 #include "util.h"
 
 #ifndef WM_MOUSEHWHEEL
@@ -31,24 +33,17 @@
 #define HID_USAGE_GENERIC_MOUSE ((USHORT)0x02)
 #endif
 
-#define EVQ_SIZE 1024
-
 static struct {
     HINSTANCE inst;
     HWND hwnd;
     HDC hdc;
     HGLRC glrc;
     int width, height;
-    int focused;
     int close_requested;
 
-    Event queue[EVQ_SIZE];
-    int q_head, q_count;
+    PlatInput input;           /* 1024 events, the oldest dropped when full; the pointer on key events too */
     int pumped;
 
-    unsigned char keys[KEY_COUNT];
-    unsigned char buttons[MOUSE_BUTTONS];
-    int mouse_x, mouse_y;
     int wheel_accum;
     WCHAR high_surrogate;
     int captured_buttons;
@@ -98,39 +93,12 @@ static int plat_no_show(void) { return W_no_show; }
 
 /* ------------------------------------------------------------------ events */
 
-static void push_event(const Event *e) {
-    if (W.q_count == EVQ_SIZE) {           /* overflow: drop the oldest */
-        W.q_head = (W.q_head + 1) % EVQ_SIZE;
-        W.q_count--;
-    }
-    W.queue[(W.q_head + W.q_count) % EVQ_SIZE] = *e;
-    W.q_count++;
-}
-
-static void emit_key(int code, int down, int repeat) {
-    Event e;
-    if (code <= 0 || code >= KEY_COUNT) return;
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_KEY_DOWN : EV_KEY_UP;
-    e.key = code;
-    e.repeat = repeat;
-    e.x = W.mouse_x; e.y = W.mouse_y;
-    e.focused = W.focused;
-    W.keys[code] = (unsigned char)(down ? 1 : 0);
-    push_event(&e);
-}
+/* The queue, the key and button state and the pointer are platform_input.h's. A button also captures the mouse, and
+ * text leaves the control characters to the key events. */
 
 static void emit_button(int button, int down) {
-    Event e;
     if (button < 0 || button >= MOUSE_BUTTONS) return;
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_MOUSE_DOWN : EV_MOUSE_UP;
-    e.key = button;
-    e.x = W.mouse_x; e.y = W.mouse_y;
-    e.focused = W.focused;
-    W.buttons[button] = (unsigned char)(down ? 1 : 0);
-    push_event(&e);
-
+    plat_input_button(&W.input, button, down);
     /* keep receiving button-up events when the pointer leaves the window */
     if (down) {
         if (W.captured_buttons++ == 0) SetCapture(W.hwnd);
@@ -140,21 +108,16 @@ static void emit_button(int button, int down) {
 }
 
 static void emit_char(uint32_t cp) {
-    Event e;
     if (cp < 32 || cp == 127) return;   /* control characters are reported as key events */
-    memset(&e, 0, sizeof e);
-    e.type = EV_CHAR;
-    e.chr = cp;
-    e.focused = W.focused;
-    push_event(&e);
+    plat_input_char(&W.input, cp);
 }
 
 static void release_all_input(void) {
     int i;
-    for (i = 0; i < KEY_COUNT; i++)
-        if (W.keys[i]) emit_key(i, 0, 0);
+    for (i = 1; i < KEY_COUNT; i++)
+        if (W.input.keys[i]) plat_input_key(&W.input, i, 0, 0);
     for (i = 0; i < MOUSE_BUTTONS; i++)
-        if (W.buttons[i]) emit_button(i, 0);
+        if (W.input.buttons[i]) emit_button(i, 0);
     if (W.captured_buttons) { W.captured_buttons = 0; ReleaseCapture(); }
     W.high_surrogate = 0;
 }
@@ -167,7 +130,7 @@ static void apply_clip(void) {
     RECT r;
     POINT tl, br;
     if (!W.hwnd || plat_no_show()) return;   /* --no-show never confines the cursor */
-    if (W.grabbed && W.focused) {
+    if (W.grabbed && W.input.focused) {
         GetClientRect(W.hwnd, &r);
         tl.x = r.left; tl.y = r.top;
         br.x = r.right; br.y = r.bottom;
@@ -184,9 +147,9 @@ static void apply_clip(void) {
 
 static void recenter_cursor(void) {
     POINT p, c;
-    if (!W.grabbed || !W.focused) return;
+    if (!W.grabbed || !W.input.focused) return;
     c.x = W.width / 2; c.y = W.height / 2;
-    W.mouse_x = c.x; W.mouse_y = c.y;
+    W.input.mouse_x = c.x; W.input.mouse_y = c.y;
     ClientToScreen(W.hwnd, &c);
     if (GetCursorPos(&p) && (p.x != c.x || p.y != c.y))
         SetCursorPos(c.x, c.y);
@@ -195,8 +158,8 @@ static void recenter_cursor(void) {
 static void set_focus(int f) {
     Event e;
     f = f ? 1 : 0;
-    if (f == W.focused) return;
-    W.focused = f;
+    if (f == W.input.focused) return;
+    W.input.focused = f;
     if (!f) release_all_input();
     W.raw_dx = W.raw_dy = 0;
     W.have_abs = 0;
@@ -205,7 +168,7 @@ static void set_focus(int f) {
     memset(&e, 0, sizeof e);
     e.type = EV_FOCUS;
     e.focused = f;
-    push_event(&e);
+    plat_input_push(&W.input, &e);
 }
 
 /* -------------------------------------------------------------- keyboard */
@@ -229,7 +192,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Event e;
         memset(&e, 0, sizeof e);
         e.type = EV_CLOSE;
-        push_event(&e);
+        plat_input_push(&W.input, &e);
         W.close_requested = 1;
         return 0;
     }
@@ -256,8 +219,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             memset(&e, 0, sizeof e);
             e.type = EV_RESIZE;
             e.x = w; e.y = h;
-            e.focused = W.focused;
-            push_event(&e);
+            e.focused = W.input.focused;
+            plat_input_push(&W.input, &e);
         }
         apply_clip();
         return 0;
@@ -267,7 +230,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_SETCURSOR:
-        if (W.grabbed && W.focused && LOWORD(lp) == HTCLIENT) {
+        if (W.grabbed && W.input.focused && LOWORD(lp) == HTCLIENT) {
             SetCursor(NULL);
             return TRUE;
         }
@@ -279,12 +242,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int code = translate_key(wp, lp);
         if (code > 0 && code < KEY_COUNT) {
             if (down) {
-                int repeat = ((lp >> 30) & 1) || W.keys[code];
-                emit_key(code, 1, repeat);
+                int repeat = ((lp >> 30) & 1) || W.input.keys[code];
+                plat_input_key(&W.input, code, 1, repeat);
             } else {
                 /* Print Screen only delivers key-up: synthesize the press. */
-                if (!W.keys[code] && wp == VK_SNAPSHOT) emit_key(code, 1, 0);
-                emit_key(code, 0, 0);
+                if (!W.input.keys[code] && wp == VK_SNAPSHOT) plat_input_key(&W.input, code, 1, 0);
+                plat_input_key(&W.input, code, 0, 0);
             }
         }
         if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) break;   /* keep Alt+F4 working */
@@ -313,8 +276,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEMOVE:
         if (!W.grabbed) {
-            W.mouse_x = (int)(short)LOWORD(lp);
-            W.mouse_y = (int)(short)HIWORD(lp);
+            W.input.mouse_x = (int)(short)LOWORD(lp);
+            W.input.mouse_y = (int)(short)HIWORD(lp);
         }
         return 0;
 
@@ -335,14 +298,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         W.wheel_accum += GET_WHEEL_DELTA_WPARAM(wp);
         notches = W.wheel_accum / WHEEL_DELTA;
         if (notches != 0) {
-            Event e;
             W.wheel_accum -= notches * WHEEL_DELTA;
-            memset(&e, 0, sizeof e);
-            e.type = EV_MOUSE_WHEEL;
-            e.wheel = notches;
-            e.x = W.mouse_x; e.y = W.mouse_y;
-            e.focused = W.focused;
-            push_event(&e);
+            plat_input_wheel(&W.input, notches);
         }
         return 0;
     }
@@ -350,7 +307,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_INPUT: {
         RAWINPUT raw;
         UINT size = sizeof raw;
-        if (W.grabbed && W.focused &&
+        if (W.grabbed && W.input.focused &&
             GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
             raw.header.dwType == RIM_TYPEMOUSE) {
             if (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
@@ -423,15 +380,15 @@ static void lookup_swap_interval(void) {
     PROC p = wglGetProcAddress("wglGetExtensionsStringARB");
     int ext_known = 0;
     if (valid_proc(p)) {
-        exts = ((WglExtStringARB)(void *)p)(W.hdc);
+        exts = ((WglExtStringARB)(void (*)(void))p)(W.hdc);
     } else {
         p = wglGetProcAddress("wglGetExtensionsStringEXT");
-        if (valid_proc(p)) exts = ((WglExtStringEXT)(void *)p)();
+        if (valid_proc(p)) exts = ((WglExtStringEXT)(void (*)(void))p)();
     }
     if (exts) ext_known = 1;
     if (!ext_known || has_ext(exts, "WGL_EXT_swap_control")) {
         p = wglGetProcAddress("wglSwapIntervalEXT");
-        if (valid_proc(p)) W.swap_interval = (int (WINAPI *)(int))(void *)p;
+        if (valid_proc(p)) W.swap_interval = (int (WINAPI *)(int))(void (*)(void))p;
     }
     if (!W.swap_interval) log_warn("platform: WGL_EXT_swap_control unavailable, vsync cannot be changed");
 }
@@ -540,6 +497,7 @@ int plat_init(const char *title, int width, int height) {
     RAWINPUTDEVICE rid;
 
     memset(&W, 0, sizeof W);
+    plat_input_init(&W.input, 1024, PLAT_EVQ_DROP_OLDEST, 1);
     if (width <= 0) width = 854;
     if (height <= 0) height = 480;
 
@@ -644,7 +602,7 @@ int plat_init(const char *title, int width, int height) {
     UpdateWindow(W.hwnd);
     SetForegroundWindow(W.hwnd);
     SetFocus(W.hwnd);
-    if (GetFocus() == W.hwnd && !W.focused) set_focus(1);
+    if (GetFocus() == W.hwnd && !W.input.focused) set_focus(1);
     return 1;
 }
 
@@ -682,16 +640,18 @@ static void pump_messages(void) {
             Event e;
             memset(&e, 0, sizeof e);
             e.type = EV_CLOSE;
-            push_event(&e);
+            plat_input_push(&W.input, &e);
             continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (W.focused) {
+    if (W.input.focused) {
         /* With both Shift keys held, releasing one produces no event: poll the real state. */
-        if (W.keys[KEY_LSHIFT] && !(GetAsyncKeyState(VK_LSHIFT) & 0x8000)) emit_key(KEY_LSHIFT, 0, 0);
-        if (W.keys[KEY_RSHIFT] && !(GetAsyncKeyState(VK_RSHIFT) & 0x8000)) emit_key(KEY_RSHIFT, 0, 0);
+        if (W.input.keys[KEY_LSHIFT] && !(GetAsyncKeyState(VK_LSHIFT) & 0x8000))
+            plat_input_key(&W.input, KEY_LSHIFT, 0, 0);
+        if (W.input.keys[KEY_RSHIFT] && !(GetAsyncKeyState(VK_RSHIFT) & 0x8000))
+            plat_input_key(&W.input, KEY_RSHIFT, 0, 0);
         recenter_cursor();
     }
 }
@@ -702,18 +662,15 @@ void plat_inject_event(const Event *e) { (void)e; }
 void plat_inject_mouse(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; (void)dy; }
 
 int plat_poll_event(Event *ev) {
-    if (W.q_count == 0 && !W.pumped) {
+    if (W.input.q_count == 0 && !W.pumped) {
         pump_messages();
         W.pumped = 1;
     }
-    if (W.q_count == 0) {
+    if (W.input.q_count == 0) {
         W.pumped = 0;   /* next poll cycle pumps again */
         return 0;
     }
-    *ev = W.queue[W.q_head];
-    W.q_head = (W.q_head + 1) % EVQ_SIZE;
-    W.q_count--;
-    return 1;
+    return plat_input_pop(&W.input, ev);
 }
 
 void plat_swap_buffers(void) {
@@ -733,9 +690,9 @@ void plat_set_vsync(int on) {
  * opengl32 export table for anything that is actually part of the 1.1 DLL. */
 void *plat_gl_proc(const char *name) {
     PROC p = wglGetProcAddress(name);
-    if (valid_proc(p)) return (void *)p;
+    if (valid_proc(p)) return (void *)(uintptr_t)p;
     HMODULE m = GetModuleHandleA("opengl32.dll");
-    return m ? (void *)GetProcAddress(m, name) : NULL;
+    return m ? (void *)(uintptr_t)GetProcAddress(m, name) : NULL;
 }
 
 void plat_set_fullscreen(int on) {
@@ -768,21 +725,21 @@ void plat_set_fullscreen(int on) {
 }
 
 int plat_key_down(int key) {
-    return (key > 0 && key < KEY_COUNT) ? W.keys[key] : 0;
+    return (key > 0 && key < KEY_COUNT) ? W.input.keys[key] : 0;
 }
 
 int plat_mouse_down(int button) {
-    return (button >= 0 && button < MOUSE_BUTTONS) ? W.buttons[button] : 0;
+    return (button >= 0 && button < MOUSE_BUTTONS) ? W.input.buttons[button] : 0;
 }
 
 void plat_get_mouse(int *x, int *y) {
-    if (x) *x = W.mouse_x;
-    if (y) *y = W.mouse_y;
+    if (x) *x = W.input.mouse_x;
+    if (y) *y = W.input.mouse_y;
 }
 
 void plat_set_mouse(int x, int y) {   /* [fgmisc] Mouse.setCursorPosition (platform.h) */
-    W.mouse_x = x;
-    W.mouse_y = y;
+    W.input.mouse_x = x;
+    W.input.mouse_y = y;
     if (W_no_show || !W.hwnd || W.grabbed) return;
     POINT p = {x, y};
     ClientToScreen(W.hwnd, &p);
@@ -797,18 +754,18 @@ void plat_grab_mouse(int grab) {
     W.raw_dx = W.raw_dy = 0;
     W.have_abs = 0;
     if (grab) {
-        if (W.focused) SetCursor(NULL);
+        if (W.input.focused) SetCursor(NULL);
         recenter_cursor();
     } else {
         POINT p;
         SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
-        if (GetCursorPos(&p) && ScreenToClient(W.hwnd, &p)) { W.mouse_x = p.x; W.mouse_y = p.y; }
+        if (GetCursorPos(&p) && ScreenToClient(W.hwnd, &p)) { W.input.mouse_x = p.x; W.input.mouse_y = p.y; }
     }
     apply_clip();
 }
 
 void plat_mouse_delta(int *dx, int *dy) {
-    if (W.grabbed && W.focused) {
+    if (W.grabbed && W.input.focused) {
         /* An absolute-position device (remote desktop, a VM, a tablet) can only travel as far as the screen, so a
          * long turn runs out of room: the view stops part way and will not tilt all the way up. Pull the cursor
          * back to the middle of the window once it leaves the central half, well before the clip rectangle stops
@@ -847,15 +804,15 @@ void plat_sleep_ms(int ms) {
 /* -------------------------------------------------------------- a GL thread of its own (platform.h) */
 
 struct PlatGLThread {
-    HANDLE thread;
+    ScThread thread;
     HGLRC rc;
-    CRITICAL_SECTION lock;
+    ScMutex lock;
     void (*fn)(PlatGLThread *t, void *arg);
     void *arg;
     HDC dc;               /* the window's DC as the thread got it (CS_OWNDC: the same one) */
 };
 
-static DWORD WINAPI gl_thread_main(LPVOID p) {
+static void gl_thread_main(void *p) {
     PlatGLThread *t = (PlatGLThread *)p;
     t->dc = GetDC(W.hwnd);
     if (t->dc && wglMakeCurrent(t->dc, t->rc)) {
@@ -865,7 +822,6 @@ static DWORD WINAPI gl_thread_main(LPVOID p) {
         log_warn("platform: the GL thread could not make its context current (%lu)", (unsigned long)GetLastError());
     }
     if (t->dc) ReleaseDC(W.hwnd, t->dc);
-    return 0;
 }
 
 PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) {
@@ -880,10 +836,9 @@ PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void 
     t->rc = rc;
     t->fn = fn;
     t->arg = arg;
-    InitializeCriticalSection(&t->lock);
-    t->thread = CreateThread(NULL, 0, gl_thread_main, t, 0, NULL);
-    if (!t->thread) {
-        DeleteCriticalSection(&t->lock);
+    sc_mutex_init(&t->lock);
+    if (!sc_thread_start(&t->thread, gl_thread_main, t)) {
+        sc_mutex_free(&t->lock);
         wglDeleteContext(rc);
         free(t);
         return NULL;
@@ -904,15 +859,14 @@ void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) {
 }
 
 void plat_gl_thread_swap(PlatGLThread *t) { if (t && t->dc) SwapBuffers(t->dc); }
-void plat_gl_thread_lock(PlatGLThread *t) { if (t) EnterCriticalSection(&t->lock); }
-void plat_gl_thread_unlock(PlatGLThread *t) { if (t) LeaveCriticalSection(&t->lock); }
+void plat_gl_thread_lock(PlatGLThread *t) { if (t) sc_mutex_lock(&t->lock); }
+void plat_gl_thread_unlock(PlatGLThread *t) { if (t) sc_mutex_unlock(&t->lock); }
 
 void plat_gl_thread_join(PlatGLThread *t) {
     if (!t) return;
-    WaitForSingleObject(t->thread, INFINITE);
-    CloseHandle(t->thread);
+    sc_thread_join(&t->thread);
     wglDeleteContext(t->rc);
-    DeleteCriticalSection(&t->lock);
+    sc_mutex_free(&t->lock);
     free(t);
 }
 
@@ -998,7 +952,7 @@ int plat_open_url(const char *target) {
     char full[MAX_PATH * 2];
     if (!target || !*target) return 0;
     /* OpenGlHelper.openFile starts from file.getAbsolutePath(). The callers hand us paths like
-     * "./1.12.2/resourcepacks", and the shell opens neither a relative nor a forward-slashed one: make it absolute
+     * "./resourcepacks", and the shell opens neither a relative nor a forward-slashed one: make it absolute
      * and native first. Anything carrying a URL scheme (http:, https:, mailto:) goes through untouched. */
     if (!has_url_scheme(target) && _fullpath(full, target, sizeof full)) {
         for (char *q = full; *q; q++) if (*q == '/') *q = '\\';
@@ -1007,7 +961,7 @@ int plat_open_url(const char *target) {
     if (!shell_execute) {
         HMODULE m = LoadLibraryA("shell32.dll");
         FARPROC p = m ? GetProcAddress(m, "ShellExecuteA") : NULL;
-        if (p) shell_execute = (ShellExecuteAFn)(void *)p;
+        if (p) shell_execute = (ShellExecuteAFn)(void (*)(void))p;
     }
     if (!shell_execute) { log_warn("platform: ShellExecuteA unavailable, cannot open %s", target); return 0; }
     INT_PTR r = (INT_PTR)shell_execute(NULL, "open", target, NULL, NULL, SW_SHOWNORMAL);

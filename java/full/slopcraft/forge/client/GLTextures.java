@@ -1,5 +1,5 @@
 /* GLTextures - a mod's own GL texture objects (GL11.glGenTextures, glBindTexture, glTexImage2D, glTexSubImage2D,
- * glDeleteTextures; java/tools/gen_gl11.py puts the calls here), and the texture each texture unit has bound.
+ * glDeleteTextures; tools/gen/gen_gl11.py puts the calls here), and the texture each texture unit has bound.
  *
  * A texture id in this layer names an engine texture (AbstractTexture.sc_newId, TextureUtil): the replay of a mod's
  * drawing binds textures by name, and the engine draws them. So a texture made through GL is one of those - made by

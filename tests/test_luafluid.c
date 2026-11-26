@@ -256,11 +256,8 @@ static void test_fog(World *w) {
 /* ------------------------------------------------------------------ ModelFluid's vertex colour
  * BakedFluid.buildQuads' putVertex gives every vertex the fluid's colour, its alpha too (an UnpackedBakedQuad's COLOR
  * element), which Forge's VertexLighterFlat multiplies by tint 0 (white: the block has no IBlockColor) and the
- * shading, keeping the alpha: the goo's 0x80C08040 meshes as translucent, the acid's 0xFF40FF40 as opaque. */
-typedef struct RVAttr { float sky, blk; uint8_t r, g, b, a; } RVAttr;
-typedef struct RMesh { Vertex *v; RVAttr *a; int count, cap; } RMesh;
-int blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
-void rmesh_free(RMesh *m);
+ * shading, keeping the alpha: the goo's 0x80C08040 meshes as translucent, the acid's 0xFF40FF40 as opaque.
+ * (RMesh, blockrender_block and rmesh_free: render.h) */
 
 static void test_vertex_colour(World *w) {
     const Block *goo = block_by_name("lfl:goo"), *acid = block_by_name("lfl:acid");

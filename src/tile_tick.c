@@ -21,12 +21,9 @@
 #include "mods.h"       /* luareg: PotionBrewEvent */
 #include "mods_reg.h"   /* the Lua mods' brewing, potion types and enchantments */
 #include "dragon_fight.h"
+#include "advancements.h"
 #include <stdlib.h>
 #include <string.h>
-
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
-Nbt *nbt_clone(const Nbt *t);
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
 
 enum { IT_REDSTONE = 331, IT_GLOWSTONE_DUST = 348, IT_FISH = 349, IT_SUGAR = 353, IT_GHAST_TEAR = 370,
        IT_NETHER_WART = 372, IT_POTION = 373, IT_GLASS_BOTTLE = 374, IT_SPIDER_EYE = 375, IT_FERMENTED_EYE = 376,
@@ -148,6 +145,14 @@ static void rt_sync(World *w, int x, int y, int z, uint32_t key) {
         e->te_key = key;
     }
 }
+/* rt_get for the tile entity at the position now, outside its own update: the fields a piston's doMove (or a
+ * neighbour) sets, or reads, before the new object's first tick belong to it, not to whatever ticked there before
+ * (without this a pushed fence kept its connected shape only until that first tick wiped the entry) */
+static TileRt *rt_get_current(World *w, int x, int y, int z) {
+    uint32_t key = tile_order_key(tile_get(w, x, y, z), x, y, z);
+    if (key) rt_sync(w, x, y, z, key);
+    return rt_get(w, x, y, z);
+}
 
 /* ================================================================== small helpers */
 static void mark_modified(World *w, int x, int z) {
@@ -201,50 +206,52 @@ static const char *potion_type_of(const ItemStack *s) {
 
 typedef struct { const char *in; int item, meta; const char *out; } TypeMix;
 static const TypeMix TYPE_MIXES[] = {   /* PotionHelper.init order */
-    {"water", IT_SPECKLED_MELON, -1, "mundane"}, {"water", IT_GHAST_TEAR, -1, "mundane"},
-    {"water", IT_RABBIT_FOOT, -1, "mundane"}, {"water", IT_BLAZE_POWDER, -1, "mundane"},
-    {"water", IT_SPIDER_EYE, -1, "mundane"}, {"water", IT_SUGAR, -1, "mundane"},
-    {"water", IT_MAGMA_CREAM, -1, "mundane"}, {"water", IT_GLOWSTONE_DUST, -1, "thick"},
-    {"water", IT_REDSTONE, -1, "mundane"}, {"water", IT_NETHER_WART, -1, "awkward"},
-    {"awkward", IT_GOLDEN_CARROT, -1, "night_vision"}, {"night_vision", IT_REDSTONE, -1, "long_night_vision"},
-    {"night_vision", IT_FERMENTED_EYE, -1, "invisibility"}, {"long_night_vision", IT_FERMENTED_EYE, -1, "long_invisibility"},
-    {"invisibility", IT_REDSTONE, -1, "long_invisibility"}, {"awkward", IT_MAGMA_CREAM, -1, "fire_resistance"},
-    {"fire_resistance", IT_REDSTONE, -1, "long_fire_resistance"}, {"awkward", IT_RABBIT_FOOT, -1, "leaping"},
-    {"leaping", IT_REDSTONE, -1, "long_leaping"}, {"leaping", IT_GLOWSTONE_DUST, -1, "strong_leaping"},
-    {"leaping", IT_FERMENTED_EYE, -1, "slowness"}, {"long_leaping", IT_FERMENTED_EYE, -1, "long_slowness"},
-    {"slowness", IT_REDSTONE, -1, "long_slowness"}, {"swiftness", IT_FERMENTED_EYE, -1, "slowness"},
-    {"long_swiftness", IT_FERMENTED_EYE, -1, "long_slowness"}, {"awkward", IT_SUGAR, -1, "swiftness"},
-    {"swiftness", IT_REDSTONE, -1, "long_swiftness"}, {"swiftness", IT_GLOWSTONE_DUST, -1, "strong_swiftness"},
-    {"awkward", IT_FISH, 3, "water_breathing"}, {"water_breathing", IT_REDSTONE, -1, "long_water_breathing"},
-    {"awkward", IT_SPECKLED_MELON, -1, "healing"}, {"healing", IT_GLOWSTONE_DUST, -1, "strong_healing"},
-    {"healing", IT_FERMENTED_EYE, -1, "harming"}, {"strong_healing", IT_FERMENTED_EYE, -1, "strong_harming"},
-    {"harming", IT_GLOWSTONE_DUST, -1, "strong_harming"}, {"poison", IT_FERMENTED_EYE, -1, "harming"},
-    {"long_poison", IT_FERMENTED_EYE, -1, "harming"}, {"strong_poison", IT_FERMENTED_EYE, -1, "strong_harming"},
-    {"awkward", IT_SPIDER_EYE, -1, "poison"}, {"poison", IT_REDSTONE, -1, "long_poison"},
-    {"poison", IT_GLOWSTONE_DUST, -1, "strong_poison"}, {"awkward", IT_GHAST_TEAR, -1, "regeneration"},
-    {"regeneration", IT_REDSTONE, -1, "long_regeneration"}, {"regeneration", IT_GLOWSTONE_DUST, -1, "strong_regeneration"},
-    {"awkward", IT_BLAZE_POWDER, -1, "strength"}, {"strength", IT_REDSTONE, -1, "long_strength"},
-    {"strength", IT_GLOWSTONE_DUST, -1, "strong_strength"}, {"water", IT_FERMENTED_EYE, -1, "weakness"},
-    {"weakness", IT_REDSTONE, -1, "long_weakness"},
+    {"water", IT_SPECKLED_MELON, 0, "mundane"}, {"water", IT_GHAST_TEAR, 0, "mundane"},
+    {"water", IT_RABBIT_FOOT, 0, "mundane"}, {"water", IT_BLAZE_POWDER, 0, "mundane"},
+    {"water", IT_SPIDER_EYE, 0, "mundane"}, {"water", IT_SUGAR, 0, "mundane"},
+    {"water", IT_MAGMA_CREAM, 0, "mundane"}, {"water", IT_GLOWSTONE_DUST, 0, "thick"},
+    {"water", IT_REDSTONE, 0, "mundane"}, {"water", IT_NETHER_WART, 0, "awkward"},
+    {"awkward", IT_GOLDEN_CARROT, 0, "night_vision"}, {"night_vision", IT_REDSTONE, 0, "long_night_vision"},
+    {"night_vision", IT_FERMENTED_EYE, 0, "invisibility"}, {"long_night_vision", IT_FERMENTED_EYE, 0, "long_invisibility"},
+    {"invisibility", IT_REDSTONE, 0, "long_invisibility"}, {"awkward", IT_MAGMA_CREAM, 0, "fire_resistance"},
+    {"fire_resistance", IT_REDSTONE, 0, "long_fire_resistance"}, {"awkward", IT_RABBIT_FOOT, 0, "leaping"},
+    {"leaping", IT_REDSTONE, 0, "long_leaping"}, {"leaping", IT_GLOWSTONE_DUST, 0, "strong_leaping"},
+    {"leaping", IT_FERMENTED_EYE, 0, "slowness"}, {"long_leaping", IT_FERMENTED_EYE, 0, "long_slowness"},
+    {"slowness", IT_REDSTONE, 0, "long_slowness"}, {"swiftness", IT_FERMENTED_EYE, 0, "slowness"},
+    {"long_swiftness", IT_FERMENTED_EYE, 0, "long_slowness"}, {"awkward", IT_SUGAR, 0, "swiftness"},
+    {"swiftness", IT_REDSTONE, 0, "long_swiftness"}, {"swiftness", IT_GLOWSTONE_DUST, 0, "strong_swiftness"},
+    {"awkward", IT_FISH, 3, "water_breathing"}, {"water_breathing", IT_REDSTONE, 0, "long_water_breathing"},
+    {"awkward", IT_SPECKLED_MELON, 0, "healing"}, {"healing", IT_GLOWSTONE_DUST, 0, "strong_healing"},
+    {"healing", IT_FERMENTED_EYE, 0, "harming"}, {"strong_healing", IT_FERMENTED_EYE, 0, "strong_harming"},
+    {"harming", IT_GLOWSTONE_DUST, 0, "strong_harming"}, {"poison", IT_FERMENTED_EYE, 0, "harming"},
+    {"long_poison", IT_FERMENTED_EYE, 0, "harming"}, {"strong_poison", IT_FERMENTED_EYE, 0, "strong_harming"},
+    {"awkward", IT_SPIDER_EYE, 0, "poison"}, {"poison", IT_REDSTONE, 0, "long_poison"},
+    {"poison", IT_GLOWSTONE_DUST, 0, "strong_poison"}, {"awkward", IT_GHAST_TEAR, 0, "regeneration"},
+    {"regeneration", IT_REDSTONE, 0, "long_regeneration"}, {"regeneration", IT_GLOWSTONE_DUST, 0, "strong_regeneration"},
+    {"awkward", IT_BLAZE_POWDER, 0, "strength"}, {"strength", IT_REDSTONE, 0, "long_strength"},
+    {"strength", IT_GLOWSTONE_DUST, 0, "strong_strength"}, {"water", IT_FERMENTED_EYE, 0, "weakness"},
+    {"weakness", IT_REDSTONE, 0, "long_weakness"},
 };
 typedef struct { int in, reagent, out; } ItemMix;
 static const ItemMix ITEM_MIXES[] = {{IT_POTION, IT_GUNPOWDER, IT_SPLASH_POTION}, {IT_SPLASH_POTION, IT_DRAGON_BREATH, IT_LINGERING_POTION}};
 #define N_TYPE_MIXES ((int)(sizeof TYPE_MIXES / sizeof TYPE_MIXES[0]))
 #define N_ITEM_MIXES ((int)(sizeof ITEM_MIXES / sizeof ITEM_MIXES[0]))
 
-/* Ingredient.apply for Ingredient.fromItems (any metadata) / fromStacks (exact metadata) */
+/* Ingredient.apply: Ingredient.fromItems is fromStacks(new ItemStack(item)), metadata 0 - only 32767 (meta < 0
+ * here) would take any; a reagent or a potion item with another damage value brews nothing */
 static int ingredient_match(int item, int meta, const ItemStack *s) {
     return !stack_empty(s) && s->id == item && (meta < 0 || s->damage == meta);
 }
 
+/* PotionHelper.IS_POTION_ITEM: the three containers, each Ingredient.fromItems */
 static int is_potion_item(const ItemStack *s) {
-    return !stack_empty(s) && (s->id == IT_POTION || s->id == IT_SPLASH_POTION || s->id == IT_LINGERING_POTION);
+    return ingredient_match(IT_POTION, 0, s) || ingredient_match(IT_SPLASH_POTION, 0, s) || ingredient_match(IT_LINGERING_POTION, 0, s);
 }
 
 /* PotionHelper.isReagent, and with a mod's brewing Forge's BrewingRecipeRegistry.isValidIngredient: any recipe's
  * ingredient - PotionHelper's own mixes (vanilla's, and those mods added to it), then the mods' BrewingRecipes */
 int potion_helper_is_reagent(const ItemStack *s) {
-    for (int i = 0; i < N_ITEM_MIXES; i++) if (ingredient_match(ITEM_MIXES[i].reagent, -1, s)) return 1;
+    for (int i = 0; i < N_ITEM_MIXES; i++) if (ingredient_match(ITEM_MIXES[i].reagent, 0, s)) return 1;
     for (int i = 0; i < N_TYPE_MIXES; i++) if (ingredient_match(TYPE_MIXES[i].item, TYPE_MIXES[i].meta, s)) return 1;
     return mods_reg_brew_any() && mods_reg_brew_is_reagent(s);
 }
@@ -252,7 +259,7 @@ int potion_helper_is_reagent(const ItemStack *s) {
 int potion_helper_has_conversions(const ItemStack *potion, const ItemStack *ingredient) {
     if (!is_potion_item(potion)) return 0;
     for (int i = 0; i < N_ITEM_MIXES; i++)
-        if (ITEM_MIXES[i].in == potion->id && ingredient_match(ITEM_MIXES[i].reagent, -1, ingredient)) return 1;
+        if (ITEM_MIXES[i].in == potion->id && ingredient_match(ITEM_MIXES[i].reagent, 0, ingredient)) return 1;
     const char *type = potion_type_of(potion);
     for (int i = 0; i < N_TYPE_MIXES; i++)
         if (!strcmp(TYPE_MIXES[i].in, type) && ingredient_match(TYPE_MIXES[i].item, TYPE_MIXES[i].meta, ingredient)) return 1;
@@ -282,7 +289,7 @@ ItemStack potion_helper_do_reaction(const ItemStack *ingredient, const ItemStack
         const char *type = potion_type_of(potion);
         ItemStack out = {0};
         for (int i = 0; i < N_ITEM_MIXES; i++)
-            if (ITEM_MIXES[i].in == potion->id && ingredient_match(ITEM_MIXES[i].reagent, -1, ingredient))
+            if (ITEM_MIXES[i].in == potion->id && ingredient_match(ITEM_MIXES[i].reagent, 0, ingredient))
                 return potion_stack(ITEM_MIXES[i].out, type);
         if (mods_reg_brew_any() && mods_reg_brew_container_output(potion, ingredient, &out)) return out;
         for (int i = 0; i < N_TYPE_MIXES; i++)
@@ -471,7 +478,7 @@ static int inv_open_block(Inv *inv, World *w, int x, int y, int z) {
     }
     case IK_FURNACE: inv->per = 3; inv_add_tile(inv, x, y, z); break;
     case IK_DISPENSER: inv->per = 9; inv_add_tile(inv, x, y, z); break;
-    case IK_HOPPER: inv->per = 5; inv_add_tile(inv, x, y, z); inv->ticked = rt_get(w, x, y, z)->hopper_ticked; break;
+    case IK_HOPPER: inv->per = 5; inv_add_tile(inv, x, y, z); inv->ticked = rt_get_current(w, x, y, z)->hopper_ticked;   /* a hopper not yet ticked: 0 */ break;
     case IK_BREWING: inv->per = 5; inv_add_tile(inv, x, y, z); break;
     case IK_SHULKER: inv->per = 27; inv_add_tile(inv, x, y, z); break;
     case IK_BEACON: inv->per = 1; inv_add_tile(inv, x, y, z); break;   /* the payment, held in memory only */
@@ -906,7 +913,6 @@ int beacon_valid_effect(int id) {
     }
 }
 
-void adv_trigger_construct_beacon(Player *p, int levels);   /* advancements.c */
 static int is_spectator_entity(const Entity *e);
 
 /* TileEntityBeacon.updateBeacon: updateSegmentColors (levels / isComplete) + addEffectsToPlayers */
@@ -1569,6 +1575,11 @@ void tile_tick_forget_world(World *w) {
     TileRtTable *t = w->tile_rt;
     if (t) {
         free(t->tab);
+        free(t->ticks.v);
+        free(t->others.v);
+        free(t->found.v);
+        free(t->snap.v);
+        free(t->found_others.v);
         free(t);
         w->tile_rt = NULL;
     }
@@ -1597,7 +1608,7 @@ void tile_rt_reset(World *w, int x, int y, int z) {
  * readFromNBT sets progress = lastProgress = NBT "progress"; writeToNBT stores lastProgress. The update itself lives
  * with the rest of the piston code (blocks_redstone.c block_piston_tile_update). */
 void tile_piston_progress(World *w, int x, int y, int z, float *last, float *progress) {
-    TileRt *rt = rt_get(w, x, y, z);
+    TileRt *rt = rt_get_current(w, x, y, z);
     if (!rt->piston_init) {
         Nbt *t = tile_get(w, x, y, z);
         rt->piston_last = rt->piston_progress = t ? (float)nbt_double(t, "progress", 0.0) : 0.0f;
@@ -1607,18 +1618,18 @@ void tile_piston_progress(World *w, int x, int y, int z, float *last, float *pro
     *progress = rt->piston_progress;
 }
 int tile_piston_actual(World *w, int x, int y, int z, BState *out) {
-    TileRt *rt = rt_get(w, x, y, z);
+    TileRt *rt = rt_get_current(w, x, y, z);
     if (!rt->piston_has_actual) return 0;
     *out = rt->piston_actual;
     return 1;
 }
 void tile_piston_set_actual(World *w, int x, int y, int z, BState s) {
-    TileRt *rt = rt_get(w, x, y, z);
+    TileRt *rt = rt_get_current(w, x, y, z);
     rt->piston_actual = s;
     rt->piston_has_actual = 1;
 }
 void tile_piston_set_progress(World *w, int x, int y, int z, float last, float progress) {
-    TileRt *rt = rt_get(w, x, y, z);
+    TileRt *rt = rt_get_current(w, x, y, z);
     rt->piston_last = last;
     rt->piston_progress = progress;
     rt->piston_init = 1;
@@ -1714,7 +1725,7 @@ static void tl_merge(TickList *l, TickList *found) {
  * The checks made while the pass runs (isBlockLoaded, the border, isInvalid through tile_get) are unchanged, and the
  * bookkeeping before it looks chunks up without touching Chunk.unload_queued (world_chunk_peek), as the rebuild did. */
 static void tick_scan(World *w, TileRtTable *t, int client) {
-    void *hook = client ? NULL : (void *)g_mods_tile_record_hook;
+    void *hook = client ? NULL : (void *)(uintptr_t)g_mods_tile_record_hook;
     int full = hook != t->hook_seen;
     if (full && !hook) t->others.n = 0;
     t->hook_seen = hook;

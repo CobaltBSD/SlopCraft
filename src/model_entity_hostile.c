@@ -2,14 +2,13 @@
  * ModelGhast, ModelBlaze, ModelWitch (+ local ModelVillager base), ModelZombieVillager, ModelGuardian, ModelSilverfish,
  * ModelEnderMite, ModelVex, ModelIllager, ModelWither, ModelDragon. Ported 1:1 from the 1.12.2 constructors. */
 #include "model_entity_hostile.h"
+#include "world.h"   /* World.getTopSolidOrLiquidBlock for the dragon's head */
 #include "util.h"
+#include "dragon_fight.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 
 #define PI_F ((float)M_PI)
 #define DEG2RAD (PI_F / 180.0f)
@@ -221,7 +220,7 @@ Model *mdl_enderman_new(float f) {
 static void slime_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelSlime *m = (ModelSlime *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
-    glTranslatef(0.0f, 0.001f, 0.0f);
+    mb_translate(0.0f, 0.001f, 0.0f);
     mp_render(m->bodies, f6);
     if (m->right_eye) {
         mp_render(m->right_eye, f6);
@@ -296,11 +295,11 @@ static void ghast_set_angles(Model *mm, float f, float f2, float f3, float f4, f
 static void ghast_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelGhast *m = (ModelGhast *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
-    glPushMatrix();
-    glTranslatef(0.0f, 0.6f, 0.0f);
+    mb_push();
+    mb_translate(0.0f, 0.6f, 0.0f);
     mp_render(m->body, f6);
     for (int i = 0; i < 9; i++) mp_render(m->tentacles[i], f6);
-    glPopMatrix();
+    mb_pop();
 }
 
 Model *mdl_ghast_new(void) {
@@ -592,7 +591,7 @@ static void guardian_set_angles(Model *mm, float f, float f2, float f3, float f4
         double dx = ex - tx, dz = ez - tz;
         double len = sqrt(dx * dx + dz * dz);
         if (len < 1.0E-4) { dx = 0; dz = 0; } else { dx /= len; dz /= len; }
-        double cy = cos(1.5707964f), sy = sin(1.5707964f);
+        double cy = mh_cos(1.5707964f), sy = mh_sin(1.5707964f);   /* rotateYaw: MathHelper.cos / sin */
         double rx = dx * cy + dz * sy, rz = dz * cy - dx * sy;   /* Vec3d.rotateYaw */
         double d2 = lx * rx + lz * rz;
         m->eye->rpx = (float)sqrt(fabs(d2)) * 2.0f * (float)(d2 > 0 ? 1 : d2 < 0 ? -1 : 0);
@@ -984,17 +983,8 @@ Model *mdl_wither_new(float f) {
 /* ------------------------------------------------------------------ ModelDragon */
 void dragon_movement_offsets(const Entity *e, int n, float partial, double out[3]) {
     /* EntityDragon.getMovementOffsets: the dragon's own ring buffer (filled by its client tick, dragon_fight.c) */
-    int dragon_fight_movement_offsets(const Entity *e, int n, float partial, double out[3]);
     if (dragon_fight_movement_offsets(e, n, partial, out)) return;
-    /* before its first tick: ring buffer entry k ticks ago ~ current - k * (per-tick delta); getMovementOffsets lerps
-     * entries n and n+1 by (1 - f) */
-    float health = ent_float(e, "health", 200.0f);
-    if (health <= 0.0f) partial = 0.0f;
-    double back = (double)n + (1.0 - (double)partial);
-    double dyaw = wrap_degrees(e->rotationYaw - e->prevRotationYaw);
-    out[0] = (double)e->rotationYaw - back * dyaw;
-    out[1] = e->posY - back * (e->posY - e->prevPosY);
-    out[2] = 0.0;
+    out[0] = out[1] = out[2] = 0.0;   /* no dragon state at all: what a zeroed ring buffer gives */
 }
 
 static float update_rotations(double d) {
@@ -1006,8 +996,9 @@ static float update_rotations(double d) {
 static float dragon_head_part_y_offset(const Entity *e, int n, const double *d1, const double *d2) {
     int phase = ent_int(e, "dragon.phase", 0);
     double d;
-    if (phase == 3 || phase == 4) {   /* LANDING / TAKEOFF: distance to the end podium (approximate top at y=64) */
-        double dx = e->posX - 0.5, dy = e->posY - 64.5, dz = e->posZ - 0.5;
+    if (phase == 3 || phase == 4) {   /* LANDING / TAKEOFF: getDistanceSqToCenter(getTopSolidOrLiquidBlock(podium)) */
+        int py = e->world ? world_get_top_solid_or_liquid(e->world, 0, 0) : 64;
+        double dx = e->posX - 0.5, dy = e->posY - ((double)py + 0.5), dz = e->posZ - 0.5;
         float f = (float)sqrt(dx * dx + dy * dy + dz * dz) / 4.0f;
         if (f < 1.0f) f = 1.0f;
         d = (float)n / f;
@@ -1028,14 +1019,14 @@ static void dragon_render(Model *mm, Entity *e, float f, float f2, float f3, flo
     (void)f; (void)f2; (void)f3; (void)f4; (void)f5;
     float pt = m->partial;
     float f7;
-    glPushMatrix();
+    mb_push();
     float prev_anim = ent_float(e, "dragon.prev_animtime", 0.0f), anim = ent_float(e, "dragon.animtime", prev_anim);
     float f8 = prev_anim + (anim - prev_anim) * pt;
     m->jaw->rx = (float)(sin(f8 * (PI_F * 2)) + 1.0) * 0.2f;
     float f9 = (float)(sin(f8 * (PI_F * 2) - 1.0f) + 1.0);
     f9 = (f9 * f9 + f9 * 2.0f) * 0.05f;
-    glTranslatef(0.0f, f9 - 2.0f, -3.0f);
-    glRotatef(f9 * 2.0f, 1.0f, 0.0f, 0.0f);
+    mb_translate(0.0f, f9 - 2.0f, -3.0f);
+    mb_rotate(f9 * 2.0f, 1.0f, 0.0f, 0.0f);
     float f10, f11 = 0.0f;
     double d_arr[3], d5[3], d10[3], d2[3], d3[3];
     dragon_movement_offsets(e, 6, pt, d_arr);
@@ -1068,14 +1059,14 @@ static void dragon_render(Model *mm, Entity *e, float f, float f2, float f3, flo
     m->head->rx = update_rotations(dragon_head_part_y_offset(e, 6, d_arr, d3)) * DEG2RAD * 1.5f * 5.0f;
     m->head->rz = -update_rotations(d3[0] - (double)f14) * DEG2RAD;
     mp_render(m->head, f6);
-    glPushMatrix();
-    glTranslatef(0.0f, 1.0f, 0.0f);
-    glRotatef(-f13 * 1.5f, 0.0f, 0.0f, 1.0f);
-    glTranslatef(0.0f, -1.0f, 0.0f);
+    mb_push();
+    mb_translate(0.0f, 1.0f, 0.0f);
+    mb_rotate(-f13 * 1.5f, 0.0f, 0.0f, 1.0f);
+    mb_translate(0.0f, -1.0f, 0.0f);
     m->body->rz = 0.0f;
     mp_render(m->body, f6);
     for (int i = 0; i < 2; i++) {
-        glEnable(GL_CULL_FACE);
+        mb_flush(); glEnable(GL_CULL_FACE);
         f7 = f8 * (PI_F * 2);
         m->wing->rx = 0.125f - (float)cos(f7) * 0.2f;
         m->wing->ry = 0.25f;
@@ -1090,12 +1081,12 @@ static void dragon_render(Model *mm, Entity *e, float f, float f2, float f3, flo
         mp_render(m->wing, f6);
         mp_render(m->front_leg, f6);
         mp_render(m->rear_leg, f6);
-        glScalef(-1.0f, 1.0f, 1.0f);
+        mb_scale(-1.0f, 1.0f, 1.0f);
         if (i != 0) continue;
-        glCullFace(GL_FRONT);
+        mb_flush(); glCullFace(GL_FRONT);
     }
-    glPopMatrix();
-    glCullFace(GL_BACK);
+    mb_pop();
+    mb_flush(); glCullFace(GL_BACK);
     glDisable(GL_CULL_FACE);
     float f17 = -((float)sin(f8 * (PI_F * 2))) * 0.0f;
     f15 = f8 * (PI_F * 2);
@@ -1117,7 +1108,7 @@ static void dragon_render(Model *mm, Entity *e, float f, float f2, float f3, flo
         f11 = (float)((double)f11 - sin(m->spine->ry) * cos(m->spine->rx) * 10.0);
         mp_render(m->spine, f6);
     }
-    glPopMatrix();
+    mb_pop();
 }
 
 /* ModelRenderer(model, name).addBox(boxName, ...): texture offset looked up by "part.box" */

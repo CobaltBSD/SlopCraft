@@ -14,8 +14,6 @@
  *
  * Each part says which of Forge's classes it stands for. */
 
-void nbt_remove(Nbt *c, const char *name);   /* entity.c */
-
 /* ------------------------------------------------------------------ ChunkDataEvent (slopcraft.forge.ChunkData)
  * AnvilChunkLoader / ChunkIOProvider: Load after the chunk's entities are in, Save before the compound is written. A
  * chunk's compound is tens of kilobytes, so it crosses only while a handler listens for the event; a chunk whose view

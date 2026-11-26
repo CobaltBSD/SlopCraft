@@ -6,12 +6,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* root: directory containing resources/ (the default resources), assets/ (asset index and objects) and 1.12.2/
- * (the game directory). Returns 0 when resources/index.txt is missing. */
+/* root: directory containing resources/ (the default resources) and assets/ (asset index and objects). The game
+ * directory is not under it: it starts as the current directory, ".", and assets_set_game_dir moves it. Returns 0
+ * when resources/index.txt is missing. */
 int  assets_init(const char *root);
 void assets_shutdown(void);
 const char *assets_root(void);
-const char *assets_game_dir(void);     /* <root>/1.12.2 : saves, options.txt, screenshots */
+const char *assets_game_dir(void);     /* "." or --gamedir: saves, options.txt, screenshots */
 void assets_set_game_dir(const char *dir);   /* --gamedir (Minecraft.gameDir) */
 
 /* Loads a resource by ResourceLocation-style path relative to "assets/<namespace>/":
@@ -40,8 +41,11 @@ void assets_list(const char *ns, const char *dir_prefix, AssetVisitor fn, void *
 
 /* One-time import: extracts every entry under assets/ in the vanilla client jar (plus the default pack's icon,
  * pack.png, stored as resources/pack.png) into <root>/resources and writes resources/index.txt in the jar's order.
- * Returns 1 when every file was written. */
+ * Returns 1 when every file was written. The realms library's assets follow when <root>/libraries has it. */
 int assets_import_jar(const char *jar_path, const char *root);
+/* the assets of <root>/libraries/com/mojang/realms/1.10.22/realms-1.10.22.jar (the "realms" domain of vanilla's
+ * class path) added to resources/ and the end of index.txt; 0 when the jar is not there or a file failed */
+int assets_import_realms_jar(const char *root);
 
 /* ---- resource packs (ResourcePackRepository) ----
  * Zip files and folders with a pack.mcmeta in <gamedir>/resourcepacks. The selected packs stack over the default

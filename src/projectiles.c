@@ -1,6 +1,6 @@
 /* projectiles.c - EntityArrow (EntityTippedArrow, EntitySpectralArrow), EntityThrowable (snowball, egg, ender pearl,
  * splash / lingering potion, experience bottle), EntityFireball (large, small, dragon fireball, wither skull),
- * EntityLlamaSpit, EntityShulkerBullet (simplified homing), EntityFishHook (simplified), ItemBow and the right-click
+ * EntityLlamaSpit, EntityShulkerBullet, EntityFishHook, ItemBow and the right-click
  * item actions that spawn projectiles / boats. */
 #include "entity_internal.h"
 #include "mods.h"   /* Forge's EnderTeleportEvent (mods agent) */
@@ -8,8 +8,8 @@
 #include "gen.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
 #include "server.h"
-
-int end_gateway_teleport_entity(World *w, int x, int y, int z, Entity *e);   /* end_gateway.c */
+#include "container.h"
+#include "dragon_fight.h"
 
 enum { I_ARROW = 262, I_BOW = 261, I_SNOWBALL = 332, I_EGG = 344, I_FISHING_ROD = 346, I_ENDER_PEARL = 368, I_ENDER_EYE = 381,
        I_XP_BOTTLE = 384, I_SPLASH_POTION = 438, I_SPECTRAL_ARROW = 439, I_TIPPED_ARROW = 440, I_LINGERING_POTION = 441,
@@ -100,7 +100,7 @@ Entity *projectile_thrower(Entity *p) {
             if (o->kind == ENT_PLAYER && !strcmp(entity_player_name(o), d->owner_name)) t = o;
         }
         int64_t most, least;
-        if (!t && !p->world->is_remote && uuid_from_string(d->owner_name, &most, &least)) {
+        if (!t && !p->world->is_remote && uuid_parse_java(d->owner_name, &most, &least)) {
             Entity *o = world_entity_by_uuid(p->world, most, least);
             if (o && !o->isDead && (entity_is_living(o) || o->kind == ENT_PLAYER)) t = o;
         }
@@ -136,8 +136,8 @@ void projectile_shoot(Entity *p, double x, double y, double z, float velocity, f
     x *= (double)velocity; y *= (double)velocity; z *= (double)velocity;
     p->motionX = x; p->motionY = y; p->motionZ = z;
     float f1 = (float)sqrt(x * x + z * z);
-    p->rotationYaw = (float)(atan2(x, z) * RAD2DEG_F);
-    p->rotationPitch = (float)(atan2(y, (double)f1) * RAD2DEG_F);
+    p->rotationYaw = (float)(mh_atan2(x, z) * RAD2DEG_F);
+    p->rotationPitch = (float)(mh_atan2(y, (double)f1) * RAD2DEG_F);
     p->prevRotationYaw = p->rotationYaw;
     p->prevRotationPitch = p->rotationPitch;
     if (p->data) PD(p)->ticks_in_ground = 0;
@@ -204,8 +204,8 @@ static RayHit proj_raycast(Entity *e, Entity *exclude, double grow) { return pro
 /* ProjectileHelper.rotateTowardsMovement (f2 = MathHelper.sqrt: float) */
 static void rotate_towards_movement(Entity *e, float speed) {
     float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-    e->rotationYaw = (float)(atan2(e->motionZ, e->motionX) * RAD2DEG_F) + 90.0f;
-    e->rotationPitch = (float)(atan2((double)f, e->motionY) * RAD2DEG_F) - 90.0f;
+    e->rotationYaw = (float)(mh_atan2(e->motionZ, e->motionX) * RAD2DEG_F) + 90.0f;
+    e->rotationPitch = (float)(mh_atan2((double)f, e->motionY) * RAD2DEG_F) - 90.0f;
     while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
     while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
     while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
@@ -215,8 +215,8 @@ static void rotate_towards_movement(Entity *e, float speed) {
 }
 static void smooth_rotation_from_motion(Entity *e) {
     float f4 = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-    e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * RAD2DEG_F);
-    e->rotationPitch = (float)(atan2(e->motionY, (double)f4) * RAD2DEG_F);
+    e->rotationYaw = (float)(mh_atan2(e->motionX, e->motionZ) * RAD2DEG_F);
+    e->rotationPitch = (float)(mh_atan2(e->motionY, (double)f4) * RAD2DEG_F);
     while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
     while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
     while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
@@ -291,12 +291,6 @@ Entity *arrow_create(World *w, Entity *shooter, int kind) {
         d->pickup = shooter->kind == ENT_PLAYER ? PK_ALLOWED : PK_DISALLOWED;
     }
     return a;
-}
-
-/* EntityArrow.setPickupStatus: 0 DISALLOWED, 1 ALLOWED, 2 CREATIVE_ONLY (dispensers use ALLOWED) */
-void arrow_set_pickup(Entity *e, int status) {
-    if (!e || !e->data || e->kind != ENT_ARROW) return;
-    PD(e)->pickup = status;
 }
 
 void arrow_set_from_item(Entity *arrow, const ItemStack *st) {
@@ -463,8 +457,8 @@ static void arrow_tick(Entity *e) {
     if (e->isDead) return;
     if (e->prevRotationPitch == 0.0f && e->prevRotationYaw == 0.0f) {
         float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-        e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * RAD2DEG_F);
-        e->rotationPitch = (float)(atan2(e->motionY, (double)f) * RAD2DEG_F);
+        e->rotationYaw = (float)(mh_atan2(e->motionX, e->motionZ) * RAD2DEG_F);
+        e->rotationPitch = (float)(mh_atan2(e->motionY, (double)f) * RAD2DEG_F);
         e->prevRotationYaw = e->rotationYaw;
         e->prevRotationPitch = e->rotationPitch;
     }
@@ -691,8 +685,8 @@ static void arrow_client_update(Entity *e) {
     if (e->isDead) return;
     if (e->prevRotationPitch == 0.0f && e->prevRotationYaw == 0.0f) {
         float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-        e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * RAD2DEG_F);
-        e->rotationPitch = (float)(atan2(e->motionY, (double)f) * RAD2DEG_F);
+        e->rotationYaw = (float)(mh_atan2(e->motionX, e->motionZ) * RAD2DEG_F);
+        e->rotationPitch = (float)(mh_atan2(e->motionY, (double)f) * RAD2DEG_F);
         e->prevRotationYaw = e->rotationYaw;
         e->prevRotationPitch = e->rotationPitch;
     }
@@ -922,9 +916,10 @@ static void throwable_impact(Entity *e, RayHit *h) {
     } else if (entity_is_type(e, "potion")) {
         const ItemStack *st = &d->item;
         if (stack_empty(st)) { entity_set_dead(e); return; }
-        const char *type = st->tag ? nbt_string(st->tag, "Potion", "") : "";
+        char type[160];   /* getPotionFromItem == WATER, by the canonical ResourceLocation */
+        potion_type_canonical(st->tag ? nbt_string(st->tag, "Potion", NULL) : NULL, type, sizeof type);
         PotionSpec sp[4];
-        int water = (!strcmp(type, "minecraft:water") || !strcmp(type, "water")) && potion_effects_from_stack(st, sp, 4) == 0;
+        int water = !strcmp(type, "minecraft:water") && potion_effects_from_stack(st, sp, 4) == 0;
         if (water && h->type == HIT_BLOCK) {
             static const int off[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
             int x = h->x + off[h->face][0], y = h->y + off[h->face][1], z = h->z + off[h->face][2];
@@ -1095,7 +1090,7 @@ static void throwable_write(Entity *e, Nbt *t) {
     if (entity_is_type(e, "potion") && !stack_empty(&d->item)) nbt_add(t, stack_to_nbt(&d->item, "Potion"));
 }
 static const ItemStack *thrown_display(const Entity *e) {
-    static __thread ItemStack icons[6];
+    static SC_THREAD_LOCAL ItemStack icons[6];
     ProjData *d = PD(e);
     if (entity_is_type(e, "potion")) return &d->item;
     int id = entity_is_type(e, "snowball") ? I_SNOWBALL : entity_is_type(e, "egg") ? I_EGG : entity_is_type(e, "ender_pearl") ? I_ENDER_PEARL
@@ -1631,7 +1626,7 @@ const EntityVT BULLET_VT = {
     .write_nbt = bullet_write,
 };
 
-/* ================================================================== fishing hook (simplified EntityFishHook) */
+/* ================================================================== fishing hook (EntityFishHook) */
 enum { HOOK_FLYING, HOOK_HOOKED, HOOK_BOBBING };
 
 static Entity *hook_owner(Entity *e) { return projectile_thrower(e); }
@@ -1820,7 +1815,15 @@ static int fishing_hook_retract(Entity *e) {
         LootCtx ctx = {0};
         /* LootContext.Builder.withLuck(luck + angler.getLuck()): Luck of the Sea plus the luck attribute */
         ctx.luck = (float)d->luck + (float)entity_attribute(owner, ATTR_LUCK);
-        ctx.killer = ctx.killer_player = owner;
+        /* vanilla's builder has nothing else: no killer, no killer_player, no looted entity - a fishing table's
+         * entity_properties or killed_by_player condition sees none. Forge's patched EntityFishHook adds
+         * withPlayer(angler).withLootedEntity(this) ("add player & looted entity to LootContext"), so with the Forge
+         * layer up (g_mods_forge_fml: forge_ext.c installs it with the JVM) the angler is killer_player and the hook
+         * is "this"; the killer stays unset either way. */
+        if (g_mods_forge_fml) {
+            ctx.killer_player = owner;
+            ctx.looted = e;
+        }
         ItemStack out[8];
         int n = loot_generate("minecraft:gameplay/fishing", R(e), &ctx, out, 8);
         /* Forge's ItemFishedEvent(catch, inGround ? 2 : 1, hook): cancelled, nothing comes up, and its rod damage is
@@ -1941,7 +1944,7 @@ void entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks)
     /* ItemBow, ItemSnowball, ItemEgg, ItemEnderPearl, ItemFishingRod, ItemEnderEye: world.playSound((EntityPlayer)null, ...)
      * on both sides, which plays nothing on a client world; the server's copy is the one everybody hears */
     if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.arrow.shoot", SC_PLAYERS, 1.0f,
-                     1.0f / (jr_next_float(&w->rand) * 0.4f + 1.2f) + f * 0.5f);
+                     1.0f / (jr_next_float(item_rand()) * 0.4f + 1.2f) + f * 0.5f);
     if (!flag1 && !creative && ammo) {
         ammo->count--;
         if (ammo->count <= 0) { stack_free(ammo); memset(ammo, 0, sizeof *ammo); }
@@ -1953,20 +1956,16 @@ void entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks)
     stack_free(&fallback);
 }
 
-static void shrink_unless_creative(Entity *player, ItemStack *st) {
-    if (entity_is_creative(player)) return;
-    st->count--;
-    if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
-}
-
 static int throw_item(World *w, Entity *player, ItemStack *st, const char *name, const char *sound, float vol, float pitch_offset,
                       float velocity) {
     ItemStack copy = stack_copy(st);
     copy.count = 1;
     int id = st->id;
-    shrink_unless_creative(player, st);
-    if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, sound, SC_NEUTRAL, vol,
-                     0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
+    stack_shrink_unless_creative(player, st);
+    /* ItemEgg and ItemSplashPotion play theirs as PLAYERS, the rest as NEUTRAL; the pitch is Item.itemRand's */
+    int cat = !strcmp(sound, "entity.egg.throw") || !strcmp(sound, "entity.splash_potion.throw") ? SC_PLAYERS : SC_NEUTRAL;
+    if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, sound, cat, vol,
+                     0.4f / (jr_next_float(item_rand()) * 0.4f + 0.8f));
     /* ItemSnowball / ItemEgg / ItemEnderPearl / ItemExpBottle / ItemSplashPotion / ItemLingeringPotion: the thrown
      * entity is spawned only when !worldIn.isRemote; a client sees the server's through SPacketSpawnObject */
     Entity *p = w->is_remote ? NULL : throwable_create(w, name, player);
@@ -1993,10 +1992,9 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
     case I_EGG: return throw_item(w, player, stack, "egg", "entity.egg.throw", 0.5f, 0.0f, 1.5f);
     case 374: {   /* ItemGlassBottle: a dragon's breath cloud first; otherwise fall through to the item's water filling */
         int area_effect_cloud_bottle_breath(World *w, Entity *player);
-        void player_toss_stack(Player *p, ItemStack st, int trace_item);
         if (!area_effect_cloud_bottle_breath(w, player)) return 0;
         /* turnBottleIntoItem (creative keeps the bottle: processRightClick restores the count) */
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         stat_use_item(player, 374);                /* turnBottleIntoItem counts the bottle's use after the shrink */
         ItemStack breath = stack_make(437, 1, 0);
         if (stack_empty(stack)) *stack = breath;   /* the last bottle becomes the breath in the same hand */
@@ -2020,10 +2018,10 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
             if (stack->count <= 0) { stack_free(stack); memset(stack, 0, sizeof *stack); }
             living_swing_arm(player, hand);
             if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.bobber.retrieve", SC_NEUTRAL, 1.0f,
-                             0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
+                             0.4f / (jr_next_float(item_rand()) * 0.4f + 0.8f));
         } else {
             if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.bobber.throw", SC_NEUTRAL, 0.5f,
-                             0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
+                             0.4f / (jr_next_float(item_rand()) * 0.4f + 0.8f));
             /* the hook is spawned only when !worldIn.isRemote; a client links the server's to its angler when
              * SPacketSpawnObject(90) arrives (EntityFishHook's client constructor sets angler.fishEntity) */
             Entity *h = w->is_remote ? NULL : entity_create_by_name(w, "fishing_bobber");
@@ -2043,8 +2041,8 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
                 mz *= 0.6 / (double)f7 + 0.5 + jr_next_gaussian(R(h)) * 0.0045;
                 h->motionX = mx; h->motionY = my; h->motionZ = mz;
                 float f8 = (float)sqrt(mx * mx + mz * mz);
-                h->rotationYaw = (float)(atan2(mx, mz) * RAD2DEG_F);
-                h->rotationPitch = (float)(atan2(my, (double)f8) * RAD2DEG_F);
+                h->rotationYaw = (float)(mh_atan2(mx, mz) * RAD2DEG_F);
+                h->rotationPitch = (float)(mh_atan2(my, (double)f8) * RAD2DEG_F);
                 h->prevRotationYaw = h->rotationYaw; h->prevRotationPitch = h->rotationPitch;
                 d->lure = ench_level(stack, EN_LURE);
                 d->luck = ench_level(stack, EN_LUCK_OF_SEA);
@@ -2114,7 +2112,7 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
         if (w->is_remote) entity_free(b);
         else world_add_entity(w, b);
         int boat_id = stack->id;
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         stat_use_item(player, boat_id);   /* ItemBoat: after the shrink, on SUCCESS only */
         return 1;
     }
@@ -2141,7 +2139,7 @@ int ender_eye_launch(World *w, Entity *player) {
         adv_trigger_used_ender_eye(player->player, dx * dx + dz * dz);
     }
     if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.endereye.launch", SC_NEUTRAL, 0.5f,
-                     0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
+                     0.4f / (jr_next_float(item_rand()) * 0.4f + 0.8f));
     world_play_event(w, NULL, 1003, floor_i(player->posX), floor_i(player->posY), floor_i(player->posZ), 0);
     return 1;
 }

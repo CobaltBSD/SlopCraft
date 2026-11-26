@@ -408,8 +408,6 @@ int sv_recipe_index_of_id(int registry_id) {
     return index >= 0 && index < crafting_recipe_count() ? index : -1;
 }
 
-int sv_recipe_registry_id(int index) { return index >= 0 ? 11 + index : -1; }
-
 void sv_recipe_info_by_id(ServerPlayer *sp, int registry_id) {
     int index = sv_recipe_index_of_id(registry_id);
     if (index < 0 || !sp || !sp->p) return;

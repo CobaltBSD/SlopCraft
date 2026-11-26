@@ -11,14 +11,14 @@ every entry needs the vanilla name, our file:line, and one line of prose.
 <one paragraph: what vanilla classes/systems this domain covers and how they were enumerated>
 
 ## Exact
-- `net.minecraft.block.BlockAnvil` — src/blocks_shapes.c:1200 — full port incl. fall damage and damage states.
+- `net.minecraft.block.BlockAnvil` — src/blocks_shapes.c:999 — full port incl. fall damage and damage states.
 
 ## Simplified
-- `net.minecraft.entity.boss.EntityDragon` — src/dragon_fight.c:410 — single entity instead of MultiPartEntityPart;
+- `net.minecraft.entity.boss.EntityDragon` — src/dragon_fight.c:1593 — single entity instead of MultiPartEntityPart;
   hit boxes and block breaking use tracked part positions, a hit is never attributed to the head.
 
 ## Missing
-- `net.minecraft.client.gui.GuiScreenRealmsProxy` — not implemented — Realms is an online service, out of scope.
+- `net.minecraft.profiler.Snooper` — not implemented — the usage snooper posts to snoop.minecraft.net: telemetry, out of scope.
 
 ## Verified by
 <tests and scripted runs that cover this domain>

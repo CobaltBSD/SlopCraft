@@ -156,8 +156,6 @@ int end_is_island_chunk(ChunkGenerator *g, int cx, int cz) {
     return (int64_t)cx * cx + (int64_t)cz * cz > 4096 && island_height(g->end, cx, cz, 1, 1) >= 0.0f;
 }
 
-int end_island_height(ChunkGenerator *g, int cx, int cz, int a, int b) { return (int)island_height(g->end, cx, cz, a, b); }
-
 /* WorldGenEndIsland */
 static void end_island(World *w, JRandom *rand, int x, int y, int z) {
     float f = (float)(gr_int(rand, 3) + 4);

@@ -1,0 +1,7 @@
+{
+    "id": "distantlands",
+    "name": "Distant Lands",
+    "version": "1.0.0",
+    "description": "A level-of-detail horizon far past the loaded chunks: blocky terrain in rings of 2- to 32-block cells from the chunks the client has, the save and the world generator (sc.lod).",
+    "entry": "init.lua"
+}

@@ -1,0 +1,406 @@
+10 settle
+20 cmd /gamemode 1
+21 cmd /gamerule doDaylightCycle false
+22 cmd /gamerule doMobSpawning false
+23 cmd /gamerule doWeatherCycle false
+24 cmd /time set 6000
+25 cmd /weather clear
+26 cmd /tp @p 0.5 140 0.5 -90 29
+27 wait 2
+28 settle
+29 cmd /fill -4 139 -4 4 139 4 minecraft:stone
+30 cmd /fill -4 140 -4 4 144 4 minecraft:air
+31 cmd /tp @p 0.5 140 0.5 -90 29
+32 wait 1
+33 cmd /gamemode 0
+40 cmd /kill @e[type=!player]
+41 cmd /clear @p
+42 cmd /xp 30L @p
+43 cmd /give @p minecraft:stone 64
+44 cmd /setblock 2 140 0 minecraft:chest
+45 wait 0.5
+50 look -90 29
+51 down 1
+52 up 1
+53 wait 0.5
+60 shot c01_chest_open.png
+61 mouse 282 374
+62 key 42
+63 down 0
+64 up 0
+65 keyup 42
+66 wait 0.5
+70 shot c02_chest_shift.png
+71 mouse 282 124
+72 down 0
+73 up 0
+74 wait 0.3
+75 mouse 318 124
+76 down 0
+77 wait 0.2
+78 mouse 354 124
+79 wait 0.2
+80 mouse 390 124
+81 wait 0.2
+82 up 0
+83 wait 0.5
+90 shot c03_chest_drag.png
+91 mouse 282 124
+92 down 0
+93 up 0
+94 wait 0.3
+95 key 1
+96 wait 0.5
+100 cmd /setblock 2 140 0 minecraft:ender_chest
+101 wait 0.5
+102 down 1
+103 up 1
+104 wait 0.5
+105 mouse 318 124
+106 key 42
+107 down 0
+108 up 0
+109 keyup 42
+110 wait 0.5
+115 shot c04_ender_shift.png
+116 key 1
+117 wait 0.3
+120 cmd /clear @p
+121 cmd /give @p minecraft:log 4
+122 cmd /setblock 2 140 0 minecraft:crafting_table
+123 wait 0.5
+124 down 1
+125 up 1
+126 wait 0.5
+130 shot c05_craft_open.png
+131 mouse 282 374
+132 down 0
+133 up 0
+134 wait 0.2
+135 mouse 326 124
+136 down 1
+137 up 1
+138 wait 0.2
+139 mouse 282 374
+140 down 0
+141 up 0
+142 wait 0.5
+145 shot c06_craft_grid.png
+146 mouse 326 124
+147 key 42
+148 down 0
+149 up 0
+150 keyup 42
+151 wait 0.5
+155 shot c07_craft_grid_shift_out.png
+156 mouse 514 160
+157 down 0
+158 up 0
+159 wait 0.5
+160 shot c08_craft_result_click.png
+161 mouse 282 374
+162 down 0
+163 up 0
+164 wait 0.2
+165 mouse 326 124
+166 down 1
+167 up 1
+168 wait 0.2
+169 mouse 282 374
+170 down 0
+171 up 0
+172 wait 0.3
+173 mouse 514 160
+174 key 42
+175 down 0
+176 up 0
+177 keyup 42
+178 wait 0.5
+180 shot c09_craft_result_shift.png
+181 key 1
+182 wait 0.3
+190 cmd /clear @p
+191 cmd /give @p minecraft:coal 8
+192 cmd /give @p minecraft:iron_ore 2
+193 cmd /setblock 2 140 0 minecraft:furnace
+194 wait 0.5
+195 down 1
+196 up 1
+197 wait 0.5
+200 mouse 282 374
+201 key 42
+202 down 0
+203 up 0
+204 mouse 318 374
+205 down 0
+206 up 0
+207 keyup 42
+208 wait 0.5
+210 shot c10_furnace_in.png
+211 wait 22
+215 shot c11_furnace_done.png
+216 mouse 498 160
+217 key 42
+218 down 0
+219 up 0
+220 keyup 42
+221 wait 1
+225 shot c12_furnace_out.png
+226 key 1
+227 wait 1
+230 shot c13_furnace_xp.png
+240 cmd /clear @p
+241 cmd /give @p minecraft:arrow 16
+242 cmd /setblock 2 140 0 minecraft:dispenser
+243 wait 0.5
+244 down 1
+245 up 1
+246 wait 0.5
+247 mouse 282 374
+248 key 42
+249 down 0
+250 up 0
+251 keyup 42
+252 wait 0.5
+255 shot c14_dispenser.png
+256 key 1
+257 wait 0.3
+260 cmd /give @p minecraft:arrow 16
+261 cmd /setblock 2 140 0 minecraft:dropper
+262 wait 0.5
+263 down 1
+264 up 1
+265 wait 0.5
+266 key 42
+267 down 0
+268 up 0
+269 keyup 42
+270 wait 0.5
+275 shot c15_dropper.png
+276 key 1
+277 wait 0.3
+280 cmd /clear @p
+281 cmd /give @p minecraft:arrow 16
+282 cmd /setblock 2 140 0 minecraft:hopper
+283 wait 0.5
+284 down 1
+285 up 1
+286 wait 0.5
+287 mouse 282 340
+288 key 42
+289 down 0
+290 up 0
+291 keyup 42
+292 wait 0.5
+295 shot c16_hopper.png
+296 key 1
+297 wait 0.3
+300 cmd /clear @p
+301 cmd /give @p minecraft:blaze_powder 1
+302 cmd /give @p minecraft:potion 1 0 {Potion:"minecraft:water"}
+303 cmd /give @p minecraft:nether_wart 1
+304 cmd /give @p minecraft:glass_bottle 4
+305 cmd /setblock 2 140 0 minecraft:brewing_stand
+306 look -90 35
+307 wait 0.5
+308 down 1
+309 up 1
+310 wait 0.5
+311 key 42
+312 mouse 282 374
+312 down 0
+313 up 0
+314 mouse 318 374
+315 down 0
+316 up 0
+317 mouse 354 374
+318 down 0
+319 up 0
+320 mouse 390 374
+321 down 0
+322 up 0
+323 keyup 42
+324 wait 0.5
+325 shot c17_brewing_in.png
+326 wait 22
+327 shot c18_brewing_done.png
+328 mouse 378 192
+329 key 42
+330 down 0
+331 up 0
+332 keyup 42
+333 wait 1
+335 shot c19_brewing_out.png
+336 key 1
+337 wait 0.3
+340 cmd /clear @p
+341 cmd /give @p minecraft:stone 64
+342 cmd /setblock 2 140 0 minecraft:purple_shulker_box
+343 wait 0.5
+344 down 1
+345 up 1
+346 wait 0.5
+347 mouse 282 372
+348 key 42
+349 down 0
+350 up 0
+351 keyup 42
+352 wait 0.5
+355 shot c20_shulker.png
+356 key 1
+357 wait 0.3
+360 cmd /clear @p
+361 cmd /give @p minecraft:dye 3 4
+362 cmd /give @p minecraft:iron_sword
+363 cmd /setblock 2 140 0 minecraft:enchanting_table
+364 wait 0.5
+365 down 1
+366 up 1
+367 wait 0.5
+368 key 42
+369 mouse 282 374
+370 down 0
+371 up 0
+372 mouse 318 374
+373 down 0
+374 up 0
+375 keyup 42
+376 wait 0.8
+380 shot c21_enchant_in.png
+381 mouse 478 118
+382 down 0
+383 up 0
+384 wait 0.8
+385 shot c22_enchant_done.png
+386 key 1
+387 wait 0.3
+390 cmd /clear @p
+391 cmd /give @p minecraft:iron_sword 1 200
+392 cmd /give @p minecraft:iron_ingot 3
+393 cmd /setblock 2 140 0 minecraft:anvil
+394 wait 0.5
+395 down 1
+396 up 1
+397 wait 0.5
+398 key 42
+399 mouse 282 374
+400 down 0
+401 up 0
+402 mouse 318 374
+403 down 0
+404 up 0
+405 keyup 42
+406 wait 0.8
+410 shot c23_anvil_in.png
+411 mouse 534 184
+412 key 42
+413 down 0
+414 up 0
+415 keyup 42
+416 wait 0.8
+420 shot c24_anvil_out.png
+421 key 1
+422 wait 0.3
+430 cmd /clear @p
+431 cmd /give @p minecraft:emerald 3
+432 cmd /setblock 2 140 0 minecraft:beacon
+433 wait 0.5
+434 down 1
+435 up 1
+436 wait 0.5
+437 mouse 284 426
+438 key 42
+439 down 0
+440 up 0
+441 keyup 42
+442 wait 0.5
+445 shot c25_beacon.png
+446 key 1
+447 wait 0.3
+450 cmd /setblock 2 140 0 minecraft:air
+451 cmd /clear @p
+452 cmd /give @p minecraft:emerald 5
+453 cmd /summon villager 2.5 140 0.5 {NoAI:1b,Profession:0,Career:1,CareerLevel:1,Offers:{Recipes:[{buy:{id:"minecraft:emerald",Count:1b},sell:{id:"minecraft:bread",Count:3b},maxUses:7,uses:0,rewardExp:1b}]}}
+454 wait 0.8
+455 look -90 12
+456 down 1
+457 up 1
+458 wait 0.8
+460 shot c26_villager_open.png
+461 mouse 282 374
+462 key 42
+463 down 0
+464 up 0
+465 keyup 42
+466 wait 0.5
+467 shot c27_villager_pay.png
+468 mouse 506 196
+469 key 42
+470 down 0
+471 up 0
+472 keyup 42
+473 wait 0.8
+475 shot c28_villager_trade.png
+476 key 1
+477 wait 0.3
+480 cmd /kill @e[type=!player]
+481 cmd /clear @p
+482 cmd /give @p minecraft:stone 64
+483 cmd /summon donkey 2.5 140 0.5 {NoAI:1b,Tame:1b,ChestedHorse:1b,SaddleItem:{id:"minecraft:saddle",Count:1b}}
+484 wait 0.8
+485 look -90 22
+486 key 42
+487 wait 0.3
+488 down 1
+489 up 1
+490 wait 0.3
+491 keyup 42
+492 wait 0.5
+495 shot c29_donkey_open.png
+496 mouse 282 374
+497 key 42
+498 down 0
+499 up 0
+500 keyup 42
+501 wait 0.5
+505 shot c30_donkey_shift.png
+506 key 1
+507 wait 0.3
+510 cmd /kill @e[type=!player]
+511 cmd /setblock 2 140 0 minecraft:rail
+512 cmd /summon chest_minecart 2.5 140.1 0.5
+513 wait 0.8
+514 look -90 32
+515 down 1
+516 up 1
+517 wait 0.8
+518 mouse 282 374
+519 key 42
+520 down 0
+521 up 0
+522 keyup 42
+523 wait 0.5
+525 shot c31_cart_chest.png
+526 key 1
+527 wait 0.3
+530 cmd /kill @e[type=!player]
+531 cmd /give @p minecraft:stone 64
+532 cmd /summon hopper_minecart 2.5 140.1 0.5
+533 wait 0.8
+534 down 1
+535 up 1
+536 wait 0.8
+537 mouse 282 340
+538 key 42
+539 down 0
+540 up 0
+541 keyup 42
+542 wait 0.5
+545 shot c32_cart_hopper.png
+546 key 1
+547 wait 0.3
+550 key 18
+551 wait 0.5
+555 shot c33_inventory.png
+556 key 1
+560 quit

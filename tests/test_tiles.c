@@ -3,7 +3,7 @@
  * levels + effects, spawners, daylight detector, end gateway counters, enchantment offers for a fixed xpSeed and
  * bookshelf count (hand-computed from java.util.Random), enchanting, anvil costs and the anvil screen take flow.
  * World: flat_test, the generated superflat world declared in tests/testworlds.h, opened read-only - never
- * 1.12.2/saves. It is created on demand; tools/testworlds.sh makes the whole of build/testgame.
+ * the user's saves. It is created on demand; tests/testworlds.sh makes the whole of build/testgame.
  *
  * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
@@ -85,6 +85,19 @@ static int ench_lvl(const ItemStack *s, const char *list, int id) {
 
 /* ------------------------------------------------------------------ brewing */
 static void test_brewing(World *w) {
+    {
+        /* PotionHelper's Ingredient.fromItems is metadata 0 exactly: redstone with damage 5, or a water bottle with
+         * damage 1, takes part in no mix (it used to match any damage) */
+        ItemStack rs0 = stack_make(331, 1, 0), rs5 = stack_make(331, 1, 5);
+        ItemStack wat0 = potion(373, "minecraft:water"), wat1 = potion(373, "minecraft:water");
+        ItemStack wart = stack_make(372, 1, 0);
+        wat1.damage = 1;
+        CHECK("brewing ingredients and potions match metadata 0 only", potion_helper_is_reagent(&rs0) &&
+              !potion_helper_is_reagent(&rs5) && potion_helper_has_conversions(&wat0, &wart) &&
+              !potion_helper_has_conversions(&wat1, &wart), " ");
+        stack_free(&wat0);
+        stack_free(&wat1);
+    }
     int x = 8, y = 101, z = 8;
     clear_area(w, x - 1, y, z - 1, x + 1, y + 2, z + 1);
     set_block(w, x, y, z, 117, 0);
@@ -342,6 +355,40 @@ static void to_tick_one(void *c, World *w, int x, int y, int z) {
     if (g_to_remove && x == 64 && z == 64) { g_to_remove = 0; set_block(w, 120, 100, 64, 0, 0); }  /* removed during it */
 }
 static int to_logged(int i, int x, int z) { return i < g_to_n && g_to_log[i][0] == x && g_to_log[i][2] == z; }
+
+/* TileEntityPiston.pistonState, the actual state doMove captured: a moving block's tile entity keeps it all its
+ * life, even at a position where another tile entity (a hopper here, in practice the last push's piston tile)
+ * ticked before - the runtime entry of that old object used to be wiped, actual state and all, on the new one's
+ * first tick */
+static void test_piston_actual_state(World *w) {
+    int x = 70, y = 101, z = 70;
+    clear_area(w, x - 1, y - 1, z - 1, x + 1, y + 1, z + 1);
+    set_block(w, x, y - 1, z, 1, 0);
+    set_block(w, x, y, z, 154, 0);                          /* a hopper, which ticks once */
+    tile_get_or_create(w, x, y, z);
+    tick(w, 1);
+    world_set_state(w, x, y, z, block_state_from_legacy(36, 0), 2);   /* the moving block */
+    tile_remove(w, x, y, z);
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    BState fence = bs_with(block_state_from_legacy(85, 0), &PROP_EAST, 1);   /* an actual state: an arm east */
+    nbt_set_string(t, "id", "minecraft:piston");
+    nbt_set_int(t, TAG_INT, "blockId", 85);
+    nbt_set_int(t, TAG_INT, "blockData", 0);
+    nbt_set_int(t, TAG_INT, "facing", 2);
+    nbt_set_double(t, TAG_FLOAT, "progress", 0.0);
+    nbt_set_int(t, TAG_BYTE, "extending", 1);
+    nbt_set_int(t, TAG_BYTE, "source", 0);
+    tile_piston_set_progress(w, x, y, z, 0.0f, 0.0f);
+    tile_piston_set_actual(w, x, y, z, fence);
+    tick(w, 1);
+    BState got = 0;
+    int has = tile_piston_actual(w, x, y, z, &got);
+    float last = -1.0f, prog = -1.0f;
+    tile_piston_progress(w, x, y, z, &last, &prog);
+    CHECK("moving block keeps its actual state past the first tick", has && got == fence && prog == 0.5f,
+          "has %d progress %.2f", has, (double)prog);
+    clear_area(w, x - 1, y - 1, z - 1, x + 1, y + 1, z + 1);
+}
 
 static void test_tick_order(World *w) {
     ModTileProvider p;
@@ -618,6 +665,27 @@ static void test_enchanting(World *w, Player *p) {
     const Nbt *el = sword.tag ? nbt_get(sword.tag, "ench") : NULL;
     CHECK("enchantItem slot 3: 3 levels + 3 lapis spent, item enchanted, offers cleared", used && p->xp_level == 27 && stack_empty(&lapis) &&
           el && el->count >= 1 && t.levels[2] == 0 && player_xp_seed(p) != 0, "xp %d lapis %d enchants %d", p->xp_level, lapis.count, el ? el->count : 0);
+    /* EntityPlayer.xpSeed is the player's own field: 0 until a save is read, then the save's "XpSeed", a 0 there
+     * re-rolled with rand.nextInt() (it used to come from the level.dat player for everybody, lazily) */
+    {
+        Player *q = player_create(w);
+        int fresh = player_xp_seed(q);
+        Nbt *pt = player_save(q, NULL);
+        nbt_set_int(pt, TAG_INT, "XpSeed", 1234567);
+        player_load(q, pt);
+        int kept = player_xp_seed(q);
+        Nbt *back = player_save(q, NULL);
+        int saved = (int)nbt_int(back, "XpSeed", 0);
+        nbt_set_int(pt, TAG_INT, "XpSeed", 0);
+        player_load(q, pt);
+        int rolled = player_xp_seed(q);
+        CHECK("xpSeed: 0 for a new player, the save's own, a 0 re-rolled", fresh == 0 && kept == 1234567 &&
+              saved == 1234567 && rolled != 0, "%d %d %d %d", fresh, kept, saved, rolled);
+        nbt_free(pt);
+        nbt_free(back);
+        world_remove_entity_ptr(w, &q->e);   /* player_create put it in the world's list: out before it is freed */
+        player_free(q);
+    }
     CHECK("enchantItem: first enchantment equals the clue", el && (int)nbt_int(el->children[0], "id", -1) >= 0, "ench %d lvl %d",
           el ? (int)nbt_int(el->children[0], "id", -1) : -1, el ? (int)nbt_int(el->children[0], "lvl", -1) : -1);
     ItemStack book1 = stack_make(340, 1, 0), lap2 = stack_make(351, 5, 4);
@@ -698,45 +766,8 @@ static void test_anvil(World *w, Player *p) {
     CHECK("anvil: creative still gets the >= 40 result", !stack_empty(&out) && a.maximum_cost == 40, "cost %d", a.maximum_cost);
     stack_free(&out);
 
-    /* screen flow: take output -> XP, inputs consumed, anvil damaged (player rand chosen to roll < 0.12) */
-
-    int ax = 100, ay = 101, az = 100;
-    clear_area(w, ax - 1, ay, az - 1, ax + 1, ay + 2, az + 1);
-    set_block(w, ax, ay, az, 145, 0);
-    entity_set_position(&p->e, ax + 1.5, ay, az + 0.5);
-    g_game.player = p;
-    g_game.world = w;
-    for (int64_t i = 1; i < 100000; i++) {
-        int64_t seed = i * 0x9E3779B97F4ALL;
-        JRandom tr;
-        jr_seed(&tr, seed);
-        if (jr_next_float(&tr) < 0.12f) { jr_seed(&p->e.rand, seed); break; }
-    }
-    p->xp_level = 10;
-    Screen *s = screen_anvil(&g_game, ax, ay, az);
-    ContainerScreen *cs = s ? s->data : NULL;
-    if (cs) {
-        Container *c = &cs->c;
-        slot_put(c, 0, stack_copy(&l));
-        slot_put(c, 1, stack_copy(&r));
-        int can = slot_can_take(c, 2);
-        ItemStack res = container_slot_click(c, 2, 0, CT_QUICK_MOVE);
-        stack_free(&res);
-        int got = 0;
-        for (int i = 0; i < INV_MAIN; i++) if (p->main[i].id == 276 && ench_lvl(&p->main[i], "ench", 16) == 4) got = 1;
-        int id, meta = block_state_to_legacy(world_get_state(w, ax, ay, az), &id);
-        CHECK("anvil screen: shift-take output -> -4 levels, inputs cleared, anvil damage 1", can && got && p->xp_level == 6 &&
-              stack_empty(c->slots[0].st) && stack_empty(c->slots[1].st) && id == 145 && (meta >> 2) == 1,
-              "can %d got %d xp %d anvil id %d meta %d", can, got, p->xp_level, id, meta);
-        p->xp_level = 2;
-        slot_put(c, 0, stack_copy(&l));
-        slot_put(c, 1, stack_copy(&r));
-        CHECK("anvil screen: output locked without enough levels", !slot_can_take(c, 2) && !stack_empty(c->slots[2].st), " ");
-        s->cls->close(s, &g_game);
-        free(s);
-    } else {
-        CHECK("anvil screen opened", 0, " ");
-    }
+    /* taking the output (the levels, both inputs, the anvil's damage) and the levels it needs: ContainerRepair's
+     * output slot is the server window's (tests/test_server.c) */
     for (int i = 0; i < INV_MAIN; i++) stack_free(&p->main[i]);
     stack_free(&l); stack_free(&r); stack_free(&dmg); stack_free(&dia); stack_free(&chest); stack_free(&bk); stack_free(&sm);
     stack_free(&old); stack_free(&ir);
@@ -810,7 +841,7 @@ static void test_parity_sweep(World *w, Player *p) {
     set_block(w, cx, cy, cz, 54, 2);
     set_block(w, cx, cy, cz - 1, 149, 0);   /* north of the chest, FACING south: reads the chest */
     set_block(w, cx - 1, cy, cz, 149, 3);   /* west of the chest, FACING east */
-    w->tick_count = 0;                      /* nothing left over from placing them */
+    world_truncate_scheduled_ticks(w, 0);   /* nothing left over from placing them */
     ItemStack one[27] = {{0}};
     one[0] = stack_make(1, 64, 0);
     set_items(w, cx, cy, cz, one, 27);
@@ -934,6 +965,7 @@ int main(int argc, char **argv) {
     test_hoppers(w);
     test_hoppers_mod_tile(w);
     test_tick_order(w);
+    test_piston_actual_state(w);
     test_hopper_idle_nbt(w);
     test_beacon_etc(w, p);
     test_enchanting(w, p);

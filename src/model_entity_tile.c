@@ -4,10 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 
 #define PI_F ((float)M_PI)
 
@@ -42,9 +39,11 @@ Model *mdl_large_chest_new(void) {
 
 void mdl_chest_render_all(ModelChest *m) {
     m->knob->rx = m->lid->rx;
+    mp_group_begin();
     mp_render(m->lid, 0.0625f);
     mp_render(m->knob, 0.0625f);
     mp_render(m->below, 0.0625f);
+    mp_group_end();
 }
 
 /* ------------------------------------------------------------------ ModelSign */
@@ -59,8 +58,10 @@ Model *mdl_sign_new(void) {
 }
 
 void mdl_sign_render(ModelSign *m) {
+    mp_group_begin();
     mp_render(m->board, 0.0625f);
     mp_render(m->stick, 0.0625f);
+    mp_group_end();
 }
 
 /* ------------------------------------------------------------------ ModelBanner */
@@ -78,9 +79,11 @@ Model *mdl_banner_new(void) {
 
 void mdl_banner_render(ModelBanner *m) {
     m->slate->rpy = -32.0f;
+    mp_group_begin();
     mp_render(m->slate, 0.0625f);
     mp_render(m->stand, 0.0625f);
     mp_render(m->top, 0.0625f);
+    mp_group_end();
 }
 
 /* ------------------------------------------------------------------ ModelSkeletonHead / ModelHumanoidHead */
@@ -130,8 +133,8 @@ static void dragon_head_render(Model *mm, Entity *e, float f, float f2, float f3
     m->jaw->rx = (float)(sin((double)(f * PI_F * 0.2f)) + 1.0) * 0.2f;
     m->head->ry = f4 * (PI_F / 180);
     m->head->rx = f5 * (PI_F / 180);
-    glTranslatef(0.0f, -0.374375f, 0.0f);
-    glScalef(0.75f, 0.75f, 0.75f);
+    mb_translate(0.0f, -0.374375f, 0.0f);
+    mb_scale(0.75f, 0.75f, 0.75f);
     mp_render(m->head, f6);
 }
 
@@ -218,8 +221,10 @@ Model *mdl_shield_new(void) {
 }
 
 void mdl_shield_render(ModelShield *m) {
+    mp_group_begin();
     mp_render(m->plate, 0.0625f);
     mp_render(m->handle, 0.0625f);
+    mp_group_end();
 }
 
 /* ------------------------------------------------------------------ ModelBed (model version 51) */
@@ -248,9 +253,11 @@ Model *mdl_bed_new(void) {
 }
 
 void mdl_bed_render(ModelBed *m) {
+    mp_group_begin();
     mp_render(m->head_piece, 0.0625f);
     mp_render(m->foot_piece, 0.0625f);
     for (int i = 0; i < 4; i++) mp_render(m->legs[i], 0.0625f);
+    mp_group_end();
 }
 
 void mdl_bed_prepare_piece(ModelBed *m, int head) {

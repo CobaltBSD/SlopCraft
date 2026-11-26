@@ -1,8 +1,7 @@
 /* Reflect - field writes that ignore final (Forge's EnumHelper.setFailsafeFieldValue / ObjectHolderRef).
  *
- * The Field.modifiers trick is gone on JDK 12 and newer and sun.misc.Unsafe is not in the Java 8 API this is
- * compiled against, so Unsafe is reached reflectively: it still exists on every JDK 8-25 (jdk.unsupported), and
- * when it does not, setField simply refuses to write final fields instead of failing to load. */
+ * sun.misc.Unsafe writes them; it is the JDK's internal API rather than Java 8's public one, so it is reached
+ * reflectively, and when it cannot be, setField simply refuses to write final fields instead of failing to load. */
 package slopcraft.forge;
 
 import java.lang.reflect.*;
@@ -94,24 +93,15 @@ public final class Reflect {
         return 0.0D;
     }
 
-    /** A Lookup with private access to cls: MethodHandles.privateLookupIn on Java 9 and newer (reached reflectively,
-     *  as the Java 8 API this is compiled against has no such method), Lookup's own (Class, int) constructor with
-     *  every access mode on Java 8, where nothing is encapsulated and that constructor is what privateLookupIn's
-     *  result amounts to. */
+    /** A Lookup with private access to cls: Lookup's own (Class, int) constructor with every access mode, which
+     *  Java 8, where nothing of the JDK is encapsulated, lets this call. */
     public static java.lang.invoke.MethodHandles.Lookup privateLookup(Class<?> cls) throws Exception {
-        java.lang.invoke.MethodHandles.Lookup own = java.lang.invoke.MethodHandles.lookup();
-        Method in;
-        try {
-            in = java.lang.invoke.MethodHandles.class.getMethod("privateLookupIn", Class.class, java.lang.invoke.MethodHandles.Lookup.class);
-        } catch (NoSuchMethodException java8) {
-            Constructor<java.lang.invoke.MethodHandles.Lookup> c =
-                java.lang.invoke.MethodHandles.Lookup.class.getDeclaredConstructor(Class.class, int.class);
-            c.setAccessible(true);
-            int all = java.lang.invoke.MethodHandles.Lookup.PUBLIC | java.lang.invoke.MethodHandles.Lookup.PRIVATE
-                    | java.lang.invoke.MethodHandles.Lookup.PROTECTED | java.lang.invoke.MethodHandles.Lookup.PACKAGE;
-            return c.newInstance(cls, all);
-        }
-        return (java.lang.invoke.MethodHandles.Lookup) in.invoke(null, cls, own);
+        Constructor<java.lang.invoke.MethodHandles.Lookup> c =
+            java.lang.invoke.MethodHandles.Lookup.class.getDeclaredConstructor(Class.class, int.class);
+        c.setAccessible(true);
+        int all = java.lang.invoke.MethodHandles.Lookup.PUBLIC | java.lang.invoke.MethodHandles.Lookup.PRIVATE
+                | java.lang.invoke.MethodHandles.Lookup.PROTECTED | java.lang.invoke.MethodHandles.Lookup.PACKAGE;
+        return c.newInstance(cls, all);
     }
 
     public static void ensureInitialized(Class<?> c) {

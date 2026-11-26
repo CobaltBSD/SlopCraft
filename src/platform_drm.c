@@ -136,6 +136,7 @@
  */
 
 #include "platform.h"
+#include "platform_input.h"
 #include "drm_input.h"
 #include "util.h"
 
@@ -164,7 +165,6 @@
 #endif
 #endif
 
-enum { EVQ_SIZE = 512 };
 enum { MAX_CARDS = 8 };
 enum { REPEAT_DELAY_MS = 500, REPEAT_RATE_MS = 33 };
 enum { FLIP_TIMEOUT_US = 200000 };          /* give up on a flip event rather than hang the game */
@@ -187,13 +187,10 @@ static struct {
     int flip_pending;
     int async_flip_ok;
 
-    Event queue[EVQ_SIZE];
-    int q_head, q_count;
-    unsigned char keys[KEY_COUNT];
+    PlatInput input;               /* 512 events, a new one dropped when they are full */
     double repeat_at[KEY_COUNT];
-    unsigned char buttons[MOUSE_BUTTONS];
-    int mouse_x, mouse_y, dx, dy;
-    int grabbed, focused;
+    int dx, dy;
+    int grabbed;
     int caps_on, num_on;
     char *clip;
 } D;
@@ -229,24 +226,9 @@ void drm_set_render(const char *spec) {
 
 /* ============================================================ clock */
 
-static double now_seconds(void) {
-    static struct timespec start;
-    static int have_start;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (!have_start) { start = now; have_start = 1; }
-    return (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9;
-}
+double plat_time(void) { return plat_mono_seconds(); }
 
-double plat_time(void) { return now_seconds(); }
-
-void plat_sleep_ms(int ms) {
-    struct timespec ts;
-    if (ms <= 0) return;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-}
+void plat_sleep_ms(int ms) { if (ms > 0) sc_sleep_ms(ms); }
 
 /* ============================================================ restoring the console */
 
@@ -303,12 +285,6 @@ static void install_handlers(void) {
 
 /* ============================================================ the event queue */
 
-static void push_event(const Event *e) {
-    if (D.q_count >= EVQ_SIZE) return;
-    D.queue[(D.q_head + D.q_count) % EVQ_SIZE] = *e;
-    D.q_count++;
-}
-
 /* The US QWERTY table, applied to the project's key codes.  Two entries per code: unshifted and shifted.  0
  * means "this key produces no character", which is most of them. */
 static void key_to_chars(int key, uint32_t *plain, uint32_t *shifted) {
@@ -350,23 +326,18 @@ static void key_to_chars(int key, uint32_t *plain, uint32_t *shifted) {
 
 static uint32_t char_for_key(int key) {
     uint32_t plain = 0, shifted = 0;
-    int shift = D.keys[KEY_LSHIFT] || D.keys[KEY_RSHIFT];
+    int shift = D.input.keys[KEY_LSHIFT] || D.input.keys[KEY_RSHIFT];
     key_to_chars(key, &plain, &shifted);
     if (!plain) return 0;
     if (D.caps_on && plain >= 'a' && plain <= 'z') shift = !shift;
     return shift ? shifted : plain;
 }
 
+/* A key, and the character it types (this file's US layout, see key_to_chars), which goes with the key and its
+ * repeat on the event. */
 static void emit_key(int key, int down, int repeat) {
-    Event e;
     if (key <= 0 || key >= KEY_COUNT) return;
-    D.keys[key] = (unsigned char)(down ? 1 : 0);
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_KEY_DOWN : EV_KEY_UP;
-    e.key = key;
-    e.repeat = repeat;
-    e.focused = D.focused;
-    push_event(&e);
+    plat_input_key(&D.input, key, down, repeat);
     if (down) {
         uint32_t cp = char_for_key(key);
         if (cp) {
@@ -376,31 +347,18 @@ static void emit_key(int key, int down, int repeat) {
             c.chr = cp;
             c.key = key;
             c.repeat = repeat;
-            push_event(&c);
+            plat_input_push(&D.input, &c);
         }
     }
 }
 
-static void release_all_keys(void) {
-    for (int k = 1; k < KEY_COUNT; k++) if (D.keys[k]) emit_key(k, 0, 0);
-    for (int b = 0; b < MOUSE_BUTTONS; b++) {
-        if (D.buttons[b]) {
-            Event e;
-            memset(&e, 0, sizeof e);
-            e.type = EV_MOUSE_UP;
-            e.key = b;
-            e.x = D.mouse_x; e.y = D.mouse_y;
-            D.buttons[b] = 0;
-            push_event(&e);
-        }
-    }
-}
+static void release_all_keys(void) { plat_input_release_all(&D.input); }
 
 static void quit_now(void) {
     Event e;
     memset(&e, 0, sizeof e);
     e.type = EV_CLOSE;
-    push_event(&e);
+    plat_input_push(&D.input, &e);
 }
 
 /* ---- the input sink -------------------------------------------------------------------------------------- */
@@ -409,15 +367,15 @@ static void sink_key(void *ctx, int key, int down) {
     int ctrl, alt;
     (void)ctx;
     if (key <= 0 || key >= KEY_COUNT) return;
-    if (down && D.keys[key]) return;          /* a backend that repeats anyway; ours is the only repeat */
+    if (down && D.input.keys[key]) return;          /* a backend that repeats anyway; ours is the only repeat */
 
     if (down) {
         if (key == KEY_CAPITAL) D.caps_on = !D.caps_on;
         if (key == 0x45 /* NUMLOCK */) D.num_on = !D.num_on;
     }
 
-    ctrl = D.keys[KEY_LCONTROL] || D.keys[KEY_RCONTROL];
-    alt  = D.keys[KEY_LMENU] || D.keys[KEY_RMENU];
+    ctrl = D.input.keys[KEY_LCONTROL] || D.input.keys[KEY_RCONTROL];
+    alt  = D.input.keys[KEY_LMENU] || D.input.keys[KEY_RMENU];
     if (down && ctrl && alt) {
         if (key == KEY_BACK) {           /* Ctrl+Alt+Backspace: the quit key that always works */
             log_info("platform: Ctrl+Alt+Backspace - quitting");
@@ -431,21 +389,12 @@ static void sink_key(void *ctx, int key, int down) {
     }
 
     emit_key(key, down, 0);
-    D.repeat_at[key] = down ? now_seconds() + REPEAT_DELAY_MS / 1000.0 : 0.0;
+    D.repeat_at[key] = down ? plat_time() + REPEAT_DELAY_MS / 1000.0 : 0.0;
 }
 
 static void sink_button(void *ctx, int button, int down) {
-    Event e;
     (void)ctx;
-    if (button < 0 || button >= MOUSE_BUTTONS) return;
-    D.buttons[button] = (unsigned char)(down ? 1 : 0);
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_MOUSE_DOWN : EV_MOUSE_UP;
-    e.key = button;
-    e.x = D.mouse_x;
-    e.y = D.mouse_y;
-    e.focused = D.focused;
-    push_event(&e);
+    plat_input_button(&D.input, button, down);
 }
 
 static void sink_motion(void *ctx, int dx, int dy) {
@@ -455,28 +404,21 @@ static void sink_motion(void *ctx, int dx, int dy) {
     /* The pointer the GUI screens use.  While the mouse is grabbed the game is looking around and the pointer is
      * meaningless, so it is parked in the middle - which is also where the GUI wants it when a screen opens. */
     if (D.grabbed) {
-        D.mouse_x = D.width / 2;
-        D.mouse_y = D.height / 2;
+        D.input.mouse_x = D.width / 2;
+        D.input.mouse_y = D.height / 2;
     } else {
-        D.mouse_x += dx;
-        D.mouse_y += dy;
-        if (D.mouse_x < 0) D.mouse_x = 0;
-        if (D.mouse_y < 0) D.mouse_y = 0;
-        if (D.mouse_x > D.width - 1) D.mouse_x = D.width - 1;
-        if (D.mouse_y > D.height - 1) D.mouse_y = D.height - 1;
+        D.input.mouse_x += dx;
+        D.input.mouse_y += dy;
+        if (D.input.mouse_x < 0) D.input.mouse_x = 0;
+        if (D.input.mouse_y < 0) D.input.mouse_y = 0;
+        if (D.input.mouse_x > D.width - 1) D.input.mouse_x = D.width - 1;
+        if (D.input.mouse_y > D.height - 1) D.input.mouse_y = D.height - 1;
     }
 }
 
 static void sink_wheel(void *ctx, int notches) {
-    Event e;
     (void)ctx;
-    if (!notches) return;
-    memset(&e, 0, sizeof e);
-    e.type = EV_MOUSE_WHEEL;
-    e.wheel = notches;
-    e.x = D.mouse_x;
-    e.y = D.mouse_y;
-    push_event(&e);
+    if (notches) plat_input_wheel(&D.input, notches);
 }
 
 /* ============================================================ connectors and modes */
@@ -1014,8 +956,9 @@ int plat_init(const char *title, int width, int height) {
     if (g_want_list) list_and_exit();
 
     memset(&D, 0, sizeof D);
+    plat_input_init(&D.input, 512, PLAT_EVQ_DROP_NEW, 0);
     D.fd = -1;
-    D.focused = 1;
+    D.input.focused = 1;
     D.vsync = 1;
     D.async_flip_ok = 1;
 
@@ -1138,8 +1081,8 @@ int plat_init(const char *title, int width, int height) {
     sink.wheel = sink_wheel;
     drmin_open(&sink, g_want_kbd, g_want_mouse);
 
-    D.mouse_x = D.width / 2;
-    D.mouse_y = D.height / 2;
+    D.input.mouse_x = D.width / 2;
+    D.input.mouse_y = D.height / 2;
     D.num_on = 1;
     D.inited = 1;
 
@@ -1189,25 +1132,21 @@ static void handle_vt_switch(void) {
 }
 
 int plat_poll_event(Event *ev) {
-    if (D.q_count == 0) {
+    if (D.input.q_count == 0) {
         handle_vt_switch();
         if (g_term_count) { g_term_count = 0; quit_now(); }
         drmin_poll();
         /* Key repeat, timed here so that evdev and wscons behave the same; see the header comment. */
         {
-            double t = now_seconds();
+            double t = plat_time();
             for (int k = 1; k < KEY_COUNT; k++) {
-                if (!D.keys[k] || D.repeat_at[k] <= 0.0 || t < D.repeat_at[k]) continue;
+                if (!D.input.keys[k] || D.repeat_at[k] <= 0.0 || t < D.repeat_at[k]) continue;
                 D.repeat_at[k] = t + REPEAT_RATE_MS / 1000.0;
                 emit_key(k, 1, 1);
             }
         }
     }
-    if (D.q_count == 0) return 0;
-    *ev = D.queue[D.q_head];
-    D.q_head = (D.q_head + 1) % EVQ_SIZE;
-    D.q_count--;
-    return 1;
+    return plat_input_pop(&D.input, ev);
 }
 
 void plat_swap_buffers(void) {
@@ -1234,15 +1173,15 @@ void plat_set_fullscreen(int on) {
 
 void *plat_gl_proc(const char *name) { return gfx_proc(name); }
 
-int plat_key_down(int key) { return (key > 0 && key < KEY_COUNT) ? D.keys[key] : 0; }
-int plat_mouse_down(int button) { return (button >= 0 && button < MOUSE_BUTTONS) ? D.buttons[button] : 0; }
+int plat_key_down(int key) { return plat_input_key_down(&D.input, key); }
+int plat_mouse_down(int button) { return plat_input_button_down(&D.input, button); }
 
 void plat_get_mouse(int *x, int *y) {
-    if (x) *x = D.mouse_x;
-    if (y) *y = D.mouse_y;
+    if (x) *x = D.input.mouse_x;
+    if (y) *y = D.input.mouse_y;
 }
 
-void plat_set_mouse(int x, int y) { D.mouse_x = x; D.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
+void plat_set_mouse(int x, int y) { D.input.mouse_x = x; D.input.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
 
 /* Nothing to hide and nothing to warp: the devices only ever give relative motion.  A grab therefore only parks
  * the GUI pointer in the middle and stops it wandering. */
@@ -1251,7 +1190,7 @@ void plat_grab_mouse(int grab) {
     if (grab == D.grabbed) return;
     D.grabbed = grab;
     D.dx = D.dy = 0;
-    if (grab) { D.mouse_x = D.width / 2; D.mouse_y = D.height / 2; }
+    if (grab) { D.input.mouse_x = D.width / 2; D.input.mouse_y = D.height / 2; }
 }
 
 void plat_mouse_delta(int *dx, int *dy) {
@@ -1284,20 +1223,20 @@ int plat_open_url(const char *url_or_path) {
 void plat_inject_event(const Event *e) {
     if (!e) return;
     switch (e->type) {
-    case EV_KEY_DOWN: emit_key(e->key, 1, e->repeat); break;
+    case EV_KEY_DOWN: emit_key(e->key, 1, e->repeat); break;   /* with its character, as a real key */
     case EV_KEY_UP:   emit_key(e->key, 0, 0); break;
-    case EV_MOUSE_DOWN: sink_button(NULL, e->key, 1); break;
-    case EV_MOUSE_UP:   sink_button(NULL, e->key, 0); break;
+    case EV_MOUSE_DOWN: plat_input_button(&D.input, e->key, 1); break;
+    case EV_MOUSE_UP:   plat_input_button(&D.input, e->key, 0); break;
     case EV_RESIZE:
         log_warn("platform: the DRM mode decides the framebuffer size; ignoring an injected resize");
         break;
-    default: push_event(e); break;
+    default: plat_input_push(&D.input, e); break;
     }
 }
 
 void plat_inject_mouse(int x, int y, int dx, int dy) {
-    if (x >= 0) D.mouse_x = x;
-    if (y >= 0) D.mouse_y = y;
+    if (x >= 0) D.input.mouse_x = x;
+    if (y >= 0) D.input.mouse_y = y;
     D.dx += dx;
     D.dy += dy;
 }

@@ -27,7 +27,8 @@
  *   spawns <type> <n> zombie=<0|1>                                         once per creature type
  *   force <mod> <x> <z> / unforce <mod> <x> <z>                            each ticket event
  *   options.post <list size> <first id> <has 200> / options.pre <id> <label> / options.post.action <id>
- *   open <screen's class or null>                                          each GuiOpenEvent
+ *   open <screen's class or null>                                          each GuiOpenEvent (GuiBox: the one
+ *                                                                          /screentestgui opens through FML's OpenGui)
  *   beacon.init <size> <first id> <second id> / beacon.draw <size> <ids> / beacon.pre <id> <size> /
  *   beacon.post <id> <size>                                                GuiBeacon's buttonList
  *   late.pre <same gui> <same buttons> <Mod4 in it> <currentScreen>       Late's Pre on the closed pause menu
@@ -95,6 +96,49 @@ public class ScreenTest {
         out.delete();
         MinecraftForge.EVENT_BUS.register(this);
         ForgeChunkManager.setForcedChunkLoadingCallback(this, (tickets, world) -> {});
+        net.minecraftforge.fml.common.network.NetworkRegistry.INSTANCE.registerGuiHandler(this, new BoxHandler());
+    }
+
+    /* A screen the server opens through FML's OpenGui (EntityPlayer.openGui with a container): the client builds it
+     * with getClientGuiElement and shows it through displayGuiScreen, so GuiOpenEvent sees it once ("open GuiBox") */
+    public static final int GUI_BOX = 7;
+
+    /** the player's 36 inventory slots, as a mod's container usually has them under its own */
+    public static class Box extends net.minecraft.inventory.Container {
+        public Box(net.minecraft.entity.player.InventoryPlayer inv) {
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 9; c++) addSlotToContainer(new net.minecraft.inventory.Slot(inv, c + r * 9 + 9, 8 + c * 18, 84 + r * 18));
+            for (int c = 0; c < 9; c++) addSlotToContainer(new net.minecraft.inventory.Slot(inv, c, 8 + c * 18, 142));
+        }
+        @Override public boolean canInteractWith(net.minecraft.entity.player.EntityPlayer p) { return true; }
+    }
+
+    public static class GuiBox extends net.minecraft.client.gui.inventory.GuiContainer {
+        public GuiBox(net.minecraft.entity.player.InventoryPlayer inv) { super(new Box(inv)); }
+        @Override protected void drawGuiContainerBackgroundLayer(float partialTicks, int mouseX, int mouseY) {}
+    }
+
+    public static class BoxHandler implements net.minecraftforge.fml.common.network.IGuiHandler {
+        @Override public Object getServerGuiElement(int id, net.minecraft.entity.player.EntityPlayer p, World w, int x, int y, int z) {
+            return id == GUI_BOX ? new Box(p.inventory) : null;
+        }
+        @Override public Object getClientGuiElement(int id, net.minecraft.entity.player.EntityPlayer p, World w, int x, int y, int z) {
+            return id == GUI_BOX ? new GuiBox(p.inventory) : null;
+        }
+    }
+
+    @Mod.EventHandler
+    public void serverStarting(net.minecraftforge.fml.common.event.FMLServerStartingEvent e) {
+        e.registerServerCommand(new net.minecraft.command.CommandBase() {
+            @Override public String getName() { return "screentestgui"; }
+            @Override public String getUsage(net.minecraft.command.ICommandSender s) { return "/screentestgui"; }
+            @Override public int getRequiredPermissionLevel() { return 0; }
+            @Override public void execute(net.minecraft.server.MinecraftServer server, net.minecraft.command.ICommandSender sender,
+                                          String[] args) throws net.minecraft.command.CommandException {
+                net.minecraft.entity.player.EntityPlayerMP p = getCommandSenderAsPlayer(sender);
+                p.openGui(ScreenTest.instance, GUI_BOX, p.world, (int) p.posX, (int) p.posY, (int) p.posZ);
+            }
+        });
     }
 
     @SubscribeEvent

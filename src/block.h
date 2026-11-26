@@ -9,8 +9,10 @@
 #ifndef SC_BLOCK_H
 #define SC_BLOCK_H
 
+#include <stddef.h>   /* NULL (bs_block): OpenBSD's <stdint.h> does not bring it in */
 #include <stdint.h>
 #include "mathx.h"
+#include "compat.h"
 
 typedef uint32_t BState;
 #define BS_ID(s)    ((int)((s) >> 16))
@@ -200,7 +202,7 @@ struct Block {
 extern Block *BLOCKS[4096];   /* by id, NULL if unregistered */
 /* The entity whose collision boxes are being gathered (World.getCollisionBoxes(entity, box)), for the one block whose
  * addCollisionBoxToList looks at it (BlockLilyPad ignores boats). Set by world_get_collision_boxes; NULL otherwise. */
-extern __thread Entity *g_block_collision_entity;
+extern SC_THREAD_LOCAL Entity *g_block_collision_entity;
 extern int BLOCK_COUNT_MAX;   /* highest registered id + 1 */
 
 void blocks_init(void);                /* registers all vanilla 1.12.2 blocks */
@@ -234,6 +236,14 @@ BState bs_parse(const char *str);                     /* inverse of bs_to_string
  * unstored properties take their last value (upper door half facing=east) until getActualState recomputes them.
  * This is vanilla behaviour; do not "fix" it here. */
 BState block_state_from_legacy(int id, int meta);
+/* the same, inline over block.c's table (blocks_init makes it), for world.c's per-block reads; a program that links the
+ * generator without block.c (tests/test_gen.c) never reaches it */
+extern BState *g_block_legacy_to_state;
+static inline BState block_state_from_legacy_inl(int id, int meta) { return g_block_legacy_to_state[((id & 0xFFF) << 4) | (meta & 15)]; }
+/* The Java classes a few hot paths ask a block about (pathfinding's node types, a liquid's flow test): the bits of
+ * BJK_* its class's java_name answers to, worked out once per class (block.c) instead of a strcmp a question */
+enum { BJK_DOOR = 1, BJK_RAIL = 2, BJK_FENCE = 4, BJK_WALL = 8, BJK_FENCE_GATE = 16 };
+unsigned block_java_kind(const Block *b);
 /* Block.getStateById / getBlockById(id).getStateFromMeta(meta): unstored properties keep their DEFAULT value. Use this
  * wherever vanilla goes through getStateFromMeta rather than the chunk table: item / command data values, falling
  * block and piston tile NBT (blockId + blockData / Data), block-state particles and sounds. */
@@ -253,6 +263,13 @@ int    block_default_side_with_box(const AABB *bb, World *w, int x, int y, int z
 int    block_default_collision_box(const Block *b, BState s, World *w, int x, int y, int z, AABB *out);
 void   block_default_add_collision_boxes(const Block *b, BState s, World *w, int x, int y, int z, AABB mask, BoxList *out);
 void   block_add_box_if_intersects(int x, int y, int z, AABB mask, BoxList *out, AABB local);
+/* b's addCollisionBoxToList is the default one over the default box: the whole block, at any position and state */
+int    block_collision_unit_cube(const Block *b);
+/* b's addCollisionBoxToList is air's, which adds nothing at any position (world.c's collision gathering passes stored
+ * air over on the strength of it): the default one over air's collision box, which blocks_terrain.c names in
+ * g_block_air_collision_box when it registers air (0 in a program that has not) */
+extern int (*g_block_air_collision_box)(const Block *b, BState s, World *w, int x, int y, int z, AABB *out);
+int    block_collides_never(const Block *b);
 int    block_default_model_location(const Block *b, BState s, char *file, int flen, char *variant, int vlen);
 /* builds "k=v,k=v" from the state's properties, skipping those in `ignore` (NULL-terminated) */
 int    block_property_string(BState s, const Property *const *ignore, char *out, int len);
@@ -260,17 +277,40 @@ int    block_property_string(BState s, const Property *const *ignore, char *out,
 /* convenience wrappers that dispatch through the class table */
 static inline int blk_opaque(BState s) { const Block *b = bs_block(s); return b->cls->is_opaque_cube(b, s); }
 static inline int blk_full_cube(BState s) { const Block *b = bs_block(s); return b->cls->is_full_cube(b, s); }
-static inline int blk_light_opacity(BState s) { const Block *b = bs_block(s); return b->cls->light_opacity(b, s); }
-static inline int blk_light_value(BState s) { const Block *b = bs_block(s); return b->cls->light_value(b, s); }
+/* Block.getLightOpacity / getLightValue. A class that keeps the base class's method answers the block's field, so
+ * that is read without the indirect call (the light flood and Chunk.setBlockState ask it for every block they
+ * touch); a class of its own (leaves, liquids, a mod's) is asked as before. g_block_fastpath is 0 under
+ * SC_FASTPATH=0, which asks every class (and world.c's inline chunk look-up goes the long way). */
+int block_default_light_value(const Block *b, BState s);
+int block_default_light_opacity(const Block *b, BState s);
+extern int g_block_fastpath;
+static inline int blk_light_opacity(BState s) {
+    const Block *b = bs_block(s);
+    return b->cls->light_opacity == block_default_light_opacity && g_block_fastpath ? b->light_opacity : b->cls->light_opacity(b, s);
+}
+static inline int blk_light_value(BState s) {
+    const Block *b = bs_block(s);
+    return b->cls->light_value == block_default_light_value && g_block_fastpath ? b->light_value : b->cls->light_value(b, s);
+}
 static inline const Material *blk_material(BState s) { return bs_block(s)->material; }
 int blk_is_normal_cube(BState s);
 int blk_causes_suffocation(BState s);
 int blk_is_block_normal_cube(BState s);
 
-/* defined in block.c and used elsewhere (they had no prototype) */
+/* Vanilla builder-style setters (Block.setHardness, setResistance, setLightLevel) */
 void block_set_light_level(Block *b, float f);
 void block_set_resistance(Block *b, float r);
 void block_set_hardness(Block *b, float h);
+
+/* the block families' entry points the rest of the engine calls */
+void  furnace_set_lit(World *w, int x, int y, int z, int lit);   /* BlockFurnace.setState (blocks_containers.c) */
+void  jukebox_insert_record(World *w, int x, int y, int z, BState s, const ItemStack *record);   /* BlockJukebox.insertRecord */
+void  cauldron_fill_with_rain(World *w, int x, int y, int z);   /* BlockCauldron.fillWithRain */
+/* BlockBed.getSafeExitLocation: 1 and the position, or 0 */
+int   bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);
+/* BlockObserver.observedNeighborChanged for every observer facing x y z (blocks_redstone.c) */
+void  block_observer_notify(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
+float liquid_height_percent(int level);   /* BlockLiquid.getLiquidHeightPercent (blocks_liquids.c) */
 
 /* soundtype.c */
 float sound_type_volume(SoundTypeId t);

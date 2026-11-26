@@ -1,11 +1,5 @@
 /* model.c - port of 1.12.2 ModelBakery / ModelBlock / FaceBakery / ModelBlockDefinition (variants + multipart),
  * ItemModelGenerator, TextureMap / Stitcher / TextureAtlasSprite (animations) and TextureUtil mipmaps.
- *
- * Extra exported functions (not in model.h):
- *   void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage));
- *   void models_set_mipmap_levels(int levels);          (before models_init; default 4 = vanilla default)
- *   int  models_get_state_sets(BState s, const ModelVariantSet **out, int max);
- *   void models_stats(int *baked_models, int *baked_quads, int *variant_sets);
  */
 #ifdef _WIN32
 #include <windows.h>
@@ -13,21 +7,22 @@
 #include <GL/gl.h>
 
 #include "model.h"
+#include "render.h"   /* render_item_tint_context */
+#include "gui.h"      /* splash_push / splash_step / splash_pop */
 #include "mods.h"
 #include "assets.h"
 #include "util.h"
 #include "ultrafps.h"   /* UltraFPS: atlas resolution, atlas limit, animated textures */
 #include "textures.h"   /* tex_upload_pixels: TextureUtil.copyToBufferPos (3D anaglyph) */
+#include "render_gl.h"   /* glx_register: the "animpbo" switch */
+#include "render_shader.h"   /* gl_caps: the pixel buffer object for the animated sprites */
+#include "memprofile.h"   /* memp_get: the CPU copy of the atlas for the animated sprites */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
-void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage));
-void models_set_mipmap_levels(int levels);
-int  models_gl_max_texture_size(void);   /* defined with the other GL entry points at the end of this file */
-int  models_get_state_sets(BState s, const ModelVariantSet **out, int max);
-void models_stats(int *baked_models, int *baked_quads, int *variant_sets);
+static int models_gl_max_texture_size(void);   /* defined with the other GL entry points at the end of this file */
 
 TextureAtlas g_block_atlas;
 
@@ -473,7 +468,7 @@ static void rot_init(void) {
             float mx[3][3], my[3][3];
             mat_rotate_identity(mx, (float)(-(x * 90)) * (PI_F / 180.0f), 1.0f, 0.0f, 0.0f);
             mat_rotate_identity(my, (float)(-(y * 90)) * (PI_F / 180.0f), 0.0f, 1.0f, 0.0f);
-            mat_mul(my, mx, r->m);
+            mat_mul((const float (*)[3])my, (const float (*)[3])mx, r->m);
             r->qx = x;
             r->qy = y;
         }
@@ -1047,7 +1042,7 @@ static void rotate_part(float *v, const MElem *e) {
     } else {
         sc[0] = sc[1] = sc[2] = 1.0f;
     }
-    rotate_scale(v, e->origin, M, sc);
+    rotate_scale(v, e->origin, (const float (*)[3])M, sc);
 }
 
 /* EnumFaceDirection vertex information: indices into the positions array (by EnumFacing index) */
@@ -1142,14 +1137,14 @@ static void bake_quad(BakedQuad *q, const MElem *e, const MFace *mf, Facing face
         rotate_part(v, e);
         int n3 = i;
         if (rot != 0) {
-            rotate_scale(v, center, g_rot[rot].m, one);
+            rotate_scale(v, center, (const float (*)[3])g_rot[rot].m, one);
             n3 = rot_vertex(rot, face, i);
         }
         memcpy(pos[n3], v, sizeof v);
         uv[n3][0] = sprite_u(sp, uv_u(uvs, uvr, i));
         uv[n3][1] = sprite_v(sp, uv_v(uvs, uvr, i));
     }
-    Facing nf = facing_from_vertices(pos);
+    Facing nf = facing_from_vertices((const float (*)[3])pos);
     if (!e->has_rot) apply_facing(pos, uv, nf);
     memcpy(q->pos, pos, sizeof pos);
     memcpy(q->uv, uv, sizeof uv);
@@ -1602,11 +1597,8 @@ static void item_collect_textures(const MBlock *m) {
 
 static int g_models_ready;
 
-/* the loading screen's progress bars (gui_splash.c): Forge's ModelLoader and TextureMap push these while the
+/* the loading screen's progress bars (gui.h, gui_splash.c): Forge's ModelLoader and TextureMap push these while the
  * resources load, and they are no-ops when no loading screen is up (a resource reload, the tests) */
-int  splash_push(const char *title, int steps);
-void splash_step(int bar, const char *message);
-void splash_pop(int bar);
 
 int models_init(void) {
     models_time(NULL);
@@ -1850,12 +1842,6 @@ const Sprite *models_particle_sprite(BState actual) {
     return models_sprite(se->particle);
 }
 
-void models_stats(int *baked_models, int *baked_quads, int *variant_sets) {
-    if (baked_models) *baked_models = g_baked_models;
-    if (baked_quads) *baked_quads = g_baked_quads;
-    if (variant_sets) *variant_sets = g_variant_sets;
-}
-
 /* ======================================================================== item models */
 
 static const char *(*g_item_resolver)(int, int);
@@ -1865,15 +1851,36 @@ static BakedModel *g_missing_item;
 
 static const char *(*g_mod_item_resolver)(int item_id, int damage);
 
+/* In front of the string-keyed caches: what models_get_item and the name look-up of models_get_item_overridden
+ * found for an (id, damage), so a held or dropped item drawn every frame skips two snprintf and three hash look-ups
+ * of strings. An entry holds only what those caches would answer again - it is valid while g_item_gen is the one it
+ * was made under, and the generation moves wherever g_item_cache is dropped (a resolver set, the models freed). */
+typedef struct { int id, damage; unsigned gen; unsigned char has_base, has_ov; const BakedModel *base; MBlock *ov; } ItemFast;
+#define ITEM_FAST 256
+static ItemFast g_item_fast[ITEM_FAST];
+static unsigned g_item_gen = 1;
+static ItemFast *item_fast(int id, int damage) {
+    ItemFast *f = &g_item_fast[((unsigned)id * 31u + (unsigned)damage) & (ITEM_FAST - 1)];
+    if (f->gen != g_item_gen || f->id != id || f->damage != damage) {
+        f->gen = g_item_gen; f->id = id; f->damage = damage;
+        f->has_base = f->has_ov = 0;
+    }
+    return f;
+}
+static void item_cache_drop(void) {
+    strmap_free(&g_item_cache);
+    g_item_gen++;
+}
+
 void models_set_mod_item_name_resolver(const char *(*fn)(int item_id, int damage)) {
     g_mod_item_resolver = fn;
-    strmap_free(&g_item_cache);
+    item_cache_drop();
 }
 
 void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage)) {
     g_item_resolver = fn;
     /* cached results depend on the resolver: drop the id cache (models themselves stay cached by name) */
-    strmap_free(&g_item_cache);
+    item_cache_drop();
 }
 
 static const char *default_item_resolver(int id, int damage) {
@@ -2048,9 +2055,9 @@ static BakedModel *bake_item_by_name(const char *name_in) {
 }
 
 /* ItemOverrideList.applyOverride: the last override (in file order) whose predicates all hold */
-void render_item_tint_context(const ItemStack *st);   /* render_colors.c */
 const BakedModel *models_get_item_overridden(int item_id, int damage, ItemPropertyFn prop, void *ctx) {
-    /* ctx starts with the stack being drawn (item_props.c PropCtx): stash its NBT tints for the draw call */
+    /* ctx starts with the stack being drawn (item_props.c PropCtx): stash its NBT tints for the draw call (ItemColors,
+     * MapColor) */
     if (ctx) render_item_tint_context(*(const ItemStack *const *)ctx);
     if (ctx && g_models_mod_item_stack && g_models_ready) {
         const ItemStack *st = *(const ItemStack *const *)ctx;
@@ -2059,15 +2066,25 @@ const BakedModel *models_get_item_overridden(int item_id, int damage, ItemProper
     }
     const BakedModel *base = models_get_item(item_id, damage);
     if (!base || !prop) return base;
-    const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);
-    /* item_models.c's table names every vanilla item and nothing else, so a NULL here is either a vanilla item
-     * with no model or a mod item. Asking the mod resolver second means no vanilla answer can change. */
-    if (!name && g_mod_item_resolver) name = g_mod_item_resolver(item_id, damage);
-    if (!name || !*name) return base;
-    char norm[200], loc[220];
-    norm_loc(name, norm, sizeof norm);
-    snprintf(loc, sizeof loc, "item/%s", norm);
-    MBlock *m = model_get(loc);
+    ItemFast *f = item_fast(item_id, damage);
+    MBlock *m;
+    if (f->has_ov) m = f->ov;
+    else {
+        const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);
+        /* item_models.c's table names every vanilla item and nothing else, so a NULL here is either a vanilla item
+         * with no model or a mod item. Asking the mod resolver second means no vanilla answer can change. */
+        if (!name && g_mod_item_resolver) name = g_mod_item_resolver(item_id, damage);
+        m = NULL;
+        if (name && *name) {
+            char norm[200], loc[220];
+            norm_loc(name, norm, sizeof norm);
+            snprintf(loc, sizeof loc, "item/%s", norm);
+            m = model_get(loc);
+        }
+        f = item_fast(item_id, damage);   /* model_get may have loaded models, never dropped the caches: same entry */
+        f->ov = m;
+        f->has_ov = 1;
+    }
     if (!m || m->override_count == 0) return base;
     for (int i = m->override_count - 1; i >= 0; i--) {
         const struct MOverride *o = &m->overrides[i];
@@ -2087,15 +2104,22 @@ const BakedModel *models_get_item(int item_id, int damage) {
         const BakedModel *m = g_models_mod_item(item_id, damage);   /* a mod's own (ModelBakeEvent, sc.models) */
         if (m) return m;
     }
+    ItemFast *f = item_fast(item_id, damage);
+    if (f->has_base) return f->base;
     char key[32];
     snprintf(key, sizeof key, "%d:%d", item_id, damage);
     BakedModel *bm = strmap_get(&g_item_cache, key);
-    if (bm) return bm == &g_bake_null ? NULL : bm;
-    const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);
-    if (!name && g_mod_item_resolver) name = g_mod_item_resolver(item_id, damage);
-    bm = name && *name ? bake_item_by_name(name) : NULL;
-    strmap_put(&g_item_cache, key, bm ? bm : &g_bake_null);
-    return bm;
+    if (!bm) {
+        const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);
+        if (!name && g_mod_item_resolver) name = g_mod_item_resolver(item_id, damage);
+        bm = name && *name ? bake_item_by_name(name) : NULL;
+        strmap_put(&g_item_cache, key, bm ? bm : &g_bake_null);
+        if (!bm) bm = &g_bake_null;
+    }
+    f = item_fast(item_id, damage);
+    f->base = bm == &g_bake_null ? NULL : bm;
+    f->has_base = 1;
+    return f->base;
 }
 
 /* ======================================================================== GL upload, mipmaps, animation */
@@ -2127,6 +2151,7 @@ static struct {
     void (APIENTRY *TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const GLvoid *);
     void (APIENTRY *PixelStorei)(GLenum, GLint);
     void (APIENTRY *GetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint *);
+    void (APIENTRY *GetTexImage)(GLenum, GLint, GLenum, GLenum, GLvoid *);
 } GLF;
 
 static int gl_load(void) {
@@ -2135,7 +2160,8 @@ static int gl_load(void) {
     if (!h) h = LoadLibraryA("opengl32.dll");
     GLF.loaded = -1;
     if (!h) return 0;
-#define GLSYM(field, name) GLF.field = (void *)GetProcAddress(h, name); if (!GLF.field) return 0
+    /* a function pointer copied into one of another type: ISO C has no conversion through void * for it */
+#define GLSYM(field, name) { FARPROC p_ = GetProcAddress(h, name); memcpy(&GLF.field, &p_, sizeof p_); } if (!GLF.field) return 0
     GLSYM(GenTextures, "glGenTextures");
     GLSYM(DeleteTextures, "glDeleteTextures");
     GLSYM(BindTexture, "glBindTexture");
@@ -2144,6 +2170,7 @@ static int gl_load(void) {
     GLSYM(TexSubImage2D, "glTexSubImage2D");
     GLSYM(PixelStorei, "glPixelStorei");
     GLSYM(GetTexLevelParameteriv, "glGetTexLevelParameteriv");
+    GLSYM(GetTexImage, "glGetTexImage");
 #undef GLSYM
     GLF.loaded = 1;
     return 1;
@@ -2161,7 +2188,7 @@ static int gl_load(void) { return 1; }
 /* Minecraft.getGLMaximumTextureSize: the largest square RGBA level the driver will actually accept, found by
  * offering it to a proxy texture and halving until one sticks. GL_MAX_TEXTURE_SIZE alone can over-report.
  * Without a GL context (the headless tests) there is nothing to ask, so fall back to the 1.12.2 starting value. */
-int models_gl_max_texture_size(void) {
+static int models_gl_max_texture_size(void) {
     if (!gl_load()) return 16384;
     for (int i = 16384; i > 0; i >>= 1) {
         GLCALL(TexImage2D)(GL_PROXY_TEXTURE_2D, 0, GL_RGBA, i, i, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -2259,19 +2286,309 @@ uint8_t **models_generate_mips(const uint8_t *lvl0, int w, int h, int levels) {
 
 /* Vanilla's TextureUtil.uploadTextureSub hands the driver GL_BGRA with GL_UNSIGNED_INT_8_8_8_8_REV, where this
  * uploads GL_RGBA bytes. Uploading vanilla's way (with the swizzle our RGBA pixel data then needs, which vanilla
- * does not, since its pixels are already ARGB ints) was built and measured here: on this AMD driver it made no
+ * does not, since its pixels are already ARGB ints) was built and measured here: on the test GPU's driver it made no
  * difference at all to the animate phase of the tick, 3.42 against 3.44 ms, and the same for leaving the unpack
  * alignment at 4. The cost of updateAnimations is the hundred-odd glTexSubImage2D calls themselves, not the
  * format of any one of them, so the swizzle was taken out again rather than paid for nothing. The measurement is
- * in the manual, chapter "Performance". */
+ * in the manual, chapter "Performance".
+ *
+ * The tick's frames can instead go through a pixel buffer object (OpenGL 2.1 or ARB_pixel_buffer_object): every
+ * level of every sprite that changes is copied into one buffer, and the same glTexSubImage2D calls, in the same
+ * order and on the same tick, then name offsets into it rather than client memory - so the driver has the bytes
+ * before the first call and does not have to take a copy of client memory at each one. The texels written are the
+ * same bytes. Two buffers are used in turn, each orphaned (glBufferData with no data) before it is filled, so a
+ * tick never writes into what the GPU may still be reading from the last one. "animpbo" (render_gl.h's switches:
+ * SC_GLOFF=animpbo, or "glpath animpbo 0") goes back to the direct calls. */
+#define SC_PIXEL_UNPACK_BUFFER 0x88EC
+#define SC_STREAM_DRAW 0x88E0
+typedef struct AnimUpload { int level, x, y, w, h; size_t off; } AnimUpload;
+typedef void (APIENTRY *PFNAnimGenBuffers)(GLsizei, GLuint *);
+typedef void (APIENTRY *PFNAnimBindBuffer)(GLenum, GLuint);
+typedef void (APIENTRY *PFNAnimBufferData)(GLenum, ptrdiff_t, const void *, GLenum);
+typedef void (APIENTRY *PFNAnimBufferSubData)(GLenum, ptrdiff_t, ptrdiff_t, const void *);
+static struct {
+    int ready, on;              /* ready: the entry points were looked for; on: the "animpbo" switch */
+    PFNAnimGenBuffers gen;
+    PFNAnimBindBuffer bind;
+    PFNAnimBufferData data;
+    PFNAnimBufferSubData sub;
+    GLuint buf[2];
+    int cur, collecting;        /* collecting: models_tick_animations_n is gathering this tick's levels */
+    uint8_t *stage;
+    size_t n, cap;
+    AnimUpload *up;
+    int nup, upcap;
+} g_apbo;
+
+static int anim_pbo_ready(void) {
+    if (!g_apbo.ready) {
+        g_apbo.ready = 1;
+        g_apbo.on = 1;
+        glx_register("animpbo", &g_apbo.on);
+        const GlCaps *caps = gl_caps();
+        int has = caps->version >= 21 || gl_has_extension("GL_ARB_pixel_buffer_object");
+        /* GL 1.5's buffer objects (or the ARB names, which ARB_pixel_buffer_object is written against) */
+        int core = caps->version >= 15;
+        if (has && caps->vbo) {
+            g_apbo.gen = (PFNAnimGenBuffers)(uintptr_t)gl_proc_checked(core, "glGenBuffers", 1, "glGenBuffersARB");
+            g_apbo.bind = (PFNAnimBindBuffer)(uintptr_t)gl_proc_checked(core, "glBindBuffer", 1, "glBindBufferARB");
+            g_apbo.data = (PFNAnimBufferData)(uintptr_t)gl_proc_checked(core, "glBufferData", 1, "glBufferDataARB");
+            g_apbo.sub = (PFNAnimBufferSubData)(uintptr_t)gl_proc_checked(core, "glBufferSubData", 1, "glBufferSubDataARB");
+        }
+        if (g_apbo.gen && g_apbo.bind && g_apbo.data && g_apbo.sub) g_apbo.gen(2, g_apbo.buf);
+        log_info("models: animated sprites uploaded %s",
+                 g_apbo.buf[0] && g_apbo.on ? "through a pixel buffer object" : "from client memory");
+    }
+    return g_apbo.buf[0] && g_apbo.on;
+}
+
+/* One rectangle per mip level. The driver's cost is per glTexSubImage2D call (some 35 us each on the GPU driver of
+ * the manual's measurements), not per byte, and a tick changes a hundred-odd sprite levels. So the client keeps a
+ * copy of every GL level of the block atlas exactly as it was uploaded (models_upload_atlas: the bytes handed to
+ * glTexImage2D, anaglyph colours included, from the UltraFPS skip down), writes a tick's sprite levels into that copy
+ * instead of the driver, notes the rectangles it wrote per level, and at the end of the tick sends each level's
+ * rectangles, merged into a few (aband_merge), with one glTexSubImage2D each (packed into the pixel buffer object
+ * when there is one). Texels inside a rectangle that
+ * no sprite changed are sent again with the bytes they already hold, so the texture after the flush is the one the
+ * per-sprite calls leave, on the same tick - provided nothing else writes into the atlas texture, which nothing in
+ * the engine does. A Forge mod could, with its own GL calls on the atlas (forge_ext.c tells models_atlas_foreign:
+ * a texel upload, copy or mipmap generation with the atlas bound, or the atlas's GL name asked for, which is how a
+ * framebuffer attachment or a copy names it); from then until the next atlas upload the per-sprite calls are used. The copy is kept up to date in either arm, so "glpath animband
+ * 0|1" can flip mid-run. SC_ANIMBAND=0 keeps no copy (the per-sprite calls only); the low memory profile keeps none
+ * either, and the balanced one none past 48 MB (a 512x resource pack's atlas). SC_ANIMCHECK=N reads every level
+ * back after every Nth tick's flush (glGetTexImage) and compares it with the copy, in either arm. */
+#define ABAND_MAXL 16
+#define ABAND_RECTS 64              /* dirty rectangles kept per level (aband_put); past that they are merged */
+typedef struct { int x0, y0, x1, y1; } ARect;
+static struct {
+    int ready, on, check;       /* on: the "animband" switch; check: SC_ANIMCHECK */
+    int have, foreign, banding; /* have: the copy is the texture; banding: this tick's levels go to the copy only */
+    int levels;                 /* GL levels 0 .. levels held */
+    int w[ABAND_MAXL], h[ABAND_MAXL];
+    uint8_t *px[ABAND_MAXL];
+    ARect r[ABAND_MAXL][ABAND_RECTS];   /* the tick's dirty rectangles: each sprite level written, merged at the flush */
+    int rn[ABAND_MAXL];
+    size_t bytes;
+    long long flushes, calls, check_levels, check_bad;
+} g_aband;
+
+static void aband_free(void) {
+    for (int l = 0; l < ABAND_MAXL; l++) { free(g_aband.px[l]); g_aband.px[l] = NULL; }
+    g_aband.have = 0;
+    g_aband.bytes = 0;
+}
+
+static void aband_clear_rects(void) {
+    for (int l = 0; l < ABAND_MAXL; l++) g_aband.rn[l] = 0;
+}
+
+/* The rectangles a level is sent as. One glTexSubImage2D costs the driver some tens of microseconds whatever its
+ * size, and every texel sent costs the copy into the staging area, the buffer and the driver's upload: a tick's
+ * hundred-odd sprite levels in one rectangle per level (the bounding box of 20-odd sprites scattered over the atlas,
+ * some 400 x 270 texels at level 0) send thirty times the texels that changed. So two rectangles are merged into
+ * their bounding box while that adds fewer than ABAND_MERGE texels that no sprite wrote (or they overlap), the
+ * cheapest merge first: sprites side by side become one call, far-apart ones stay calls of their own, and the small
+ * levels end as one. The texels sent are the copy's either way, so the texture after the flush is the same.
+ * Measured per tick on the seed-1234 spawn: one box per level 590 us (5 calls, 550 kB), merged 430-490 (8 calls,
+ * 280 kB), every sprite level on its own 2600 (98 calls, 31 kB). "animmerge" off (SC_GLOFF=animmerge) sends each level's bounding box, as before. */
+#define ABAND_MERGE 12000
+static int g_aband_merge = -1;
+
+static long long arect_area(const ARect *a) { return (long long)(a->x1 - a->x0) * (long long)(a->y1 - a->y0); }
+
+static ARect arect_union(const ARect *a, const ARect *b) {
+    ARect u = *a;
+    if (b->x0 < u.x0) u.x0 = b->x0;
+    if (b->y0 < u.y0) u.y0 = b->y0;
+    if (b->x1 > u.x1) u.x1 = b->x1;
+    if (b->y1 > u.y1) u.y1 = b->y1;
+    return u;
+}
+
+/* merge the level's rectangles while the cheapest merge adds fewer than `limit` unwritten texels (all of them with
+ * a limit past the level's size) */
+static void aband_merge(int l, long long limit) {
+    ARect *r = g_aband.r[l];
+    int n = g_aband.rn[l];
+    while (n > 1) {
+        int bi = -1, bj = -1;
+        long long best = 0;
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++) {
+                ARect u = arect_union(&r[i], &r[j]);
+                long long d = arect_area(&u) - arect_area(&r[i]) - arect_area(&r[j]);
+                if (bi < 0 || d < best) { best = d; bi = i; bj = j; }
+            }
+        if (best >= limit) break;
+        r[bi] = arect_union(&r[bi], &r[bj]);
+        r[bj] = r[--n];
+    }
+    g_aband.rn[l] = n;
+}
+
+/* a mod's own GL may have written into the block atlas texture: the per-sprite calls until the next upload */
+void models_atlas_foreign(void) {
+    if (g_aband.have && !g_aband.foreign)
+        log_info("models: a mod's GL touched the block atlas; animated sprites per sprite until the next atlas upload");
+    g_aband.foreign = 1;
+}
+
+/* models_upload_atlas: whether to keep a copy of `levels` + 1 GL levels of `total` bytes */
+static int aband_begin(int levels, size_t total) {
+    aband_free();
+    g_aband.foreign = 0;
+    if (!g_aband.ready) {
+        g_aband.ready = 1;
+        glx_register("animband", &g_aband.on);
+        const char *e = getenv("SC_ANIMBAND");
+        if (e && !strcmp(e, "0")) g_aband.on = -1;      /* no copy at all */
+        const char *c = getenv("SC_ANIMCHECK");   /* every Nth tick (a read-back stalls the pipeline) */
+        g_aband.check = c ? (atoi(c) > 0 ? atoi(c) : 1) : 0;
+    }
+    if (g_aband.on < 0 || levels >= ABAND_MAXL) return 0;
+    int mp = memp_get();
+    if (mp == MEMP_LOW || (mp == MEMP_BALANCED && total > (size_t)48 << 20)) return 0;
+    g_aband.levels = levels;
+    g_aband.bytes = total;
+    return 1;
+}
+
+static void aband_keep(int l, int w, int h, const uint8_t *px) {
+    size_t n = (size_t)w * (size_t)h * 4;
+    g_aband.px[l] = xmalloc(n ? n : 4);
+    memcpy(g_aband.px[l], px, n);
+    g_aband.w[l] = w; g_aband.h[l] = h;
+    if (l == g_aband.levels) { g_aband.have = 1; aband_clear_rects(); }
+}
+
+/* a sprite level into the copy (GL level l at x, y); a rectangle the per-sprite call would refuse (GL_INVALID_VALUE:
+ * outside the level) is left out, as that call writes nothing */
+static void aband_put(int l, int x, int y, int w, int h, const uint8_t *px) {
+    if (l < 0 || l > g_aband.levels || x < 0 || y < 0 || x + w > g_aband.w[l] || y + h > g_aband.h[l]) return;
+    for (int r = 0; r < h; r++)
+        memcpy(g_aband.px[l] + ((size_t)(y + r) * (size_t)g_aband.w[l] + (size_t)x) * 4, px + (size_t)r * (size_t)w * 4,
+               (size_t)w * 4);
+    if (g_aband.rn[l] == ABAND_RECTS) aband_merge(l, (long long)1 << 62);   /* full: one bounding box */
+    ARect *a = &g_aband.r[l][g_aband.rn[l]++];
+    a->x0 = x; a->y0 = y; a->x1 = x + w; a->y1 = y + h;
+}
+
+static void stage_reserve(size_t bytes) {
+    if (g_apbo.n + bytes > g_apbo.cap) {
+        g_apbo.cap = (g_apbo.n + bytes) * 2;
+        g_apbo.stage = xrealloc(g_apbo.stage, g_apbo.cap);
+    }
+}
+
+/* the end of a tick: each level's merged rectangles, packed row after row into one staging area, one call each */
+static void aband_flush(void) {
+    int pbo = anim_pbo_ready();
+    static size_t off[ABAND_MAXL][ABAND_RECTS];
+    if (g_aband_merge < 0) glx_register("animmerge", &g_aband_merge);
+    g_apbo.n = 0;
+    for (int l = 0; l <= g_aband.levels; l++) {
+        aband_merge(l, g_aband_merge ? ABAND_MERGE : (long long)1 << 62);
+        for (int k = 0; k < g_aband.rn[l]; k++) {
+            const ARect *a = &g_aband.r[l][k];
+            int x0 = a->x0, y0 = a->y0, w = a->x1 - x0, h = a->y1 - y0;
+            off[l][k] = g_apbo.n;
+            size_t row = (size_t)w * 4;
+            stage_reserve(row * (size_t)h);
+            for (int r = 0; r < h; r++)
+                memcpy(g_apbo.stage + g_apbo.n + row * (size_t)r,
+                       g_aband.px[l] + ((size_t)(y0 + r) * (size_t)g_aband.w[l] + (size_t)x0) * 4, row);
+            g_apbo.n += row * (size_t)h;
+        }
+    }
+    if (g_apbo.n) {
+        if (pbo) {
+            GLuint b = g_apbo.buf[g_apbo.cur];
+            g_apbo.cur ^= 1;
+            g_apbo.bind(SC_PIXEL_UNPACK_BUFFER, b);
+            g_apbo.data(SC_PIXEL_UNPACK_BUFFER, (ptrdiff_t)g_apbo.n, NULL, SC_STREAM_DRAW);   /* orphaned: no wait */
+            g_apbo.sub(SC_PIXEL_UNPACK_BUFFER, 0, (ptrdiff_t)g_apbo.n, g_apbo.stage);
+        }
+        for (int l = 0; l <= g_aband.levels; l++)
+            for (int k = 0; k < g_aband.rn[l]; k++) {
+                const ARect *a = &g_aband.r[l][k];
+                GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l, a->x0, a->y0, a->x1 - a->x0, a->y1 - a->y0, GL_RGBA, GL_UNSIGNED_BYTE,
+                                      pbo ? (const void *)off[l][k] : (const void *)(g_apbo.stage + off[l][k]));
+                g_aband.calls++;
+            }
+        if (pbo) g_apbo.bind(SC_PIXEL_UNPACK_BUFFER, 0);
+        if (!g_aband.flushes) log_info("models: animated sprites sent as rectangles of each mip level (a %.1f MB copy of the atlas)",
+                                       g_aband.bytes / 1048576.0);
+        g_aband.flushes++;
+    }
+    aband_clear_rects();
+    g_apbo.n = 0;
+}
+
+/* SC_ANIMCHECK: the texture, every level, read back and compared with the copy */
+static void aband_check(void) {
+    static uint8_t *buf;
+    static size_t cap;
+    if (!g_aband.have || g_aband.foreign) return;
+    for (int l = 0; l <= g_aband.levels; l++) {
+        size_t n = (size_t)g_aband.w[l] * (size_t)g_aband.h[l] * 4;
+        if (n > cap) { free(buf); buf = xmalloc(n); cap = n; }
+        GLCALL(GetTexImage)(GL_TEXTURE_2D, l, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+        long long bad = 0;
+        for (size_t i = 0; i < n; i += 4) bad += memcmp(buf + i, g_aband.px[l] + i, 4) != 0;
+        g_aband.check_levels++;
+        g_aband.check_bad += bad;
+    }
+    static int checks;
+    if (++checks % 20 == 0)
+        log_info("animcheck: %lld level read-backs (%s), %lld texels differ from the copy", g_aband.check_levels,
+                 g_aband.on > 0 ? "rectangles" : "per sprite", g_aband.check_bad);
+}
+
 static void upload_frame_levels(const Sprite *s, uint8_t **levels, int nlev) {
     /* g_tex_skip: the CPU levels above the GPU's level 0 (UltraFPS "Textures"; 0 otherwise) */
     for (int l = g_tex_skip; l <= nlev; l++) {
         int w = s->w >> l, h = s->h >> l;
         if (w <= 0 || h <= 0) break;
-        GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l - g_tex_skip, s->x >> l, s->y >> l, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
-                              tex_upload_pixels(levels[l], (size_t)w * (size_t)h));   /* anaglyph colours */
+        const uint8_t *px = tex_upload_pixels(levels[l], (size_t)w * (size_t)h);   /* anaglyph colours */
+        if (g_aband.have) aband_put(l - g_tex_skip, s->x >> l, s->y >> l, w, h, px);
+        if (g_aband.banding) continue;   /* sent with its level's rectangle (aband_flush) */
+        if (g_apbo.collecting) {
+            size_t bytes = (size_t)w * (size_t)h * 4;
+            if (g_apbo.n + bytes > g_apbo.cap) {
+                g_apbo.cap = (g_apbo.n + bytes) * 2;
+                g_apbo.stage = xrealloc(g_apbo.stage, g_apbo.cap);
+            }
+            if (g_apbo.nup == g_apbo.upcap) {
+                g_apbo.upcap = g_apbo.upcap ? g_apbo.upcap * 2 : 256;
+                g_apbo.up = xrealloc(g_apbo.up, sizeof *g_apbo.up * (size_t)g_apbo.upcap);
+            }
+            memcpy(g_apbo.stage + g_apbo.n, px, bytes);
+            AnimUpload *u = &g_apbo.up[g_apbo.nup++];
+            u->level = l - g_tex_skip; u->x = s->x >> l; u->y = s->y >> l; u->w = w; u->h = h; u->off = g_apbo.n;
+            g_apbo.n += bytes;
+            continue;
+        }
+        GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l - g_tex_skip, s->x >> l, s->y >> l, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
     }
+}
+
+/* the levels gathered by upload_frame_levels, through the pixel buffer object, in the order they were gathered */
+static void anim_pbo_flush(void) {
+    g_apbo.collecting = 0;
+    if (!g_apbo.nup) return;
+    GLuint b = g_apbo.buf[g_apbo.cur];
+    g_apbo.cur ^= 1;
+    g_apbo.bind(SC_PIXEL_UNPACK_BUFFER, b);
+    g_apbo.data(SC_PIXEL_UNPACK_BUFFER, (ptrdiff_t)g_apbo.n, NULL, SC_STREAM_DRAW);   /* orphaned: no wait */
+    g_apbo.sub(SC_PIXEL_UNPACK_BUFFER, 0, (ptrdiff_t)g_apbo.n, g_apbo.stage);
+    for (int i = 0; i < g_apbo.nup; i++) {
+        const AnimUpload *u = &g_apbo.up[i];
+        GLCALL(TexSubImage2D)(GL_TEXTURE_2D, u->level, u->x, u->y, u->w, u->h, GL_RGBA, GL_UNSIGNED_BYTE,
+                              (const void *)u->off);
+    }
+    g_apbo.bind(SC_PIXEL_UNPACK_BUFFER, 0);   /* every other texture upload reads client memory */
+    g_apbo.nup = 0;
+    g_apbo.n = 0;
 }
 
 /* ITextureObject.setBlurMipmap(false, false) on the block atlas (renderWorldPass: the CUTOUT layer and the block
@@ -2359,10 +2676,15 @@ void models_upload_atlas(int mipmap_levels) {
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    for (int l = 0; l <= gl_levels; l++)   /* (skip is 0 outside UltraFPS: GL level l is the CPU's level l) */
-        GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, A->width >> (l + skip), A->height >> (l + skip), 0, GL_RGBA,
-                           GL_UNSIGNED_BYTE, tex_upload_pixels(lv[l + skip], (size_t)(A->width >> (l + skip)) *
-                                                                                (size_t)(A->height >> (l + skip))));
+    size_t band_bytes = 0;
+    for (int l = 0; l <= gl_levels; l++) band_bytes += (size_t)(A->width >> (l + skip)) * (size_t)(A->height >> (l + skip)) * 4;
+    int band = aband_begin(gl_levels, band_bytes);   /* the copy of the levels for the animated sprites */
+    for (int l = 0; l <= gl_levels; l++) {  /* (skip is 0 outside UltraFPS: GL level l is the CPU's level l) */
+        int lw = A->width >> (l + skip), lh = A->height >> (l + skip);
+        const uint8_t *px = tex_upload_pixels(lv[l + skip], (size_t)lw * (size_t)lh);
+        GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, lw, lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (band) aband_keep(l, lw, lh, px);
+    }
     /* OpenGL 1.1 has no GL_TEXTURE_MAX_LEVEL: a mipmapped texture is incomplete (and texturing silently
      * disabled) unless every level down to 1x1 exists. Fill the tail with box-filtered levels; on GL >= 1.2
      * MAX_LEVEL keeps sampling within vanilla's levels. */
@@ -2415,8 +2737,6 @@ void models_upload_atlas(int mipmap_levels) {
 
 static int interpolate_color(double d, int a, int b) { return (int)(d * (double)a + (1.0 - d) * (double)b); }
 
-void models_tick_animations(void) { models_tick_animations_n(1); }
-
 /* TextureMap.updateAnimations n times over, as n client ticks run it; each sprite's frame goes up once, the last one
  * those ticks would have uploaded (what the atlas holds afterwards is the same). A frame that ran several ticks - a
  * slow one - pays for the GL uploads once (game.c runs them after the frame's ticks). */
@@ -2433,6 +2753,9 @@ void models_tick_animations_n(int n) {
     if (!UF_ON(animated_textures)) return;   /* UltraFPS "Animated Textures: OFF": the frames shown now stay */
     int gl = A->gl_texture && g_uploaded_levels >= 0 && gl_load();
     if (gl) GLCALL(BindTexture)(GL_TEXTURE_2D, A->gl_texture);
+    /* one rectangle per level (aband_flush), or the per-sprite calls gathered and sent by anim_pbo_flush */
+    g_aband.banding = gl && g_aband.have && g_aband.on > 0 && !g_aband.foreign;
+    g_apbo.collecting = gl && !g_aband.banding && anim_pbo_ready();
     for (int i = 0; i < A->sprite_count; i++) {
         SpriteX *x = &g_spx[i];
         Sprite *s = &A->sprites[i];
@@ -2472,6 +2795,14 @@ void models_tick_animations_n(int n) {
         }
         upload_frame_levels(s, x->interp, x->mip_levels);
     }
+    if (g_aband.banding) aband_flush();
+    else {
+        if (g_apbo.collecting) anim_pbo_flush();
+        aband_clear_rects();   /* the per-sprite calls sent this tick's levels; the copy has them too */
+    }
+    g_aband.banding = 0;
+    static int check_tick;
+    if (gl && g_aband.check && ++check_tick % g_aband.check == 0) aband_check();
 }
 
 /* ======================================================================== shutdown */
@@ -2480,6 +2811,7 @@ static int free_model_cb(const char *key, void *val) { (void)key; mblock_free(va
 
 void models_shutdown(void) {
     TextureAtlas *A = &g_block_atlas;
+    aband_free();
     if (A->gl_texture && gl_load()) {
         GLuint t = A->gl_texture;
         GLCALL(DeleteTextures)(1, &t);
@@ -2506,7 +2838,7 @@ void models_shutdown(void) {
     }
     strmap_free(&g_bake_cache);
     strmap_free(&g_item_name_cache);
-    strmap_free(&g_item_cache);
+    item_cache_drop();
     g_missing_item = NULL;
     /* variant sets live inside definitions */
     for (uint32_t i = 0; i < g_defs.cap; i++) {

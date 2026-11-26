@@ -736,7 +736,7 @@ static Nbt *sd_build_file(const SData *d) {
         if (e->start) {
             t = start_write_nbt(e->start, e->start->cx, e->start->cz, e->key);
         } else {
-            t = gw_nbt_clone(e->raw);
+            t = nbt_clone(e->raw);
             if (!t) t = nbt_new(TAG_COMPOUND, NULL);
             free(t->name);
             t->name = xstrdup(e->key);

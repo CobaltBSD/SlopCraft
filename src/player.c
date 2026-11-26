@@ -9,24 +9,11 @@
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "render.h"        /* chunks_note_edit: SC_EDITLAG times an edit to the frame that shows it */
 #include "tile_tick.h"
+#include "container.h"
+#include "enchant.h"
+#include "gui.h"
 #include <stdlib.h>
 #include <string.h>
-
-void entity_travel(Entity *e, float strafe, float vertical, float forward);
-int  entity_handle_water_movement(Entity *e);
-void entity_create_running_particles(Entity *e);   /* entity.c: Entity.createRunningParticles */
-void living_death_poof(Entity *e);                 /* entity_living.c: onDeathUpdate's twenty puffs */
-Entity *world_add_entity(World *w, Entity *e);
-Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
-float liquid_height_percent(int level);
-int  item_is_block_item(const Item *it);              /* item.c */
-void stack_on_block_destroyed(ItemStack *s, World *w, BState state, int x, int y, int z, Entity *e);   /* item.c */
-
-int player_xp_seed(Player *p);   /* gui_enchant.c */
-void gui_ender_items_load(const Nbt *player_tag);     /* gui_containers.c */
-void gui_ender_items_save(Nbt *player_tag);
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
-void tutorial_on_hit_block(World *w, int x, int y, int z, BState state, float progress);   /* tutorial.c */
 
 /* EntityPlayerSP.getHorseJumpPower, for the HUD jump bar */
 float player_horse_jump_power(const Player *p) { return p->horse_jump_power; }
@@ -41,6 +28,7 @@ void player_jump(Player *p) {
     e->motionY = (double)0.42f;
     int jb = entity_potion_amplifier(e, EFF_JUMP_BOOST);
     if (jb >= 0) e->motionY += (double)((float)(jb + 1) * 0.1f);
+    if (g_portal_gravity_hook && g_portal_gravity_hook(e) < 0.0) e->motionY = -e->motionY;   /* portal.h: gravity upwards */
     if (e->sprinting) {
         float f = e->rotationYaw * ((float)M_PI / 180.0f);
         e->motionX -= (double)(mh_sin(f) * 0.2f);
@@ -53,10 +41,8 @@ void player_jump(Player *p) {
     stats_on_jump(p);
 }
 
-void player_on_death(Player *p);
+static void player_on_death(Player *p);
 static void drop_death_xp(Player *p);
-int  bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);   /* blocks_containers.c */
-const char *i18n_fmt(const char *key, ...);                                                           /* gui.c */
 
 Player *player_create(World *w) {
     Player *p = xcalloc(1, sizeof *p);
@@ -191,6 +177,9 @@ void player_load(Player *p, const Nbt *t) {
     p->xp = (float)nbt_double(t, "XpP", 0);
     p->xp_level = (int)nbt_int(t, "XpLevel", 0);
     p->xp_total = (int)nbt_int(t, "XpTotal", 0);
+    /* XpSeed, the enchanting table's: a 0 (or none) is a fresh rand.nextInt(), drawn here, before the score */
+    p->xp_seed = (int)nbt_int(t, "XpSeed", 0);
+    if (p->xp_seed == 0) p->xp_seed = jr_next_int(&e->rand);
     p->score = (int)nbt_int(t, "Score", 0);
     /* EntityPlayer.readEntityFromNBT: SleepTimer, and a player saved asleep wakes up at once (wakeUpPlayer(true,
      * true, false)) with bedLocation the block it lies in */
@@ -331,7 +320,7 @@ Nbt *player_save(const Player *p, const char *name) {
     nbt_set_double(t, TAG_FLOAT, "XpP", p->xp);
     nbt_set_int(t, TAG_INT, "XpLevel", p->xp_level);
     nbt_set_int(t, TAG_INT, "XpTotal", p->xp_total);
-    nbt_set_int(t, TAG_INT, "XpSeed", player_xp_seed((Player *)p));
+    nbt_set_int(t, TAG_INT, "XpSeed", p->xp_seed);
     nbt_set_int(t, TAG_INT, "Score", p->score);
     if (p->has_spawn) {
         nbt_set_int(t, TAG_INT, "SpawnX", p->spawn_x);
@@ -578,6 +567,7 @@ static void living_base_tick(Player *p) {
     if (e->hurtTime > 0) e->hurtTime--;
     if (e->hurtResistantTime > 0) e->hurtResistantTime--;
     e->prevHealth = e->health;
+    entity_living(e)->prev_moved_distance = entity_living(e)->moved_distance;
     e->prevRenderYawOffset = e->renderYawOffset;
     e->prevRotationYawHead = e->rotationYawHead;
     e->prevCameraPitch = e->cameraPitch;
@@ -610,7 +600,7 @@ void player_update_auto_jump(Player *p, float dx, float dz) {
     double from[3] = {e->posX, e->bb.minY, e->posZ};                           /* vec3d */
     double to[3] = {e->posX + (double)dx, e->bb.minY, e->posZ + (double)dz};  /* vec3d2 */
     double mx = (double)dx, my = 0.0, mz = (double)dz;                         /* vec3d3 */
-    float speed = e->landMovementFactor;                                       /* getAIMoveSpeed */
+    float speed = entity_ai_move_speed(e);                                     /* getAIMoveSpeed */
     float len2 = (float)(mx * mx + my * my + mz * mz);
     if (len2 <= 0.001f) {   /* standing against the step: the way the input points instead */
         float a = speed * vx, b = speed * vy;
@@ -691,7 +681,9 @@ static void living_update(Player *p) {
         e->moveStrafing = 0.0f;
         e->moveForward = 0.0f;
     } else {
-        /* EntityPlayerSP.updateEntityActionState */
+        /* EntityPlayer.updateEntityActionState: the head looks where the player does (updateArmSwingProgress is
+         * player_tick's), then EntityPlayerSP's */
+        e->rotationYawHead = e->rotationYaw;
         e->moveStrafing = p->input.move_strafe;
         e->moveForward = p->input.move_forward;
         e->isJumping = p->input.jump;
@@ -700,9 +692,9 @@ static void living_update(Player *p) {
         p->render_arm_pitch = (float)((double)p->render_arm_pitch + (double)(e->rotationPitch - p->render_arm_pitch) * 0.5);
         p->render_arm_yaw = (float)((double)p->render_arm_yaw + (double)(e->rotationYaw - p->render_arm_yaw) * 0.5);
     }
-    if (entity_is_elytra_flying(e)) {
-        e->jumpTicks = 0;              /* EntityLivingBase.travel does the whole elytra movement */
-    } else if (e->isJumping) {
+    /* EntityLivingBase.onLivingUpdate's jump: gliding changes nothing here (the elytra is travel's), so a glide does
+     * not cut the 10-tick jump delay short */
+    if (e->isJumping) {
         if (e->inWater) e->motionY += (double)0.04f;
         else if (entity_is_in_lava(e)) e->motionY += (double)0.04f;
         else if (e->onGround && e->jumpTicks == 0) {
@@ -966,11 +958,24 @@ void player_tick(Player *p) {
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
     p->prev_camera_yaw = p->camera_yaw;
+    /* swing progress (EntityLivingBase.updateArmSwingProgress, 6 tick swing): EntityPlayer.updateEntityActionState's,
+     * before the travel, so the body turn below sees this tick's */
+    if (e->isSwingInProgress) {
+        if (++e->swingProgressInt >= 6) { e->swingProgressInt = 0; e->isSwingInProgress = 0; }
+    } else {
+        e->swingProgressInt = 0;
+    }
+    e->swingProgress = (float)e->swingProgressInt / 6.0f;
     if (e->riding) {
-        /* EntityPlayer.updateRidden: the vehicle steers from the passenger's movement input */
+        /* EntityPlayer.updateRidden: the vehicle steers from the passenger's movement input (the onUpdate it runs
+         * has updateEntityActionState's head yaw too) */
+        if (e->health > 0.0f && !p->sleeping) e->rotationYawHead = e->rotationYaw;
         e->moveStrafing = p->input.move_strafe;
         e->moveForward = p->input.move_forward;
         e->isJumping = p->input.jump;
+        /* EntityLivingBase.onUpdate's body turn (below) comes before the vehicle's updatePassenger, which a boat
+         * uses to set the passenger's body to its own yaw (applyYawToEntity) */
+        living_update_body(e);
         entity_player_update_ridden(e);
         /* EntityPlayerSP.updateRidden: rowingBoat = riding a boat (still, after super.updateRidden) with a movement
          * key held; EntityBoat.updateInputs is the boat's own (mobs_misc.c boat_control reads the input) */
@@ -978,6 +983,9 @@ void player_tick(Player *p) {
                          (p->input.left_down || p->input.right_down || p->input.forward_down || p->input.back_down);
     } else {
         living_update(p);
+        /* EntityLivingBase.onUpdate after onLivingUpdate: the body turns toward the way the player moved
+         * (updateDistance) - what the third-person views and other players' clients show */
+        living_update_body(e);
     }
     /* EntityPlayer.onLivingUpdate: MOVEMENT_SPEED has the base walkSpeed (set by the server side), the sprint and
      * potion (Speed / Slowness) modifiers; its value becomes the AI move speed (setAIMoveSpeed) */
@@ -998,13 +1006,6 @@ void player_tick(Player *p) {
     entity_count_elytra_ticks(e);      /* EntityLivingBase.onUpdate: ticksElytraFlying */
     entity_player_update_size(e);      /* EntityPlayer.onUpdate: updateSize */
     e->eyeHeight = player_get_eye_height(p);
-    /* swing progress (EntityLivingBase.updateArmSwingProgress, 6 tick swing) */
-    if (e->isSwingInProgress) {
-        if (++e->swingProgressInt >= 6) { e->swingProgressInt = 0; e->isSwingInProgress = 0; }
-    } else {
-        e->swingProgressInt = 0;
-    }
-    e->swingProgress = (float)e->swingProgressInt / 6.0f;
     if (p->right_click_delay > 0) p->right_click_delay--;
     player_update_active_hand(p);
     if (e->health <= 0.0f) p->dead = 1;
@@ -1044,6 +1045,10 @@ void player_server_tick(Player *p) {
         if (e->health < entity_max_health(e) && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
+    /* EntityLivingBase.onLivingUpdate -> EntityPlayer.updateEntityActionState (isServerWorld, movement not blocked):
+     * the head is the look - what the tracker sends as SPacketEntityHeadLook, so other clients see this player's
+     * head turn (it stayed at the yaw the player joined with) */
+    if (e->health > 0.0f && !p->sleeping) e->rotationYawHead = e->rotationYaw;
     /* EntityLivingBase.onLivingUpdate -> travel -> Entity.move(SELF, motion): the server moves its EntityPlayerMP
      * every tick (player_server_travel; NetHandlerPlayServer.update puts it back at firstGood afterwards), and what
      * outlasts that move is its doBlockCollisions - which is what keeps a player who stands still in a portal "in"
@@ -1197,8 +1202,6 @@ int player_can_harvest(Player *p, BState s) {
     int can = !blk_material(s)->requires_tool || stack_can_harvest(player_held(p), s);
     return mods_event_harvest_check(&p->e, s, can);
 }
-
-enum { ENCH_AQUA_AFFINITY = 6, ENCH_EFFICIENCY = 32, ENCH_SILK_TOUCH = 33, ENCH_FORTUNE = 35 };
 
 /* EntityPlayer.getDigSpeed */
 float player_dig_speed(Player *p, BState s) {
@@ -1832,11 +1835,14 @@ static int keep_inventory(World *w) { return gamerule_int(w, "keepInventory", 0)
 
 /* EntityPlayer.onDeath: spill the inventory (curse-of-vanishing items are destroyed first) and give the body its
  * death motion. The XP orbs follow twenty ticks later (EntityLivingBase.onDeathUpdate). */
-void player_on_death(Player *p) {
+static void player_on_death(Player *p) {
     Entity *e = &p->e;
     /* Forge's EntityPlayer.onDeath: captureDrops around dropAllItems, then PlayerDropsEvent on the server */
     int capture = mods_listened(MOD_EV_LIVING_DROPS) && e->world && !e->world->is_remote;
     if (capture) entity_drops_capture_begin(e);
+    /* "Notch".equals(getName()): an apple, dropped around like the inventory and before it */
+    const char *nm = entity_player_name(e);
+    if (nm && !strcmp(nm, "Notch")) drop_around(p, stack_make(260, 1, 0));
     if (!keep_inventory(e->world) && p->game_type != 3) {
         ItemStack *lists[3] = {p->main, p->armor, &p->offhand};
         int sizes[3] = {INV_MAIN, INV_ARMOR, 1};
@@ -1857,7 +1863,7 @@ void player_on_death(Player *p) {
     float yaw = (e->attackedAtYaw + e->rotationYaw) * 0.017453292f;
     e->motionX = (double)(-mh_cos(yaw) * 0.1f);
     e->motionZ = (double)(-mh_sin(yaw) * 0.1f);
-    e->motionY = 0.1;
+    e->motionY = (double)0.1f;   /* EntityPlayer.onDeath: 0.1f */
     entity_extinguish(e);
     e->sprinting = 0;
 }

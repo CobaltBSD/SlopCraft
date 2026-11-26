@@ -11,9 +11,10 @@
 void (*g_mods_blocks_hook)(void);   /* mods.h: set by mods_init, NULL in a program with no mod loader */
 
 Block *BLOCKS[4096];
-__thread Entity *g_block_collision_entity;   /* per thread: client and integrated server gather boxes at once */
+SC_THREAD_LOCAL Entity *g_block_collision_entity;   /* per thread: client and integrated server gather boxes at once */
 int BLOCK_COUNT_MAX;
-static BState *legacy_to_state;   /* 65536 entries: (id << 4 | meta) -> state */
+BState *g_block_legacy_to_state;   /* 65536 entries: (id << 4 | meta) -> state (block.h) */
+#define legacy_to_state g_block_legacy_to_state
 static StrMap block_names;
 
 void boxlist_add(BoxList *l, AABB b) {
@@ -257,6 +258,27 @@ BState block_state_from_legacy(int id, int meta) {
     return legacy_to_state[((id & 0xFFF) << 4) | (meta & 15)];
 }
 
+/* block.h. A class's java_name never changes, so the answer is kept per class: a small table per thread (the client
+ * and the integrated server ask at once), direct-mapped on the class's address, which a mod's own classes have too. */
+unsigned block_java_kind(const Block *b) {
+    static SC_THREAD_LOCAL struct { const BlockClass *cls; unsigned kind; } memo[64];
+    const BlockClass *c = b->cls;
+    unsigned slot = (unsigned)((uintptr_t)c >> 4) & 63u;
+    if (memo[slot].cls == c) return memo[slot].kind;
+    const char *n = c->java_name;
+    unsigned k = 0;
+    if (n) {
+        if (!strcmp(n, "BlockDoor")) k |= BJK_DOOR;
+        if (!strncmp(n, "BlockRail", 9)) k |= BJK_RAIL;
+        if (!strcmp(n, "BlockFence")) k |= BJK_FENCE;
+        if (!strcmp(n, "BlockWall")) k |= BJK_WALL;
+        if (!strcmp(n, "BlockFenceGate")) k |= BJK_FENCE_GATE;
+    }
+    memo[slot].cls = c;
+    memo[slot].kind = k;
+    return k;
+}
+
 int block_state_to_legacy(BState s, int *id) {
     const Block *b = bs_block(s);
     *id = b->id;
@@ -288,6 +310,15 @@ void block_default_add_collision_boxes(const Block *b, BState s, World *w, int x
     AABB box;
     if (b->cls->collision_box(b, s, w, x, y, z, &box)) block_add_box_if_intersects(x, y, z, mask, out, box);
 }
+int (*g_block_air_collision_box)(const Block *b, BState s, World *w, int x, int y, int z, AABB *out);
+int block_collides_never(const Block *b) {
+    return g_block_air_collision_box && b->cls->add_collision_boxes == block_default_add_collision_boxes &&
+           b->cls->collision_box == g_block_air_collision_box;
+}
+int block_collision_unit_cube(const Block *b) {
+    return b->cls->add_collision_boxes == block_default_add_collision_boxes &&
+           b->cls->collision_box == block_default_collision_box && b->cls->bounding_box == d_bounding_box;
+}
 /* Block.shouldSideBeRendered once the block's bounding box is known: the chunk mesher (render_block.c) asks it for
  * up to six faces of one block and fetches the box once, where the per-face entry point below fetches it each time. */
 int block_default_side_with_box(const AABB *bb, World *w, int x, int y, int z, Facing side) {
@@ -310,8 +341,11 @@ static FaceShape d_face_shape(const Block *b, BState s, World *w, int x, int y, 
     (void)b; (void)s; (void)w; (void)x; (void)y; (void)z; (void)f;
     return SHAPE_SOLID;
 }
-static int d_light_value(const Block *b, BState s) { (void)s; return b->light_value; }
-static int d_light_opacity(const Block *b, BState s) { (void)s; return b->light_opacity; }
+int block_default_light_value(const Block *b, BState s) { (void)s; return b->light_value; }
+int block_default_light_opacity(const Block *b, BState s) { (void)s; return b->light_opacity; }
+#define d_light_value block_default_light_value
+#define d_light_opacity block_default_light_opacity
+int g_block_fastpath = 1;   /* block.h; SC_FASTPATH, read by blocks_init */
 static int d_use_neighbor_brightness(const Block *b, BState s) { (void)s; return (b->flags & BF_USE_NEIGHBOR_BRIGHTNESS) != 0; }
 static float d_ao_light_value(const Block *b, BState s) { (void)b; return blk_is_block_normal_cube(s) ? 0.2f : 1.0f; }
 static int d_is_normal_cube(const Block *b, BState s) {
@@ -368,8 +402,6 @@ static void d_display_tick(const Block *b, BState s, World *w, int x, int y, int
 static int d_tick_rate(const Block *b, World *w) { (void)b; (void)w; return 10; }
 static void d_entity_collision(const Block *b, World *w, int x, int y, int z, BState s, Entity *e) { (void)b; (void)w; (void)x; (void)y; (void)z; (void)s; (void)e; }
 static void d_entity_walk(const Block *b, World *w, int x, int y, int z, Entity *e) { (void)b; (void)w; (void)x; (void)y; (void)z; (void)e; }
-void entity_fall(Entity *e, float dist, float damage_multiplier);
-void entity_set_motion_y(Entity *e, double my);
 static void d_fallen_upon(const Block *b, World *w, int x, int y, int z, Entity *e, float d) {
     (void)b; (void)w; (void)x; (void)y; (void)z;
     entity_fall(e, d, 1.0f);
@@ -461,6 +493,25 @@ int blk_is_normal_cube(BState s) { const Block *b = bs_block(s); return b->cls->
 int blk_is_block_normal_cube(BState s) { const Block *b = bs_block(s); return b->material->blocks_movement && b->cls->is_full_cube(b, s); }
 int blk_causes_suffocation(BState s) { const Block *b = bs_block(s); return b->material->blocks_movement && b->cls->is_full_cube(b, b->default_state); }
 
+/* the class stubs the block families share (blocks_internal.h) */
+int blk_ret_false(const Block *b, BState s) { (void)b; (void)s; return 0; }
+int blk_ret_true(const Block *b, BState s) { (void)b; (void)s; return 1; }
+RenderType blk_render_invisible(const Block *b, BState s) { (void)b; (void)s; return RENDER_INVISIBLE; }
+int blk_no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out) {
+    (void)b; (void)s; (void)w; (void)x; (void)y; (void)z; (void)out;
+    return 0;
+}
+FaceShape blk_shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
+    (void)b; (void)s; (void)w; (void)x; (void)y; (void)z; (void)side;
+    return SHAPE_UNDEFINED;
+}
+int blk_no_model(const Block *b, BState s, char *file, int flen, char *variant, int vlen) {
+    (void)b; (void)s; (void)file; (void)flen; (void)variant; (void)vlen;
+    return 0;
+}
+int blk_no_item(const Block *b, BState s, JRandom *r, int fortune) { (void)b; (void)s; (void)r; (void)fortune; return -1; }
+int blk_zero_quantity(const Block *b, BState s, int fortune, JRandom *r) { (void)b; (void)s; (void)fortune; (void)r; return 0; }
+
 /* ------------------------------------------------------------------ registration */
 static int prop_cmp(const void *a, const void *b) {
     return strcmp((*(const Property *const *)a)->name, (*(const Property *const *)b)->name);
@@ -541,6 +592,8 @@ void block_set_light_level(Block *b, float f) { b->light_value = (int)(15.0f * f
 
 void blocks_init(void) {
     if (legacy_to_state) return;
+    const char *fp = getenv("SC_FASTPATH");
+    g_block_fastpath = !(fp && *fp && atoi(fp) == 0);
     blocks_register_all();
     /* the mods' blocks, before the post-pass below and before the legacy id table is built: a mod block is a
      * Block like any other from here on. A no-op with no mods loaded. */

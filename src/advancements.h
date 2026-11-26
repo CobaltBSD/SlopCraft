@@ -99,7 +99,6 @@ Advancement *adv_root_at(int i);
 /* ---------------------------------------------------------------- progress of the local player */
 void adv_reset_progress(void);
 int  adv_is_done(const Advancement *a);               /* AdvancementProgress.isDone */
-int  adv_has_progress(const Advancement *a);
 float adv_percent(const Advancement *a);               /* completed requirement groups / groups */
 int  adv_progress_text(const Advancement *a, char *out, int n);   /* "2/5"; 0 (empty) when <= 1 requirement */
 int  adv_is_visible(Advancement *a);                  /* PlayerAdvancements.shouldBeVisible */
@@ -147,7 +146,6 @@ typedef struct AdvClientDef {
 } AdvClientDef;
 void adv_client_begin(int first_sync);     /* firstSync: the list and the progress start over */
 void adv_client_end(void);                 /* the connection is over: so is its list */
-int  adv_client_known(const char *id);     /* in the client's AdvancementList */
 Advancement *adv_client_get(const char *id);
 Advancement *adv_client_define(const AdvClientDef *d);   /* NULL while the parent is not known yet */
 void adv_client_remove(const char *id);    /* AdvancementList.removeAll: it and its children */
@@ -264,7 +262,7 @@ void adv_on_summoned(Entity *e, double range);                          /* playe
 void adv_on_cured(Entity *zombie, Entity *villager, int64_t player_most, int64_t player_least);
 void adv_on_trade(Entity *villager, Entity *player, const ItemStack *sold);
 void adv_on_totem(Entity *e, const ItemStack *totem);
-void adv_on_crafted(Player *p, const ItemStack *grid, int w, int h);    /* before the grid is consumed */
+void adv_on_crafted(Player *p, const ItemStack *grid, int w, int h, int amount);    /* before the grid is consumed */
 
 /* ---------------------------------------------------------------- GUI (gui_advancements.c) */
 Screen *screen_advancements(void);

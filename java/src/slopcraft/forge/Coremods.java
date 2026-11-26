@@ -23,6 +23,8 @@
  * A jar is also scanned for @Mod classes when its manifest says FMLCorePluginContainsFMLMod or ForceLoadAsMod, as
  * FML scans it; a jar that is neither a coremod nor a tweaker always is.
  *
+ * A jar SkippedJars passes over - one built for a Java newer than 8 - is never a candidate.
+ *
  * This needs the game class loader (net.minecraft.launchwrapper.LaunchClassLoader as the JVM's system loader);
  * a shim that is not running under it names the coremods it cannot load and goes on. */
 package slopcraft.forge;
@@ -107,7 +109,7 @@ public final class Coremods {
             List<File> candidates = new ArrayList<>();
             for (File f : files) {
                 String n = f.getName().toLowerCase(Locale.ROOT);
-                if (f.isFile() && (n.endsWith(".jar") || n.endsWith(".zip"))) candidates.add(f);
+                if (f.isFile() && (n.endsWith(".jar") || n.endsWith(".zip")) && !SkippedJars.skipped(f)) candidates.add(f);
             }
             candidates = withContainedDeps(candidates, game);
             earlyModsDir = mods;
@@ -163,6 +165,7 @@ public final class Coremods {
                     }
                     String art = attr(manifest(target), "Maven-Artifact");
                     if (art != null && !artifacts.add(artifactKey(art))) continue;
+                    if (SkippedJars.skipped(target)) continue;      // built for a newer Java: refused, and said so
                     names.add(file);
                     out.add(target);
                     Host.log(0, "forge: " + file + " from " + jar.getName() + " (ContainedDeps)");

@@ -9,19 +9,10 @@
 #include "player.h"
 #include "tile_tick.h"
 #include "entity_internal.h"
+#include "stats.h"
+#include "ultrafps.h"   /* Turbo Redstone */
 #include <stdlib.h>
-
-void    stack_damage_item(ItemStack *s, int amount, Entity *entity);   /* item.c: ItemStack.damageItem */
-Entity *projectile_thrower(Entity *p);                                  /* projectiles.c: shooter, NULL if gone */
-
-/* ------------------------------------------------------------------ externs implemented elsewhere */
-void entity_spawn_tnt(World *w, double x, double y, double z, Entity *igniter);
-int  world_count_entities_in_aabb(World *w, AABB box, int players_only);
-void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b); /* World.updateComparatorOutputLevel */
-
-/* exported */
-void block_observer_notify(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
+#include <string.h>
 
 /* Items.* ids (Item.registerItems) */
 enum { ITEM_NONE = -1, ITEM_FLINT_AND_STEEL = 259, ITEM_STRING = 287, ITEM_REDSTONE = 331, ITEM_REPEATER = 356,
@@ -52,10 +43,6 @@ static const Property *const IGNORE_EXPLODE[] = {&PROP_EXPLODE, NULL};
 static const Property *const IGNORE_TRIPWIRE[] = {&PROP_DISARMED, &PROP_POWERED, NULL};
 
 /* ------------------------------------------------------------------ helpers */
-static int ret_false(const Block *b, BState s) { UNUSED(b, s); return 0; }
-static int ret_true(const Block *b, BState s) { UNUSED(b, s); return 1; }
-static int no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out) { UNUSED(b, s, w, x, y, z, out); return 0; }
-static FaceShape shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing side) { UNUSED(b, s, w, x, y, z, side); return SHAPE_UNDEFINED; }
 static int item_none(const Block *b, BState s, JRandom *r, int fortune) { UNUSED(b, s, r, fortune); return ITEM_NONE; }
 static void no_random_tick(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) { UNUSED(b, w, x, y, z, s, r); }
 
@@ -118,7 +105,7 @@ static int is_diode(BState s) { return is_repeater(s) || is_comparator_state(s);
 
 /* ================================================================== BlockRedstoneWire */
 enum { ATTACH_UP = 0, ATTACH_SIDE = 1, ATTACH_NONE = 2 };
-static __thread int wire_can_provide = 1;   /* BlockRedstoneWire.canProvidePower (instance field), per thread */
+static SC_THREAD_LOCAL int wire_can_provide = 1;   /* BlockRedstoneWire.canProvidePower (instance field), per thread */
 
 static int wire_can_connect_to(BState s, int facing) { /* facing -1 = null */
     int id = BS_ID(s);
@@ -174,8 +161,8 @@ static int wire_can_place(const Block *b, World *w, int x, int y, int z) {
 /* blocksNeedingUpdate: a java.util.HashSet<BlockPos>. It never holds more than 7 entries, so its table stays at
  * 16 buckets; iteration is bucket order, insertion order within a bucket. */
 typedef struct { int x, y, z; } IPos;
-static __thread IPos wire_upd[8];   /* per thread, as wire_can_provide */
-static __thread int wire_upd_n;
+static SC_THREAD_LOCAL IPos wire_upd[8];   /* per thread, as wire_can_provide */
+static SC_THREAD_LOCAL int wire_upd_n;
 static void wire_upd_add(int x, int y, int z) {
     for (int i = 0; i < wire_upd_n; i++)
         if (wire_upd[i].x == x && wire_upd[i].y == y && wire_upd[i].z == z) return;
@@ -250,9 +237,181 @@ static void wire_post_notify(const Block *b, World *w, int x, int y, int z) {
         else wire_notify_wire_neighbors(b, w, nx, y - 1, nz);
     }
 }
+/* ---- UltraFPS "Turbo Redstone" (ultrafps.h; the integrated server only, off by default).
+ *
+ * Vanilla recomputes one wire at a time: a wire whose power changes lowers or raises itself by at most one level per
+ * recomputation (BlockRedstoneWire.calculateCurrentChanges), sets its state and notifies the neighbours of itself and
+ * of its six neighbours, and every wire among those recomputes in turn - a recursion as deep as the wire is long that
+ * revisits each wire many times while power drains away (a 32 x 32 sheet switched off goes through tens of thousands
+ * of recomputations, each a dozen block reads). Its result does not depend on that order: a wire's power at rest is
+ * max(the power it receives from components and powered blocks, the highest power among the wires it connects to
+ * minus 1), and since the step down is 1 that system has exactly one solution (the highest wire above its own input
+ * would need a higher neighbour). So:
+ *
+ *   - a wire told of a change first checks whether its power already is that solution for its neighbourhood
+ *     (wire_target); if so nothing happens - as in vanilla, where such a wire changes nothing and notifies nobody;
+ *   - otherwise the whole connected wire network around it (every wire one block away horizontally, at its level or
+ *     one up or down, transitively; at most TURBO_MAX wires, beyond which vanilla's recursion runs instead) is
+ *     solved at once: each wire's own input read once, then the levels relaxed to the fixed point;
+ *   - the wires whose power changed are set (flag 2, as vanilla's setBlockState(.., 2)), and then each changed wire
+ *     and its six neighbours are notified once (World.notifyNeighborsOfStateChange, as vanilla does per change), in
+ *     the network's discovery order; a wire of the network told of that finds itself at rest and stops there.
+ *
+ * What differs from vanilla is only the transient: the levels wires pass through on their way (each changed wire
+ * goes straight to its final power), how many neighbour updates are sent and in what order. A component that reacts
+ * to updates rather than to levels - an observer, a piston's update order, a repeater or comparator that schedules a
+ * tick on an intermediate level, a BUD - can therefore behave differently; the levels wires come to rest at are
+ * vanilla's. */
+enum { TURBO_MAX = 8192 };
+typedef struct { int x, y, z; } TPos;
+typedef struct {
+    TPos *pos;
+    int *slot;            /* open addressing: index + 1, 0 = empty */
+    int n, cap, slots;
+} TurboNet;
+
+static unsigned turbo_hash(int x, int y, int z) {
+    return ((unsigned)x * 73856093u) ^ ((unsigned)y * 19349663u) ^ ((unsigned)z * 83492791u);
+}
+static int turbo_find(const TurboNet *t, int x, int y, int z) {
+    for (unsigned h = turbo_hash(x, y, z) & (unsigned)(t->slots - 1);; h = (h + 1) & (unsigned)(t->slots - 1)) {
+        int i = t->slot[h] - 1;
+        if (i < 0) return -1;
+        if (t->pos[i].x == x && t->pos[i].y == y && t->pos[i].z == z) return i;
+    }
+}
+static int turbo_add(TurboNet *t, int x, int y, int z) {   /* the index, new or old; -1 when the network is full */
+    unsigned h = turbo_hash(x, y, z) & (unsigned)(t->slots - 1);
+    for (;; h = (h + 1) & (unsigned)(t->slots - 1)) {
+        int i = t->slot[h] - 1;
+        if (i < 0) break;
+        if (t->pos[i].x == x && t->pos[i].y == y && t->pos[i].z == z) return i;
+    }
+    if (t->n >= t->cap) return -1;
+    t->pos[t->n] = (TPos){x, y, z};
+    t->slot[h] = ++t->n;
+    return t->n - 1;
+}
+
+/* The wires a wire at x, y, z takes power from: calculateCurrentChanges' reads with the wire itself as the source
+ * (as updateSurroundingRedstone calls it) - beside it, and one up over a full block when the block above the wire
+ * is not one, or one down past a block that is not a full block. */
+static int wire_reads(World *w, int x, int y, int z, TPos out[4]) {
+    static const Facing hz[4] = {FACE_NORTH, FACE_EAST, FACE_SOUTH, FACE_WEST};
+    int n = 0, above_normal = -1;
+    for (int i = 0; i < 4; i++) {
+        int nx = x + FACE_DX[hz[i]], nz = z + FACE_DZ[hz[i]];
+        BState ns = world_get_state(w, nx, y, nz);
+        if (is_wire(ns)) out[n++] = (TPos){nx, y, nz};   /* and then, as vanilla, below it too: no full block */
+        if (blk_is_normal_cube(ns)) {
+            if (above_normal < 0) above_normal = blk_is_normal_cube(world_get_state(w, x, y + 1, z));
+            if (!above_normal && is_wire(world_get_state(w, nx, y + 1, nz))) out[n++] = (TPos){nx, y + 1, nz};
+        } else if (is_wire(world_get_state(w, nx, y - 1, nz))) {
+            out[n++] = (TPos){nx, y - 1, nz};
+        }
+    }
+    return n;
+}
+/* the power a wire receives from everything but wires (canProvidePower false, as calculateCurrentChanges reads it) */
+static int wire_input(World *w, int x, int y, int z) {
+    wire_can_provide = 0;
+    int p = world_get_indirect_power(w, x, y, z);
+    wire_can_provide = 1;
+    return p;
+}
+/* the power the wire at x, y, z has at rest, given its neighbours' present levels */
+static int wire_target(World *w, int x, int y, int z) {
+    int t = wire_input(w, x, y, z);
+    TPos r[4];
+    int n = wire_reads(w, x, y, z, r);
+    for (int i = 0; i < n; i++) {
+        int p = bs_get(world_get_state(w, r[i].x, r[i].y, r[i].z), &PROP_POWER15) - 1;
+        if (p > t) t = p;
+    }
+    return t;
+}
+
+/* the network solve; 0 when it is larger than TURBO_MAX (the caller then runs vanilla's update) */
+static int wire_turbo_network(const Block *b, World *w, int x0, int y0, int z0) {
+    TurboNet t;
+    t.cap = TURBO_MAX;
+    t.slots = 2 * TURBO_MAX;
+    t.n = 0;
+    t.pos = xmalloc(sizeof(TPos) * (size_t)t.cap);
+    t.slot = xcalloc((size_t)t.slots, sizeof(int));
+    int ok = 1;
+    turbo_add(&t, x0, y0, z0);
+    static const Facing hz[4] = {FACE_NORTH, FACE_EAST, FACE_SOUTH, FACE_WEST};
+    for (int i = 0; i < t.n && ok; i++) {   /* breadth first: every wire that can connect, whatever blocks it */
+        TPos p = t.pos[i];
+        for (int d = 0; d < 4 && ok; d++)
+            for (int dy = -1; dy <= 1; dy++) {
+                int nx = p.x + FACE_DX[hz[d]], ny = p.y + dy, nz = p.z + FACE_DZ[hz[d]];
+                if (ny < 0 || ny > 255 || !is_wire(world_get_state(w, nx, ny, nz))) continue;
+                if (turbo_add(&t, nx, ny, nz) < 0) { ok = 0; break; }
+            }
+    }
+    if (!ok) { free(t.pos); free(t.slot); return 0; }
+    int n = t.n;
+    int *in = xmalloc(sizeof(int) * (size_t)n * 7);
+    int *old = in + n, *lvl = in + 2 * n, *rd = in + 3 * n;   /* rd: four reads a wire, -1 none */
+    for (int i = 0; i < n; i++) {
+        TPos p = t.pos[i];
+        old[i] = bs_get(world_get_state(w, p.x, p.y, p.z), &PROP_POWER15);
+        lvl[i] = in[i] = wire_input(w, p.x, p.y, p.z);
+        TPos r[4];
+        int k = wire_reads(w, p.x, p.y, p.z, r);
+        for (int j = 0; j < 4; j++) rd[i * 4 + j] = j < k ? turbo_find(&t, r[j].x, r[j].y, r[j].z) : -1;
+    }
+    /* from every wire's own input upwards to the least (and only) fixed point: each round carries power at least one
+     * wire further along every path, and a path is at most 15 levels long */
+    for (int changed = 1, round = 0; changed && round < 64; round++) {
+        changed = 0;
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < 4; j++) {
+                int k = rd[i * 4 + j];
+                if (k >= 0 && lvl[k] - 1 > lvl[i]) { lvl[i] = lvl[k] - 1; changed = 1; }
+            }
+    }
+    /* the changed wires, set; then each one and its six neighbours notified once */
+    TurboNet u;
+    u.cap = 7 * n;
+    u.slots = 1;
+    while (u.slots < 2 * u.cap) u.slots <<= 1;
+    u.n = 0;
+    u.pos = xmalloc(sizeof(TPos) * (size_t)u.cap);
+    u.slot = xcalloc((size_t)u.slots, sizeof(int));
+    for (int i = 0; i < n; i++) {
+        if (lvl[i] == old[i]) continue;
+        TPos p = t.pos[i];
+        BState cur = world_get_state(w, p.x, p.y, p.z);
+        if (!is_wire(cur)) continue;
+        world_set_state(w, p.x, p.y, p.z, bs_with(cur, &PROP_POWER15, lvl[i]), SET_SEND_TO_CLIENT);
+        turbo_add(&u, p.x, p.y, p.z);
+        for (int f = 0; f < 6; f++) turbo_add(&u, p.x + FACE_DX[f], p.y + FACE_DY[f], p.z + FACE_DZ[f]);
+    }
+    free(in);
+    free(t.pos);
+    free(t.slot);
+    for (int i = 0; i < u.n; i++) notify_at(w, u.pos[i].x, u.pos[i].y, u.pos[i].z, b);
+    free(u.pos);
+    free(u.slot);
+    return 1;
+}
+
+/* updateSurroundingRedstone under Turbo Redstone: nothing when the wire is at rest, else the network's solve */
+static void wire_turbo_update(const Block *b, World *w, int x, int y, int z, BState s) {
+    BState cur = world_get_state(w, x, y, z);
+    if (!is_wire(cur)) return;
+    if (wire_target(w, x, y, z) == bs_get(cur, &PROP_POWER15)) return;
+    if (!wire_turbo_network(b, w, x, y, z)) wire_update_surrounding(b, w, x, y, z, s);
+}
+static int wire_turbo(World *w) { return !w->is_remote && ultra_sim_turbo_wire(); }
+
 static void wire_added(const Block *b, World *w, int x, int y, int z, BState s) {
     if (w->is_remote) return;
-    wire_update_surrounding(b, w, x, y, z, s);
+    if (wire_turbo(w)) wire_turbo_update(b, w, x, y, z, s);
+    else wire_update_surrounding(b, w, x, y, z, s);
     notify_at(w, x, y + 1, z, b);
     notify_at(w, x, y - 1, z, b);
     wire_post_notify(b, w, x, y, z);
@@ -260,14 +419,17 @@ static void wire_added(const Block *b, World *w, int x, int y, int z, BState s) 
 static void wire_break(const Block *b, World *w, int x, int y, int z, BState s) {
     if (w->is_remote) return;
     notify_around(w, x, y, z, b);
-    wire_update_surrounding(b, w, x, y, z, s);
+    /* Turbo Redstone: the wire is gone, so there is nothing of its own to recompute; the wires it fed hear of it
+     * from the notifications around it and solve their network */
+    if (!wire_turbo(w)) wire_update_surrounding(b, w, x, y, z, s);
     wire_post_notify(b, w, x, y, z);
 }
 static void wire_neighbor(const Block *b, BState s, World *w, int x, int y, int z, const Block *from, int fx, int fy, int fz) {
     UNUSED(from, fx, fy, fz);
     if (w->is_remote) return;
-    if (wire_can_place(b, w, x, y, z)) wire_update_surrounding(b, w, x, y, z, s);
-    else drop_and_remove(b, w, x, y, z, s);
+    if (!wire_can_place(b, w, x, y, z)) drop_and_remove(b, w, x, y, z, s);
+    else if (wire_turbo(w)) wire_turbo_update(b, w, x, y, z, s);
+    else wire_update_surrounding(b, w, x, y, z, s);
 }
 static int wire_item(const Block *b, BState s, JRandom *r, int fortune) { UNUSED(b, s, r, fortune); return ITEM_REDSTONE; }
 static int wire_pick(const Block *b, World *w, int x, int y, int z, BState s, int *damage) { UNUSED(b, w, x, y, z, s); *damage = 0; return ITEM_REDSTONE; }
@@ -325,11 +487,11 @@ static const BlockClass REDSTONE_WIRE = {
     .state_from_meta = wire_from_meta,
     .meta_from_state = wire_meta,
     .actual_state = wire_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = wire_bb,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .model_location = wire_model,
     .can_place_at = wire_can_place,
     .on_block_added = wire_added,
@@ -595,8 +757,8 @@ static const BlockClass REPEATER = {
     .state_from_meta = repeater_from_meta,
     .meta_from_state = repeater_meta,
     .actual_state = repeater_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = diode_bb,
     .should_side_render = diode_side,
     .face_shape = diode_face_shape,
@@ -613,7 +775,7 @@ static const BlockClass REPEATER = {
     .random_display_tick = repeater_display,
     .weak_power = diode_power,
     .strong_power = diode_power,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
     .item_dropped = repeater_item,
     .pick_item = repeater_pick,
 };
@@ -646,8 +808,8 @@ static const BlockClass COMPARATOR = {
     .java_name = "BlockRedstoneComparator",
     .state_from_meta = comparator_from_meta,
     .meta_from_state = comparator_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = diode_bb,
     .should_side_render = diode_side,
     .face_shape = diode_face_shape,
@@ -663,7 +825,7 @@ static const BlockClass COMPARATOR = {
     .random_tick = no_random_tick,
     .weak_power = diode_power,
     .strong_power = diode_power,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
     .item_dropped = comparator_item,
     .pick_item = comparator_pick,
     .event_received = comparator_event,
@@ -771,11 +933,11 @@ static const BlockClass TORCH = {
     .java_name = "BlockTorch",
     .state_from_meta = torch_from_meta,
     .meta_from_state = torch_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = torch_bb,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .can_place_at = torch_can_place,
     .state_for_placement = torch_placement,
     .on_block_added = torch_added,
@@ -879,11 +1041,11 @@ static const BlockClass REDSTONE_TORCH = {
     .java_name = "BlockRedstoneTorch",
     .state_from_meta = torch_from_meta,
     .meta_from_state = torch_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = torch_bb,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .can_place_at = torch_can_place,
     .state_for_placement = torch_placement,
     .on_block_added = rtorch_added,
@@ -895,7 +1057,7 @@ static const BlockClass REDSTONE_TORCH = {
     .tick_rate = rtorch_tick_rate,
     .weak_power = rtorch_weak,
     .strong_power = rtorch_strong,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
     .item_dropped = rtorch_item,
     .pick_item = rtorch_pick,
 };
@@ -1073,11 +1235,11 @@ static int button_meta(const Block *b, BState s) {
 #define BUTTON_COMMON \
     .state_from_meta = button_from_meta, \
     .meta_from_state = button_meta, \
-    .is_opaque_cube = ret_false, \
-    .is_full_cube = ret_false, \
+    .is_opaque_cube = blk_ret_false, \
+    .is_full_cube = blk_ret_false, \
     .bounding_box = button_bb, \
-    .collision_box = no_collision, \
-    .face_shape = shape_undefined, \
+    .collision_box = blk_no_collision, \
+    .face_shape = blk_shape_undefined, \
     .can_place_at = button_can_place, \
     .can_place_on_side = button_can_place_side, \
     .state_for_placement = button_placement, \
@@ -1090,7 +1252,7 @@ static int button_meta(const Block *b, BState s) {
     .on_entity_collision = button_collision, \
     .weak_power = button_weak, \
     .strong_power = button_strong, \
-    .can_provide_power = ret_true
+    .can_provide_power = blk_ret_true
 
 static const BlockClass BUTTON_STONE = { .java_name = "BlockButtonStone", BUTTON_COMMON };
 static const BlockClass BUTTON_WOOD = { .java_name = "BlockButtonWood", BUTTON_COMMON };
@@ -1163,11 +1325,11 @@ static const BlockClass LEVER = {
     .java_name = "BlockLever",
     .state_from_meta = lever_from_meta,
     .meta_from_state = lever_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = lever_bb,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .can_place_at = button_can_place,
     .can_place_on_side = button_can_place_side,
     .state_for_placement = lever_placement,
@@ -1176,7 +1338,7 @@ static const BlockClass LEVER = {
     .neighbor_changed = lever_neighbor,
     .weak_power = button_weak,
     .strong_power = lever_strong,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
 };
 
 /* ================================================================== BlockBasePressurePlate
@@ -1298,11 +1460,11 @@ static int plate_meta(const Block *b, BState s) {
 #define PLATE_COMMON \
     .state_from_meta = plate_from_meta, \
     .meta_from_state = plate_meta, \
-    .is_opaque_cube = ret_false, \
-    .is_full_cube = ret_false, \
+    .is_opaque_cube = blk_ret_false, \
+    .is_full_cube = blk_ret_false, \
     .bounding_box = plate_bb, \
-    .collision_box = no_collision, \
-    .face_shape = shape_undefined, \
+    .collision_box = blk_no_collision, \
+    .face_shape = blk_shape_undefined, \
     .is_passable = passable_true, \
     .can_place_at = plate_can_place, \
     .break_block = plate_break, \
@@ -1313,7 +1475,7 @@ static int plate_meta(const Block *b, BState s) {
     .on_entity_collision = plate_collision, \
     .weak_power = plate_weak, \
     .strong_power = plate_strong, \
-    .can_provide_power = ret_true
+    .can_provide_power = blk_ret_true
 
 static const BlockClass PRESSURE_PLATE = { .java_name = "BlockPressurePlate", PLATE_COMMON };
 static const BlockClass PRESSURE_PLATE_WEIGHTED = { .java_name = "BlockPressurePlateWeighted", PLATE_COMMON };
@@ -1440,11 +1602,11 @@ static const BlockClass TRIPWIRE_HOOK = {
     .java_name = "BlockTripWireHook",
     .state_from_meta = hook_from_meta,
     .meta_from_state = hook_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = hook_bb,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .can_place_at = hook_can_place,
     .can_place_on_side = hook_can_place_side,
     .state_for_placement = hook_placement,
@@ -1455,7 +1617,7 @@ static const BlockClass TRIPWIRE_HOOK = {
     .random_tick = no_random_tick,
     .weak_power = button_weak,
     .strong_power = hook_strong,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
 };
 
 /* ================================================================== BlockTripWire */
@@ -1551,11 +1713,11 @@ static const BlockClass TRIPWIRE = {
     .state_from_meta = tripwire_from_meta,
     .meta_from_state = tripwire_meta,
     .actual_state = tripwire_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = tripwire_bb,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .model_location = tripwire_model,
     .on_block_added = tripwire_added,
     .break_block = tripwire_break,
@@ -1602,7 +1764,6 @@ static void note_neighbor(const Block *b, BState s, World *w, int x, int y, int 
         tile_set_int_field(w, x, y, z, TAG_BYTE, "powered", powered);
     }
 }
-void stat_add(struct Player *p, const char *name, int amount);   /* stats.c: EntityPlayer.addStat */
 static void note_stat(Entity *e, const char *name) { if (e && e->kind == ENT_PLAYER && e->player) stat_add(e->player, name, 1); }
 static int note_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face, float hx, float hy, float hz) {
     UNUSED(b, s, player, hand, face, hx, hy, hz);
@@ -1774,7 +1935,7 @@ static const BlockClass OBSERVER = {
     .update_tick = observer_tick,
     .weak_power = observer_power,
     .strong_power = observer_power,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
 };
 
 /* ================================================================== BlockDaylightDetector (b->data_int = inverted) */
@@ -1821,14 +1982,14 @@ static const BlockClass DAYLIGHT_DETECTOR = {
     .java_name = "BlockDaylightDetector",
     .state_from_meta = power_from_meta,
     .meta_from_state = power_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .render_type = render_model,
     .bounding_box = daylight_bb,
     .face_shape = down_solid_shape,
     .on_activated = daylight_activated,
     .weak_power = daylight_weak,
-    .can_provide_power = ret_true,
+    .can_provide_power = blk_ret_true,
     .item_dropped = daylight_item,
     .pick_item = daylight_pick,
 };
@@ -1860,7 +2021,6 @@ static void hopper_neighbor(const Block *b, BState s, World *w, int x, int y, in
     hopper_update_state(w, x, y, z, s);
 }
 /* BlockHopper / BlockDispenser.onBlockActivated: displayGUIChest (GuiKind 7 hopper, 8 dispenser / dropper) */
-int  tile_try_open(World *w, int x, int y, int z, Entity *player);   /* tileentity.c: Lock check + fillWithLoot */
 static int container_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face, float hx, float hy, float hz) {
     UNUSED(s, hand, face, hx, hy, hz);
     if (w->is_remote) return 1;
@@ -1898,9 +2058,9 @@ static const BlockClass HOPPER = {
     .java_name = "BlockHopper",
     .state_from_meta = hopper_from_meta,
     .meta_from_state = hopper_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
-    .is_top_solid = ret_true,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
+    .is_top_solid = blk_ret_true,
     .render_type = render_model,
     .add_collision_boxes = hopper_add_boxes,
     .should_side_render = side_true,
@@ -1911,7 +2071,7 @@ static const BlockClass HOPPER = {
     .on_block_added = hopper_added,
     .break_block = container_break,
     .neighbor_changed = hopper_neighbor,
-    .has_comparator_output = ret_true,
+    .has_comparator_output = blk_ret_true,
     .comparator_output = container_comparator,
 };
 
@@ -1985,7 +2145,7 @@ static int dispenser_model(const Block *b, BState s, char *file, int flen, char 
     .neighbor_changed = dispenser_neighbor, \
     .update_tick = dispenser_tick, \
     .tick_rate = dispenser_tick_rate, \
-    .has_comparator_output = ret_true, \
+    .has_comparator_output = blk_ret_true, \
     .comparator_output = container_comparator
 
 static const BlockClass DISPENSER = { .java_name = "BlockDispenser", DISPENSER_COMMON };
@@ -2027,7 +2187,6 @@ static int cmd_set_condition_met(World *w, int x, int y, int z) {
     cmd_set_flag(w, x, y, z, "conditionMet", met);
     return met;
 }
-void nbt_remove(Nbt *c, const char *name);   /* entity.c */
 /* CommandBlockBaseLogic.trigger, on the tile's NBT (readFromNBT / writeToNBT folded in): lastExecution is the saved
  * LastExecution only while UpdateLastExecution is set (else -1), and a second trigger in the same world tick does
  * nothing. "Searge" (any case) answers #itzlipofutzli with SuccessCount 1 and leaves LastExecution alone. Otherwise
@@ -2172,7 +2331,7 @@ static const BlockClass COMMAND_BLOCK = {
     .update_tick = command_tick,
     .tick_rate = command_tick_rate,
     .quantity_dropped = quantity_zero,
-    .has_comparator_output = ret_true,
+    .has_comparator_output = blk_ret_true,
     .comparator_output = command_comparator,
 };
 
@@ -2318,21 +2477,17 @@ static int ph_can_move(PistonHelper *h) {
  * extending, source (shouldHeadBeRendered). progress / lastProgress are kept in memory by tile_tick.c; the update runs
  * from tile_entities_tick, so a moved block becomes real on the second tile tick after the block event (0 -> 0.5 -> 1
  * -> placed), and entities in the way are pushed. */
-void tile_piston_progress(World *w, int x, int y, int z, float *last, float *progress);    /* tile_tick.c */
-void tile_piston_set_progress(World *w, int x, int y, int z, float last, float progress);
 enum { MOVER_PISTON = 2 };   /* MoverType.PISTON ordinal (SELF, PLAYER, PISTON, SHULKER_BOX, SHULKER) */
 
 /* TileEntityPiston.MOVING_ENTITY: the direction of the push in progress, so the moving block itself does not stop
  * the entity it is pushing (addCollissionAABBs). -1 = none. A ThreadLocal in vanilla too: the integrated server and the
  * client both run piston tile updates at once. */
-static __thread int g_piston_moving_dir = -1;
+static SC_THREAD_LOCAL int g_piston_moving_dir = -1;
 
 typedef struct { BState state; Facing facing; int extending, source; float progress, last; } PistonTile;
 
 /* BlockPistonMoving.getTilePistonAt */
-extern __thread int g_collision_state_is_actual;   /* blocks_shapes.c: addCollisionBoxToList's isActualState */
-int  tile_piston_actual(World *w, int x, int y, int z, BState *out);   /* tile_tick.c */
-void tile_piston_set_actual(World *w, int x, int y, int z, BState s);
+extern SC_THREAD_LOCAL int g_collision_state_is_actual;   /* blocks_shapes.c: addCollisionBoxToList's isActualState */
 static int piston_tile_get(World *w, int x, int y, int z, PistonTile *pt) {
     if (BS_ID(world_get_state(w, x, y, z)) != ID_PISTON_EXTENSION) return 0;
     Nbt *t = tile_get(w, x, y, z);
@@ -2435,6 +2590,16 @@ static void pt_fix_within_base(int x, int y, int z, Entity *e, Facing dir, doubl
         pt_entity_move(e, dir, d3, o);
     }
 }
+/* pt_move_entities' entity list, per thread (freed by blocks_redstone_thread_exit when the thread ends) */
+static SC_THREAD_LOCAL Entity **t_push_ents;
+static SC_THREAD_LOCAL int t_push_cap;
+
+void blocks_redstone_thread_exit(void) {   /* world.h */
+    free(t_push_ents);
+    t_push_ents = NULL;
+    t_push_cap = 0;
+}
+
 /* TileEntityPiston.moveCollidedEntities(f) */
 static void pt_move_entities(World *w, int x, int y, int z, const PistonTile *pt, float fnew) {
     Facing dir = pt->extending ? pt->facing : FACE_OPPOSITE[pt->facing];
@@ -2452,14 +2617,16 @@ static void pt_move_entities(World *w, int x, int y, int z, const PistonTile *pt
     double ox = x + ep * FACE_DX[pt->facing], oy = y + ep * FACE_DY[pt->facing], oz = z + ep * FACE_DZ[pt->facing];
     AABB moved = aabb_offset(mm, ox, oy, oz);
     AABB area = aabb_union2(pt_movement_area(moved, dir, d), moved);
-    static __thread Entity **ents;   /* per thread: the client's and the integrated server's tile ticks run at once */
-    static __thread int cap;
+    Entity **ents = t_push_ents;   /* per thread: the client's and the integrated server's tile ticks run at once */
+    int cap = t_push_cap;
     if (!cap) { cap = 128; ents = xmalloc(sizeof *ents * (size_t)cap); }
     int n;
     while ((n = world_entities_in_aabb(w, NULL, area, pt_pushable, NULL, ents, cap)) == cap) {   /* every one of them */
         cap *= 2;
         ents = xrealloc(ents, sizeof *ents * (size_t)cap);
     }
+    t_push_ents = ents;
+    t_push_cap = cap;
     int slime = BS_ID(pt->state) == ID_SLIME;
     for (int i = 0; i < n; i++) {
         Entity *e = ents[i];
@@ -2666,8 +2833,8 @@ static const BlockClass PISTON_BASE = {
     .java_name = "BlockPistonBase",
     .state_from_meta = piston_from_meta,
     .meta_from_state = piston_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .is_top_solid = piston_top_solid,
     .bounding_box = piston_bb,
     .face_shape = piston_face_shape,
@@ -2751,8 +2918,8 @@ static const BlockClass PISTON_EXTENSION = {
     .java_name = "BlockPistonExtension",
     .state_from_meta = head_from_meta,
     .meta_from_state = head_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .is_top_solid = head_top_solid,
     .bounding_box = head_bb,
     .add_collision_boxes = head_add_boxes,
@@ -2812,7 +2979,6 @@ void block_piston_moving_drop(World *w, int x, int y, int z) {
     if (w->is_remote || !piston_tile_get(w, x, y, z, &pt)) return;
     block_drop_as_item(bs_block(pt.state), w, x, y, z, pt.state, 0);
 }
-static RenderType render_invisible(const Block *b, BState s) { UNUSED(b, s); return RENDER_INVISIBLE; }
 static int model_builtin(const Block *b, BState s, char *file, int flen, char *variant, int vlen) {
     UNUSED(b, s, file, flen, variant, vlen);
     return 0;
@@ -2836,13 +3002,13 @@ static const BlockClass PISTON_MOVING = {
     .java_name = "BlockPistonMoving",
     .state_from_meta = head_from_meta,
     .meta_from_state = head_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
-    .render_type = render_invisible,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
+    .render_type = blk_render_invisible,
     .bounding_box = moving_bb,
     .collision_box = moving_collision,
     .add_collision_boxes = moving_add_boxes,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .can_collide_check = collide_check_false,
     .model_location = model_builtin,
     .can_place_at = place_false,
@@ -3115,11 +3281,11 @@ static int rail_meta(const Block *b, BState s) {
 #define RAIL_COMMON \
     .state_from_meta = rail_from_meta, \
     .meta_from_state = rail_meta, \
-    .is_opaque_cube = ret_false, \
-    .is_full_cube = ret_false, \
+    .is_opaque_cube = blk_ret_false, \
+    .is_full_cube = blk_ret_false, \
     .bounding_box = rail_bb, \
-    .collision_box = no_collision, \
-    .face_shape = shape_undefined, \
+    .collision_box = blk_no_collision, \
+    .face_shape = blk_shape_undefined, \
     .can_place_at = rail_can_place, \
     .on_block_added = rail_added, \
     .break_block = rail_break, \
@@ -3130,7 +3296,6 @@ static const BlockClass RAIL_POWERED = { .java_name = "BlockRailPowered", RAIL_C
 
 /* ---- BlockRailDetector: powered while a minecart (EntityMinecart, any kind) is in getDectectionBox, the block inset
  * by 0.2 on the sides and the top */
-Nbt *minecart_command_nbt(Entity *e);                   /* mobs_misc.c: EntityMinecartCommandBlock's logic */
 static int detector_tick_rate(const Block *b, World *w) { UNUSED(b, w); return 20; }
 static int is_minecart(Entity *e, void *ctx) {
     UNUSED(ctx);
@@ -3230,8 +3395,8 @@ static const BlockClass RAIL_DETECTOR = {
     .on_entity_collision = detector_collision,
     .weak_power = button_weak,
     .strong_power = detector_strong,
-    .can_provide_power = ret_true,
-    .has_comparator_output = ret_true,
+    .can_provide_power = blk_ret_true,
+    .has_comparator_output = blk_ret_true,
     .comparator_output = detector_comparator,
 };
 
@@ -3247,7 +3412,7 @@ static Block *reg(int id, const char *name, const BlockClass *cls, const Materia
 }
 
 extern void (*g_blocks_world_closed_hook)(World *w);   /* world.c */
-void blocks_redstone_forget_world(World *w);
+static void blocks_redstone_forget_world(World *w);
 void blocks_register_redstone(void) {
     g_blocks_world_closed_hook = blocks_redstone_forget_world;
     Block *b;
@@ -3552,8 +3717,7 @@ void blocks_register_redstone(void) {
 /* Clears the per-world data kept in this file (redstone torch burnout lists) and in tile_tick.c, when a World is closed
  * (world.c g_blocks_world_closed_hook): vanilla's maps are keyed by the World object, so a World allocated later at the
  * same address must start empty. */
-void tile_tick_forget_world(World *w);   /* tile_tick.c */
-void blocks_redstone_forget_world(World *w) {
+static void blocks_redstone_forget_world(World *w) {
     ToggleList *l = toggles_get(w, 0);
     if (l) { free(l->items); l->items = NULL; l->count = l->cap = 0; }
     tile_tick_forget_world(w);

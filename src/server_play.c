@@ -24,13 +24,9 @@
 #include "maps.h"       /* book_writable_valid / book_apply_sign */
 #include <math.h>
 
-void living_swing_arm(Entity *e, int hand);   /* entity_living.c: EntityLivingBase.swingArm */
-void player_jump(Player *p);                  /* player.c: EntityLivingBase.jump */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-void game_run_command(Game *g, const char *line);      /* commands.c, through game.c */
 
 void (*g_mods_net_server_hook)(const char *player, const uint8_t *data, size_t len);   /* mods.h: sc.net */
 /* mods.h: a mod's named channel (mods_net.c sets it) */
@@ -296,6 +292,9 @@ static void process_player(ServerPlayer *sp, int has_pos, int has_rot, double x,
         sv_player_update_moving(sp);
         return;
     }
+    /* portal.h: a packet whose position is across a portal from the last good one is checked as the move up to the
+     * portal on the near side, and carried through it at the end (portal.c; NULL until the first portal set) */
+    int portal = g_portal_player_packet_hook ? g_portal_player_packet_hook(sp, &x, &y, &z, &yaw, &pitch) : 0;
     double dx = x - sp->first_good[0], dy = y - sp->first_good[1], dz = z - sp->first_good[2];
     double motion = p->e.motionX * p->e.motionX + p->e.motionY * p->e.motionY + p->e.motionZ * p->e.motionZ;
     double moved = dx * dx + dy * dy + dz * dz;
@@ -362,7 +361,11 @@ static void process_player(ServerPlayer *sp, int has_pos, int has_rot, double x,
     sp->last_good[0] = p->e.posX;
     sp->last_good[1] = p->e.posY;
     sp->last_good[2] = p->e.posZ;
+    if (portal && g_portal_player_moved_hook) g_portal_player_moved_hook(sp, portal);
 }
+
+int  (*g_portal_player_packet_hook)(ServerPlayer *sp, double *x, double *y, double *z, float *yaw, float *pitch);
+void (*g_portal_player_moved_hook)(ServerPlayer *sp, int portal);
 
 /* ------------------------------------------------------------------ spectating
  * EntityPlayerMP.setSpectatingEntity: a spectator's attack on an entity (processUseEntity ATTACK ->
@@ -910,355 +913,393 @@ static void process_chat(ServerPlayer *sp, PRead *r) {
     if (sp->chat_spam > 200 && sp->perm_level <= 0) sv_disconnect_tr(sp->c, "disconnect.spam");
 }
 
-/* ------------------------------------------------------------------ dispatch */
-void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
+/* ------------------------------------------------------------------ the PLAY packets sv_handle_play dispatches */
+static void process_confirm_teleport(ServerPlayer *sp, PRead *r) {
     Player *p = sp->p;
-    if (!p) return;
-    switch (id) {
-    case CP_CONFIRM_TELEPORT: {
-        int tid = pr_varint(r);
-        if (!r->err && sp->has_target && tid == sp->teleport_id) {
-            entity_net_set_position_and_rotation(&p->e, sp->target[0], sp->target[1], sp->target[2],
-                                                 p->e.rotationYaw, p->e.rotationPitch);
-            if (sp->invulnerable_dimension_change) {
-                sp->last_good[0] = sp->target[0];
-                sp->last_good[1] = sp->target[1];
-                sp->last_good[2] = sp->target[2];
-                sp->invulnerable_dimension_change = 0;
-            }
-            sp->has_target = 0;
+    int tid = pr_varint(r);
+    if (!r->err && sp->has_target && tid == sp->teleport_id) {
+        entity_net_set_position_and_rotation(&p->e, sp->target[0], sp->target[1], sp->target[2],
+                                             p->e.rotationYaw, p->e.rotationPitch);
+        if (sp->invulnerable_dimension_change) {
+            sp->last_good[0] = sp->target[0];
+            sp->last_good[1] = sp->target[1];
+            sp->last_good[2] = sp->target[2];
+            sp->invulnerable_dimension_change = 0;
+        }
+        sp->has_target = 0;
+    }
+}
+
+static void process_player_ground(ServerPlayer *sp, PRead *r) {
+    int og = pr_u8(r) != 0;
+    if (!r->err) process_player(sp, 0, 0, 0, 0, 0, 0, 0, og);
+}
+
+static void process_player_position(ServerPlayer *sp, PRead *r) {
+    double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+    int og = pr_u8(r) != 0;
+    if (!r->err) process_player(sp, 1, 0, x, y, z, 0, 0, og);
+}
+
+static void process_player_rotation(ServerPlayer *sp, PRead *r) {
+    float yaw = pr_f32(r), pitch = pr_f32(r);
+    int og = pr_u8(r) != 0;
+    if (!r->err) process_player(sp, 0, 1, 0, 0, 0, yaw, pitch, og);
+}
+
+static void process_player_position_rotation(ServerPlayer *sp, PRead *r) {
+    double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+    float yaw = pr_f32(r), pitch = pr_f32(r);
+    int og = pr_u8(r) != 0;
+    if (!r->err) process_player(sp, 1, 1, x, y, z, yaw, pitch, og);
+}
+
+static void process_try_use_item(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    int hand = pr_varint(r);
+    if (r->err || hand < 0 || hand > 1) return;
+    sv_mark_active(sp);
+    ItemStack *st = hand ? &p->offhand : player_held(p);
+    /* PlayerInteractEvent.RightClickItem; a demo past its time answers PASS with a reminder */
+    if (!stack_empty(st) && sv_demo_blocked(sp)) sv_demo_reminder(sp);
+    else if (!stack_empty(st) && mods_event_item_use(p->e.world, &p->e, st->id, hand)) player_use_item(p, hand);
+}
+
+static void process_keep_alive(ServerPlayer *sp, PRead *r) {
+    int64_t key = pr_i64(r);
+    if (r->err) return;
+    if (sp->keepalive_pending && key == sp->keepalive_key) {
+        int ms = (int)((int64_t)(net_time() * 1000.0) - sp->keepalive_time);
+        sp->ping = (sp->ping * 3 + ms) / 4;
+        sp->keepalive_pending = 0;
+    } else if (!g_server.owner[0] || strcmp(g_server.owner, sp->name)) {
+        /* processKeepAlive: an unexpected key drops anybody but the integrated server's owner */
+        sv_disconnect_tr(sp->c, "disconnect.timeout");
+    }
+}
+
+static void process_client_settings(ServerPlayer *sp, PRead *r) {
+    pr_string(r, sp->settings.language, sizeof sp->settings.language, 16);
+    sp->settings.view_distance = pr_u8(r);
+    sp->settings.chat_visibility = pr_varint(r);
+    sp->settings.chat_colors = pr_bool(r);
+    sp->settings.skin_parts = pr_u8(r);
+    sp->settings.main_hand = pr_varint(r);
+}
+
+static void process_held_item_change(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    int slot = pr_i16(r);
+    if (r->err) return;
+    if (slot < 0 || slot >= 9) { sv_warn("%s tried to set an invalid carried item", sp->name); return; }
+    p->current_item = slot;
+    sp->last_held_slot = slot;
+    sv_mark_active(sp);
+}
+
+static void process_animation(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    int hand = pr_varint(r);
+    if (r->err) return;
+    sv_mark_active(sp);
+    /* processAnimation: EntityPlayerMP.swingArm, which is EntityLivingBase.swingArm - not
+     * EntityPlayerSP.swingArm, whose last line tells the server what the client just did */
+    living_swing_arm(&p->e, hand ? 1 : 0);
+    sv_entity_animation(&p->e, hand ? 3 : 0, 0);
+}
+
+static void process_entity_action(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    pr_varint(r);                        /* entity id: always the sender's own */
+    int action = pr_varint(r);
+    int aux = pr_varint(r);              /* auxData (horse jump power) */
+    if (r->err) return;
+    sv_mark_active(sp);
+    switch (action) {
+    case EA_START_SNEAKING: p->e.sneaking = 1; break;
+    case EA_STOP_SNEAKING:  p->e.sneaking = 0; break;
+    case EA_START_SPRINTING: p->e.sprinting = 1; break;
+    case EA_STOP_SPRINTING:  p->e.sprinting = 0; break;
+    case EA_STOP_SLEEPING:
+        if (p->sleeping) {
+            player_wake_up_ex(p, 0, 1);   /* wakeUpPlayer(false, true, true) */
+            /* wakeUpPlayer moves the player: the client is told where it ended up */
+            sp->has_target = 1;
+            sp->target[0] = p->e.posX;
+            sp->target[1] = p->e.posY;
+            sp->target[2] = p->e.posZ;
         }
         break;
-    }
-    case CP_PLAYER: {
-        int og = pr_u8(r) != 0;
-        if (!r->err) process_player(sp, 0, 0, 0, 0, 0, 0, 0, og);
+    case EA_START_RIDING_JUMP:
+        /* IJumpingMount.handleStartJump, which for a horse is setJumpPower */
+        if (p->e.riding && aux > 0) horse_set_jump_power(p->e.riding, aux);
         break;
-    }
-    case CP_PLAYER_POSITION: {
-        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
-        int og = pr_u8(r) != 0;
-        if (!r->err) process_player(sp, 1, 0, x, y, z, 0, 0, og);
+    case EA_STOP_RIDING_JUMP:
+        if (p->e.riding) horse_set_jump_power(p->e.riding, -1);
         break;
-    }
-    case CP_PLAYER_ROTATION: {
-        float yaw = pr_f32(r), pitch = pr_f32(r);
-        int og = pr_u8(r) != 0;
-        if (!r->err) process_player(sp, 0, 1, 0, 0, 0, yaw, pitch, og);
+    case EA_OPEN_INVENTORY:
+        /* AbstractHorse.openGUI: the saddle / armour / chest window of the mount being ridden */
+        if (p->e.riding) horse_open_inventory(p->e.riding, &p->e);
         break;
-    }
-    case CP_PLAYER_POSITION_ROTATION: {
-        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
-        float yaw = pr_f32(r), pitch = pr_f32(r);
-        int og = pr_u8(r) != 0;
-        if (!r->err) process_player(sp, 1, 1, x, y, z, yaw, pitch, og);
+    case EA_START_FALL_FLYING:
+        /* setElytraFlying when falling through the air (not in water, not already gliding) with a usable
+         * elytra on; clearElytraFlying otherwise */
+        if (!p->e.onGround && p->e.motionY < 0.0 && !entity_is_elytra_flying(&p->e) && !p->e.inWater) {
+            if (elytra_is_usable(&p->armor[2]) && entity_living(&p->e)) entity_living(&p->e)->fall_flying = 1;
+        } else if (entity_living(&p->e)) {
+            entity_living(&p->e)->fall_flying = 0;
+        }
         break;
+    default: break;
     }
+}
+
+static void process_player_abilities(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    /* CPacketPlayerAbilities: the flags byte, flySpeed, walkSpeed. processPlayerAbilities takes only isFlying
+     * from it (and only while allowFlying); the speeds and the other flags are the client's to report, not to set */
+    int flags = pr_i8(r);
+    pr_f32(r);
+    pr_f32(r);
+    if (r->err) return;
+    p->is_flying = (flags & 2) && p->allow_flying;
+}
+
+static void process_creative_inventory_action(ServerPlayer *sp, PRead *r) {
+    int slot = pr_i16(r);
+    ItemStack st = pr_slot(r);
+    if (r->err) { stack_free(&st); return; }
+    sv_window_creative(sp, slot, st);
+}
+
+static void process_update_sign(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    char lines[4][384 * 4 + 1];   /* CPacketUpdateSign: 384 chars, up to 4 UTF-8 bytes each */
+    for (int i = 0; i < 4; i++) pr_string(r, lines[i], sizeof lines[i], 384);
+    if (r->err) return;
+    Nbt *te = tile_get(p->e.world, x, y, z);
+    if (te && !strcmp(nbt_string(te, "id", ""), "minecraft:sign")) {
+        /* TileEntitySign.getIsEditable / getPlayer: only the sign this player was given the editor for */
+        if (!sp->sign_editing || sp->sign_x != x || sp->sign_y != y || sp->sign_z != z) {
+            sv_log("Player %s just tried to change non-editable sign", sp->name);
+            return;
+        }
+        static const char *const KEYS[4] = {"Text1", "Text2", "Text3", "Text4"};
+        for (int i = 0; i < 4; i++) {
+            Buf b = {0};
+            net_strip_formatting(lines[i]);   /* TextFormatting.getTextWithoutFormattingCodes */
+            pw_bytes(&b, (const uint8_t *)"{\"text\":", 8);
+            sv_json_escape(&b, lines[i]);
+            pw_u8(&b, '}');
+            pw_u8(&b, 0);
+            nbt_set_string(te, KEYS[i], (const char *)b.data);
+            buf_free(&b);
+        }
+        sv_chunkmap_block_changed(p->e.world, x, y, z);
+    }
+    sp->sign_editing = 0;
+}
+
+static void process_close_window(ServerPlayer *sp, PRead *r) {
+    pr_u8(r);
+    if (!r->err) sv_window_close_packet(sp);
+}
+
+static void process_confirm_transaction(ServerPlayer *sp, PRead *r) {
+    int window = pr_i8(r);               /* readByte: compared with Container.windowId as it is */
+    int action = pr_i16(r);
+    int accepted = pr_bool(r);           /* readByte() != 0, which processConfirmTransaction never looks at */
+    if (!r->err) sv_window_confirm(sp, window, action, accepted);
+}
+
+static void process_custom_payload(ServerPlayer *sp, PRead *r) {
+    char channel[64];
+    pr_string(r, channel, sizeof channel, 20);
+    if (r->err) return;
+    if (!strcmp(channel, "SC|net")) {
+        /* a mod's message (sc.net): the mod layer reads the rest of the payload */
+        if (g_mods_net_server_hook) g_mods_net_server_hook(sp->name, r->data + r->pos, r->len - r->pos);
+    } else if (g_mods_channel_server_hook && g_mods_channel_server_hook(sp, channel, r->data + r->pos, r->len - r->pos)) {
+        /* a mod's own channel (Forge's NetworkRegistry, sc.net.channel) */
+    } else if (!strcmp(channel, "MC|Brand")) {
+        char brand[64];
+        pr_string(r, brand, sizeof brand, 32);
+        if (!r->err) sv_log("%s is using client brand %s", sp->name, brand);
+    } else if (!strcmp(channel, "MC|TrSel")) {
+        int index = pr_i32(r);
+        if (!r->err) sv_window_trade_select(sp, index);
+    } else if (!strcmp(channel, "MC|Beacon")) {
+        int primary = pr_i32(r), secondary = pr_i32(r);
+        if (!r->err) sv_window_beacon(sp, primary, secondary);
+    } else if (!strcmp(channel, "MC|AutoCmd")) {
+        sv_payload_auto_cmd(sp, r);
+    } else if (!strcmp(channel, "MC|AdvCmd")) {
+        sv_payload_adv_cmd(sp, r);
+    } else if (!strcmp(channel, "MC|Struct")) {
+        sv_payload_struct(sp, r);
+    } else if (!strcmp(channel, "MC|BEdit") || !strcmp(channel, "MC|BSign")) {
+        sv_payload_book(sp, r, channel[4] == 'S');
+    } else if (!strcmp(channel, "MC|PickItem")) {
+        sv_payload_pick_item(sp, r);
+    } else if (!strcmp(channel, "MC|ItemName")) {
+        /* the payload may be empty, which updateItemName reads as "" */
+        char name[160] = "";
+        if (pr_remaining(r) >= 1) pr_string(r, name, sizeof name, 32767);
+        if (!r->err) {
+            char filtered[160];
+            if (sv_filter_item_name(name, filtered, sizeof filtered)) sv_window_item_name(sp, filtered);
+        }
+    }
+    /* every other MC|... channel belongs to a later slice */
+}
+
+static void process_client_status(ServerPlayer *sp, PRead *r) {
+    int action = pr_varint(r);
+    if (r->err) return;
+    sv_mark_active(sp);
+    if (action == 0) {
+        /* PERFORM_RESPAWN. Two callers: the "Respawn" button of GuiGameOver, which is only honoured for a
+         * player that really is dead, and the credits screen the End's exit portal put up (queuedEndExit),
+         * which recreates the player with its inventory (conqueredEnd). */
+        if (sp->queued_end_exit) {
+            sp->queued_end_exit = 0;
+            sv_respawn(sp, 1);
+        } else if (sp->p && (sp->p->dead || sp->p->e.health <= 0.0f)) {
+            sv_respawn(sp, 0);
+            /* MinecraftServer.isHardcore: the recreated player is a spectator, and spectators stop generating */
+            World *ow = sv_world(0);
+            if (sp->p && ow && ow->info.hardcore) {
+                sv_player_set_game_type(sp, 3);
+                if (sp->p->e.world) gamerule_set(sp->p->e.world, "spectatorsGenerateChunks", "false");
+            }
+        }
+    } else if (action == 1) {
+        sv_send_statistics(sp);
+    }
+}
+
+static void process_enchant_item(ServerPlayer *sp, PRead *r) {
+    int window = pr_i8(r);
+    int button = pr_i8(r);
+    if (!r->err) sv_window_enchant(sp, window, button);
+}
+
+static void process_place_recipe(ServerPlayer *sp, PRead *r) {
+    int window = pr_i8(r);
+    int recipe = pr_varint(r);
+    int make_all = pr_bool(r);
+    if (!r->err) sv_window_place_recipe(sp, window, recipe, make_all);
+}
+
+static void process_recipe_info(ServerPlayer *sp, PRead *r) {
+    /* CPacketRecipeInfo carries either one shown recipe or the two book settings */
+    int purpose = pr_varint(r);
+    if (r->err) return;
+    if (purpose == 0) {
+        int id = pr_i32(r);
+        if (!r->err) sv_recipe_info_by_id(sp, id);
+    } else {
+        int gui_open = pr_bool(r), filtering = pr_bool(r);
+        if (!r->err) sv_recipe_info(sp, 0, NULL, gui_open, filtering);
+    }
+}
+
+static void process_seen_advancements(ServerPlayer *sp, PRead *r) {
+    /* Action OPENED_TAB carries the tab id, CLOSED_SCREEN carries nothing (and does nothing) */
+    int action = pr_varint(r);
+    if (r->err || action != 0) return;
+    char tab[128];
+    pr_string(r, tab, sizeof tab, 32767);
+    if (!r->err) sv_select_advancement_tab(sp, tab);
+}
+
+static void process_steer_boat(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    /* EntityBoat.setPaddleState */
+    int left = pr_bool(r), right = pr_bool(r);
+    if (r->err) return;
+    if (p->e.riding && entity_is_type(p->e.riding, "boat")) {
+        entity_set_int(p->e.riding, "boat.paddle_left_moving", left);
+        entity_set_int(p->e.riding, "boat.paddle_right_moving", right);
+    }
+}
+
+static void process_input(ServerPlayer *sp, PRead *r) {
+    Player *p = sp->p;
+    /* EntityPlayerMP.setEntityActionState: only while riding */
+    float strafe = pr_f32(r), forward = pr_f32(r);
+    int flags = pr_u8(r);
+    if (r->err) return;
+    if (p->e.riding) {
+        if (strafe >= -1.0f && strafe <= 1.0f) p->e.moveStrafing = strafe;
+        if (forward >= -1.0f && forward <= 1.0f) p->e.moveForward = forward;
+        p->e.isJumping = (flags & 1) != 0;
+        p->e.sneaking = (flags & 2) != 0;
+    }
+}
+
+static void process_spectate(ServerPlayer *sp, PRead *r) {
+    uint8_t uuid[16];
+    pr_uuid(r, uuid);
+    if (!r->err) sv_spectate(sp, uuid);
+}
+
+static void process_tab_complete(ServerPlayer *sp, PRead *r) {
+    /* NetHandlerPlayServer.processTabComplete: the completions go back as one SPacketTabComplete */
+    char text[32768];
+    pr_string(r, text, sizeof text, 32767);
+    int assume_command = pr_bool(r), has_pos = pr_bool(r);
+    int pos[3] = {0, 0, 0};
+    if (has_pos) pr_position(r, &pos[0], &pos[1], &pos[2]);
+    if (r->err) return;
+    static char words[64][64];
+    int n = commands_tab_complete_remote(g_server.g, sp, text, assume_command, has_pos ? pos : NULL, words, 64);
+    Buf b = {0};
+    pw_varint(&b, n);
+    for (int i = 0; i < n; i++) pw_string(&b, words[i]);
+    sv_pkt(sp, SP_TAB_COMPLETE, &b);
+}
+
+/* NetHandlerPlayServer's dispatch: one process_<packet> per packet (above, and the longer ones earlier in the file),
+ * each for a player that is there (sp->p). A switch, not a table of function pointers: the handlers are static and
+ * inline into it. */
+void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
+    if (!sp->p) return;
+    switch (id) {
+    case CP_CONFIRM_TELEPORT: process_confirm_teleport(sp, r); break;
+    case CP_PLAYER: process_player_ground(sp, r); break;
+    case CP_PLAYER_POSITION: process_player_position(sp, r); break;
+    case CP_PLAYER_ROTATION: process_player_rotation(sp, r); break;
+    case CP_PLAYER_POSITION_ROTATION: process_player_position_rotation(sp, r); break;
     case CP_PLAYER_DIGGING: process_digging(sp, r); break;
     case CP_TRY_USE_ITEM_ON_BLOCK: process_use_on_block(sp, r); break;
-    case CP_TRY_USE_ITEM: {
-        int hand = pr_varint(r);
-        if (r->err || hand < 0 || hand > 1) break;
-        sv_mark_active(sp);
-        ItemStack *st = hand ? &p->offhand : player_held(p);
-        /* PlayerInteractEvent.RightClickItem; a demo past its time answers PASS with a reminder */
-        if (!stack_empty(st) && sv_demo_blocked(sp)) sv_demo_reminder(sp);
-        else if (!stack_empty(st) && mods_event_item_use(p->e.world, &p->e, st->id, hand)) player_use_item(p, hand);
-        break;
-    }
+    case CP_TRY_USE_ITEM: process_try_use_item(sp, r); break;
     case CP_CHAT: process_chat(sp, r); break;
-    case CP_KEEP_ALIVE: {
-        int64_t key = pr_i64(r);
-        if (r->err) break;
-        if (sp->keepalive_pending && key == sp->keepalive_key) {
-            int ms = (int)((int64_t)(net_time() * 1000.0) - sp->keepalive_time);
-            sp->ping = (sp->ping * 3 + ms) / 4;
-            sp->keepalive_pending = 0;
-        } else if (!g_server.owner[0] || strcmp(g_server.owner, sp->name)) {
-            /* processKeepAlive: an unexpected key drops anybody but the integrated server's owner */
-            sv_disconnect_tr(sp->c, "disconnect.timeout");
-        }
-        break;
-    }
-    case CP_CLIENT_SETTINGS: {
-        pr_string(r, sp->settings.language, sizeof sp->settings.language, 16);
-        sp->settings.view_distance = pr_u8(r);
-        sp->settings.chat_visibility = pr_varint(r);
-        sp->settings.chat_colors = pr_bool(r);
-        sp->settings.skin_parts = pr_u8(r);
-        sp->settings.main_hand = pr_varint(r);
-        break;
-    }
-    case CP_HELD_ITEM_CHANGE: {
-        int slot = pr_i16(r);
-        if (r->err) break;
-        if (slot < 0 || slot >= 9) { sv_warn("%s tried to set an invalid carried item", sp->name); break; }
-        p->current_item = slot;
-        sp->last_held_slot = slot;
-        sv_mark_active(sp);
-        break;
-    }
-    case CP_ANIMATION: {
-        int hand = pr_varint(r);
-        if (r->err) break;
-        sv_mark_active(sp);
-        /* processAnimation: EntityPlayerMP.swingArm, which is EntityLivingBase.swingArm - not
-         * EntityPlayerSP.swingArm, whose last line tells the server what the client just did */
-        living_swing_arm(&p->e, hand ? 1 : 0);
-        sv_entity_animation(&p->e, hand ? 3 : 0, 0);
-        break;
-    }
-    case CP_ENTITY_ACTION: {
-        pr_varint(r);                        /* entity id: always the sender's own */
-        int action = pr_varint(r);
-        int aux = pr_varint(r);              /* auxData (horse jump power) */
-        if (r->err) break;
-        sv_mark_active(sp);
-        switch (action) {
-        case EA_START_SNEAKING: p->e.sneaking = 1; break;
-        case EA_STOP_SNEAKING:  p->e.sneaking = 0; break;
-        case EA_START_SPRINTING: p->e.sprinting = 1; break;
-        case EA_STOP_SPRINTING:  p->e.sprinting = 0; break;
-        case EA_STOP_SLEEPING:
-            if (p->sleeping) {
-                player_wake_up_ex(p, 0, 1);   /* wakeUpPlayer(false, true, true) */
-                /* wakeUpPlayer moves the player: the client is told where it ended up */
-                sp->has_target = 1;
-                sp->target[0] = p->e.posX;
-                sp->target[1] = p->e.posY;
-                sp->target[2] = p->e.posZ;
-            }
-            break;
-        case EA_START_RIDING_JUMP:
-            /* IJumpingMount.handleStartJump, which for a horse is setJumpPower */
-            if (p->e.riding && aux > 0) horse_set_jump_power(p->e.riding, aux);
-            break;
-        case EA_STOP_RIDING_JUMP:
-            if (p->e.riding) horse_set_jump_power(p->e.riding, -1);
-            break;
-        case EA_OPEN_INVENTORY:
-            /* AbstractHorse.openGUI: the saddle / armour / chest window of the mount being ridden */
-            if (p->e.riding) horse_open_inventory(p->e.riding, &p->e);
-            break;
-        case EA_START_FALL_FLYING:
-            /* setElytraFlying when falling through the air (not in water, not already gliding) with a usable
-             * elytra on; clearElytraFlying otherwise */
-            if (!p->e.onGround && p->e.motionY < 0.0 && !entity_is_elytra_flying(&p->e) && !p->e.inWater) {
-                if (elytra_is_usable(&p->armor[2]) && entity_living(&p->e)) entity_living(&p->e)->fall_flying = 1;
-            } else if (entity_living(&p->e)) {
-                entity_living(&p->e)->fall_flying = 0;
-            }
-            break;
-        default: break;
-        }
-        break;
-    }
-    case CP_PLAYER_ABILITIES: {
-        /* CPacketPlayerAbilities: the flags byte, flySpeed, walkSpeed. processPlayerAbilities takes only isFlying
-         * from it (and only while allowFlying); the speeds and the other flags are the client's to report, not to set */
-        int flags = pr_i8(r);
-        pr_f32(r);
-        pr_f32(r);
-        if (r->err) break;
-        p->is_flying = (flags & 2) && p->allow_flying;
-        break;
-    }
-    case CP_CREATIVE_INVENTORY_ACTION: {
-        int slot = pr_i16(r);
-        ItemStack st = pr_slot(r);
-        if (r->err) { stack_free(&st); break; }
-        sv_window_creative(sp, slot, st);
-        break;
-    }
-    case CP_UPDATE_SIGN: {
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        char lines[4][384 * 4 + 1];   /* CPacketUpdateSign: 384 chars, up to 4 UTF-8 bytes each */
-        for (int i = 0; i < 4; i++) pr_string(r, lines[i], sizeof lines[i], 384);
-        if (r->err) break;
-        Nbt *te = tile_get(p->e.world, x, y, z);
-        if (te && !strcmp(nbt_string(te, "id", ""), "minecraft:sign")) {
-            /* TileEntitySign.getIsEditable / getPlayer: only the sign this player was given the editor for */
-            if (!sp->sign_editing || sp->sign_x != x || sp->sign_y != y || sp->sign_z != z) {
-                sv_log("Player %s just tried to change non-editable sign", sp->name);
-                break;
-            }
-            static const char *const KEYS[4] = {"Text1", "Text2", "Text3", "Text4"};
-            for (int i = 0; i < 4; i++) {
-                Buf b = {0};
-                net_strip_formatting(lines[i]);   /* TextFormatting.getTextWithoutFormattingCodes */
-                pw_bytes(&b, (const uint8_t *)"{\"text\":", 8);
-                sv_json_escape(&b, lines[i]);
-                pw_u8(&b, '}');
-                pw_u8(&b, 0);
-                nbt_set_string(te, KEYS[i], (const char *)b.data);
-                buf_free(&b);
-            }
-            sv_chunkmap_block_changed(p->e.world, x, y, z);
-        }
-        sp->sign_editing = 0;
-        break;
-    }
-    case CP_CLOSE_WINDOW: {
-        pr_u8(r);
-        if (!r->err) sv_window_close_packet(sp);
-        break;
-    }
+    case CP_KEEP_ALIVE: process_keep_alive(sp, r); break;
+    case CP_CLIENT_SETTINGS: process_client_settings(sp, r); break;
+    case CP_HELD_ITEM_CHANGE: process_held_item_change(sp, r); break;
+    case CP_ANIMATION: process_animation(sp, r); break;
+    case CP_ENTITY_ACTION: process_entity_action(sp, r); break;
+    case CP_PLAYER_ABILITIES: process_player_abilities(sp, r); break;
+    case CP_CREATIVE_INVENTORY_ACTION: process_creative_inventory_action(sp, r); break;
+    case CP_UPDATE_SIGN: process_update_sign(sp, r); break;
+    case CP_CLOSE_WINDOW: process_close_window(sp, r); break;
     case CP_CLICK_WINDOW: sv_window_click(sp, r); break;
-    case CP_CONFIRM_TRANSACTION: {
-        int window = pr_i8(r);               /* readByte: compared with Container.windowId as it is */
-        int action = pr_i16(r);
-        int accepted = pr_bool(r);           /* readByte() != 0, which processConfirmTransaction never looks at */
-        if (!r->err) sv_window_confirm(sp, window, action, accepted);
-        break;
-    }
-    case CP_CUSTOM_PAYLOAD: {
-        char channel[64];
-        pr_string(r, channel, sizeof channel, 20);
-        if (r->err) break;
-        if (!strcmp(channel, "SC|net")) {
-            /* a mod's message (sc.net): the mod layer reads the rest of the payload */
-            if (g_mods_net_server_hook) g_mods_net_server_hook(sp->name, r->data + r->pos, r->len - r->pos);
-        } else if (g_mods_channel_server_hook && g_mods_channel_server_hook(sp, channel, r->data + r->pos, r->len - r->pos)) {
-            /* a mod's own channel (Forge's NetworkRegistry, sc.net.channel) */
-        } else if (!strcmp(channel, "MC|Brand")) {
-            char brand[64];
-            pr_string(r, brand, sizeof brand, 32);
-            if (!r->err) sv_log("%s is using client brand %s", sp->name, brand);
-        } else if (!strcmp(channel, "MC|TrSel")) {
-            int index = pr_i32(r);
-            if (!r->err) sv_window_trade_select(sp, index);
-        } else if (!strcmp(channel, "MC|Beacon")) {
-            int primary = pr_i32(r), secondary = pr_i32(r);
-            if (!r->err) sv_window_beacon(sp, primary, secondary);
-        } else if (!strcmp(channel, "MC|AutoCmd")) {
-            sv_payload_auto_cmd(sp, r);
-        } else if (!strcmp(channel, "MC|AdvCmd")) {
-            sv_payload_adv_cmd(sp, r);
-        } else if (!strcmp(channel, "MC|Struct")) {
-            sv_payload_struct(sp, r);
-        } else if (!strcmp(channel, "MC|BEdit") || !strcmp(channel, "MC|BSign")) {
-            sv_payload_book(sp, r, channel[4] == 'S');
-        } else if (!strcmp(channel, "MC|PickItem")) {
-            sv_payload_pick_item(sp, r);
-        } else if (!strcmp(channel, "MC|ItemName")) {
-            /* the payload may be empty, which updateItemName reads as "" */
-            char name[160] = "";
-            if (pr_remaining(r) >= 1) pr_string(r, name, sizeof name, 32767);
-            if (!r->err) {
-                char filtered[160];
-                if (sv_filter_item_name(name, filtered, sizeof filtered)) sv_window_item_name(sp, filtered);
-            }
-        }
-        break;                               /* every other MC|... channel belongs to a later slice */
-    }
-    case CP_CLIENT_STATUS: {
-        int action = pr_varint(r);
-        if (r->err) break;
-        sv_mark_active(sp);
-        if (action == 0) {
-            /* PERFORM_RESPAWN. Two callers: the "Respawn" button of GuiGameOver, which is only honoured for a
-             * player that really is dead, and the credits screen the End's exit portal put up (queuedEndExit),
-             * which recreates the player with its inventory (conqueredEnd). */
-            if (sp->queued_end_exit) {
-                sp->queued_end_exit = 0;
-                sv_respawn(sp, 1);
-            } else if (sp->p && (sp->p->dead || sp->p->e.health <= 0.0f)) {
-                sv_respawn(sp, 0);
-                /* MinecraftServer.isHardcore: the recreated player is a spectator, and spectators stop generating */
-                World *ow = sv_world(0);
-                if (sp->p && ow && ow->info.hardcore) {
-                    sv_player_set_game_type(sp, 3);
-                    if (sp->p->e.world) gamerule_set(sp->p->e.world, "spectatorsGenerateChunks", "false");
-                }
-            }
-        } else if (action == 1) {
-            sv_send_statistics(sp);
-        }
-        break;
-    }
+    case CP_CONFIRM_TRANSACTION: process_confirm_transaction(sp, r); break;
+    case CP_CUSTOM_PAYLOAD: process_custom_payload(sp, r); break;
+    case CP_CLIENT_STATUS: process_client_status(sp, r); break;
     case CP_USE_ENTITY: process_use_entity(sp, r); break;
-    case CP_ENCHANT_ITEM: {
-        int window = pr_i8(r);
-        int button = pr_i8(r);
-        if (!r->err) sv_window_enchant(sp, window, button);
-        break;
-    }
-    case CP_PLACE_RECIPE: {
-        int window = pr_i8(r);
-        int recipe = pr_varint(r);
-        int make_all = pr_bool(r);
-        if (!r->err) sv_window_place_recipe(sp, window, recipe, make_all);
-        break;
-    }
-    case CP_RECIPE_INFO: {
-        /* CPacketRecipeInfo carries either one shown recipe or the two book settings */
-        int purpose = pr_varint(r);
-        if (r->err) break;
-        if (purpose == 0) {
-            int id = pr_i32(r);
-            if (!r->err) sv_recipe_info_by_id(sp, id);
-        } else {
-            int gui_open = pr_bool(r), filtering = pr_bool(r);
-            if (!r->err) sv_recipe_info(sp, 0, NULL, gui_open, filtering);
-        }
-        break;
-    }
-    case CP_SEEN_ADVANCEMENTS: {
-        /* Action OPENED_TAB carries the tab id, CLOSED_SCREEN carries nothing (and does nothing) */
-        int action = pr_varint(r);
-        if (r->err || action != 0) break;
-        char tab[128];
-        pr_string(r, tab, sizeof tab, 32767);
-        if (!r->err) sv_select_advancement_tab(sp, tab);
-        break;
-    }
+    case CP_ENCHANT_ITEM: process_enchant_item(sp, r); break;
+    case CP_PLACE_RECIPE: process_place_recipe(sp, r); break;
+    case CP_RECIPE_INFO: process_recipe_info(sp, r); break;
+    case CP_SEEN_ADVANCEMENTS: process_seen_advancements(sp, r); break;
     case CP_VEHICLE_MOVE: process_vehicle_move(sp, r); break;
-    case CP_STEER_BOAT: {
-        /* EntityBoat.setPaddleState */
-        int left = pr_bool(r), right = pr_bool(r);
-        if (r->err) break;
-        if (p->e.riding && entity_is_type(p->e.riding, "boat")) {
-            entity_set_int(p->e.riding, "boat.paddle_left_moving", left);
-            entity_set_int(p->e.riding, "boat.paddle_right_moving", right);
-        }
-        break;
-    }
-    case CP_INPUT: {
-        /* EntityPlayerMP.setEntityActionState: only while riding */
-        float strafe = pr_f32(r), forward = pr_f32(r);
-        int flags = pr_u8(r);
-        if (r->err) break;
-        if (p->e.riding) {
-            if (strafe >= -1.0f && strafe <= 1.0f) p->e.moveStrafing = strafe;
-            if (forward >= -1.0f && forward <= 1.0f) p->e.moveForward = forward;
-            p->e.isJumping = (flags & 1) != 0;
-            p->e.sneaking = (flags & 2) != 0;
-        }
-        break;
-    }
-    case CP_SPECTATE: {
-        uint8_t uuid[16];
-        pr_uuid(r, uuid);
-        if (!r->err) sv_spectate(sp, uuid);
-        break;
-    }
-    case CP_TAB_COMPLETE: {
-        /* NetHandlerPlayServer.processTabComplete: the completions go back as one SPacketTabComplete */
-        char text[32768];
-        pr_string(r, text, sizeof text, 32767);
-        int assume_command = pr_bool(r), has_pos = pr_bool(r);
-        int pos[3] = {0, 0, 0};
-        if (has_pos) pr_position(r, &pos[0], &pos[1], &pos[2]);
-        if (r->err) break;
-        static char words[64][64];
-        int n = commands_tab_complete_remote(g_server.g, sp, text, assume_command, has_pos ? pos : NULL, words, 64);
-        Buf b = {0};
-        pw_varint(&b, n);
-        for (int i = 0; i < n; i++) pw_string(&b, words[i]);
-        sv_pkt(sp, SP_TAB_COMPLETE, &b);
-        break;
-    }
+    case CP_STEER_BOAT: process_steer_boat(sp, r); break;
+    case CP_INPUT: process_input(sp, r); break;
+    case CP_SPECTATE: process_spectate(sp, r); break;
+    case CP_TAB_COMPLETE: process_tab_complete(sp, r); break;
     /* NetHandlerPlayServer.handleResourcePackStatus does nothing with the answer either */
     case CP_RESOURCE_PACK_STATUS:
         break;

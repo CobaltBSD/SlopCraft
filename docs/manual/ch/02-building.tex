@@ -7,6 +7,10 @@ The build needs a C99 compiler; on Unix the X11 and OpenGL development files plu
 platform, the four system libraries of \S\ref{sec:syslibs} --- zlib, OpenSSL or LibreSSL, libpng and
 libogg/libvorbis. There are no other required ones: everything else the client reads is decoded by code in
 \src{src/}. Two more, libdeflate and libspng, are optional and only make it faster (\S\ref{sec:fastlibs}).
+The terminal front end (\texttt{make tty}, \S\ref{sec:ttybuild}) needs one more on Unix: a wide-character
+curses, which is ncurses everywhere it matters --- in base on OpenBSD (\texttt{libcurses}, ncurses~5.7) and
+FreeBSD, \texttt{libncurses-dev} on Debian and Ubuntu, \texttt{ncurses-devel} on Fedora, \texttt{ncurses} from
+pkgsrc on NetBSD (whose own base \texttt{libcurses} also builds).
 
 \begin{longtable}{@{}lll@{}}
 \toprule
@@ -30,14 +34,24 @@ make -j8              # eight jobs; plain make already runs one job per CPU
                       #   when the make has -j (see "Which makes" below)
 make headless         # build/slopcraft-headless: no window system, no GL
 make tty              # build/slopcraft-tty: no window system either, but a picture
-make forge            # the same client plus the optional Forge layer (Chapter 19); needs a JDK
+make drm              # build/slopcraft-drm: Linux or OpenBSD on a bare console
+make FORGE=yes        # any client target with the Forge layer required (Chapter 19); needs a JDK
+make FORGE=no tty     # ... or left out; FORGE=auto, the default, takes it when there is a JDK
 make release          # the same client with -O3 and link-time optimisation
 make pgo              # release plus profile-guided optimisation (a training run)
 make check            # the test suites against what was built (Chapter 17); builds nothing
+make check ASAN=1     # the same under AddressSanitizer, its objects in build/asan (Chapter 17)
 make install          # Unix: install what was built (below); builds nothing
 make clean
 make docs             # the manual; not part of the default target
+make assets           # the game files from Mojang's servers, once (below); builds nothing
 \end{lstlisting}
+
+\noindent A tree that has been built still cannot be played: the game files a vanilla installation has --- the
+client jar's default resources, the asset index and its objects --- are Mojang's, and are not in the repository.
+\texttt{make assets} has the client just built download them from Mojang's public servers into the tree, each file
+checked against its SHA-1 (\S\ref{sec:fetch-assets}); \texttt{make assets LIBRARIES=1} adds the client's libraries
+under \src{libraries/}, which the Forge layer's full build reads (Chapter~\ref{ch:forge}).
 
 The \src{Makefile} is strictly POSIX --- no conditionals, no wildcards, no \texttt{\$(shell)}, none of GNU make's
 functions, no pattern rules and no \texttt{\$\textasciicircum} --- so OpenBSD's own \texttt{make} builds it, and so
@@ -58,6 +72,13 @@ make netbsd           # Xlib + GLX + sndio, X11 from /usr/X11R7 and pkgsrc from 
 \noindent NetBSD's run-time linker searches neither \src{/usr/X11R7/lib} nor \src{/usr/pkg/lib}, so that target
 records both in the binary with \texttt{-Wl,-R}, as pkgsrc's own builds do; FreeBSD's already searches
 \src{/usr/local/lib}. The headless, terminal and server front ends take the same directories on each BSD.
+
+All of that knowledge is in one place, \src{tools/gen/frontend.sh}, which every front end's recipe runs with its
+own name and evals (the Makefile's \texttt{FRONTEND} fragment): which platform target \texttt{uname} means, the
+bundled toolchain put first on \texttt{PATH} on Windows and the compiler found there, the executable's name, the
+audio backend (and \texttt{AUDIO=}), and each system's include and library directories and feature-test macros.
+On Unix \src{tests/run.sh} reads the same table, so the suites are compiled with the directories and the audio
+backend the client is. A port to another system starts there; the script's header lists what each target is told.
 
 \noindent Every macro can be overridden on the command line, and the override is passed through to the second make
 untouched; only the ones left alone are filled in by the detection:
@@ -92,8 +113,20 @@ Running \texttt{make exe} with all of the macros set builds exactly one front en
 recursion at all.
 
 Objects are built beside their sources rather than under \src{build/obj}, because a POSIX inference rule cannot put
-them anywhere else; the headless tests link \texttt{\$(find src -name '*.o')} for the same reason. Every object
-depends on every header, so touching a header rebuilds the tree and touching one source rebuilds one object.
+them anywhere else; the test suites (\src{tests/run.sh}) and the tools that link the engine
+(\src{tests/testworlds.sh}, \src{tests/oracle/run.sh}) take \src{src/*.o}, \src{src/forge/*.o} and \src{src/tls/*.o}
+for the same reason, with the flags the build recorded (\S\ref{sec:tree}). Every object depends on every header, so
+touching a header rebuilds the tree and touching one source rebuilds one object.
+
+The one build that does put objects elsewhere is the AddressSanitizer one, \texttt{make check ASAN=1}
+(\S\ref{sec:asan}), and it is not done by make: \src{tests/run.sh} compiles every object the last build left once
+more, from its source and with the flags in \src{build/.cflags} plus \texttt{-fsanitize=address
+-fno-omit-frame-pointer}, into \src{build/asan/src}, so the instrumented objects never meet the plain ones and
+neither build has to be redone after the other. Which compiler and, on Windows, which runtime DLL is
+\src{tools/gen/frontend.sh}'s answer for its \texttt{asan} target: clang or gcc on Unix, which link the runtime
+in, and on Windows clang with compiler-rt --- the bundled llvm-mingw has it --- whose
+\src{libclang\_rt.asan\_dynamic-x86\_64.dll} is copied next to each instrumented executable, since Windows looks
+for a DLL beside the executable before anywhere on \texttt{PATH}.
 
 \subsection{Which makes}
 \label{sec:whichmake}
@@ -105,8 +138,8 @@ Makefile runs the Java half as \texttt{\$(MAKE) -f java/Makefile ROOT=.} and the
 \texttt{cd docs/manual \&\& \$(MAKE)}), and \texttt{\$<} only in the one inference rule.
 
 That is tested, not assumed. On Windows, every target that builds there --- \texttt{make}, \texttt{windows},
-\texttt{forge} (with the full Java shim and the test mods), \texttt{headless}, \texttt{server},
-\texttt{server-check}, \texttt{tty}, \texttt{testworlds} and \texttt{clean}, with the recursion into \src{java/} and
+\texttt{make FORGE=yes} (with the full Java shim and the test mods), \texttt{headless}, \texttt{server},
+\texttt{server-check}, \texttt{tty}, \texttt{testworlds}, \texttt{unixcheck}, \texttt{envcheck} and \texttt{clean}, with the recursion into \src{java/} and
 \src{docs/manual} --- was built with pdpmake, Ron Yorston's public-domain make, which implements the standard and,
 in its strict mode, nothing more. The mode was the strictest it has: \texttt{PDPMAKE\_POSIXLY\_CORRECT} set, which
 turns its extensions off, and \texttt{PDPMAKE\_PRAGMAS="posix\_2017 target\_name"}, which enforces POSIX.1-2017
@@ -115,12 +148,12 @@ was built from source with a small compatibility layer for MinGW, the one essent
 line is handed to the \texttt{sh} of Git Bash rather than to \texttt{cmd.exe}.
 
 pdpmake, like GNU make, runs a recipe with \texttt{sh -c}; OpenBSD's make runs it with \texttt{sh -ec}, so a
-command that fails in the middle of a recipe ends it there. That half is tested separately: \texttt{forge},
-\texttt{server-check} and \texttt{headless} build with GNU make told to run every recipe the way OpenBSD's does,
-with a strict POSIX shell,
+command that fails in the middle of a recipe ends it there. That half is tested separately: \texttt{make
+FORGE=yes}, \texttt{server-check} and \texttt{headless} build with GNU make told to run every recipe the way
+OpenBSD's does, with a strict POSIX shell,
 
 \begin{lstlisting}
-make SHELL=/usr/bin/dash .SHELLFLAGS=-ec forge
+make SHELL=/usr/bin/dash .SHELLFLAGS=-ec FORGE=yes
 \end{lstlisting}
 
 \noindent and \texttt{make -n} of every Unix target (\texttt{openbsd}, \texttt{linux}, \texttt{freebsd},
@@ -160,6 +193,137 @@ CPU when it does. A make that does not --- pdpmake in 2017 mode rejects \texttt{
 make the build therefore runs one job per CPU with no option at all; \texttt{make -j8} names the count instead, and
 \texttt{make -j1} asks for one job at a time.
 
+\subsection{C99, and the five things it does not have}
+\label{sec:c99}
+
+The tree is C99: the default \texttt{CFLAGS} say \texttt{-std=c99}, and every front end's sources also compile
+without a diagnostic under \texttt{-std=c99 -pedantic} --- with clang (the bundled one, for the Windows, headless,
+terminal and server compiles, and \texttt{make unixcheck}, which compiles the Unix-only files with
+\texttt{-pedantic -Werror}), with gcc~16 for the Windows sources and with gcc~14 on a POSIX target (Cygwin's, so
+the Unix branches of every file but the front ends that need X11, DRM or a sound system's own headers). A game
+engine needs five things C99 does not have, and every use of them goes through \src{src/compat.h}, so that the
+rest of the code is plain C99 and a port to a compiler without GNU C's extensions changes that one header:
+
+\begin{center}
+\begin{tabular}{@{}p{0.3\textwidth}p{0.32\textwidth}p{0.32\textwidth}@{}}
+\toprule
+\textbf{Name} & \textbf{gcc and clang} & \textbf{without them} \\
+\midrule
+\texttt{SC\_THREAD\_LOCAL}       & \texttt{\_\_thread} & \texttt{\_Thread\_local} (C11), \texttt{\_\_declspec(thread)} \\
+\texttt{sc\_atomic\_*}, \texttt{sc\_sync\_*} & the \texttt{\_\_atomic\_*} and \texttt{\_\_sync\_*} builtins & C23 \texttt{<stdatomic.h>} with \texttt{typeof} \\
+\texttt{SC\_WEAK}                & \texttt{\_\_attribute\_\_((weak))} & an ordinary declaration \\
+\texttt{SC\_CONSTRUCTOR}         & \texttt{\_\_attribute\_\_((constructor))} & an error: there is no portable spelling \\
+\texttt{sc\_ctz}, \texttt{sc\_bswap64}, \ldots & the builtins & plain C \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent (\texttt{SC\_NOINLINE}, \texttt{SC\_NORETURN} and \texttt{sc\_prefetch} are hints and come to nothing
+without them.) With gcc and clang each name expands to exactly what the code said before it went through the
+header, so the generated code is the same instruction for instruction: all 191 objects of the Windows client and its
+front ends disassemble identically before and after. What is not in the header already sits behind a header of its
+own: the SIMD intrinsics and the per-function target attributes (\src{src/cpu.h}, with the portable C as every
+path's fallback), x86's \texttt{xgetbv} (\src{src/cpu.c}, inside the x86 path) and the call-site cache of
+\texttt{entity\_is\_type} (\src{src/entity.h}, a GNU statement expression behind its own \texttt{\#if}, the plain
+call its fallback). \texttt{\#pragma STDC FP\_CONTRACT} is C99 itself.
+
+Three habits keep \texttt{-pedantic} quiet, and new code should follow them. A function pointer and \texttt{void *}
+are converted through \texttt{uintptr\_t}, as in \texttt{(void *)(uintptr\_t)fn} and
+\texttt{(PFN)(uintptr\_t)plat\_gl\_proc(name)}, or copied with \texttt{memcpy} where a \texttt{dlsym} or \texttt{GetProcAddress} result fills a pointer of another
+type: ISO C has no conversion between the two, and gcc says so even through a cast. A string literal stays under
+the 4095 characters C99 promises, which is why \src{tools/gen/lua2inc.sh} compiles each \texttt{.lua} file in as an
+array of pieces that \src{src/mod\_lua\_sys.c} hands to \texttt{lua\_load} in turn. And an array argument whose
+parameter adds \texttt{const} (\texttt{const float m[3][3]}) is cast at the call, which only C23 does implicitly.
+
+The default \texttt{CFLAGS} do not add \texttt{-pedantic} themselves, deliberately: it would also judge the headers
+of the libraries the build finds outside the system directories (X11 under \src{/usr/X11R6} on OpenBSD, LuaJIT's
+and the JDK's wherever they are), which are not this tree's to fix, and a warning in one of them on a system this
+machine cannot try would break the build's promise of none. To check a change:
+
+\begin{lstlisting}
+make CFLAGS='-O2 -g -std=c99 -pedantic -Wall -Wextra -Wno-unused-parameter -Wmissing-prototypes -Isrc -ffp-contract=off'
+make unixcheck        # the Unix-only files, -pedantic -Werror
+make envcheck         # every hidden setting the sources read is documented
+\end{lstlisting}
+
+\noindent The first is warning-free but for one diagnostic in the JDK's own \src{jvmti.h} when the Forge layer is
+built in (an old-style declaration, \texttt{-Wstrict-prototypes}).
+
+\noindent \texttt{make envcheck} runs \src{tools/gen/envcheck.py} (Python~3, nothing beyond its standard library;
+\texttt{PYTHON=} names the interpreter, else \texttt{python3}, else \texttt{python}). It extracts from the sources
+every environment variable the code reads (\texttt{getenv} in \src{src/} and \src{tests/}, through the helpers that
+pass a name on to it too, \java{System.getenv} in \src{java/}, \texttt{\$\{X:-\ldots\}} in the scripts under
+\src{tests/}, \src{tools/deps/} and \src{tools/unixcheck/}), every command-line option of the client and the
+server, every \flag{--script} operation and the screens its \texttt{open} knows, every GL path name and every Java
+system property of the Forge layer, and fails, listing them, when one is missing from the manual page
+\src{docs/slopcraft.6} --- the variables, operations and GL paths from Chapter~\ref{ch:running}'s reference
+(\S\ref{sec:environment}) as well --- or when a macro the Makefile uses for a setting is missing from its header
+comment. It also fails on an \texttt{SC\_} name either document mentions that nothing reads any more, so a switch
+taken out of the code cannot stay documented by accident. A new \texttt{getenv}, option or script operation is
+therefore not finished until \texttt{make envcheck} passes.
+
+\subsection{How long a build takes}
+\label{sec:buildtime}
+
+A clean \texttt{make -j4} compiles 187 files (the client, the TLS client, the Windows front end and the Forge
+layer), about 160 seconds of compiler time on the 4-core reference machine, and links them; with four jobs that is
+40 seconds of compiling at best. Where the rest of a build's time goes, and what was done about it:
+
+\begin{itemize}
+  \item \textbf{The library probes} (REQUIRE, \S\ref{sec:syslibs}) compile and link a two-line program per
+        library. Each costs a fifth of a second of CPU but a few seconds of wall time --- process creation, the
+        link against a static libcrypto, and on Windows the scan a new executable gets --- and they used to run one
+        after another before the first object was compiled. They now run side by side, and on Windows the OpenSSL
+        candidate that links there is tried first. The seven probes' commands, timed one after another and all at
+        once in turn on the busy reference machine, took 12 to 31 seconds and 3 to 12 seconds (four runs each).
+  \item \textbf{\texttt{<windows.h>}}, which the Windows \texttt{<GL/gl.h>} pulls in whole unless two
+        of its macros are defined, was compiled in 85 files --- every one that included \src{render.h},
+        \src{textures.h} or \src{render\_gl.h} --- at half a second or more each, a fifth of all the compiling.
+        \src{src/gl\_include.h} defines the two macros exactly as \texttt{<windows.h>} does and includes
+        \texttt{<GL/gl.h>}; 33 files still include \texttt{<windows.h>}, all of them because they call Win32. The
+        objects are byte-for-byte the same code.
+  \item \textbf{The order of the jobs.} A make with \texttt{-j} starts prerequisites in the order they are listed,
+        and the largest files --- \src{gen\_structures.c} alone is eight seconds --- came at the end of the list's
+        alphabet or after it (the Forge layer). \texttt{FIRST\_OBJS} names the ten slowest first.
+\end{itemize}
+
+\noindent Measured on the reference machine (four cores, Windows, the bundled clang; a clean build of the Windows
+client with the Forge layer, warm disk), two builds of each, interleaved, the machine fully loaded by other work the
+whole time --- so the CPU time, of every process the build ran, is the figure to go by; the wall times mostly
+measure the other work:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & \textbf{wall (mean)} & \textbf{CPU (mean)} & \textbf{first compile at} \\
+\midrule
+before & 305\,s & 212\,s & 76\,s \\
+after  & 256\,s & 159\,s & 71\,s \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent On four otherwise idle cores that is about 40 seconds of compiling where it was 53, plus a few seconds of
+probes and the link: under the minute, where before it was a little over.
+
+What was measured and left alone, because it would cost the game or the developer more than it saves:
+\texttt{-O1} instead of \texttt{-O2} for the whole tree saves 11\,\% of the compiling and would have to be shown
+not to slow anything, file by file; \texttt{-g0} saves 11\,\% and \texttt{-gline-tables-only} 4\,\%, at the price
+of a debugger that can see variables (the game is not slower with \texttt{-g}, only the objects are larger). The
+front end --- parsing every header --- is now under a third of the compiling (\texttt{-fsyntax-only} of the whole
+tree: 48 seconds); the rest is optimising and generating code, which is proportional to the code itself. Splitting
+the largest files would not shorten a 4-job build either: with the slowest started first, the build already ends
+within two seconds of the CPU time divided by four. It would on many cores, where \src{gen\_structures.c} (8\,s, of which
+the mineshaft, fortress, stronghold, village, temple, end city, monument and mansion pieces are 70\,\%) bounds a
+build from below; split into the shared machinery and three files of structures it would be about 2.5\,s each.
+
+A build with the Forge layer in adds the Java half (\src{java/Makefile}: the loader-only shim, or with the vanilla
+jar and Forge's the full one and the test mods), which is \texttt{javac}, \texttt{jar} and the shim generator, one
+after another: on the busy reference machine the full shim took 11 minutes and the test mods 4 more, against 3 for
+the client. It is the long pole of such a build, and it runs only when \src{build/slopcraft-forge.jar} is missing or
+out of date with \src{java/} (\src{tools/gen/forge.sh} keeps a checksum of \src{java/} in
+\src{build/.forge-java}); an edit to the C sources alone never sets it off.
+
 \subsection{Release and profile-guided builds}
 \label{sec:release-build}
 
@@ -178,10 +342,31 @@ builds whatever front end plain \texttt{make} would, and every other macro passe
 directory there with \src{tests/scripts/pgo.txt} --- a new world, a sprinting flight over fresh terrain, two
 reloads of every chunk, night, a few mobs, the inventory, rain --- and builds the release client again from the
 profile the run wrote. With clang the profile is \src{build/pgo/game/*.profraw}, merged by
-\texttt{llvm-profdata}, which has to be on \texttt{PATH} (it is in the bundled Windows toolchain; where it does not
-come with the compiler, the system's LLVM package has it, and \texttt{make pgo} says so before building anything);
-with gcc it is a \texttt{.gcda} file beside
-every object, which \texttt{-fprofile-use} finds there by itself. The training run needs what the client always
+\texttt{llvm-profdata}; with gcc it is a \texttt{.gcda} file beside every object, which \texttt{-fprofile-use}
+finds there by itself.
+
+What it needs: with clang, the compiler's profile runtime --- compiler-rt's \texttt{libclang\_rt.profile}, which
+the clang driver links into a program built with \texttt{-fprofile-instr-generate} (in the bundled Windows
+toolchain; in base on OpenBSD; the \texttt{libclang-rt-dev} or \texttt{compiler-rt} package on Linux) --- and an
+\texttt{llvm-profdata} of the same LLVM release as the compiler, since a merger of another release cannot read its
+\texttt{.profraw} files. \texttt{LLVM\_PROFDATA=} names one; otherwise the first that reads the compiler's profiles
+is taken of: the one beside the compiler (the bundled toolchain has it), \texttt{llvm-profdata-}\emph{major},
+OpenBSD's \src{/usr/local/llvm}\emph{major}\src{/bin/llvm-profdata} (\texttt{pkg\_add llvm\%}\emph{major}, the
+ports' \texttt{devel/llvm} of clang's major version), and the \texttt{llvm-profdata} on \texttt{PATH}. With gcc,
+its \texttt{libgcov}, which comes with it. \src{tools/gen/pgo.sh} checks all of it first, on a ten-line program ---
+instrument, link, run, merge, use --- and stops in a second, saying what is missing, rather than after minutes of
+building.
+
+The instrumented client is linked by the same clang driver, with the same \texttt{-fprofile-instr-generate}, as
+it is compiled (the link line carries \texttt{CFLAGS}); the runtime is never named by hand. One thing is worked
+around rather than reported: a profile runtime without \texttt{\_\_llvm\_profile\_begin\_bitmap} and
+\texttt{\_\_llvm\_profile\_end\_bitmap}, the bounds of the MC/DC bitmap section that LLVM~18 added --- the
+runtime's writer asks for them and its per-system part must define them, which the part that registers sections
+at run time (the one OpenBSD's clang uses) has not in some releases, and which a runtime of another release does
+not either. The link then fails with exactly those two undefined symbols. Without \texttt{-fcoverage-mcdc} no
+function has a bitmap, so the section is empty and its bounds are two null pointers; \src{tools/gen/pgo.sh} then
+writes them so in \src{build/pgo/profshim.c} (weak, so that a runtime which has them wins), links that into the
+training build, and says so. Any other missing symbol stops the build with the linker's words. The training run needs what the client always
 needs to start: a display it can create its (hidden) window on. It takes a few minutes; its log
 is \src{build/pgo/train.log}. \texttt{make clean} removes the profiles.
 
@@ -191,8 +376,102 @@ and a compiler that fuses \texttt{a*b+c} into one FMA instruction --- which clan
 target has one, \texttt{-march=native} included --- moves worldgen and the simulation off vanilla's numbers.
 \texttt{-ffp-contract=off} forbids it, \src{src/util.h} and \src{src/mathx.h} repeat it as a pragma that clang
 honours whatever \texttt{-march} says (only \texttt{-ffp-contract=fast} or \texttt{-ffast-math} override it), and \texttt{-ffast-math} or \texttt{-Ofast} must never be used. There is no
-\texttt{-march} either: the binary has to run on any x86\_64, and the SIMD paths choose themselves at run time
-(\src{src/cpu.c}).
+\texttt{-march} either: the binary has to run on any CPU of its architecture, and the SIMD paths choose themselves
+at run time (\src{src/cpu.c}, \S\ref{sec:arch}).
+
+\section{Architectures}
+\label{sec:arch}
+
+The client is built for x86\_64 (amd64), arm64 (aarch64) and riscv64, on every system of the table above that runs
+on them, and on Windows for x86\_64 and arm64. All three are little-endian, which the network and file code does not
+rely on (it reads and writes big-endian fields a byte at a time) and the vector code does (\src{src/simd.h} says
+where). There is nothing to choose: the build asks the compiler what it builds for --- \texttt{cc -dumpmachine},
+which a cross compiler answers for its target, or \texttt{uname -m} when it does not say --- in
+\src{tools/gen/arch.sh}, which every front end's recipe runs, prints the answer, and records it in
+\src{build/.mode}, so objects compiled for one architecture are never linked into another.
+
+\begin{longtable}{@{}lp{0.72\textwidth}@{}}
+\toprule
+\textbf{Architecture} & \textbf{What the build does} \\
+\midrule
+\endhead
+x86\_64  & Nothing beyond the defaults. SSE2 is part of the architecture and is the baseline; the SSSE3 and AVX paths
+           are compiled with function-level \texttt{target} attributes and picked at run time from CPUID
+           (\src{src/cpu.c}). No \texttt{-march}: the binary runs on any x86\_64. \\
+arm64    & Nothing beyond the defaults. NEON (Advanced SIMD) is part of AArch64, as SSE2 is of x86\_64, so the NEON
+           paths are simply compiled in; the optional extensions (CRC32, AES/PMULL, the dot product, SVE) are asked
+           of the system and reported in the log --- \texttt{getauxval} on Linux, \texttt{elf\_aux\_info} on
+           FreeBSD, OpenBSD's \texttt{machdep.id\_aa64isar0} sysctl, \texttt{IsProcessorFeaturePresent} on
+           Windows --- and no path needs one. \\
+riscv64  & The V extension (RVV 1.0) is optional and most riscv64 systems are built for \texttt{rv64gc} without it.
+           With clang 19 or gcc 15 and later, which can compile a single function for V
+           (\texttt{\_\_attribute\_\_((target("arch=+v")))}) while the rest stays \texttt{rv64gc}, the RVV paths are
+           compiled that way and taken at run time where the kernel says V is there and enabled for the process:
+           \texttt{riscv\_hwprobe} and \texttt{prctl(PR\_RISCV\_V\_GET\_CONTROL)} on Linux, \texttt{elf\_aux\_info}
+           on FreeBSD. \src{tools/gen/arch.sh} compiles one such function first, and when the compiler cannot,
+           adds \texttt{-DSC\_NO\_RVV} and says so: an older compiler builds the portable C instead of failing.
+           OpenBSD and NetBSD have no way to ask, so there the RVV paths exist only in a build for V as a whole,
+           \texttt{make CFLAGS='...~-march=rv64gcv'} (which defines \texttt{\_\_riscv\_vector}); such a binary
+           uses them unconditionally and needs a CPU and a kernel with V. Zba, Zbb and Zbs are reported. \\
+anything else & The portable C everywhere, which is every vector path's reference anyway. \\
+\bottomrule
+\end{longtable}
+
+\noindent The log's first lines say what was found and what is used: the processor's name, then for instance
+\texttt{aarch64: NEON CRC32 AES+PMULL; SIMD paths: neon}. \texttt{SC\_SIMD=none} turns every vector path off
+(\S\ref{sec:perf-simd}); \texttt{SC\_SIMD=neon} and \texttt{SC\_SIMD=rvv} name the one level each of the other two
+architectures has.
+
+\paragraph{The libraries.} zlib, libpng, libvorbis and LibreSSL are packaged for all three architectures on every
+system here and carry their own NEON and RVV code where they have any (inflate, CRC-32 and Adler-32, the PNG
+filters). LuaJIT has long had an arm64 port; a riscv64 one is recent and not packaged everywhere, and a build that
+finds no LuaJIT builds without the Lua modding API (\S\ref{sec:syslibs}), which is what its absence always means. The Forge layer needs a Java~8 JVM for the
+architecture: OpenJDK~8 has an arm64 port; for riscv64 only downstream ports of 8 exist, and \src{src/forge/forge\_jvm.c}
+looks under \src{lib/riscv64/} for one.
+
+\paragraph{Windows on arm64.} The bundled toolchain targets \texttt{aarch64-w64-mingw32} as well as x86\_64, and
+has the arm64 C runtime and import libraries; what the client needs besides is the required libraries built for
+arm64, which \texttt{make deps} and \texttt{make fastlibs} do when \texttt{CC} names the arm64 compiler --- from
+the same source tarballs as the x86\_64 ones, nothing further to download:
+
+\begin{lstlisting}
+make deps CC=aarch64-w64-mingw32-clang      # tools/deps/aarch64-w64-windows-gnu
+make fastlibs CC=aarch64-w64-mingw32-clang  # build/deps/aarch64-w64-windows-gnu (optional)
+make windows CC=aarch64-w64-mingw32-clang EXE=build/slopcraft-arm64
+\end{lstlisting}
+
+\noindent The x86\_64 libraries stay where they always were, directly in \src{tools/deps} and \src{build/deps};
+those of any other target go to a directory named by its compiler's triple (\texttt{cc -dumpmachine}), and
+\src{tools/gen/frontend.sh} and \src{tools/gen/fastprobe.sh} point each compiler's build at its own, so the two
+sets live side by side (\S\ref{sec:makedeps}). The resource compiler follows the compiler too: with an arm64
+\texttt{CC}, \texttt{WINDRES} left alone means \texttt{aarch64-w64-mingw32-windres}, since a resource object is
+for one machine like any other. What comes out is an ARM64 PE32+ executable that imports only Windows' own DLLs
+(the UCRT, \texttt{opengl32}, \texttt{gdi32}, \texttt{user32}, \texttt{winmm}, \texttt{ws2\_32} and the
+cryptography ones), LuaJIT and the Forge layer included:
+
+\begin{lstlisting}
+llvm-readobj --file-headers build/slopcraft-arm64.exe   # Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+\end{lstlisting}
+
+\noindent It has been built and inspected here, not run: a Windows~10 machine on x86\_64 cannot run an arm64
+program, and libpng's \texttt{pngtest} and LuaJIT's self-check, which \texttt{make deps} runs for x86\_64, are
+skipped for a cross build for the same reason. Switching \texttt{CC} between the two rebuilds the tree, as switching
+front ends does (the icon's resource object included).
+
+\paragraph{Linux and the BSDs on arm64 and riscv64, from here.} \src{tools/unixcheck/archcheck.sh}
+(\S\ref{sec:archcheck}) compiles the architecture-dependent code for them, to objects. Linking a client for any of
+them needs what this machine does not have: the target's C library, startup files and the libraries the client
+links (X11, GL, the audio library and the four required ones) --- a sysroot, such as a Debian
+\texttt{arm64}/\texttt{riscv64} chroot's \texttt{/usr} or an OpenBSD release's \texttt{base}, \texttt{comp} and
+\texttt{xbase} sets --- and, for riscv64, a clang with the RISC-V back end, which the bundled one is built without.
+On the machine itself none of that arises: \texttt{make} there is a native build.
+
+\paragraph{Unaligned memory, char, long.} riscv64 may trap on, or emulate very slowly, a load or store that is not
+aligned to its size; the tree reads multi-byte fields with \texttt{memcpy} or byte by byte, and the RVV code never
+loads a wider element than the array it reads (\src{src/simd\_rvv.inc}). Plain \texttt{char} is unsigned on arm64
+and riscv64 Linux and BSD (signed on x86\_64 and on Windows on arm64): the suites pass in a build with
+\texttt{-funsigned-char}, which is how that is checked on this machine. \texttt{long} is 64 bits on every Unix
+here and 32 on Windows, as on x86\_64.
 
 \section{Required system libraries}
 \label{sec:syslibs}
@@ -272,7 +551,7 @@ the client}, installing into \src{tools/deps/include} and \src{tools/deps/lib}:
 
 \begin{lstlisting}
 make deps          # once; ten minutes or so from nothing
-make deps-clean    # remove tools/deps/{src,build,include,lib,gnupg}
+make deps-clean    # remove tools/deps/{src,build,include,lib,share,etc,gnupg,mesa}
 \end{lstlisting}
 
 \noindent Of those ten minutes, six are compiling --- five of them LibreSSL --- and the rest is fetching 50MB of
@@ -289,6 +568,16 @@ and a build system of its own; the client links only \texttt{libcrypto}, where t
 Everything is built \emph{static}. \src{build/slopcraft.exe} therefore contains this code and imports nothing but
 the Windows system DLLs --- no \texttt{zlib1.dll}, no \texttt{libpng16-16.dll}, no MinGW runtime to ship beside
 it, which \texttt{llvm-readobj --coff-imports} will confirm.
+
+\texttt{make deps} builds with the Makefile's \texttt{CC}, so \texttt{make deps CC=aarch64-w64-mingw32-clang}
+builds the same six for Windows on arm64 (\S\ref{sec:arch}), into \src{tools/deps/aarch64-w64-windows-gnu/include}
+and \src{.../lib} beside the x86\_64 ones, with their own stamps; the source tarballs are shared, so it downloads
+nothing the x86\_64 build has not already. zlib, libpng and LuaJIT build inside their own source tree, so for another
+target each is unpacked afresh under that target's \src{build/} rather than built where an x86\_64 build left its
+objects; LibreSSL is told the processor (\texttt{CMAKE\_SYSTEM\_PROCESSOR=aarch64}), which picks its
+\src{crypto/arch/aarch64}; LuaJIT's generators (\texttt{minilua}, \texttt{buildvm}) are compiled for this machine
+with the plain \texttt{clang}, as its cross build wants. A compiler named on purpose that is not on \texttt{PATH}
+stops the script rather than falling back to x86\_64.
 
 An MSYS2 or vcpkg tree already on \texttt{PATH} is found by the probe and used instead, which makes
 \texttt{make deps} unnecessary --- but the environment matters. The bundled toolchain targets \textbf{UCRT}
@@ -390,7 +679,10 @@ sh tools/deps/fetch.sh fastlibs     # once: download, verify, unpack
 generates for each release tag, since none of the three projects publishes a checksum list or a signature;
 the manifest records the commit each archive names, which is the independent check. Each library is configured
 with its own CMake and built with \texttt{ninja} --- so \texttt{cmake} and \texttt{ninja} have to be on
-\texttt{PATH} --- static, with the same compiler as the client: the Makefile passes its \texttt{CC} (\texttt{cc}
+\texttt{PATH}, or instead of \texttt{ninja} Samurai's \texttt{samu}, the ninja-compatible tool the BSDs and Alpine
+package (OpenBSD's \texttt{devel/samurai}): the script takes \texttt{ninja}, else \texttt{samu}, or the one
+\texttt{NINJA=} names (\texttt{make fastlibs NINJA=/usr/local/bin/samu}), and hands it to CMake as
+\texttt{CMAKE\_MAKE\_PROGRAM} with \texttt{-G Ninja}, which a CMake older than 3.17 needs for \texttt{samu} --- static, with the same compiler as the client: the Makefile passes its \texttt{CC} (\texttt{cc}
 unless overridden, and on Windows the bundled llvm-mingw's), and the script run by hand defaults to \texttt{cc},
 then \texttt{clang}, then \texttt{gcc}. The output goes to \src{build/deps} of the tree it is run
 in, not \src{tools/deps}, so a checkout's libraries are its own. zlib-ng is built in its native API
@@ -399,9 +691,17 @@ zlib instead of replacing it: saves have to keep being written by stock zlib (\S
 compiled against it through a small \texttt{zlib.h} that the script writes into \src{build/deps/zshim}, mapping the
 dozen zlib names \texttt{spng.c} calls onto zlib-ng's.
 
-The REQUIRE fragment of the Makefile looks for them after the required libraries, in \src{build/deps} and nowhere
-else, with the same compile-and-link probe --- one that calls a real entry point of each
-(\texttt{libdeflate\_alloc\_decompressor}, \texttt{spng\_ctx\_new} linked with zlib-ng), so an archive that is
+The REQUIRE fragment of the Makefile looks for them after the required libraries, through
+\src{tools/gen/fastprobe.sh} (a file of its own, because every front end's recipe expands REQUIRE and the make
+bundled with the Windows toolchain cuts a recipe off at 8\,kB): in \src{build/deps} first, and, on Unix when there
+is no \src{build/deps} for this compiler, in the system's packages --- libdeflate and libspng from \texttt{pkg\_add},
+\texttt{pkg} or \texttt{apt} (\texttt{libdeflate-dev}, \texttt{libspng-dev}), through pkg-config's
+\texttt{libdeflate} and \texttt{spng} when it knows them and as plain \texttt{-ldeflate} and \texttt{-lspng} when
+not. A system libspng inflates with whatever its package was built on (zlib, usually), which decodes the same
+pixels; only \src{build/deps}' is on zlib-ng. On Windows nothing but \src{build/deps} is looked at, as with the
+required libraries (\S\ref{sec:makedeps}). Either way it is the same compile-and-link probe --- one that calls a
+real entry point of each
+(\texttt{libdeflate\_alloc\_decompressor}, \texttt{spng\_ctx\_new}, linked with zlib-ng from \src{build/deps}), so an archive that is
 present but broken is left out rather than failing the client's link; each one found adds its \texttt{SC\_HAVE\_}
 define and its library, and the line it prints shows them first:
 
@@ -409,12 +709,20 @@ define and its library, and the line it prints shows them first:
 make: system libraries:-Lbuild/deps/lib -ldeflate -lspng -lz-ng -Ltools/deps/lib -lz ...
 \end{lstlisting}
 
-\noindent The defines are part of the \src{build/.mode} stamp, so building or removing \src{build/deps} rebuilds the
-tree. A tree without \src{build/deps} --- any Unix build that has not run \texttt{make fastlibs}, OpenBSD's
-included --- builds exactly as before; on Unix the script works the same way, given \texttt{cmake}, \texttt{ninja}
-and a \texttt{cc}. The link flags are also written to \src{build/.fastlibs} (empty without them), because a test
-that links the tree's objects needs them: the build lines in the tests' headers add
-\texttt{\$(cat build/.fastlibs 2>/dev/null)} before \texttt{-Ltools/deps/lib}. What each library measured, and the
+\noindent The defines are part of the \src{build/.mode} stamp, so building or removing \src{build/deps}, or
+installing the packages, rebuilds the tree. A tree with neither --- \src{build/deps} or the packages --- builds
+exactly as before, with zlib and libpng alone; on Unix \texttt{make fastlibs} works the same way as on Windows,
+given \texttt{cmake}, \texttt{ninja} (or \texttt{samu}) and a \texttt{cc}. \src{build/deps} belongs to one target: the script writes the compiler's target triple
+(\texttt{cc -dumpmachine}) to \src{build/deps/.host}, and the probe uses the libraries only when its own compiler
+says the same; a compiler for another architecture than x86\_64 (\texttt{make fastlibs
+CC=aarch64-w64-mingw32-clang}) builds into \src{build/deps/\emph{triple}} instead, with a \src{.host} of its own,
+and the probe looks there first, so its libraries and the x86\_64 ones never displace each other. A tree copied from
+another system --- the Windows checkout copied to OpenBSD --- carries that system's archives, which the linker
+would skip member by member (``archive member \ldots{} is neither ET\_REL nor
+LLVM bitcode''); the build says so and leaves them out, and \texttt{make fastlibs} removes them and builds all three
+again for this system (or, on Unix, the build falls back to the packages when they are installed). The link flags
+are also written to \src{build/.fastlibs} (empty without them); \src{tests/run.sh} uses them when there is no
+\src{build/.libs}, the record of the whole link line that every build writes (\S\ref{sec:tree}). What each library measured, and the
 allocator that was measured beside them and left out, are in Chapter~\ref{ch:performance},
 \S\ref{sec:perf-libs}.
 
@@ -449,10 +757,35 @@ make tty              # build/slopcraft-tty (.exe on Windows)
 \end{lstlisting}
 
 \noindent A fifth front end, and the second that needs no display server --- but this one draws.
-\texttt{PLATFORM\_OBJ} is \texttt{src/platform\_tty.o} plus an OpenGL, \texttt{OSFLAGS} carries
-\texttt{-DSC\_TTY}, and \texttt{PLATFORM\_LIBS} holds the audio library and whatever that OpenGL needs.
+\texttt{PLATFORM\_OBJ} is \texttt{src/platform\_tty.o} plus an OpenGL, plus \src{src/tty\_curses.o} on Unix;
+\texttt{OSFLAGS} carries \texttt{-DSC\_TTY} (and \texttt{-DSC\_TTY\_CURSES} with curses' include path), and
+\texttt{PLATFORM\_LIBS} holds the audio library, whatever that OpenGL needs and the curses library.
 \texttt{-DSC\_TTY} turns on \flag{--tty-mode}, \flag{--tty-size} and \flag{--tty-render} in \src{src/game.c}.
 What the binary can and cannot draw is \S\ref{sec:tty}.
+
+\subsection{curses}
+\label{sec:ttycursesbuild}
+
+On Unix the front end drives the terminal through curses (\S\ref{sec:ttycurses}), and
+\src{tools/gen/curses.sh} finds one the way \texttt{REQUIRE} finds the required libraries: a real compile and
+link of the calls \src{src/tty\_curses.c} makes, with the client's compiler and flags, against each candidate in
+turn --- \texttt{pkg-config ncursesw} (its \texttt{-I} flags only, since a feature-test macro from a \texttt{.pc}
+file would apply to the whole tree), then \src{/usr/pkg} and \src{/usr/local}'s \src{include/ncursesw} with the
+\texttt{-lncursesw} beside it (pkgsrc on NetBSD; header and library from the same place, because one curses'
+header with another's library links and then fails), then \texttt{-lncursesw}, \texttt{-lncursesw -ltinfo},
+\texttt{-lcurses}, \texttt{-lcurses -lterminfo} and \texttt{-lncurses}. It has to be the wide-character half,
+because the half block is U+2580 (\texttt{setcchar}, \texttt{wadd\_wch}). OpenBSD answers with \texttt{-lncursesw}
+(another name for its base \texttt{libcurses}), Linux and FreeBSD with \texttt{-lncursesw}. A Unix with none
+stops the build and says what to install; Windows has no curses and is not asked.
+
+\begin{lstlisting}
+make tty                  # curses on Unix
+TTY_CURSES=no make tty    # the escape-sequence writer instead, as on Windows
+\end{lstlisting}
+
+\noindent \texttt{TTY\_CURSES=no} is there for the colours: through curses, 24-bit needs ncurses~6.1 and a
+direct-colour terminfo entry, which OpenBSD's ncurses~5.7 cannot do (\S\ref{sec:ttycurses}), while the writer
+sends 24-bit SGR itself. It is also the way to compare the two on one terminal.
 
 \subsection{Which OpenGL: EGL first, the rasteriser where there is none}
 \label{sec:ttygl}
@@ -523,17 +856,26 @@ probe for. Split, each half is about half the limit. \texttt{tty-link} is not me
 everything it needs in macros, exactly as \texttt{exe} does.
 
 \noindent \textbf{Forge mods in the terminal.} \texttt{tty-link} runs the same Forge probe as the windowed build
-(\src{tools/gen/forge.sh}, the Makefile's \texttt{FORGE\_PROBE}): where there is a JDK the layer is linked in and
-\texttt{.jar} mods load, the loading screen is FML's with its progress bars, and the start of the build says
-\emph{``Forge layer: in''}. On OpenBSD the probe adds the link flags of a client with a JVM inside it, as
-\texttt{make forge} does (\S\ref{sec:forge-build}). The probe builds the loader-only shim when there is no
-\src{build/slopcraft-forge.jar}; for real mods run \texttt{make forge} first, which builds the full one, and then
-\texttt{make tty}, which uses it. The terminal build used to leave the layer out, so a mods folder that loaded in
-the window loaded nothing there --- no Forge mod, no JEI, no Forge error screen --- without a word.
+(\src{tools/gen/forge.sh}, the Makefile's \texttt{FORGE\_PROBE}), and \texttt{FORGE=} means the same here as
+everywhere: by default, where there is a JDK the layer is linked in and \texttt{.jar} mods load, the loading screen
+is FML's with its progress bars, and the start of the build says \emph{``Forge layer: in''};
+\texttt{make FORGE=yes tty} stops the build rather than leave it out, and \texttt{FORGE=no} leaves it out. On
+OpenBSD the probe adds the link flags of a client with a JVM inside it (\S\ref{sec:forge-build}), and it builds
+the Java half along with the client, the full shim where its inputs are (\S\ref{sec:forge-build}). A mod's own GL
+calls (LWJGL's classes in the shim) reach whichever GL the terminal build was linked with: EGL's entry points,
+or \src{src/gl\_soft.c}'s, which answers the GL~1.1 names and the few later ones it has by name (\texttt{glfb\_proc})
+and nothing else, so a mod that needs framebuffers or shaders finds them unsupported, as on a driver without them.
+The keyboard and the mouse reach a mod's \java{Keyboard} and \java{Mouse} through the same platform calls the
+game's own input uses, and \java{Display}'s size is the render size. The terminal build used to leave the layer
+out, so a mods folder that loaded in the window loaded nothing there --- no Forge mod, no JEI, no Forge error screen
+--- without a word. The DRM front end (\texttt{make drm}) runs the probe the same way, with the GBM path's EGL or
+the software path's \src{gl\_soft.c} under a mod's GL, and \texttt{make headless} too (its GL is
+\src{src/gl\_null.c}, and a mod's own GL calls are refused there, as in any headless run); the dedicated server
+has no Forge layer, and \texttt{make FORGE=yes server} says so and stops.
 
-This front end stamps \src{build/.mode} as \texttt{tty-egl} or \texttt{tty}, so the ways of compiling the tree ---
-\texttt{windowed}, \texttt{headless} and these two --- clear each other's objects and can never be linked
-together.
+This front end stamps \src{build/.mode} as \texttt{tty-egl} or \texttt{tty}, with \texttt{-curses} after it when
+curses is linked, so the ways of compiling the tree --- \texttt{windowed}, \texttt{headless} and these ---
+clear each other's objects and can never be linked together.
 
 \section{The DRM/KMS console front end}
 \label{sec:drmbuild}
@@ -686,10 +1028,10 @@ around LuaJIT's first call and nothing else, so for these a fault is still a bar
         has seen otherwise.
   \item \textbf{The Forge layer} (ch.~\ref{ch:forge}) is the one to watch, and this is not a guess.
         \src{src/forge/forge\_jvm.c} \texttt{dlopen}s \texttt{libjvm.so} into \emph{this} process, and OpenBSD's
-        \texttt{devel/jdk/17} and \texttt{devel/jdk/21} ports both set \texttt{USE\_NOBTCFI=Yes} --- their
+        \texttt{devel/jdk} ports set \texttt{USE\_NOBTCFI=Yes} --- their
         \texttt{java} binary is marked, HotSpot's JIT is not fixed. That marking is a property of an executable,
         not of a library, so it does not travel into a client that loads \texttt{libjvm.so} itself, exactly as
-        \texttt{lang/luajit}'s old marking did not. A \texttt{make forge} build that actually starts a JVM on
+        \texttt{lang/luajit}'s old marking did not. A build with the Forge layer in that actually starts a JVM on
         OpenBSD amd64 or arm64 should therefore be expected to need
         \texttt{LDEXTRA=-Wl,-z,nobtcfi}, and it has not been tried. A build without the layer, or one with it
         that never finds a \texttt{.jar} to load, never creates a JVM and is not affected.
@@ -718,7 +1060,7 @@ outright (\texttt{SIGABRT}) rather than failing a call, and the exact set depend
 
 \begin{lstlisting}
 stdio rpath wpath cpath flock unix sendfd recvfd inet dns mcast proc exec
-prot_exec drm audio tty
+prot_exec drm audio tty ps vminfo
 \end{lstlisting}
 
 \begin{itemize}[nosep]
@@ -748,15 +1090,32 @@ prot_exec drm audio tty
   \item \texttt{drm} --- the ioctls on \texttt{/dev/dri}.
   \item \texttt{audio} --- sndio's raw device when \texttt{sndiod} is not running.
   \item \texttt{tty} --- the terminal front end (\texttt{make tty}) puts stdin in raw mode and puts it back on the
-        way out; \texttt{tcsetattr} is \texttt{TIOCSETAF}, which \texttt{stdio} alone does not cover.
+        way out; \texttt{tcsetattr} is \texttt{TIOCSETAF} (\texttt{TIOCSETAW} when curses' \texttt{endwin} does
+        it), and \texttt{TIOCGWINSZ} after a \texttt{SIGWINCH}, neither of which \texttt{stdio} alone covers.
         \texttt{plat\_is\_headless()} is the only thing the sandbox can ask, and the terminal front end answers 0
         as the windowed ones do, so the promise lives in the list they share. The X11 build never uses it.
+        curses reads the terminfo entry in \texttt{plat\_init}, before the lock; \src{/usr/share} (with
+        \src{/usr/share/misc/terminfo.db} and \src{/usr/share/terminfo}) is in the view regardless, and a tty
+        build adds \texttt{\$TERMINFO}, \texttt{\$TERMINFO\_DIRS} and \src{\textasciitilde/.terminfo}, read-only,
+        so that nothing curses might look at again is hidden from it.
+  \item \texttt{ps} --- the debug screen's memory lines read the process's own \texttt{kinfo\_proc}
+        (\texttt{sysctl kern.proc.pid.<pid>}), the only way OpenBSD, which has no \texttt{/proc}, says how much
+        memory a process has resident now. There is no promise for ``only my own entry'', so this one lets the
+        client read the process table as \texttt{ps(1)} does; nothing in the client looks at another process. The
+        headless and server lists leave it out, and \texttt{util\_process\_memory} is told so before the pledge
+        (asking without the promise would abort the process) and reports the peak resident size instead.
+  \item \texttt{vminfo} --- the high memory profile sizes its caches by the memory the machine has free now
+        (\S\ref{sec:memprofile}), and on OpenBSD that figure is \texttt{sysctl vm.uvmexp}'s free and inactive
+        pages, as \texttt{top(1)} reads them; only this promise allows it (the machine's total,
+        \texttt{hw.physmem64}, is allowed by \texttt{stdio}). It reads the system's counters and nothing of any
+        process. The headless list has it too; the server's does not, and the memory profile is told so before the
+        pledge, as \texttt{util\_process\_memory} is, and falls back on a fixed share of physical memory.
 \end{itemize}
 
 \noindent Five of those --- \texttt{flock}, \texttt{sendfd}, \texttt{recvfd}, \texttt{prot\_exec}
 and \texttt{drm} --- are not needed by any line of this codebase. They are needed by
 whatever GL or audio stack the machine happens to have, and they stay in even where a particular driver would not
-use them. \texttt{ps} is deliberately absent: nothing looks at another process. Threads need no promise.
+use them. Threads need no promise.
 
 \subsubsection*{\texttt{tmppath}, and what happens when a promise is deleted}
 
@@ -798,7 +1157,7 @@ The headless build (\texttt{make headless}) opens no display, no GL driver and n
 chosen at run time by \texttt{plat\_is\_headless()}:
 
 \begin{lstlisting}
-stdio rpath wpath cpath inet dns mcast
+stdio rpath wpath cpath inet dns mcast vminfo
 \end{lstlisting}
 
 \noindent plus \texttt{prot\_exec} in a build that compiles machine code while it runs: one with the Lua layer
@@ -828,7 +1187,7 @@ removed:
 
 \begin{lstlisting}
 stdio rpath wpath cpath flock unix sendfd recvfd inet dns mcast prot_exec
-drm audio tty
+drm audio tty ps vminfo
 \end{lstlisting}
 
 \begin{itemize}[nosep]
@@ -976,10 +1335,11 @@ make uninstall                        # removes those two files again
 
 \noindent It uses \texttt{mkdir -p}, \texttt{cp} and \texttt{chmod} rather than \texttt{install(1)}, which is not a
 POSIX utility. The game data is not installed: \texttt{resources/}, \texttt{assets/} and the game directory are the
-player's own and stay where they are. The client looks for them in the current directory, its parent and its
-grandparent, and then in the parent of the executable's directory --- which for an installed binary is
-\texttt{PREFIX}, where they are not --- so run an installed \texttt{slopcraft} from the tree, or point it there with
-\flag{--root} (and \flag{--gamedir} for the game directory). After installing, \texttt{man slopcraft} is the option
+player's own and stay where they are. The game directory is simply the directory the client is started in (or
+\flag{--gamedir}). The client looks for \texttt{resources/} and \texttt{assets/} in the current directory, its parent
+and its grandparent, and then in the executable's directory and its parent --- which for an installed binary are
+\texttt{PREFIX/bin} and \texttt{PREFIX}, where they are not --- so run an installed \texttt{slopcraft} from inside the
+tree, or point it there with \flag{--root} (chapter~\ref{ch:running}). After installing, \texttt{man slopcraft} is the option
 reference (\S\ref{sec:import-jar} for the first run).
 
 \section{The manual}
@@ -1002,7 +1362,83 @@ Typewriter text is set without the fonts' hyphen ligatures, so a command-line op
 (or inside \verb|\texttt|) prints as the two hyphens it is typed with, while \verb|--| in running text is still the
 en dash of a range such as 0--15. The generator writes a literal double hyphen from a report as \verb|-{}-|.
 
+\section{Where the tools are}
+\label{sec:tree}
+
+Besides the client's own sources, the tree holds programs that build it, generate parts of it, and check it. They
+are placed by one rule:
+
+\begin{description}
+  \item[\src{tests/}] what checks the engine, and what makes the inputs those checks read: the suites and
+        \src{tests/run.sh} (\texttt{make check}, Chapter~\ref{ch:testing}), the scripts and data the suites play,
+        \src{tests/testworlds.sh} and \src{tests/testworlds.c} (\texttt{make testworlds}: the worlds the suites
+        open), and the comparisons against vanilla's own output in \src{tests/oracle} --- \src{run.sh} with
+        \src{Oracle.java}, \src{Remap.java} and \src{oracle\_engine.c} (Mojang's generator run headless beside the
+        engine's), and \src{genverify.c} (the engine's generator against saved vanilla worlds). The generators of
+        the suites' expected values stay beside them (\src{tests/gen/Idn.java}, \src{tests/bidi/gencases.py} and
+        \src{GenBidi.java}).
+  \item[\src{tools/}] what builds the tree or checks that it builds, and what a developer runs on a build:
+        \src{tools/gen}, the build's helper scripts (\src{frontend.sh}, \src{findjdk.sh}, \src{forge.sh},
+        \src{jvmlink.sh}, \src{drm.sh}, \src{pgo.sh}, \src{luacheck.sh}, \src{fastprobe.sh}, \src{lua2inc.sh}, \src{mkicon.sh}), the
+        documentation check \src{envcheck.py} (\texttt{make envcheck}, \S\ref{sec:c99}) and every
+        generator of a source file that is checked in, run by hand when its input changes (\S\ref{sec:generators});
+        \src{tools/deps}, the
+        dependency fetcher, its manifest and the speed libraries' build; \src{tools/unixcheck} (\texttt{make
+        unixcheck}, \S\ref{sec:unixcheck}); and \src{tools/memtrack.py}, which reads what a
+        \texttt{-DSC\_MEMTRACK} build writes (\S\ref{sec:perf-memory}).
+  \item[\src{java/tools/}] the Java half's build tools: what \src{java/Makefile} compiles and runs on every build
+        of the Forge layer (\src{ShimGen.java}, \src{Reobf.java}, \src{Transplant.java}, \src{AsmFromJdk.java},
+        \src{jdk8/}, and the lists they read), and \src{ModScan.java}, the analysis of mod jars that reads the same
+        shim (\S\ref{sec:forge-java}).
+\end{description}
+
+\noindent Everything else under \src{tools/} is not the project's and is not in the repository: the bundled
+toolchain, the JDK, the MCP mappings and Forge's jars, the decompiled sources, the dependency downloads and the
+mod corpus. The repository's own files there are exactly the ones \src{.gitignore} re-includes.
+
+Every build records how it compiled and linked, so that a program linked against the engine's objects later needs
+no knowledge of the system: \src{build/.cflags} holds the compile flags of the objects (CFLAGS, the platform's
+include paths and feature macros, the libraries' \texttt{-I} and \texttt{-DSC\_HAVE\_*}, the Forge layer's
+\texttt{-DFORGE}) and \src{build/.libs} the client's link libraries. Both are written by the \texttt{exe} target on
+every build, also one that finds the client up to date. \src{tests/run.sh}, \src{tests/testworlds.sh} and
+\src{tests/oracle/run.sh} build on them, compiling \src{src/game.c} once more with its \texttt{main} renamed and
+linking it with every object, so they link on any system the client does.
+
+\subsection{The generators}
+\label{sec:generators}
+
+These write files that are checked in; the build never runs them, and they are run by hand when their input
+changes. Each one's header gives its command line. The first six were run again on 2026-11-24, from the inputs
+named here, and reproduced the checked-in files byte for byte:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Generator (\src{tools/gen/}) & Writes & From \\
+\midrule
+\src{GenGlNatives.java}     & \src{src/forge/forge\_gl\_natives.inc}   & LWJGL 2.9.4's jar \\
+\src{gen\_gl11.py}          & \src{java/full/.../GL11Recorder.java} \ldots{} \src{GL14Recorder.java} & \texttt{javap} of LWJGL's GL classes \\
+\src{gen\_lwjgl\_input.py}  & \src{java/full/org/lwjgl/input/Keyboard.java} & \texttt{javap} of LWJGL's \java{Keyboard} \\
+\src{GenBidiTables.java}    & \src{src/gui\_bidi\_tables.h}            & ICU4J 51.2's jar \\
+\src{genidna.py}            & \src{src/gui\_idna\_tables.h}            & Python's \texttt{stringprep} \\
+\src{DatePats.java}         & the rows of \src{src/gui\_dateformats.h} & a Java 8 runtime's locale data \\
+\src{gen\_item\_models.py}  & \src{src/item\_models.c}                  & \src{tools/src-mcp} \\
+\src{forge\_init.py}, \src{forge\_log4j.py} & \src{java/src}'s \java{init} classes and logger & \src{tools/src-mcp} \\
+\src{gen\_nogl.py}, \src{gen\_softgl.py} & \src{src/headless/GL/gl.h}, \src{src/soft/GL/gl.h} & the toolchain's \texttt{GL/gl.h} \\
+\src{parity\_to\_tex.py}    & \src{docs/manual/ch/gen-*.tex}            & \src{docs/parity/*.md} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent (\src{parity\_cite.py} keeps the parity reports' source citations current and its state in
+\src{parity\_cite.json}; \src{lua2inc.sh} is the one generator the build itself runs, writing
+\src{src/mod\_lua\_sys\_lua.inc} again whenever a \src{src/*.lua} file it is made of changes.)
+\src{tests/oracle/Remap.java}, which renames the client jar to MCP names for the oracle, is also how the
+decompiled sources under \src{tools/src-mcp} are made again (with CFR); it replaced the Python remapper that made
+them first.
+
 \section{Checking the Unix front end from another OS}
+\label{sec:unixcheck}
 
 \paragraph{Headers that are not self-sufficient.} mingw's \texttt{<stdint.h>} defines \texttt{size\_t}, and so
 do several of its other headers; OpenBSD's and Linux's do not, so a header that uses \texttt{size\_t} after
@@ -1023,22 +1459,54 @@ is not this kind of error). The same gcc compiles \src{src/platform\_x11.c} agai
 The Unix-only code can be type-checked without X11, sndio, libdrm, Mesa, evdev or wscons installed.
 \src{tools/unixcheck/stubs} contains minimal \texttt{X11/*}, \texttt{GL/glx.h}, \texttt{sndio.h},
 \texttt{alsa/asoundlib.h}, \texttt{xf86drm.h}, \texttt{xf86drmMode.h}, \texttt{gbm.h}, \texttt{EGL/egl.h},
-\texttt{linux/\{input,kd,vt\}.h}, \texttt{dev/wscons/\{wsconsio,wsdisplay\_usl\_io\}.h} and the few
-\texttt{sys/*} headers Windows lacks, and \src{tools/unixcheck/*.c} are wrappers that include the real system
+\texttt{linux/\{input,kd,vt\}.h}, \texttt{dev/wscons/\{wsconsio,wsdisplay\_usl\_io\}.h}, \texttt{curses.h} and
+\texttt{term.h} (ncurses' prototypes and constants for what \src{src/tty\_curses.c} uses), \texttt{langinfo.h},
+\texttt{poll.h}, \texttt{dlfcn.h}, \texttt{link.h}, a Unix \texttt{jni\_md.h} (the machine-dependent half of a Unix
+JDK's \texttt{jni.h}) and the few \texttt{sys/*} headers Windows lacks, and \src{tools/unixcheck/*.c} are wrappers that include the real system
 headers first and then compile the guarded bodies against the stubs:
 
 \begin{lstlisting}
-F='-std=c99 -Wall -Wextra -Wno-unused-parameter -Wmissing-prototypes -fsyntax-only -Isrc -Itools/unixcheck/stubs'
+F='-std=c99 -pedantic -Wall -Wextra -Wno-unused-parameter -Wmissing-prototypes'
+F="$F -fsyntax-only -Isrc -Itools/unixcheck/stubs"
 clang $F tools/unixcheck/check_x11.c
 clang $F tools/unixcheck/check_sndio.c
+clang $F tools/unixcheck/check_alsa.c        # the Linux audio backend, src/audio_alsa.c
+clang $F tools/unixcheck/check_posix.c       # the POSIX branches of src/assets.c (directories, realpath, fork/exec)
 clang $F tools/unixcheck/check_drm.c        # DRM hardware path (GBM+EGL) + Linux evdev input
 clang $F tools/unixcheck/check_drm_soft.c   # DRM software path (dumb buffers) + OpenBSD wscons input
 clang $F tools/unixcheck/check_tty_egl.c    # the terminal front end's EGL path, src/gl_egl.c
 clang $F tools/unixcheck/check_tty.c        # the terminal front end itself, src/platform_tty.c
-clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_openbsd.c
-clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_drm_sandbox.c
+clang $F -DSC_STUB_NO_CURSES tools/unixcheck/check_tty.c    # ... built with TTY_CURSES=no
+clang $F tools/unixcheck/check_tty_curses.c                     # its curses half: ncurses 6
+clang $F -DSC_STUB_CURSES=5 tools/unixcheck/check_tty_curses.c  #   OpenBSD's ncurses 5.7
+clang $F -DSC_STUB_CURSES=0 tools/unixcheck/check_tty_curses.c  #   an X/Open curses (NetBSD's own)
+clang -std=c99 -pedantic -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_openbsd.c
+clang -std=c99 -pedantic -Wall -Wextra -fsyntax-only -Isrc -DSC_TTY tools/unixcheck/check_openbsd.c  # + terminfo unveils
+clang -std=c99 -pedantic -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_drm_sandbox.c
 clang $F -Itools/deps/include -DSC_HAVE_LUA tools/unixcheck/check_openbsd_lua.c
+clang $F tools/unixcheck/check_memprofile.c                 # the memory available: Linux, generic POSIX
+clang $F -DCHECK_OPENBSD tools/unixcheck/check_memprofile.c # ... and OpenBSD's vm.uvmexp
+J="-I$(sh tools/gen/findjdk.sh)/include -DFORGE"              # the Forge layer, file N of four (1..4):
+clang $F $J -DSC_CHECK_FORGE=N -DSC_CHECK_OPENBSD -Isrc/soft -DSC_SOFTGL -DSC_TTY tools/unixcheck/check_forge.c
+clang $F $J -DSC_CHECK_FORGE=N -DSC_DRM tools/unixcheck/check_forge.c   # ... OpenBSD tty, Linux drm
 \end{lstlisting}
+
+\noindent \src{check\_forge.c} compiles the Forge layer (\src{src/forge}: \src{forge\_main.c}, \src{forge\_jvm.c},
+\src{forge\_bridge.c}, \src{forge\_ext.c}, one at a time, since they have statics of the same names) as the
+terminal front end builds it on OpenBSD, with \src{src/gl\_soft.c}'s GL header, and as the DRM front end builds it
+on Linux, with the system's: the JVM's \texttt{dlopen}, OpenBSD's check of the executable's own program headers
+(\texttt{dl\_iterate\_phdr}) and the GLX half of the GL natives, against the JDK's \texttt{jni.h} and
+\texttt{jvmti.h} --- whichever JDK \src{tools/gen/findjdk.sh} finds; the checks are skipped without one --- with
+the stubs' Unix \texttt{jni\_md.h} in place of a Windows JDK's, whose \texttt{JNIEXPORT} is \texttt{\_\_declspec}.
+
+\noindent \texttt{make unixcheck} runs all of them (the eleven files, and \src{check\_forge.c} eight times), with \texttt{-Werror} added so that a check passes only with no
+diagnostic at all --- \texttt{-pedantic}'s included, which holds the Unix-only code to C99 (\S\ref{sec:c99}) --- and fails naming the ones that did not. Its compiler is \texttt{UNIXCHECK\_CC}, \texttt{clang}:
+on Windows the bundled toolchain's, put first on \texttt{PATH} as the \texttt{windows} target does (another clang
+on \texttt{PATH}, such as an MSVC-targeting LLVM, does not have the mingw headers the wrappers start from), and the
+system's elsewhere. \src{check\_openbsd\_lua.c} needs LuaJIT's headers --- \src{tools/deps/include} on Windows,
+pkg-config's \texttt{luajit} elsewhere --- and is reported as skipped without them. On this tree, on 2026-11-24, all
+eleven compiled clean on Windows with the bundled clang, in about 20 seconds. The checks are written for a machine
+without the Unix headers; on a Unix system a real build of each front end is the stronger test.
 
 \noindent \src{tools/unixcheck/check\_openbsd.c} is the OpenBSD-only one: it defines \texttt{\_\_OpenBSD\_\_},
 declares \texttt{pledge(2)}, \texttt{unveil(2)} and \texttt{getuid(2)} with that system's prototypes, and compiles
@@ -1054,11 +1522,25 @@ with \texttt{SC\_DRM} defined, which is how \texttt{make drm} compiles it and wh
 prototypes rather than never compiled at all. It is the one wrapper that needs LuaJIT's headers
 (\texttt{-Itools/deps/include -DSC\_HAVE\_LUA}, from \texttt{make deps}); without them there is nothing to check.
 
+\src{tools/unixcheck/check\_memprofile.c} compiles \src{src/memprofile.c}'s question to the system about how much
+memory is available (\S\ref{sec:memprofile}) outside Windows: \texttt{/proc/meminfo} and \texttt{sysconf} by
+default, and with \texttt{-DCHECK\_OPENBSD} the \texttt{sysctl vm.uvmexp} call, against stub
+\texttt{<sys/sysctl.h>} and \texttt{<uvm/uvmexp.h>} that declare the little of those headers the file uses.
+
 \src{tools/unixcheck/check\_tty\_egl.c} compiles \src{src/gl\_egl.c}, the terminal front end's EGL path, against
 the stub \texttt{<EGL/egl.h>}. It deliberately leaves \texttt{<GL/gl.h>} unstubbed: the toolchain's own is a plain
 OpenGL 1.1 header, which is the worst case that file has to cope with, since everything it uses beyond 1.1 ---
 framebuffer objects --- it declares itself and resolves through \texttt{eglGetProcAddress}. The other half of the
 choice, \src{src/gl\_soft.c}, needs no wrapper: \texttt{make tty} on Windows builds it.
+
+\src{tools/unixcheck/check\_tty\_curses.c} compiles \src{src/tty\_curses.c} three times, because it has to build
+against three kinds of curses, and the stub \texttt{<curses.h>} becomes each with \texttt{SC\_STUB\_CURSES}:
+ncurses~6 (extended pairs, \texttt{init\_extended\_pair}, mouse version~2, \texttt{const char *} terminfo calls),
+OpenBSD's ncurses~5.7 (none of the extended calls, mouse version~1 with no button~5, plain \texttt{char *}), and
+an X/Open curses that is not ncurses at all (no mouse, no \texttt{keyok}, \texttt{key\_defined} or
+\texttt{curses\_version}). The stub \texttt{<term.h>} defines a few of the capability macros the real one has ---
+\texttt{lines}, \texttt{columns}, \texttt{tab} and others take over any identifier of that name in a file that
+includes it --- as names that do not exist, so that such a collision fails here rather than on a real system.
 
 The two DRM wrappers cover the whole matrix between them: the rendering path is selected inside
 \src{src/platform\_drm.c}, which has no per-system code in it, and \src{src/drm\_input\_evdev.c} and
@@ -1067,3 +1549,41 @@ OpenBSD-with-software compiles every line that Linux-with-software and OpenBSD-w
 
 This is a compile check only. It catches signature and constant mistakes; it says nothing about runtime
 behaviour, and for the DRM front end nothing at all has been run --- see \S\ref{sec:drm}.
+
+\subsection{Checking arm64 and riscv64 from an x86\_64 machine}
+\label{sec:archcheck}
+
+\begin{lstlisting}
+sh tools/unixcheck/archcheck.sh           # everything (minutes: the first part is a whole build's worth)
+sh tools/unixcheck/archcheck.sh quick     # the second part only
+\end{lstlisting}
+
+\noindent compiles the tree for the two architectures this machine cannot run, with the build's warning flags, and
+fails on any warning or error. Its output goes to \src{build/archcheck/}, which nothing else reads.
+
+\begin{enumerate}[nosep]
+  \item \emph{Windows on arm64}, with the bundled toolchain's own \texttt{aarch64-w64-mingw32} headers and libraries:
+        every source the Windows client, the headless and terminal front ends and (with a JDK) the Forge layer are
+        built from, compiled to an object --- the AArch64 back end runs --- and \src{tests/test\_simd.c} and
+        \src{tests/test\_gl\_soft.c} linked into arm64 executables. The client is linked by the Makefile instead,
+        once \texttt{make deps CC=aarch64-w64-mingw32-clang} has built the libraries for arm64
+        (\S\ref{sec:arch}).
+  \item \emph{Linux, FreeBSD and OpenBSD on aarch64 and riscv64}: the files whose code depends on the architecture
+        --- \src{src/cpu.c} with its branch per system, \src{src/simd.c} with the kernels, \src{src/gl\_soft.c} and
+        \src{src/gen\_noise.c} --- with the compiler's real types and intrinsics (\texttt{<arm\_neon.h>}, the RVV
+        types and intrinsic checks) and \src{tools/unixcheck/libc}, a declarations-only C library with each system's
+        prototypes, in place of the system's headers. aarch64 is compiled to objects. The bundled clang is built
+        without the RISC-V back end; when another clang on \texttt{PATH} has it (\texttt{RVCC=} names one; the
+        LLVM release for Windows does), riscv64 is compiled to objects with that one and its own
+        \texttt{<riscv\_vector.h>}. Without one riscv64 goes to LLVM IR (\texttt{-S -emit-llvm}): the whole front
+        end, which checks every RVV intrinsic against the V extension of the function it is called from, and
+        clang's code generation, but no machine code. It does it for \texttt{rv64gc}, where only the functions marked for V may
+        use it (and the script checks that some are), and for \texttt{rv64gcv}. clang generates
+        \texttt{<riscv\_vector.h>} only when it is built with the RISC-V target, so
+        \src{tools/unixcheck/riscv/riscv\_vector.h} stands in for it: the \texttt{\#pragma clang riscv intrinsic
+        vector} that does the header's real work, the \texttt{vsetvl} macros and the type names.
+\end{enumerate}
+
+\noindent What compiles has not therefore run. The NEON and RVV code runs on this machine another way: the
+\texttt{simd} suite (Chapter~\ref{ch:testing}) builds it against C models of the intrinsics it uses and compares
+it with the portable C, which is a test of the code's logic, not of the hardware.

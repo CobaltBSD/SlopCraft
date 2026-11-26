@@ -1,6 +1,6 @@
-/* net.minecraftforge.common.util.EnumHelper, for Java 8 and every later JVM alike. Forge's makes a new enum constant through
- * sun.reflect.ReflectionFactory's constructor accessors and writes $VALUES by clearing Field.modifiers - both gone
- * after Java 8. Here the constant is made by the enum's own constructor through a MethodHandle (which, unlike
+/* net.minecraftforge.common.util.EnumHelper. Forge's makes a new enum constant through sun.reflect.ReflectionFactory's
+ * constructor accessors and writes $VALUES by clearing Field.modifiers. Here the constant is made by the enum's own
+ * constructor through a MethodHandle (which, unlike
  * Constructor.newInstance, does not refuse an enum), and the static final $VALUES and Class's enum caches are
  * written with Unsafe (slopcraft.forge.Reflect.setField). Everything a caller sees is Forge's: the same methods, the
  * same parameter tables, the same null for an enum it does not know and the same exceptions. */
@@ -128,7 +128,7 @@ public class EnumHelper {
         all[0] = String.class;
         all[1] = int.class;
         System.arraycopy(paramTypes, 0, all, 2, paramTypes.length);
-        MethodHandles.Lookup lookup = slopcraft.forge.Reflect.privateLookup(enumType);   /* Java 8 has no privateLookupIn */
+        MethodHandles.Lookup lookup = slopcraft.forge.Reflect.privateLookup(enumType);
         return lookup.findConstructor(enumType, MethodType.methodType(void.class, all));
     }
 

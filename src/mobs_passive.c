@@ -5,6 +5,7 @@
 #include "mods.h"   /* Forge's AnimalTameEvent / BabyEntitySpawnEvent (mods agent) */
 #include "gen_biome.h"   /* audit: GenBiome snow flag / class for EntityRabbit.getRandomRabbitType */
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
+#include "container.h"
 
 /* item ids */
 enum { I_WHEAT = 296, I_CARROT = 391, I_POTATO = 392, I_BEETROOT = 434, I_CARROT_STICK = 398, I_SEEDS = 295, I_MELON_SEEDS = 362,
@@ -14,8 +15,6 @@ enum { I_WHEAT = 296, I_CARROT = 391, I_POTATO = 392, I_BEETROOT = 434, I_CARROT
 static JRandom *R(Entity *e) { return &e->rand; }
 
 static ItemStack *held(Entity *player, int hand) { return living_slot(player, hand ? EQ_OFFHAND : EQ_MAINHAND); }
-
-void player_toss_stack(Player *p, ItemStack st, int trace);   /* gui_inventory.c: EntityPlayer.dropItem(stack, false, trace) */
 
 /* inventory.addItemStackToInventory, else EntityPlayer.dropItem(stack, false): thrown from eye height, pickup delay 40 */
 static void give_or_drop(Entity *player, ItemStack st) {
@@ -56,20 +55,6 @@ static AITask *tempt(Entity *e, int pri, double speed, int scared, const int *it
     return t;
 }
 
-static AITask *watch(Entity *e, int pri, const char *type, float dist) {
-    AITask *t = ai_add(e, pri, &AI_WATCH_CLOSEST);
-    t->type_name = type;
-    t->f1 = dist;
-    return t;
-}
-
-static AITask *wander_avoid(Entity *e, int pri, double speed) {
-    AITask *t = ai_add(e, pri, &AI_WANDER);
-    t->speed = speed;
-    t->b1 = 1;
-    return t;
-}
-
 static void step(Entity *e, const char *sound, float vol) { entity_play_sound(e, sound, vol, 1.0f); }
 
 static int has_item(const int *items, int n, const ItemStack *s) {
@@ -105,8 +90,8 @@ static void pig_construct(Entity *e) {
     tempt(e, 4, 1.2, 0, &stick, 1);
     tempt(e, 4, 1.2, 0, PIG_ITEMS, 3);
     ai_add(e, 5, &AI_FOLLOW_PARENT)->speed = 1.1;
-    wander_avoid(e, 6, 1.0);
-    watch(e, 7, "player", 6.0f);
+    ai_wander_avoid_water(e, 6, 1.0);
+    ai_watch_closest(e, 7, "player", 6.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
 }
 
@@ -197,7 +182,6 @@ static void pig_step(Entity *e, int x, int y, int z, BState s) { (void)x; (void)
 static const char *pig_loot(Entity *e) { (void)e; return "minecraft:entities/pig"; }
 static Entity *pig_child(Entity *e, Entity *m) { (void)m; return make_child_of(e); }
 static int pig_breeding(Entity *e, const ItemStack *s) { (void)e; return has_item(PIG_ITEMS, 3, s); }
-static Entity *first_passenger(Entity *e) { return e->passenger_count ? e->passengers[0] : NULL; }
 static int pig_get_int(const Entity *e, const char *k, int *o) {
     const PigData *d = DATA(e, PigData);
     if (!strcmp(k, "pig.saddled")) { *o = d->saddled; return 1; }
@@ -219,7 +203,7 @@ const EntityVT PIG_VT = {
     .construct = pig_construct, .travel = pig_travel, .process_interact = pig_interact, .on_death = pig_on_death,
     .on_struck_by_lightning = pig_lightning, .read_nbt = pig_read, .write_nbt = pig_write, .ambient_sound = pig_ambient,
     .hurt_sound = pig_hurt, .death_sound = pig_death, .step_sound = pig_step, .loot_table = pig_loot, .create_child = pig_child,
-    .is_breeding_item = pig_breeding, .controlling_passenger = first_passenger, .get_int = pig_get_int, .set_int = pig_set_int,
+    .is_breeding_item = pig_breeding, .controlling_passenger = entity_first_passenger, .get_int = pig_get_int, .set_int = pig_set_int,
     .y_offset = animal_y_offset,
 };
 
@@ -235,8 +219,8 @@ static void cow_construct(Entity *e) {
     int wheat = I_WHEAT;
     tempt(e, 3, 1.25, 0, &wheat, 1);
     ai_add(e, 4, &AI_FOLLOW_PARENT)->speed = 1.25;
-    wander_avoid(e, 5, 1.0);
-    watch(e, 6, "player", 6.0f);
+    ai_wander_avoid_water(e, 5, 1.0);
+    ai_watch_closest(e, 6, "player", 6.0f);
     ai_add(e, 7, &AI_LOOK_IDLE);
 }
 
@@ -300,7 +284,6 @@ static float mooshroom_path_weight(Entity *e, int x, int y, int z) {
     if (BS_ID(world_get_state(e->world, x, y - 1, z)) == ID_MYCELIUM) return 10.0f;
     return world_light_brightness(e->world, x, y, z) - 0.5f;
 }
-int living_can_spawn_here_default(Entity *e);
 static int mooshroom_can_spawn(Entity *e) {
     World *w = e->world;
     int x = floor_i(e->posX), y = floor_i(e->bb.minY), z = floor_i(e->posZ);
@@ -334,8 +317,8 @@ static void sheep_construct(Entity *e) {
     tempt(e, 3, 1.1, 0, &wheat, 1);
     ai_add(e, 4, &AI_FOLLOW_PARENT)->speed = 1.1;
     ai_add(e, 5, &AI_EAT_GRASS);
-    wander_avoid(e, 6, 1.0);
-    watch(e, 7, "player", 6.0f);
+    ai_wander_avoid_water(e, 6, 1.0);
+    ai_watch_closest(e, 7, "player", 6.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
 }
 
@@ -481,8 +464,8 @@ static void chicken_construct(Entity *e) {
     ai_add(e, 2, &AI_MATE)->speed = 1.0;
     tempt(e, 3, 1.0, 0, CHICKEN_ITEMS, 4);
     ai_add(e, 4, &AI_FOLLOW_PARENT)->speed = 1.1;
-    wander_avoid(e, 5, 1.0);
-    watch(e, 6, "player", 6.0f);
+    ai_wander_avoid_water(e, 5, 1.0);
+    ai_watch_closest(e, 6, "player", 6.0f);
     ai_add(e, 7, &AI_LOOK_IDLE);
 }
 
@@ -510,7 +493,6 @@ static void chicken_living_update(Entity *e) {
     }
 }
 
-static void no_fall(Entity *e, float d, float m) { (void)e; (void)d; (void)m; }
 static const char *chicken_ambient(Entity *e) { (void)e; return "entity.chicken.ambient"; }
 static const char *chicken_hurt(Entity *e, const DamageSource *s) { (void)e; (void)s; return "entity.chicken.hurt"; }
 static const char *chicken_death(Entity *e) { (void)e; return "entity.chicken.death"; }
@@ -518,7 +500,6 @@ static void chicken_step(Entity *e, int x, int y, int z, BState s) { (void)x; (v
 static const char *chicken_loot(Entity *e) { (void)e; return "minecraft:entities/chicken"; }
 static Entity *chicken_child(Entity *e, Entity *m) { (void)m; return make_child_of(e); }
 static int chicken_breeding(Entity *e, const ItemStack *s) { (void)e; return has_item(CHICKEN_ITEMS, 4, s); }
-int living_experience_default(Entity *e, Entity *player);
 static int chicken_exp(Entity *e, Entity *p) { return DATA(e, ChickenData)->jockey ? 10 : living_experience_default(e, p); }
 static int chicken_can_despawn(Entity *e) { return DATA(e, ChickenData)->jockey && e->passenger_count == 0; }
 static float chicken_eye(const Entity *e) { return e->height; }
@@ -552,7 +533,7 @@ static int chicken_get_float(const Entity *e, const char *k, float *o) {
 void chicken_set_jockey(Entity *e, int j) { if (entity_is_type(e, "chicken")) DATA(e, ChickenData)->jockey = j; }
 
 const EntityVT CHICKEN_VT = {
-    .construct = chicken_construct, .living_update = chicken_living_update, .client_tick = chicken_update_flap, .fall = no_fall,
+    .construct = chicken_construct, .living_update = chicken_living_update, .client_tick = chicken_update_flap, .fall = entity_no_fall,
     .ambient_sound = chicken_ambient,
     .hurt_sound = chicken_hurt, .death_sound = chicken_death, .step_sound = chicken_step, .loot_table = chicken_loot,
     .create_child = chicken_child, .is_breeding_item = chicken_breeding, .experience = chicken_exp, .can_despawn = chicken_can_despawn,
@@ -694,8 +675,8 @@ static void rabbit_construct(Entity *e) {
     t = ai_add(e, 4, &AI_AVOID_ENTITY); t->type_name = "wolf"; t->f1 = 10.0f; t->speed = 2.2; t->speed2 = 2.2; t->pred = rabbit_not_killer;
     t = ai_add(e, 4, &AI_AVOID_ENTITY); t->type_name = "*mob"; t->f1 = 4.0f; t->speed = 2.2; t->speed2 = 2.2; t->pred = rabbit_avoid_mob;
     ai_add(e, 5, &RABBIT_AI_RAID_FARM)->speed = (double)0.7f;
-    wander_avoid(e, 6, 0.6);
-    watch(e, 11, "player", 10.0f);
+    ai_wander_avoid_water(e, 6, 0.6);
+    ai_watch_closest(e, 11, "player", 10.0f);
     rabbit_set_movement_speed(e, 0.0);
 }
 
@@ -817,8 +798,8 @@ static void rabbit_set_type(Entity *e, int n) {
         living_set_base(e, ATTR_ARMOR, 8.0);
         AITask *t = ai_add(e, 4, &AI_ATTACK_MELEE); t->speed = 1.4; t->b1 = 1; t->f1 = 4.0f;   /* AIEvilAttack reach 4 + width */
         ai_add_target(e, 1, &AI_HURT_BY_TARGET)->b1 = 1;   /* EntityAIHurtByTarget: super(creature, checkSight = true) */
-        t = ai_add_target(e, 2, &AI_NEAREST_ATTACKABLE_TARGET); t->type_name = "player"; t->b1 = 1;
-        t = ai_add_target(e, 2, &AI_NEAREST_ATTACKABLE_TARGET); t->type_name = "wolf"; t->b1 = 1;
+        ai_nearest_attackable_target(e, 2, "player", 1);
+        ai_nearest_attackable_target(e, 2, "wolf", 1);
         /* !hasCustomName(): an empty name counts as none; the server-side I18n is always en_us */
         if (!e->custom_name || !e->custom_name[0]) { free(e->custom_name); e->custom_name = xstrdup("The Killer Bunny"); }
     }
@@ -948,9 +929,9 @@ static void wolf_construct(Entity *e) {
     t = ai_add(e, 5, &AI_ATTACK_MELEE); t->speed = 1.0; t->b1 = 1;
     t = ai_add(e, 6, &AI_FOLLOW_OWNER); t->speed = 1.0; t->f1 = 10.0f; t->f2 = 2.0f;
     ai_add(e, 7, &AI_MATE)->speed = 1.0;
-    wander_avoid(e, 8, 1.0);
+    ai_wander_avoid_water(e, 8, 1.0);
     ai_add(e, 9, &AI_BEG)->f1 = 8.0f;
-    watch(e, 10, "player", 8.0f);
+    ai_watch_closest(e, 10, "player", 8.0f);
     ai_add(e, 10, &AI_LOOK_IDLE);
     ai_add_target(e, 1, &AI_OWNER_HURT_BY_TARGET);
     ai_add_target(e, 2, &AI_OWNER_HURT_TARGET);
@@ -1211,8 +1192,8 @@ static void ocelot_construct(Entity *e) {
     ai_add(e, 7, &AI_LEAP_AT_TARGET)->f1 = 0.3f;
     ai_add(e, 8, &AI_OCELOT_ATTACK);
     ai_add(e, 9, &AI_MATE)->speed = 0.8;
-    t = wander_avoid(e, 10, 0.8); t->f1 = 1.0000001E-5f;
-    watch(e, 11, "player", 10.0f);
+    t = ai_wander_avoid_water(e, 10, 0.8); t->f1 = 1.0000001E-5f;
+    ai_watch_closest(e, 11, "player", 10.0f);
     t = ai_add_target(e, 1, &AI_TARGET_NON_TAMED); t->type_name = "chicken";
     ocelot_setup_tamed(e);
 }
@@ -1324,7 +1305,7 @@ static int ocelot_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT OCELOT_VT = {
-    .construct = ocelot_construct, .update_ai_tasks = ocelot_update_ai, .can_despawn = ocelot_can_despawn, .fall = no_fall,
+    .construct = ocelot_construct, .update_ai_tasks = ocelot_update_ai, .can_despawn = ocelot_can_despawn, .fall = entity_no_fall,
     .ambient_sound = ocelot_ambient, .hurt_sound = ocelot_hurt, .death_sound = ocelot_death, .attack_entity_as_mob = ocelot_attack_as_mob,
     .attack_from = ocelot_attack_from, .loot_table = ocelot_loot, .process_interact = ocelot_interact, .create_child = ocelot_child,
     .is_breeding_item = ocelot_breeding, .can_mate_with = ocelot_can_mate, .can_spawn_here = ocelot_can_spawn,

@@ -1,0 +1,7 @@
+{
+    "id": "farsight",
+    "name": "Farsight",
+    "version": "1.0.0",
+    "description": "Render distances up to 128 chunks: raises the Video Settings slider's maximum, the integrated server's view distance and everything the renderer keeps for that radius (sc.view).",
+    "entry": "init.lua"
+}

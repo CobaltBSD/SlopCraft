@@ -31,35 +31,6 @@ int entity_generic_attack_from(Entity *e, const DamageSource *s, float amount) {
 
 static int default_is_child(const Entity *e) { return e->lv && (e->type ? (e->type->flags & ETF_AGEABLE) != 0 : 0) && e->lv->growing_age < 0; }
 
-void living_fall_default(Entity *e, float dist, float mult);
-float living_block_path_weight_default(Entity *e, int x, int y, int z);
-int  living_can_spawn_here_default(Entity *e);
-int  living_is_not_colliding_default(Entity *e);
-int  living_can_despawn_default(Entity *e);
-int  living_experience_default(Entity *e, Entity *player);
-const char *living_hurt_sound_default(Entity *e, const DamageSource *s);
-const char *living_death_sound_default(Entity *e);
-int  living_talk_interval_default(Entity *e);
-int  living_creature_attribute_default(const Entity *e);
-int  living_can_attack_default(Entity *e, Entity *target);
-int  living_is_on_same_team_default(Entity *e, Entity *other);
-int  living_can_be_collided_default(const Entity *e);
-int  living_can_be_pushed_default(const Entity *e);
-int  animal_is_breeding_item_default(Entity *e, const ItemStack *s);
-int  animal_can_mate_with_default(Entity *e, Entity *other);
-void living_set_scale_for_age_default(Entity *e, int child);
-int  living_process_interact_default(Entity *e, Entity *player, int hand);
-float living_sound_volume_default(Entity *e);
-void living_update_equipment_default(Entity *e, Entity *item);
-int  living_max_fall_height_default(Entity *e);
-void living_update_arm_swing(Entity *e);
-void living_body_helper_default(Entity *e);
-void living_look_helper_default(Entity *e);
-void living_collide_with_player_default(Entity *e, Entity *player);
-int  living_max_spawned_default(Entity *e);
-int  living_is_potion_applicable_default(Entity *e, int potion);
-int  living_should_attack_default(Entity *e, Entity *target, Entity *owner);
-
 /* EntityAnimal.getYOffset: 0.14 for every animal (no subclass overrides it: horses, llamas, parrots, polar bears too) */
 static double animal_y_offset_default(Entity *e) { (void)e; return 0.14; }
 
@@ -256,10 +227,10 @@ int entity_is_type_cached(const Entity *e, const char *name, uintptr_t cache[8])
     if (!t || e->kind == ENT_PLAYER || (t->flags & ETF_UNKNOWN)) return (entity_is_type)(e, name);
     uintptr_t key = (uintptr_t)t;
     unsigned slot = (unsigned)(((uint64_t)key * 0x9E3779B97F4A7C15ull) >> 61);
-    uintptr_t v = __atomic_load_n(&cache[slot], __ATOMIC_RELAXED);
+    uintptr_t v = sc_atomic_load_n(&cache[slot], SC_ATOMIC_RELAXED);
     if ((v & ~(uintptr_t)1) == key) return (int)(v & 1);
     int r = !strcmp(strip_ns(t->name), strip_ns(name));
-    __atomic_store_n(&cache[slot], key | (uintptr_t)r, __ATOMIC_RELAXED);
+    sc_atomic_store_n(&cache[slot], key | (uintptr_t)r, SC_ATOMIC_RELAXED);
     return r;
 }
 

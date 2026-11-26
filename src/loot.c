@@ -9,6 +9,7 @@
 #include "crafting.h"
 #include "gui_enchant.h"
 #include "scoreboard.h"   /* entity_scores (commands agent) */
+#include "commands.h"
 
 static StrMap g_tables;
 static char g_world_tables[1100];   /* <world>/data/loot_tables, "" without a save */
@@ -166,7 +167,6 @@ static int lv_conditions(const JVal *list) {
 static int attr_operation(const char *s);
 static int equipment_slot_from_string(const char *s);
 static int ench_id_by_name(const char *name);
-Nbt *commands_parse_snbt(const char *text, char *err, int errlen);   /* commands.c: JsonToNBT.getTagFromJson */
 
 static int lv_function(const JVal *f) {
     char b[64], nb[128];
@@ -224,7 +224,7 @@ static int lv_function(const JVal *f) {
             }
             const JVal *id = json_get(m, "id");
             int64_t most, least;
-            if (id && (!jv_string(id, x4, sizeof x4) || !uuid_from_string(jv_string(id, x4, sizeof x4), &most, &least))) return 0;
+            if (id && (!jv_string(id, x4, sizeof x4) || !uuid_parse_java(jv_string(id, x4, sizeof x4), &most, &least))) return 0;
         }
         return 1;
     }
@@ -512,8 +512,6 @@ static int test_all(const JVal *list, JRandom *rand, const LootCtx *ctx) {
 /* JsonToNBT.getTagFromJson (commands.c) for the tags the engine reads outside commands: an advancement's NBTPredicate */
 Nbt *nbt_parse_snbt(const char *s) { return s ? commands_parse_snbt(s, NULL, 0) : NULL; }
 
-int stack_is_damageable(const ItemStack *s);   /* item.c */
-
 /* NBTTagCompound.merge: compounds merge recursively, everything else replaces (src is consumed) */
 static void nbt_merge_into(Nbt *dst, Nbt *src) {
     for (int i = 0; i < src->count; i++) {
@@ -543,6 +541,7 @@ static int ench_id_by_name(const char *name) {
 
 /* EnchantRandomly.apply */
 static void enchant_randomly(const JVal *f, ItemStack *st, JRandom *rand) {
+    int book = !stack_empty(st) && st->id == 340;   /* getItem() == Items.BOOK: an emptied stack is AIR */
     int ids[64], n = 0;
     const JVal *list = json_get(f, "enchantments");
     if (list && list->type == J_ARR && list->count > 0) {
@@ -555,13 +554,13 @@ static void enchant_randomly(const JVal *f, ItemStack *st, JRandom *rand) {
     } else {
         for (int i = 0; i < ench_count() && n < 64; i++) {
             int id = ench_id_at(i);
-            if (st->id == 340 || ench_can_apply(id, st)) ids[n++] = id;
+            if (book || ench_can_apply(id, st)) ids[n++] = id;
         }
         if (n == 0) { log_warn("Couldn't find a compatible enchantment for item %d", st->id); return; }
     }
     int id = ids[jr_next_int_n(rand, n)];
     int lvl = mh_get_int(rand, 1, ench_max_level(id));
-    if (st->id == 340) {   /* Items.BOOK -> a fresh enchanted book (count 1, tags dropped like vanilla) */
+    if (book) {   /* Items.BOOK -> a fresh enchanted book (count 1, tags dropped like vanilla) */
         stack_free(st);
         *st = stack_make(403, 1, 0);
         ench_add_to_book(st, id, lvl);
@@ -587,11 +586,12 @@ static int equipment_slot_from_string(const char *s) {
 /* SetAttributes.apply: per modifier (in order) a UUID (the "id" field, else UUID.randomUUID(), which does not use the
  * loot Random), then random.nextInt(slots.length) for the slot and amount.generateFloat(random); appended to the
  * stack's AttributeModifiers list by ItemStack.addAttributeModifier (Name, Amount, Operation, UUIDMost / UUIDLeast,
- * AttributeName, Slot). A malformed modifier makes vanilla reject the whole table; here the function is skipped. */
+ * AttributeName, Slot). A malformed modifier makes vanilla reject the whole table, as the load here does (lv_function
+ * above); the checks below only guard a table that never went through it. */
 /* JsonUtils.getString of member k (a number's text, "true" / "false"), in one of four rotating buffers */
 static const char *jget_str(const JVal *o, const char *k) {
-    static __thread char bufs[4][48];
-    static __thread int n;
+    static SC_THREAD_LOCAL char bufs[4][48];
+    static SC_THREAD_LOCAL int n;
     n = (n + 1) & 3;
     return jv_string(json_get(o, k), bufs[n], sizeof bufs[n]);
 }
@@ -608,13 +608,13 @@ static void set_attributes(const JVal *f, ItemStack *st, JRandom *rand) {
         for (int k = 0; ok && slot->type == J_ARR && k < slot->count; k++)
             ok = slot->items[k]->type == J_STR && equipment_slot_from_string(slot->items[k]->str) >= 0;
         int64_t most, least;
-        if (ok && json_get(m, "id") && !uuid_from_string(jget_str(m, "id"), &most, &least)) ok = 0;
+        if (ok && json_get(m, "id") && !uuid_parse_java(jget_str(m, "id"), &most, &least)) ok = 0;
         if (!ok) { log_warn("set_attributes: invalid modifier %d", i); return; }
     }
     for (int i = 0; i < mods->count; i++) {
         const JVal *m = mods->items[i];
         int64_t most, least;
-        if (json_get(m, "id")) uuid_from_string(jget_str(m, "id"), &most, &least);
+        if (json_get(m, "id")) uuid_parse_java(jget_str(m, "id"), &most, &least);
         else living_random_uuid(&most, &least);
         const JVal *slot = json_get(m, "slot");
         int pick = jr_next_int_n(rand, slot->type == J_STR ? 1 : slot->count);   /* nextInt(1) still draws */
@@ -738,8 +738,8 @@ static int effective_weight(const JVal *entry, float luck) {
 }
 
 /* LootContext.addLootTable / removeLootTable: a table already being generated in this call chain is skipped */
-static __thread const char *g_active[32];   /* per thread: a call chain is one thread's */
-static __thread int g_active_n;
+static SC_THREAD_LOCAL const char *g_active[32];   /* per thread: a call chain is one thread's */
+static SC_THREAD_LOCAL int g_active_n;
 
 static const char *table_key(const char *name) { return !strncmp(name, "minecraft:", 10) ? name + 10 : name; }
 
@@ -874,7 +874,7 @@ int loot_fill_tile(World *w, Nbt *tile, int slot_count, float luck) {
     memset(slots, 0, sizeof slots);
     tile_items_load(tile, slots, slot_count);
     JRandom r;
-    jr_seed(&r, seed != 0 ? seed : w ? jr_next_long(&w->rand) : (int64_t)rand() << 16 ^ rand());   /* new Random() when unseeded */
+    jr_seed(&r, seed != 0 ? seed : java_new_random_seed());   /* new Random() when unseeded: never World.rand */
     loot_fill_slots(name, &r, luck, slots, slot_count);
     tile_items_save(w, tile, slots, slot_count);
     for (int i = 0; i < slot_count; i++) stack_free(&slots[i]);

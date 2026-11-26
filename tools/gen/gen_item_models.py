@@ -84,5 +84,5 @@ out += ['};', '',
         '    return NULL;',
         '}', '',
         'void item_models_init(void) { models_set_item_name_resolver(resolve); }', '']
-open(os.path.join(os.path.dirname(__file__), '..', '..', 'src', 'item_models.c'), 'w').write('\n'.join(out))
+open(os.path.join(os.path.dirname(__file__), '..', '..', 'src', 'item_models.c'), 'w', newline='\n').write('\n'.join(out))
 print(len(entries), 'entries')

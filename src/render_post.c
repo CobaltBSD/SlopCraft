@@ -4,11 +4,12 @@
  *
  * Where the driver has framebuffers and GLSL (OpenGlHelper.shadersSupported) the group is vanilla's own: the JSON
  * and the programs are loaded and run by render_shader.c exactly as ShaderGroup does. Vanilla shows nothing at all
- * without them; here the OpenGL 1.1 fallback runs the same passes on the CPU instead: the finished world image (hand
- * included, before the GUI, like updateCameraAndRender) is read back with glReadPixels, every pass of the JSON chain is
- * evaluated per pixel with the same float arithmetic as its GLSL program (blur.fsh, color_convolve.fsh, bits.fsh,
- * spiderclip.fsh with rotscale.vsh, invert.fsh, blit.fsh), each target is stored as 8-bit RGBA like the RGBA8
- * framebuffers vanilla renders into (clamped and rounded), and the result goes back with glDrawPixels. Targets are
+ * without them, and neither does normal mode; under --ultrafps the OpenGL 1.1 fallback runs the same passes on the CPU
+ * instead: the finished world image (hand included, before the GUI, like updateCameraAndRender) is read back with
+ * glReadPixels, every pass of the JSON chain is evaluated per pixel with the same float arithmetic as its GLSL
+ * program (blur.fsh, color_convolve.fsh, bits.fsh, spiderclip.fsh with rotscale.vsh, invert.fsh, blit.fsh), each target
+ * is stored as 8-bit RGBA like the RGBA8 framebuffers vanilla renders into (clamped and rounded), and the result goes
+ * back with glDrawPixels. Targets are
  * sampled like the framebuffer textures: nearest filtering, clamped coordinates. Where a GPU's own rounding of a
  * coordinate that lands exactly on a texel edge decides the texel (the mosaic of bits.fsh), the mathematically exact
  * texel is used.
@@ -19,9 +20,10 @@
 #include "render.h"
 #include "render_world.h"
 #include "render_shader.h"
-#include "textures.h"   /* assets_generation */
+#include "assets.h"     /* assets_generation */
 #include "entity.h"
 #include "util.h"
+#include "ultrafps.h"   /* the CPU fallback is UltraFPS's */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -294,10 +296,11 @@ void post_apply(int w, int h, float partial) {
         glPopAttrib();
         return;
     }
-    /* The CPU passes below stand in for the GLSL ones only on a GL without framebuffers or shaders (the OpenGL 1.1
-     * fallback DESIGN allows). With them there but "Use FBOs" off, vanilla's groups have no framebuffers to draw
-     * through and nothing of them shows: so here. */
-    if (gl_caps()->shaders && !getenv("SC_NO_SHADERS")) return;
+    /* The CPU passes below stand in for the GLSL ones only under --ultrafps on a GL without framebuffers or shaders,
+     * where vanilla shows the plain view (OpenGlHelper.shadersSupported is false: no group is ever loaded) - and so
+     * does normal mode. With them there but "Use FBOs" off, vanilla's groups have no framebuffers to draw through and
+     * nothing of them shows: so here, in both modes. */
+    if (!g_ultrafps || (gl_caps()->shaders && !getenv("SC_NO_SHADERS"))) return;
     target_size(&t_main, w, h);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, t_main.px);

@@ -34,4 +34,8 @@ void sandbox_lock(int headless);
  * install root "r" and the server directory and the world directory with sandbox_unveil_dir. */
 void sandbox_lock_server(void);
 
+/* The same for --fetch-assets (fetch.c), which exits before the game's own lock: call it after unveiling the root
+ * with sandbox_unveil_dir. Files under the root, the network, and the resolver's files and the trust store. */
+void sandbox_lock_fetch(void);
+
 #endif

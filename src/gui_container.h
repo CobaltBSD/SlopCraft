@@ -1,91 +1,11 @@
-/* gui_container.h - internal header shared by gui_inventory.c and gui_containers.c:
- * Container / Slot (net.minecraft.inventory) and GuiContainer (net.minecraft.client.gui.inventory) framework. */
+/* gui_container.h - GuiContainer (net.minecraft.client.gui.inventory): the screen over a Container (container.h),
+ * shared by gui_inventory.c (GuiInventory, GuiContainerCreative, the GuiContainer code itself), gui_containers.c (a
+ * mod's screen), net_gui.c (the server's windows), gui_enchant.c and gui_recipebook.c. */
 #ifndef SC_GUI_CONTAINER_H
 #define SC_GUI_CONTAINER_H
 
 #include "gui.h"
-#include "crafting.h"
-
-/* ClickType */
-enum { CT_PICKUP, CT_QUICK_MOVE, CT_SWAP, CT_CLONE, CT_THROW, CT_QUICK_CRAFT, CT_PICKUP_ALL };
-
-/* slot behaviour kinds (Slot subclasses) */
-enum {
-    SK_NORMAL, SK_ARMOR, SK_OFFHAND, SK_CRAFT_RESULT, SK_FURNACE_OUT, SK_FURNACE_FUEL, SK_POTION, SK_BREW_INGREDIENT,
-    SK_BREW_FUEL, SK_SHULKER, SK_LOCKED, SK_BEACON_PAYMENT, SK_ENCHANT_ITEM, SK_ENCHANT_LAPIS, SK_OUTPUT,
-    SK_CUSTOM   /* isItemValid / getSlotStackLimit delegated to Container.custom_valid / custom_limit (gui_entity.c) */
-};
-
-/* inventory identities (Slot.inventory) */
-enum { INV_PLAYER = 1, INV_CRAFT_MATRIX, INV_CRAFT_RESULT, INV_TILE, INV_TILE2, INV_CREATIVE, INV_DESTROY, INV_OTHER };
-
-#define MAX_SLOTS 100
-
-typedef struct CSlot {
-    ItemStack *st;
-    int x, y;
-    int kind, inv, index;
-    int armor_type;     /* SK_ARMOR: EntityEquipmentSlot index 0 feet .. 3 head */
-} CSlot;
-
-typedef struct Container Container;
-struct Container {
-    CSlot slots[MAX_SLOTS];
-    int count;
-    int drag_mode, drag_event;
-    int drag_slots[MAX_SLOTS], drag_count;
-    Game *g;
-    /* Container.slotClick's EntityPlayer: whose cursor stack, hotbar and capabilities the click uses. NULL (every
-     * client container) means g->player, the local one; server_window.c sets it to a remote player instead. */
-    Player *player;
-    ItemStack (*transfer)(Container *c, int index);            /* transferStackInSlot, returns a copy (caller frees) */
-    void (*changed)(Container *c, int index);                   /* inventory markDirty / onCraftMatrixChanged */
-    void (*on_take)(Container *c, int index, ItemStack *taken); /* Slot.onTake extra behaviour */
-    int  (*can_merge_slot)(Container *c, int index);
-    int  (*can_drag_into)(Container *c, int index);
-    int  (*custom_valid)(Container *c, int index, const ItemStack *st);   /* SK_CUSTOM slots; NULL = any item */
-    int  (*custom_limit)(Container *c, int index);                        /* SK_CUSTOM slots; NULL = 64 */
-    int  (*custom_can_take)(Container *c, int index);                     /* extra Slot.canTakeStack check; NULL = yes */
-    void *owner;
-    int dirty;                                                  /* set whenever any slot changed */
-    int removed;                                                /* items removed from output slots (SlotFurnaceOutput.removeCount) */
-};
-
-/* ---- stack helpers ---- */
-void      st_normalize(ItemStack *s);                 /* frees and zeroes an empty stack */
-ItemStack st_split(ItemStack *s, int n);              /* ItemStack.splitStack */
-int       st_item_equal(const ItemStack *a, const ItemStack *b);  /* isItemEqual (id + damage) */
-void      st_set(ItemStack *dst, ItemStack src);      /* frees dst, takes ownership of src */
-
-/* ---- player helpers ---- */
-void player_toss_stack(Player *p, ItemStack st, int trace_item);   /* EntityPlayer.dropItem(stack, false, trace) */
-Entity *player_toss_stack_entity(Player *p, ItemStack st, int trace_item);  /* the same, returning the EntityItem (NULL on the client) */
-void player_place_back(Player *p, ItemStack st);                   /* InventoryPlayer.placeItemBackInInventory */
-int  equipment_slot_for(const ItemStack *st);                      /* EntityLiving.getSlotForItemStack: 0 feet..3 head, 4 offhand, -1 main */
-
-/* ---- Container ---- */
-void container_init(Container *c, Game *g);
-int  container_add(Container *c, ItemStack *st, int inv, int index, int x, int y, int kind);
-void container_add_player_inventory(Container *c, Player *p, int x0, int y0);   /* 27 main + 9 hotbar (hotbar at y0 + 58) */
-ItemStack container_slot_click(Container *c, int slot, int button, int type);    /* returns a copy (caller frees) */
-int  container_merge(Container *c, ItemStack *st, int start, int end, int reverse);
-int  container_can_add_to_slot(Container *c, int slot, const ItemStack *st, int ignore_count);
-void container_compute_stack_size(int drag_count, int mode, ItemStack *st, int existing);
-int  slot_is_valid(Container *c, int i, const ItemStack *st);
-int  slot_item_limit(Container *c, int i, const ItemStack *st);
-int  slot_can_take(Container *c, int i);
-void slot_put(Container *c, int i, ItemStack st);
-ItemStack slot_decr(Container *c, int i, int n);
-/* generic transferStackInSlot for "tile slots [0,n) then player inventory" containers (chest/dispenser/hopper/shulker) */
-ItemStack transfer_tile_then_player(Container *c, int index, int tile_slots, int check_count);
-
-/* ---- InventoryMerchant / SlotMerchantResult (gui_entity.c), shared with server_window.c's merchant window ---- */
-/* MerchantRecipeList.areItemStacksExactlyEqual(input, recipe) */
-int merchant_stacks_exactly_equal(const ItemStack *in, const ItemStack *recipe);
-/* MerchantRecipeList.canRecipeBeUsed: the recipe at n only, or (n == 0 / out of range) the first that fits; -1 none */
-int merchant_can_recipe_be_used(MerchantRecipe *list, int count, const ItemStack *a, const ItemStack *b, int n);
-/* SlotMerchantResult.doTrade: pays the recipe out of the two payment slots; 0 when they do not cover it */
-int merchant_recipe_do_trade(const MerchantRecipe *r, ItemStack *a, ItemStack *b);
+#include "container.h"
 
 /* ---- GuiContainer ---- */
 typedef struct ContainerScreen ContainerScreen;
@@ -113,7 +33,7 @@ struct ContainerScreen {
     int  (*hovered_tooltip)(ContainerScreen *cs, Game *g, int mx, int my);
     void (*handle_click)(ContainerScreen *cs, Game *g, int slot, int button, int type);
     void (*on_close)(ContainerScreen *cs, Game *g);
-    void (*after_click)(ContainerScreen *cs, Game *g);        /* persist tile inventories after a click */
+    void (*after_click)(ContainerScreen *cs, Game *g);        /* a click changed a slot (a mod screen's on_click) */
     int  (*clicked_outside)(ContainerScreen *cs, int mx, int my);
     int  (*on_tick)(ContainerScreen *cs, Game *g);            /* return 1 if the screen was replaced/closed */
     void (*layout)(ContainerScreen *cs, Game *g);            /* initGui extra (after guiLeft/guiTop) */
@@ -188,19 +108,6 @@ void cs_render_hovered_tooltip(ContainerScreen *cs, Game *g, int mx, int my);
 void cs_draw_label(const char *s, int x, int y);                     /* fontRenderer.drawString(..., 0x404040) */
 void cs_track_mouse_motion(ContainerScreen *cs, Game *g, int mx, int my);
 
-/* ---- crafting grids (InventoryCrafting + InventoryCraftResult + SlotCrafting) ---- */
-typedef struct CraftState {
-    ItemStack grid[9];
-    int w, h;
-    ItemStack result;
-    int first_grid_slot;   /* container slot index of grid[0] */
-} CraftState;
-void craft_recompute(CraftState *cs);
-void craft_on_take(Container *c, CraftState *cs);                 /* SlotCrafting.onTake: consume grid, keep remaining items */
-void craft_return_grid(CraftState *cs, Player *p);                /* Container.clearContainer */
-ItemStack transfer_player_inventory(Container *c, int index);     /* ContainerPlayer.transferStackInSlot */
-void build_player_container(Container *c, Player *p, CraftState *craft);
-
 /* ---- recipe book agent: GuiRecipeBook inside a crafting GuiContainer (gui_recipebook.c) ---- */
 typedef struct RecipeBook RecipeBook;
 RecipeBook *recipe_book_create(CraftState *craft);           /* the crafting grid the book fills */
@@ -224,21 +131,9 @@ void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g);
 /* GuiRecipeBook.slotClicked(slot) from a crafting screen's handleMouseClick, for a click on a slot (slot >= 0): one
  * numbered up to 9 drops the ghost recipe (and the stacked contents are counted again) */
 void recipe_book_slot_clicked(RecipeBook *rb, int slot);
-void recipe_book_recipes_updated(void);
-/* the containers' transferStackInSlot, also run for a server's window (net_gui.c), as vanilla's client runs them */
-ItemStack gui_transfer_furnace(Container *c, int n);   /* ContainerFurnace (gui_containers.c) */
-ItemStack gui_transfer_brewing(Container *c, int n);   /* ContainerBrewingStand */
-ItemStack gui_transfer_beacon(Container *c, int n);    /* ContainerBeacon (gui_enchant.c) */
-/* gui_entity.c: GuiInventory.drawEntityOnScreen for any entity (the horse screens) */
-void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mouse_x, float mouse_y);   /* IRecipeShownListener.recipesUpdated: the player's recipe book changed */
-/* ServerRecipeBookHelper: a recipe clicked in the book laid out in the crafting grid (as many as the inventory
- * allows when `all`); 1 laid out, 0 not at hand (the grid emptied: send the ghost recipe), -1 nothing done */
-int  recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all);
 void recipe_book_server_ghost(int recipe);   /* SPacketPlaceGhostRecipe: ghost recipe of the open crafting screen */
 int  recipe_book_ghost(void);                /* the open crafting screen's ghost recipe, -1 for none */
-/* the toggle button drawn by the container screen itself (GuiButtonImage 10) */
-void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, int u, int v, int mx, int my);
-int  recipe_book_button_hit(int x, int y, int mx, int my);
+
 /* [forgegui2] the recipeButton as a button of the screen's buttonList (a mod moves, hides or removes it): made by the
  * screen's initGui (its layout hook) at x, y; drawn (GuiButtonImage.drawButton: u, v, v + 19 hovered); pressed -
  * [forgegui4] mouseClicked's loop over buttonList: the button, then the mods' (game.c screen_buttons_click), each the
@@ -258,12 +153,15 @@ void gui_draw_atlas_sprite(const char *sprite_name, int x, int y);   /* 16x16 at
 
 /* gui_containers.c */
 Screen *screen_mod_container(Game *g, int index);
-
-/* gui_entity.c */
-Screen *screen_entity_container(Game *g, int kind, int entity_id);   /* x = entity id */
+void gui_chest_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial);   /* GuiChest's generic_54, any rows */
 
 /* gui_inventory.c */
 ItemStack *inventory_craft_slot(int slot);   /* the ContainerPlayer's result and 2x2 grid */
 void inventory_craft_reset(void);
+/* GuiInventory.drawEntityOnScreen for any entity (the horse screen) */
+void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mouse_x, float mouse_y);
+
+/* net_gui.c: the open GuiRepair's name field (tests) */
+TextField *net_gui_anvil_field(void);
 
 #endif

@@ -29,11 +29,14 @@ spectator menu, the subtitles overlay and the toasts, and the options file. The 
 \src{gui\_multiplayer.c}, \src{net\_lan.c}, \src{net\_gui.c} & The server list, \texttt{servers.dat}, server pinging,
   LAN discovery, connecting and disconnected screens; the server-driven container screens, player list, scoreboard
   sidebar, server boss bars and chat click events. \\
-\src{gui\_container.h}, \src{gui\_inventory.c} & \java{Container}, \java{Slot}, \java{GuiContainer}, the survival and
-  creative inventories. \\
-\src{gui\_containers.c}, \src{gui\_enchant.c}, \src{gui\_entity.c} & Block and entity container screens: chests,
+\src{container.h}, \src{container.c} & \java{Container}, \java{Slot}, \java{ContainerPlayer}'s crafting grid and every
+  vanilla container's shift-click and slot rules, shared by the server's windows and the client's screens over them;
+  the \java{InventoryEnderChest}. \\
+\src{gui\_container.h}, \src{gui\_inventory.c} & \java{GuiContainer}, the survival and creative inventories. \\
+\src{net\_gui.c}, \src{gui\_enchant.c}, \src{gui\_containers.c} & The block and entity container screens (chests,
   crafting table, furnace, dispenser, hopper, shulker box, brewing stand, enchanting table, anvil, beacon, villager,
-  horse, minecart chest and hopper. \\
+  horse, minecart chest and hopper) over the server's windows, single player's included; a mod's own screen; the
+  command block, structure block and command minecart editors' entry point. \\
 \src{gui\_recipebook.c} & \java{GuiRecipeBook} and its parts. \\
 \src{gui\_sign.c}, \src{gui\_book.c}, \src{gui\_command.c} & The sign editor, the book screen, the command block,
   command block minecart and structure block editors. \\
@@ -273,8 +276,9 @@ compatibility).
 over it, so missing keys fall back to English as in vanilla's \java{Locale}. Lines are \texttt{key=value}; lines
 starting with \texttt{\#} are ignored. \texttt{i18n} returns the key itself when it is missing. \texttt{i18n\_fmt}
 substitutes up to eight string arguments for \texttt{\%s} and \texttt{\%d}, positional \texttt{\%1\$s}, and
-\texttt{\%\%}; results live in eight rotating static buffers of 512 bytes, enough for the expressions the screens
-build.
+\texttt{\%\%}; results live in eight rotating buffers of 512 bytes, enough for the expressions the screens build.
+The buffers are per thread (\texttt{\_\_thread}): the server thread formats command replies with it while the client
+formats chat and the screens.
 
 \subsection{The standard galactic alphabet}
 
@@ -393,7 +397,9 @@ opens the next screen itself. Escape closes the dialog to the game.
 Each frame, after the world, \texttt{render\_frame} sets up the overlay projection and, unless F1 has hidden the HUD
 with no screen open (vanilla's \java{EntityRenderer} then skips the whole overlay, vignette included), calls
 \texttt{hud\_draw} (\java{GuiIngame.renderGameOverlay}) and draws the player list while its key is held; then the open
-screen; then the toasts. \texttt{hud\_draw} follows vanilla's order:
+screen; then the toasts. \texttt{hud\_draw} follows vanilla's order, one function per part named after
+\java{GuiIngame}'s method (\texttt{hud\_render\_vignette}, \texttt{hud\_render\_hotbar},
+\texttt{hud\_render\_player\_stats} and so on, in \src{gui.c}):
 
 \begin{enumerate}[nosep]
   \item the vignette (fancy graphics only), the pumpkin overlay and the portal swirl;
@@ -579,7 +585,8 @@ toggling. Shift or Alt held at that release also turns on the profiler pie chart
 The left column is:
 
 \begin{itemize}[nosep]
-  \item \texttt{Minecraft 1.12.2 (1.12.2/vanilla)};
+  \item \texttt{Minecraft 1.12.2 (}\emph{version}\texttt{/}\emph{brand}\texttt{)}, the launched version
+        \texttt{1.12.2} and the client brand \texttt{vanilla};
   \item the frame rate line of \java{Minecraft.debug}: frames per second, chunk updates, and \texttt{T:} with the frame
         limit (\texttt{inf} at 260), \texttt{vsync}, \texttt{fast}, the cloud mode and \texttt{vbo}. Both numbers are
         counted over a second and refreshed once a second; the chunk updates are the sections the batcher rebuilt
@@ -607,7 +614,10 @@ The left column is:
 \end{itemize}
 
 The right column opens with \texttt{SlopCraft} and the build's git description, or its compilation date, and the
-pointer width; then \texttt{Mem:} and \texttt{Allocated:} from the process's memory use against the machine's,
+pointer width; then \texttt{Mem:} and \texttt{Allocated:} from the process's memory use against the machine's
+(\texttt{util\_process\_memory}: the working set and private bytes on Windows, \texttt{/proc/self/statm} on Linux,
+the process's own \texttt{kinfo\_proc} on OpenBSD, which has no \texttt{/proc}, and the peak resident size where the
+system says nothing about the present),
 \texttt{CPU:} with the processor count and name, the display size and the GL vendor, renderer and version, and ---
 unless reduced --- the targeted block's name and its actual state's properties, \texttt{true} in green and
 \texttt{false} in red. Each line
@@ -796,7 +806,8 @@ once the player is out of bed.
 
 \java{GuiMainMenu} (\src{gui\_menus.c}) draws the panorama, a white-to-clear and a clear-to-black gradient, the logo,
 the edition banner, the splash text, the version and copyright lines and the buttons: Singleplayer and Multiplayer at
-$h/4 + 48$ and $+24$, the Realms and Mods buttons side by side below them, Options and Quit Game side by side at
+$h/4 + 48$ and $+24$, Mods and Realms side by side below them (Forge's layout: Mods on the left, Realms on the right
+with ``Minecraft'' dropped from its label), Options and Quit Game side by side at
 $h/4 + 132$, and the language button (a globe from \texttt{widgets.png}, $v = 106$, hover $+20$) left of Options.
 Escape does nothing.
 
@@ -812,10 +823,18 @@ line about never appearing, and ``Merry X-mas!'', ``Happy new year!'' or ``OOooo
 $(1.8 - |\sin(2\pi t)| \cdot 0.1) \cdot 100 / (\text{width} + 32)$ over each second. Clicking the copyright line, which
 is underlined while hovered, shows the credits without the poem.
 
+The Realms button opens what vanilla opens for a player without a Mojang session, which this client never has: the
+realms library's main screen, whose first check of the client against the Realms service is answered ``401'' --- here
+at once and without a request, Realms being an online service of Microsoft's (DESIGN.md's first exception) --- and so the
+library's error screen, ``Invalid session'' over ``Please try restarting Minecraft'' and an ``Ok'' back to the title
+screen. As in vanilla that screen is kept: every later click on Realms shows it straight away until the game is
+restarted. The library's English text and its textures come from its jar in \texttt{libraries/}, imported into
+\texttt{resources/} with the client jar's (the other languages are asset index objects, as in vanilla).
+
 \begin{deviation}{title screen}
-The Realms button is present but disabled: Realms is an online service of Microsoft's (DESIGN.md's first exception).
-Beside it, where Forge's own title screen has it, a Mods button lists the LuaJIT and Forge mods that loaded or failed
-(the modding API, the third exception).
+Beside the Realms button, where Forge's own title screen has it, a Mods button lists the LuaJIT and Forge mods that loaded or failed
+(the modding API, the third exception), and SlopCraft's own settings (\S\ref{sec:memprofile}). With
+\flag{--no-mods}, where nothing is loaded, the row is vanilla's: the Realms button alone, 200 pixels wide.
 \end{deviation}
 
 \subsection{Demo mode}
@@ -988,6 +1007,13 @@ mipmaps); full screen and vsync apply at once; the unicode font reloads the glyp
         which drops entity shadows too. Use VBOs switches the chunk renderer between buffer objects and client arrays
         from the next start (the picture is the same either way). Changing the GUI scale lays the screen out again. 3D Anaglyph draws the world twice, red and cyan, for red--cyan
         glasses (Chapter~\ref{ch:rendering}); switching it reloads every resource, as vanilla does.
+        The bottom row is vanilla's one Done, 200 pixels wide (``UltraFPS Settings\dots'' shares it under
+        \flag{--ultrafps}, Chapter~\ref{ch:ultrafps}). SlopCraft's own setting, the memory profile (Low, Balanced or
+        High, \S\ref{sec:memprofile}), is not on this screen: it is the Config of the ``SlopCraft'' entry at the top of
+        the Mods screen (main menu, Mods), as Forge's own settings are the Config of its entry there. That opens a
+        screen built like this one whose one button is Memory, with a line under the title saying what the chosen one
+        does; a click applies it at once and saves \texttt{options.txt}, and Done or Escape goes back to the Mods
+        screen. \flag{--memory-profile} sets it for one run.
   \item \textbf{Music \& sounds} (\java{GuiScreenOptionsSounds}): a full-width master slider, the nine other
         categories in two columns (``OFF'' at 0, else a percentage), and Show Subtitles.
   \item \textbf{Controls} (\java{GuiControls}): invert mouse, sensitivity, touchscreen (stored, no effect) and auto-jump
@@ -1054,6 +1080,9 @@ the player is in a world --- in single player too, where the integrated server r
   middle). \\
 \texttt{soundCategory\_}\emph{category} & volume $0 \ldots 1$ for master, music, record, weather, block, hostile,
   neutral, player, ambient, voice \\
+\texttt{slopcraftMemoryProfile} & SlopCraft's own: \texttt{low} or \texttt{high}, the memory profile
+  (\S\ref{sec:memprofile}). Written last, and only when the profile is not balanced, so a file in which it was never
+  chosen is line for line vanilla's; vanilla ignores the line, and drops it when it saves. \\
 \bottomrule
 \end{longtable}
 
@@ -1146,11 +1175,15 @@ cheats and opens the integrated server to the network; Escape there closes to th
 
 \java{GuiGameOver} fills the screen with a gradient from \texttt{0x60500000} to \texttt{0xA0803030} and shows
 ``You died!'' (``Game over!'' in hardcore) at twice the size, the death message captured when the screen opened, and
-``Score:'' with the score in yellow. The two buttons are disabled for the first 20 ticks. Normally they are ``Respawn'' and
-``Title screen'', which asks for confirmation (with a 20 tick button delay) and offers to respawn instead. In hardcore they
-are ``Spectate world'' and ``Delete world'' (``Leave server'' on a server). ``Spectate world'' does what
-\java{NetHandlerPlayServer.processClientStatus} does on a hardcore server: the player respawns in spectator mode and
-the \texttt{spectatorsGenerateChunks} game rule is set to \texttt{false}. ``Delete world'', despite its label, deletes
+``Score:'' with the score in yellow. The death message is the one \java{SPacketCombatEvent} brought: the client's
+copy of the player has no combat tracker. The two buttons are disabled for the first 20 ticks. Normally they are
+``Respawn'' and ``Title screen'', which asks for confirmation (with a 20 tick button delay) and offers to respawn
+instead. In hardcore they are ``Spectate world'' and ``Delete world'' --- ``Leave server'' when no integrated server
+runs (\java{isIntegratedServerRunning}: single player is a loopback connection, so the test is
+\texttt{net\_is\_local}, not whether there is a connection at all). Both ``Respawn'' and ``Spectate world'' send
+\java{CPacketClientStatus(PERFORM\_RESPAWN)}, and \java{NetHandlerPlayServer.processClientStatus} on the server
+(\src{server\_play.c}) recreates the player in the overworld; on a hardcore server it then puts it in spectator mode
+and sets the \texttt{spectatorsGenerateChunks} game rule to \texttt{false}. ``Delete world'', despite its label, deletes
 nothing in 1.12.2: it saves and closes the world and returns to the title screen, and so does this client. In single
 player the death message also goes to the chat when \texttt{showDeathMessages} is true. Escape does nothing.
 
@@ -1206,7 +1239,7 @@ columns.
 
 \subsection{Model}
 
-A \texttt{Container} (\src{gui\_container.h}) is \java{Container}: up to 100 slots, the drag state, and callbacks that
+A \texttt{Container} (\src{container.h}) is \java{Container}: up to 100 slots, the drag state, and callbacks that
 stand in for the subclass methods --- \texttt{transfer} (\java{transferStackInSlot}), \texttt{changed}
 (\java{onCraftMatrixChanged} and \java{markDirty}), \texttt{on\_take}, \texttt{can\_merge\_slot},
 \texttt{can\_drag\_into} and three for custom slot rules. A slot (\texttt{CSlot}) is a pointer to the \texttt{ItemStack}
@@ -1263,6 +1296,14 @@ locked & the creative list slots \\
 valid slot. Every container has its vanilla transfer rule: tile slots to the player's inventory from the end, the
 inventory to the tile slots, and between the main inventory and the hotbar for everything else, with the special
 routes of each screen (armour to its slot, fuel to the furnace's fuel slot, lapis to the enchanting table, and so on).
+
+There is one implementation of each, in \src{container.c}, for both sides of the connection. The server builds its
+window on it with the player it serves (\texttt{Container.player}, \src{server\_window.c}) and the client builds its
+copy of the same window on it (\src{net\_gui.c}), with which it predicts every click before sending it, as vanilla's
+client runs its own copy of the container class. Single player is no exception: it plays over the integrated server's
+loopback connection, so every block and entity container is the server's window and its screen the client's view of
+it. The client opens only the command block, structure block and command minecart editors itself
+(\texttt{screen\_container}), and a mod's screen over storage the mod layer owns.
 
 \subsection{The container screen}
 
@@ -1390,13 +1431,14 @@ player's book changes (\java{SPacketRecipeBook}) the open screen updates its tab
         minecart hoppers. \textbf{Shulker box} (\java{GuiShulkerBox}): 27 slots that refuse shulker boxes.
   \item \textbf{Brewing stand} (\java{GuiBrewingStand}): three bottle slots, the ingredient and the blaze powder slot;
         the fuel bar ($18 \times 4$, from 20 charges), the progress arrow over 400 ticks and the bubbles animation.
-        Taking a potion out fires the \texttt{brewed\_potion} trigger.
+        Taking a potion out fires the \texttt{brewed\_potion} trigger (\texttt{brewing\_potion\_taken}).
 \end{itemize}
 
 
 \subsection{Enchanting table}
 
-\java{GuiEnchantment} (\src{gui\_enchant.c}; the enchanting algorithm itself is in Chapter~\ref{ch:items}) has the
+\java{GuiEnchantment} (\src{gui\_enchant.c} and \src{net\_gui.c}; the enchanting algorithm itself, \src{enchant.c},
+is in Chapter~\ref{ch:items}) has the
 item and lapis slots, the animated book, and three offers. The book is the \texttt{ModelBook} drawn in its own
 $320 \times 240$ viewport with a perspective of $90^\circ$; it opens while an offer exists and flips its pages
 towards a random target whenever the item changes (\java{GuiEnchantment.tickBook}). Each offer is a $108 \times 19$
@@ -1410,7 +1452,8 @@ met. Clicking an offer enchants the item.
 
 \java{GuiRepair} has the two input slots, the output, and the name field (35 characters, 103 pixels, unbordered) at
 $(x_0 + 62, y_0 + 24)$, enabled only while there is an item in the left slot; putting an item there fills the field
-with its name. \texttt{anvil\_update\_output} is \java{ContainerRepair.updateRepairOutput}:
+with its name (\src{net\_gui.c}, drawn by \src{gui\_enchant.c}). \texttt{anvil\_update\_output} (\src{enchant.c}) is
+\java{ContainerRepair.updateRepairOutput}, which the server and the client both run:
 
 \begin{enumerate}
   \item The base cost $b$ is the sum of the \texttt{RepairCost} of both inputs.
@@ -1450,10 +1493,10 @@ dropped when the screen closes.
 
 \subsection{Villager trading}
 
-\java{GuiMerchant} (\src{gui\_entity.c}) shows the selected trade's two inputs and output at the top with arrows to
+\java{GuiMerchant} (\src{net\_gui.c}) shows the selected trade's two inputs and output at the top with arrows to
 move between trades, the two payment slots and the result slot. The result is filled when the payment matches the
-selected trade (\java{MerchantRecipeList.canRecipeBeUsed}, with NBT compared as a subset); taking it pays the trade and
-counts a use. A used-up trade is crossed out, with the tooltip ``Trade something else to unlock!''. The screen closes when the villager
+selected trade (\java{MerchantRecipeList.canRecipeBeUsed}, with NBT compared as a subset; \src{container.c}); taking it
+pays the trade and counts a use. A used-up trade is crossed out, with the tooltip ``Trade something else to unlock!''. The screen closes when the villager
 is no longer trading with the player; closing drops the payment items.
 
 \subsection{Horses and llamas}
@@ -1479,20 +1522,24 @@ stores them as plain text components (\java{processUpdateSign}).
 \java{GuiCommandBlock} (\src{gui\_command.c}) has the 300-pixel command field (32500 characters) with tab completion,
 the five selector help lines, the previous output with the O/X button that toggles tracking, and the mode
 (Impulse, Chain, Repeat), condition (Conditional, Unconditional) and activation (Needs Redstone, Always Active)
-buttons. Everything but Cancel is disabled until the tile's data has been read. Done applies the vanilla server
-handler (\texttt{MC|AutoCmd}): the player must be in creative with cheats on; the block becomes the command block of the
-chosen mode, keeping its facing and taking the new conditional flag; the command, output tracking and \texttt{auto}
-are stored, the last output is dropped when not tracking, turning \texttt{auto} on schedules the first run, and
-``Command set'' is printed. On a server the payload is sent instead. \java{GuiEditCommandBlockMinecart} is the same
-screen without the mode buttons, opened by right-clicking the cart; Done sets the cart's command and output tracking
-in place.
+buttons. Everything but Cancel is disabled until the tile's data has arrived from the server. Done sends the
+\texttt{MC|AutoCmd} payload, in single player too (it runs over the loopback), and the server's handler
+(\texttt{command\_block\_apply}, which lives in the same file) applies it: the player must be in creative with
+permission level 2; the block becomes the command block of the chosen mode, keeping its facing and taking the new
+conditional flag; the command, output tracking and \texttt{auto} are stored, the last output is dropped when not
+tracking, turning \texttt{auto} on schedules the first run, and ``Command set'' is printed.
+\java{GuiEditCommandBlockMinecart} is the same screen without the mode buttons, opened by right-clicking the cart;
+Done (\texttt{MC|AdvCmd}) sets the cart's command and output tracking in place.
 
 \java{GuiEditStructure} edits a structure block in its four modes: save (name, position, size, detect, include
 entities, show air, save), load (name, position, integrity and seed, include entities, mirror, the four rotations,
-show bounding box, load), corner (name) and data (custom data). The mode button cycles the modes and switches the
-block's state at once; Cancel restores the original values. Positions are clamped to $\pm 32$, sizes to $0 \ldots 32$
-and the integrity to $[0, 1]$; illegal characters in the name become underscores. Save, load and detect run the
-structure block's template operations and print their result.
+show bounding box, load), corner (name) and data (custom data). The mode button cycles the modes on the screen;
+Cancel restores the original values. Done, save, load and detect send \texttt{MC|Struct}, whose server handler
+(\texttt{structure\_block\_apply}) switches the block's state to the mode, clamps positions to $\pm 32$, sizes to
+$0 \ldots 32$ and the integrity to $[0, 1]$, turns illegal characters in the name into underscores, and runs the
+structure block's template operations and prints their result. (Vanilla's \java{TileEntityStructure.setMode} also
+switches the client's copy of the block as the mode button is pressed; here the block changes when the server says
+so.)
 
 \section{Tests}
 

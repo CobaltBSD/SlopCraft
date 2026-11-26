@@ -6,6 +6,7 @@
 #include "textures.h"
 #include "assets.h"
 #include "net.h"
+#include "server.h"
 #include "ultrafps.h"
 #include <stdlib.h>
 #include <string.h>
@@ -68,13 +69,15 @@ static const OptDef OPTS[OPT_COUNT] = {
     [OPT_AUTO_JUMP] = {"options.autoJump", 0, 1, 0, 1, 0},
 };
 
+/* valueMax: the render distance's is g_view_max (options.h), 32 unless a mod raised it */
+static float opt_max(int opt) { return opt == OPT_RENDER_DISTANCE ? (float)g_view_max : OPTS[opt].max; }
 static float snap_clamp(int opt, float f) {
     const OptDef *d = &OPTS[opt];
     if (d->step > 0.0f) f = d->step * (float)floor((double)(f / d->step) + 0.5);
-    return clampf(f, d->min, d->max);
+    return clampf(f, d->min, opt_max(opt));
 }
-static float opt_normalize(int opt, float f) { const OptDef *d = &OPTS[opt]; return clampf((snap_clamp(opt, f) - d->min) / (d->max - d->min), 0.0f, 1.0f); }
-static float opt_denormalize(int opt, float f) { const OptDef *d = &OPTS[opt]; return snap_clamp(opt, d->min + (d->max - d->min) * clampf(f, 0.0f, 1.0f)); }
+static float opt_normalize(int opt, float f) { const OptDef *d = &OPTS[opt]; return clampf((snap_clamp(opt, f) - d->min) / (opt_max(opt) - d->min), 0.0f, 1.0f); }
+static float opt_denormalize(int opt, float f) { const OptDef *d = &OPTS[opt]; return snap_clamp(opt, d->min + (opt_max(opt) - d->min) * clampf(f, 0.0f, 1.0f)); }
 
 static float opt_get_float(int opt) {
     switch (opt) {
@@ -251,7 +254,7 @@ static void recompute_scaled(Game *g) {
 /* GameSettings.setOptionValue(option, n) + saveOptions (the screens' buttons pass 1; a Forge mod's GameSettings any n) */
 static void opt_cycle_n(Game *g, int opt, int n) {
     switch (opt) {
-    case OPT_RENDER_DISTANCE: opt_set_float(g, opt, clampf((float)(g_options.render_distance + n), OPTS[opt].min, OPTS[opt].max)); break;
+    case OPT_RENDER_DISTANCE: opt_set_float(g, opt, clampf((float)(g_options.render_distance + n), OPTS[opt].min, opt_max(opt))); break;
     case OPT_INVERT_MOUSE: g_options.invert_mouse = !g_options.invert_mouse; break;
     case OPT_GUI_SCALE: g_options.gui_scale = (g_options.gui_scale + n) & 3; break;
     case OPT_PARTICLES: g_options.particles = (g_options.particles + n) % 3; break;
@@ -499,7 +502,7 @@ static void options_init(Screen *s, Game *g) {
         difficulty_text(g, label, sizeof label);
         Widget *diff = w_add(ws, W_BUTTON, 108, x, y, 150, 20, label);
         /* the lock and the button work only for the player who runs the integrated server (isSingleplayer) */
-        if ((!net_active() || net_is_local()) && !g->world->info.hardcore) {
+        if (net_is_local() && !g->world->info.hardcore) {
             diff->s.b.w -= 20;
             Widget *lock = w_add(ws, W_LOCK, 109, x + diff->s.b.w, y, 20, 20, "");
             lock->locked = g->world->info.difficulty_locked;
@@ -600,7 +603,9 @@ static void options_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void options_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-const ScreenClass OPTIONS_CLASS = {"GuiOptions", options_init, options_draw, NULL, options_key, options_mouse_down, options_mouse_up, NULL, NULL, options_close, 1, NULL};
+const ScreenClass OPTIONS_CLASS = {.name = "GuiOptions", .init = options_init, .draw = options_draw,
+    .key = options_key, .mouse_down = options_mouse_down, .mouse_up = options_mouse_up, .close = options_close,
+    .pauses_game = 1};
 
 Screen *screen_options_for(const ScreenClass *parent_cls) {
     OptionsData *d = xcalloc(1, sizeof *d);
@@ -678,8 +683,10 @@ static void video_init(Screen *s, Game *g) {
     VideoData *d = s->data;
     d->done.n = 0;
     d->done.selected = -1;
-    /* UltraFPS: "UltraFPS Settings..." beside Done, the two 150 wide as on vanilla's two-button screens
-     * (GuiScreenResourcePacks' Open Pack Folder / Done) */
+    /* initGui: Done, 200 wide at height - 27, alone. Under --ultrafps "UltraFPS Settings..." shares the row with it,
+     * the two 150 wide as on vanilla's two-button screens (GuiScreenResourcePacks' Open Pack Folder / Done). In
+     * normal mode the screen stays vanilla's: SlopCraft's own settings (the memory profile, memprofile.h) are the
+     * Config of the "SlopCraft" entry on the Mods screen (gui_menus.c), as Forge's are of its own entry there. */
     if (g_ultrafps) {
         w_add(&d->done, W_BUTTON, 201, s->width / 2 - 155, s->height - 27, 150, 20, "UltraFPS Settings...");
         w_add(&d->done, W_BUTTON, 200, s->width / 2 + 5, s->height - 27, 150, 20, i18n("gui.done"));
@@ -742,7 +749,7 @@ static void video_action(Screen *s, Game *g, Widget *wd) {   /* GuiVideoSettings
         game_display_screen(g, backref_screen(back));
         return;
     }
-    if (wd->s.b.id == 201) {   /* UltraFPS Settings... */
+    if (wd->s.b.id == 201) {   /* UltraFPS Settings... (--ultrafps only) */
         const ScreenClass *options_parent = d->back.grandparent;
         gui_save_options(g);
         game_display_screen(g, screen_ultrafps_settings(options_parent));
@@ -794,7 +801,9 @@ static void video_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 
 static void video_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((VideoData *)s->data)->list, delta); }
 
-const ScreenClass VIDEO_SETTINGS_CLASS = {"GuiVideoSettings", video_init, video_draw, NULL, options_key, video_mouse_down, video_mouse_up, NULL, video_wheel, options_close, 1, NULL};
+const ScreenClass VIDEO_SETTINGS_CLASS = {.name = "GuiVideoSettings", .init = video_init, .draw = video_draw,
+    .key = options_key, .mouse_down = video_mouse_down, .mouse_up = video_mouse_up, .wheel = video_wheel,
+    .close = options_close, .pauses_game = 1};
 
 Screen *screen_video_settings(Screen *parent) {
     VideoData *d = xcalloc(1, sizeof *d);
@@ -868,7 +877,9 @@ static void sounds_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     ws_release(&((SoundsData *)s->data)->ws, button);
 }
 
-const ScreenClass SOUNDS_CLASS = {"GuiScreenOptionsSounds", sounds_init, sounds_draw, NULL, options_key, sounds_mouse_down, sounds_mouse_up, NULL, NULL, options_close, 1, NULL};
+const ScreenClass SOUNDS_CLASS = {.name = "GuiScreenOptionsSounds", .init = sounds_init, .draw = sounds_draw,
+    .key = options_key, .mouse_down = sounds_mouse_down, .mouse_up = sounds_mouse_up, .close = options_close,
+    .pauses_game = 1};
 
 Screen *screen_sounds(Screen *parent) {
     SoundsData *d = xcalloc(1, sizeof *d);
@@ -1068,7 +1079,9 @@ static void controls_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-const ScreenClass CONTROLS_CLASS = {"GuiControls", controls_init, controls_draw, NULL, controls_key, controls_mouse_down, controls_mouse_up, NULL, controls_wheel, controls_close, 1, controls_closed};
+const ScreenClass CONTROLS_CLASS = {.name = "GuiControls", .init = controls_init, .draw = controls_draw,
+    .key = controls_key, .mouse_down = controls_mouse_down, .mouse_up = controls_mouse_up, .wheel = controls_wheel,
+    .close = controls_close, .pauses_game = 1, .closed = controls_closed};
 
 Screen *screen_controls(Screen *parent) {
     ControlsData *d = xcalloc(1, sizeof *d);
@@ -1228,8 +1241,9 @@ static void language_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 
 static void language_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((LanguageData *)s->data)->list, delta); }
 
-static const ScreenClass LANGUAGE_CLASS = {"GuiLanguage", language_init, language_draw, NULL, options_key,
-                                           language_mouse_down, language_mouse_up, NULL, language_wheel, options_close, 1, NULL};
+static const ScreenClass LANGUAGE_CLASS = {.name = "GuiLanguage", .init = language_init, .draw = language_draw,
+    .key = options_key, .mouse_down = language_mouse_down, .mouse_up = language_mouse_up, .wheel = language_wheel,
+    .close = options_close, .pauses_game = 1};
 
 Screen *screen_language(Screen *parent) {
     LanguageData *d = xcalloc(1, sizeof *d);
@@ -1289,8 +1303,9 @@ static void chat_options_mouse_up(Screen *s, Game *g, int x, int y, int button) 
     ws_release(&((ChatOptData *)s->data)->ws, button);
 }
 
-static const ScreenClass CHAT_OPTIONS_CLASS = {"ScreenChatOptions", chat_options_init, chat_options_draw, NULL, options_key,
-                                               chat_options_mouse_down, chat_options_mouse_up, NULL, NULL, options_close, 1, NULL};
+static const ScreenClass CHAT_OPTIONS_CLASS = {.name = "ScreenChatOptions", .init = chat_options_init,
+    .draw = chat_options_draw, .key = options_key, .mouse_down = chat_options_mouse_down,
+    .mouse_up = chat_options_mouse_up, .close = options_close, .pauses_game = 1};
 
 Screen *screen_chat_options(Screen *parent) {
     ChatOptData *d = xcalloc(1, sizeof *d);
@@ -1367,8 +1382,9 @@ static void skin_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     ws_release(&((SkinData *)s->data)->ws, button);
 }
 
-static const ScreenClass SKIN_CLASS = {"GuiCustomizeSkin", skin_init, skin_draw, NULL, options_key,
-                                       skin_mouse_down, skin_mouse_up, NULL, NULL, options_close, 1, NULL};
+static const ScreenClass SKIN_CLASS = {.name = "GuiCustomizeSkin", .init = skin_init, .draw = skin_draw,
+    .key = options_key, .mouse_down = skin_mouse_down, .mouse_up = skin_mouse_up, .close = options_close,
+    .pauses_game = 1};
 
 Screen *screen_skin_customisation(Screen *parent) {
     SkinData *d = xcalloc(1, sizeof *d);
@@ -1438,7 +1454,9 @@ static void snooper_init(Screen *s, Game *g) {
     snoop_add(d, "fps", buf, w);
     snoop_add(d, "vsync_enabled", g_options.vsync ? "true" : "false", w);
     snoop_add(d, "display_type", g_options.fullscreen ? "fullscreen" : "windowed", w);
-    snoop_add(d, "current_action", g->world ? (net_active() ? "multiplayer" : "singleplayer") : "out_of_game", w);
+    /* Minecraft.getCurrentAction: an integrated server runs (single player, over the loopback) or a server is joined */
+    snoop_add(d, "current_action", !g->world ? "out_of_game" : !net_is_local() ? "multiplayer" :
+                                   server_lan_public() ? "hosting_lan" : "singleplayer", w);
     snoop_add(d, "language", g_options.lang[0] ? g_options.lang : "en_us", w);
     snoop_add(d, "endianness", "little", w);
     snoop_add(d, "subtitles", g_options.show_subtitles ? "true" : "false", w);
@@ -1467,7 +1485,16 @@ static void snooper_init(Screen *s, Game *g) {
 #else
     snoop_add(d, "os_name", "Linux", w);
 #endif
+    /* Java's os.arch for this build's architecture */
+#if defined(__x86_64__) || defined(_M_X64)
+    snoop_add(d, "os_architecture", "amd64", w);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    snoop_add(d, "os_architecture", "aarch64", w);
+#elif defined(__riscv) && defined(__riscv_xlen) && __riscv_xlen == 64
+    snoop_add(d, "os_architecture", "riscv64", w);
+#else
     snoop_add(d, "os_architecture", sizeof(void *) == 8 ? "amd64" : "x86", w);
+#endif
     snoop_add(d, "version", "1.12.2", w);
     snoop_add(d, "jvm_args", "0", w);
     /* the TreeMap orders the keys; keys and values are separate arrays, so sort (key, value) rows together */
@@ -1475,7 +1502,7 @@ static void snooper_init(Screen *s, Game *g) {
     for (int i = 0; i < d->count; i++) { memcpy(rows[i].k, d->keys[i], 64); memcpy(rows[i].v, d->values[i], 256); }
     qsort(rows, (size_t)d->count, sizeof rows[0], snoop_cmp);
     /* "C " marks the client's snooper while an integrated server runs (whose own "S " entries are not listed) */
-    int integrated = g->world && !net_active();
+    int integrated = net_is_local();
     for (int i = 0; i < d->count; i++) {
         snprintf(d->keys[i], sizeof d->keys[0], "%s%s", integrated ? "C " : "", rows[i].k);
         memcpy(d->values[i], rows[i].v, 256);
@@ -1538,8 +1565,9 @@ static void snooper_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);
 }
 
-static const ScreenClass SNOOPER_CLASS = {"GuiSnooper", snooper_init, snooper_draw, NULL, snooper_key,
-                                          snooper_mouse_down, snooper_mouse_up, NULL, snooper_wheel, options_close, 1, NULL};
+static const ScreenClass SNOOPER_CLASS = {.name = "GuiSnooper", .init = snooper_init, .draw = snooper_draw,
+    .key = snooper_key, .mouse_down = snooper_mouse_down, .mouse_up = snooper_mouse_up, .wheel = snooper_wheel,
+    .close = options_close, .pauses_game = 1};
 
 Screen *screen_snooper(Screen *parent) {
     SnooperData *d = xcalloc(1, sizeof *d);

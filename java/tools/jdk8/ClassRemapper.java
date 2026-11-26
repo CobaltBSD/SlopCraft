@@ -1,13 +1,12 @@
-/* ClassRemapper for Java 8's copy of ASM - compiled only when the build runs on a Java 8 JDK (java/Makefile).
+/* ClassRemapper for Java 8's copy of ASM - compiled with the build tools (java/Makefile).
  *
- * The ASM inside the JDK (jdk.internal.org.objectweb.asm) is 5.0 in Java 8 and 8 or newer from Java 9 on. The build
- * tools (ShimGen) and the coremods' ASM (AsmFromJdk) use ASM's ClassRemapper, which ASM added after 5.0; Java 8's
- * commons package has only RemappingClassAdapter, whose method adapter renumbers local variables (it is a
- * LocalVariablesSorter) and so changes the bytecode it renames. This is ClassRemapper written against ASM 5.0's API,
- * in ASM's own package so the tools' "new ClassRemapper(cv, remapper)" means the same on every JDK; it renames
- * exactly what the newer ClassRemapper renames and leaves everything else as it was. Its companions are
- * MethodRemapper, FieldRemapper and AnnotationRemapper beside it. On Java 9 and newer the JDK's own are used and
- * these files are not compiled. */
+ * The ASM inside the Java 8 JDK (jdk.internal.org.objectweb.asm, in rt.jar) is 5.0. The build tools (ShimGen) and
+ * the coremods' ASM (AsmFromJdk) use ASM's ClassRemapper, which ASM added after 5.0; Java 8's commons package has
+ * only RemappingClassAdapter, whose method adapter renumbers local variables (it is a LocalVariablesSorter) and so
+ * changes the bytecode it renames. This is ClassRemapper written against ASM 5.0's API, in ASM's own package so the
+ * tools' "new ClassRemapper(cv, remapper)" means what it does in ASM itself; it renames exactly what ASM's
+ * ClassRemapper renames and leaves everything else as it was. Its companions are MethodRemapper, FieldRemapper and
+ * AnnotationRemapper beside it. */
 package jdk.internal.org.objectweb.asm.commons;
 
 import jdk.internal.org.objectweb.asm.AnnotationVisitor;

@@ -7,28 +7,13 @@
 #include "net.h"      /* CPacketEntityAction OPEN_INVENTORY */
 #include "maps.h"     /* explorer maps (EntityVillager.TreasureMapForEmeralds) */
 #include "gen.h"      /* World.findNearestStructure */
+#include "enchant.h"
+#include "gen_biome.h"
 #include <time.h>
 #define ID_HAY_BLOCK_ID 170
 
 static JRandom *R(Entity *e) { return &e->rand; }
 static ItemStack *held(Entity *player, int hand) { return living_slot(player, hand ? EQ_OFFHAND : EQ_MAINHAND); }
-static void shrink(Entity *player, ItemStack *st) {
-    if (entity_is_creative(player)) return;
-    st->count--;
-    if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
-}
-static AITask *watch(Entity *e, int pri, const char *type, float dist) {
-    AITask *t = ai_add(e, pri, &AI_WATCH_CLOSEST);
-    t->type_name = type;
-    t->f1 = dist;
-    return t;
-}
-static AITask *wander_avoid(Entity *e, int pri, double speed) {
-    AITask *t = ai_add(e, pri, &AI_WANDER);
-    t->speed = speed;
-    t->b1 = 1;
-    return t;
-}
 static int item_id(const char *name) { const Item *it = item_by_name(name); return it ? it->id : 0; }
 
 /* ================================================================== AbstractHorse */
@@ -111,7 +96,6 @@ static double modified_speed(Entity *e) {
 
 /* ------------------------------------------------------------------ mob-specific AI task classes (audit)
  * Built on the shared classes of entity_ai.c where a vanilla subclass only overrides part of a task. */
-double follow_range(Entity *e);   /* entity_ai.c: FOLLOW_RANGE value (16 when unregistered) */
 static int horse_can_mate(Entity *e, Entity *o);
 
 /* EntityAIMate(this, 1.0, AbstractHorse.class): the partner search takes every AbstractHorse in bb.grow(8) and leaves
@@ -270,8 +254,8 @@ static void horse_base_construct(Entity *e, int htype) {
         ai_add(e, 3, &AI_PANIC)->speed = 1.2;
         ai_add(e, 4, &AI_MATE)->speed = 1.0;
         ai_add(e, 5, &AI_FOLLOW_PARENT)->speed = 1.0;
-        wander_avoid(e, 6, 0.7);
-        watch(e, 7, "player", 6.0f);
+        ai_wander_avoid_water(e, 6, 0.7);
+        ai_watch_closest(e, 7, "player", 6.0f);
         ai_add(e, 8, &AI_LOOK_IDLE);
         return;
     }
@@ -280,8 +264,8 @@ static void horse_base_construct(Entity *e, int htype) {
     ai_add(e, 1, &AI_RUN_AROUND_LIKE_CRAZY)->speed = 1.2;
     ai_add(e, 2, &AI_HORSE_MATE)->speed = 1.0;   /* audit: mateClass AbstractHorse (was the same-type AI_MATE) */
     ai_add(e, 4, &AI_FOLLOW_PARENT)->speed = 1.0;
-    wander_avoid(e, 6, 0.7);
-    watch(e, 7, "player", 6.0f);
+    ai_wander_avoid_water(e, 6, 0.7);
+    ai_watch_closest(e, 7, "player", 6.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
 }
 
@@ -314,7 +298,7 @@ static void horse_update_slots(Entity *e) {
     if (d->htype == HT_HORSE) {
         static const int prot[4] = {0, 5, 7, 11};
         int64_t most, least;
-        uuid_from_string("556E1665-8B10-40C8-8F9D-CF9B1667F295", &most, &least);
+        uuid_parse_java("556E1665-8B10-40C8-8F9D-CF9B1667F295", &most, &least);
         living_remove_modifier(e, ATTR_ARMOR, most, least);
         int a = horse_armor_type(&d->items[1]);
         if (prot[a]) living_add_modifier(e, ATTR_ARMOR, most, least, "Horse armor bonus", prot[a], 0, 0);
@@ -538,7 +522,7 @@ static int horse_interact(Entity *e, Entity *player, int hand) {
             if (e->passenger_count) return animal_process_interact(e, player, hand);
         }
         if (has) {
-            if (horse_handle_eating(e, player, st)) { shrink(player, st); return 1; }
+            if (horse_handle_eating(e, player, st)) { stack_shrink_unless_creative(player, st); return 1; }
             if (name_tag_applies(st)) return 0;
             if (!hflag(e, HS_TAME)) { horse_make_mad(e); return 1; }
             int armor = horse_armor_type(st) != 0;
@@ -568,7 +552,7 @@ static int horse_interact(Entity *e, Entity *player, int hand) {
             bl = 1;
         }
         if (!(bl || horse_is_child(e) || hflag(e, HS_SADDLED) || st->id != 329)) { horse_open_gui(e, player); return 1; }
-        if (bl) { shrink(player, st); return 1; }
+        if (bl) { stack_shrink_unless_creative(player, st); return 1; }
     }
     if (horse_is_child(e)) return animal_process_interact(e, player, hand);
     if (has && name_tag_applies(st)) return 0;
@@ -743,7 +727,6 @@ static double horse_mounted(Entity *e) {
 static float horse_eye(const Entity *e) { return e->height; }
 static int horse_creature_attr(const Entity *e) { int t = HD(e)->htype; return t == HT_ZOMBIE || t == HT_SKELETON ? CREATURE_UNDEAD : CREATURE_UNDEFINED; }
 static int horse_breeding(Entity *e, const ItemStack *s) { (void)e; (void)s; return 0; }
-static Entity *first_passenger(Entity *e) { return e->passenger_count ? e->passengers[0] : NULL; }
 
 static int horse_can_mate_self(Entity *e) {
     return e->passenger_count == 0 && !e->riding && hflag(e, HS_TAME) && !horse_is_child(e) && e->health >= entity_max_health(e) && animal_is_in_love(e);
@@ -840,7 +823,7 @@ static void horse_read(Entity *e, const Nbt *t) {
     d->temper = (int)nbt_int(t, "Temper", 0);
     hset(e, HS_TAME, nbt_int(t, "Tame", 0) != 0);
     const char *owner = nbt_string(t, "OwnerUUID", NULL);
-    if (owner && owner[0] && uuid_from_string(owner, &e->lv->owner_most, &e->lv->owner_least)) e->lv->has_owner = 1;
+    if (owner && owner[0] && uuid_parse_java(owner, &e->lv->owner_most, &e->lv->owner_least)) e->lv->has_owner = 1;
     Nbt *saddle = nbt_get(t, "SaddleItem");
     if (saddle) { ItemStack s = stack_from_nbt(saddle); if (s.id == 329) { stack_free(&d->items[0]); d->items[0] = s; } else stack_free(&s); }
     if (d->htype == HT_DONKEY || d->htype == HT_MULE || d->htype == HT_LLAMA) {
@@ -881,7 +864,7 @@ static void horse_write(Entity *e, Nbt *t) {
     nbt_set_int(t, TAG_BYTE, "Bred", hflag(e, HS_BRED));
     nbt_set_int(t, TAG_INT, "Temper", d->temper);
     nbt_set_int(t, TAG_BYTE, "Tame", hflag(e, HS_TAME));
-    if (e->lv->has_owner) { char buf[40]; uuid_to_string(e->lv->owner_most, e->lv->owner_least, buf); nbt_set_string(t, "OwnerUUID", buf); }
+    if (e->lv->has_owner) { char buf[40]; uuid_format(e->lv->owner_most, e->lv->owner_least, buf); nbt_set_string(t, "OwnerUUID", buf); }
     if (!stack_empty(&d->items[0])) nbt_add(t, stack_to_nbt(&d->items[0], "SaddleItem"));
     if (d->htype == HT_DONKEY || d->htype == HT_MULE || d->htype == HT_LLAMA) {
         nbt_set_int(t, TAG_BYTE, "ChestedHorse", d->chested);
@@ -1047,7 +1030,7 @@ static int horse_replace_item(Entity *e, int slot, ItemStack *st);
     .on_death = horse_on_death, .living_update = horse_living_update, .tick = horse_tick, .client_tick = horse_client_tick, \
     .travel = horse_travel, \
     .update_passenger = horse_update_passenger, .mounted_y_offset = horse_mounted, .eye_height = horse_eye, \
-    .creature_attribute = horse_creature_attr, .is_breeding_item = horse_breeding, .controlling_passenger = first_passenger, \
+    .creature_attribute = horse_creature_attr, .is_breeding_item = horse_breeding, .controlling_passenger = entity_first_passenger, \
     .can_mate_with = horse_can_mate, .create_child = horse_child, .on_initial_spawn = horse_initial, .loot_table = horse_loot, \
     .read_nbt = horse_read, .write_nbt = horse_write, .get_int = horse_get_int, .get_float = horse_get_float, .set_int = horse_set_int, .can_be_leashed = horse_can_leash, \
     .replace_item = horse_replace_item
@@ -1078,7 +1061,7 @@ static void parrot_construct(Entity *e) {
     n->can_open_doors = 0; n->can_swim = 1; n->can_enter_doors = 1;
     ai_add(e, 0, &AI_PANIC)->speed = 1.25;
     ai_add(e, 0, &AI_SWIMMING);
-    watch(e, 1, "player", 8.0f);
+    ai_watch_closest(e, 1, "player", 8.0f);
     ai_add(e, 2, &AI_SIT);
     AITask *t = ai_add(e, 2, &AI_FOLLOW_OWNER); t->speed = 1.0; t->f1 = 5.0f; t->f2 = 1.0f; t->b1 = 1;
     ai_add(e, 2, &AI_WANDER_FLYING)->speed = 1.0;
@@ -1242,7 +1225,7 @@ static int parrot_interact(Entity *e, Entity *player, int hand) {
     ItemStack *st = held(player, hand);
     Living *lv = e->lv;
     if (!lv->tamed && !stack_empty(st) && (st->id == PARROT_ITEMS[0] || st->id == PARROT_ITEMS[1] || st->id == PARROT_ITEMS[2] || st->id == PARROT_ITEMS[3])) {
-        shrink(player, st);
+        stack_shrink_unless_creative(player, st);
         if (!e->silent) entity_play_sound(e, "entity.parrot.eat", 1.0f, 1.0f + jr_float_diff(R(e)) * 0.2f);
         if (e->world->is_remote) return 1;   /* [particles] the taming and its effect are the server's (!world.isRemote) */
         if (jr_next_int_n(R(e), 10) == 0 && mods_event_animal_tame(e, player)) { tameable_set_tamed_by(e, player); tameable_play_tame_effect(e, 1); }
@@ -1250,7 +1233,7 @@ static int parrot_interact(Entity *e, Entity *player, int hand) {
         return 1;
     }
     if (!stack_empty(st) && st->id == 357) {
-        shrink(player, st);
+        stack_shrink_unless_creative(player, st);
         entity_add_potion(e, EFF_POISON, 900, 0, 0, 1);
         if (entity_is_creative(player) || !e->invulnerable) { DamageSource s = ds_player(player); entity_attack_from(e, &s, 3.4028235E38f); }
         return 1;
@@ -1285,7 +1268,6 @@ static void parrot_step(Entity *e, int x, int y, int z, BState s) { (void)x; (vo
 static float parrot_eye(const Entity *e) { return e->height * 0.6f; }
 static int parrot_breeding(Entity *e, const ItemStack *s) { (void)e; (void)s; return 0; }
 static int parrot_can_mate(Entity *e, Entity *o) { (void)e; (void)o; return 0; }
-static void no_fall(Entity *e, float d, float m) { (void)e; (void)d; (void)m; }
 static int always_push(const Entity *e) { (void)e; return 1; }   /* EntityParrot.canBePushed: true (audit: was !isDead) */
 static void parrot_read(Entity *e, const Nbt *t) { DATA(e, ParrotData)->variant = (int)nbt_int(t, "Variant", 0); }
 static void parrot_write(Entity *e, Nbt *t) { nbt_set_int(t, TAG_INT, "Variant", DATA(e, ParrotData)->variant); }
@@ -1313,7 +1295,7 @@ const EntityVT PARROT_VT = {
     .process_interact = parrot_interact,
     .can_spawn_here = parrot_can_spawn, .attack_entity_as_mob = parrot_attack_as_mob, .attack_from = parrot_attack_from,
     .ambient_sound = parrot_ambient, .hurt_sound = parrot_hurt, .death_sound = parrot_death, .step_sound = parrot_step,
-    .eye_height = parrot_eye, .is_breeding_item = parrot_breeding, .can_mate_with = parrot_can_mate, .fall = no_fall,
+    .eye_height = parrot_eye, .is_breeding_item = parrot_breeding, .can_mate_with = parrot_can_mate, .fall = entity_no_fall,
     .can_be_pushed = always_push, .read_nbt = parrot_read, .write_nbt = parrot_write, .loot_table = parrot_loot,
     .get_int = parrot_get_int, .get_float = parrot_get_float, .set_int = parrot_set_int, .move_helper = living_fly_move_helper, .nav_kind = NAV_FLYING,
     .on_initial_spawn = parrot_initial, .skip_collide_with = parrot_collide_with,
@@ -1430,7 +1412,7 @@ static int bat_set_int(Entity *e, const char *k, int v) {
 const EntityVT BAT_VT = {
     .construct = bat_construct, .tick = bat_tick, .update_ai_tasks = bat_update_ai, .attack_from = bat_attack_from,
     .can_spawn_here = bat_can_spawn, .sound_volume = bat_volume, .sound_pitch = bat_pitch, .ambient_sound = bat_ambient,
-    .hurt_sound = bat_hurt, .death_sound = bat_death, .can_be_pushed = never_push, .fall = no_fall, .eye_height = bat_eye,
+    .hurt_sound = bat_hurt, .death_sound = bat_death, .can_be_pushed = never_push, .fall = entity_no_fall, .eye_height = bat_eye,
     .read_nbt = bat_read, .write_nbt = bat_write, .loot_table = bat_loot, .get_int = bat_get_int, .set_int = bat_set_int, .skip_collide_with = bat_no_collide,
 };
 
@@ -1619,7 +1601,7 @@ static void bear_construct(Entity *e) {
     t = ai_add(e, 1, &AI_PANIC); t->speed = 2.0; t->exec_hook = bear_panic_exec;
     ai_add(e, 4, &AI_FOLLOW_PARENT)->speed = 1.25;
     ai_add(e, 5, &AI_WANDER)->speed = 1.0;
-    watch(e, 6, "player", 6.0f);
+    ai_watch_closest(e, 6, "player", 6.0f);
     ai_add(e, 7, &AI_LOOK_IDLE);
     /* i1 2: EntityPolarBear.AIHurtByTarget (no call for help; a hurt cub alerts the adults and drops its target) */
     t = ai_add_target(e, 1, &AI_HURT_BY_TARGET); t->i1 = 2; t->attack_hook = bear_hbt_set_target;
@@ -1816,14 +1798,6 @@ const char *villager_career_name(int prof, int career) {
     if (prof == 2 || prof == 5) return CAREERS[prof][0];
     return career >= 1 && career <= 4 ? CAREERS[prof][career - 1] : NULL;
 }
-
-/* EnchantmentHelper / the Enchantment registry (gui_enchant.c) */
-ItemStack ench_add_random(JRandom *r, ItemStack st, int level, int allow_treasure);
-int  ench_count(void);
-int  ench_id_at(int index);
-int  ench_max_level(int id);
-int  ench_is_treasure(int id);
-void ench_add_to_book(ItemStack *st, int id, int level);
 
 /* World.isChunkGeneratedAt (ChunkProviderServer: loaded, or saved in the region file) for findUnexplored */
 static int chunk_generated_at(World *w, int cx, int cz) {
@@ -2042,8 +2016,8 @@ static void villager_construct(Entity *e) {
     ai_add(e, 7, &AI_FOLLOW_GOLEM);
     t = ai_add(e, 9, &AI_WATCH_CLOSEST); t->type_name = "player"; t->f1 = 3.0f; t->f2 = 1.0f; t->mutex = 3;
     t = ai_add(e, 9, &AI_VILLAGER_INTERACT); t->type_name = "villager"; t->f1 = 3.0f; t->f2 = 0.02f; t->mutex = 3;
-    wander_avoid(e, 9, 0.6);
-    t = ai_add(e, 10, &AI_WATCH_CLOSEST); t->type_name = "*entity_living"; t->f1 = 8.0f;
+    ai_wander_avoid_water(e, 9, 0.6);
+    ai_watch_closest(e, 10, "*entity_living", 8.0f);
 }
 
 static void villager_free(Entity *e) {
@@ -2162,8 +2136,6 @@ void villager_set_profession(Entity *e, int profession) {
 
 void villager_set_looking_for_home(Entity *e) { if (entity_is_type(e, "villager")) VD(e)->looking_for_home = 1; }
 
-void villager_random_profession(Entity *e) { if (entity_is_type(e, "villager")) VD(e)->profession = random_profession(&e->world->rand); }
-
 Entity *villager_create_child(Entity *e, Entity *mate) {
     (void)mate;
     Entity *c = entity_create(e->world, e->type);
@@ -2232,7 +2204,13 @@ static void villager_read(Entity *e, const Nbt *t) {
     Nbt *offers = nbt_get(t, "Offers");
     if (offers && offers->type != TAG_COMPOUND) offers = NULL;   /* hasKey("Offers", 10) */
     Nbt *rl = offers ? nbt_get(offers, "Recipes") : NULL;
-    if (offers) d->has_recipes = 1;
+    if (offers) {
+        /* buyingList = new MerchantRecipeList(offers): the old list goes (an /entitydata merge carries every current
+         * offer, which used to be appended to the list again) */
+        for (int i = 0; i < d->recipe_count; i++) { stack_free(&d->recipes[i].buy1); stack_free(&d->recipes[i].buy2); stack_free(&d->recipes[i].sell); }
+        d->recipe_count = 0;
+        d->has_recipes = 1;
+    }
     if (rl && rl->type == TAG_LIST) {
         for (int i = 0; i < rl->count; i++) {
             Nbt *c = rl->children[i];
@@ -2358,8 +2336,8 @@ static void golem_construct(Entity *e) {
     t = ai_add(e, 3, &AI_MOVE_THROUGH_VILLAGE); t->speed = 0.6; t->b1 = 1;
     ai_add(e, 4, &AI_MOVE_TOWARDS_RESTRICTION)->speed = 1.0;
     ai_add(e, 5, &AI_LOOK_AT_VILLAGER);
-    wander_avoid(e, 6, 0.6);
-    watch(e, 7, "player", 6.0f);
+    ai_wander_avoid_water(e, 6, 0.6);
+    ai_watch_closest(e, 7, "player", 6.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
     ai_add_target(e, 1, &AI_DEFEND_VILLAGE);
     ai_add_target(e, 2, &AI_HURT_BY_TARGET);
@@ -2492,7 +2470,7 @@ const EntityVT IRON_GOLEM_VT = {
     .can_attack = golem_can_attack, .attack_entity_as_mob = golem_attack_as_mob, .on_death = golem_on_death,
     .hurt_sound = golem_hurt, .death_sound = golem_death, .step_sound = golem_step, .loot_table = golem_loot,
     .read_nbt = golem_read, .write_nbt = golem_write, .get_int = golem_get_int, .set_int = golem_set_int, .apply_collision = golem_apply_collision,
-    .collide_with_entity = golem_collide_with_entity, .can_breathe_underwater = golem_no_air_loss, .fall = no_fall,
+    .collide_with_entity = golem_collide_with_entity, .can_breathe_underwater = golem_no_air_loss, .fall = entity_no_fall,
 };
 
 /* ================================================================== snow golem */
@@ -2507,13 +2485,12 @@ static void snowman_construct(Entity *e) {
     living_set_base(e, ATTR_MOVEMENT_SPEED, (double)0.2f);
     e->health = 4.0f;
     AITask *t = ai_add(e, 1, &AI_ATTACK_RANGED); t->speed = 1.25; t->i1 = 20; t->i2 = 20; t->f1 = 10.0f;
-    t = wander_avoid(e, 2, 1.0); t->f1 = 1.0000001E-5f;
-    watch(e, 3, "player", 6.0f);
+    t = ai_wander_avoid_water(e, 2, 1.0); t->f1 = 1.0000001E-5f;
+    ai_watch_closest(e, 3, "player", 6.0f);
     ai_add(e, 4, &AI_LOOK_IDLE);
     t = ai_add_target(e, 1, &AI_NEAREST_ATTACKABLE_TARGET); t->type_name = "*living"; t->i1 = 10; t->b1 = 1; t->pred = snowman_target;
 }
 
-float gen_biome_temperature_at(int id, int x, int y, int z);
 static void snowman_living_update(Entity *e) {
     living_on_living_update(e);
     if (e->isDead) return;
@@ -2572,7 +2549,7 @@ const EntityVT SNOWMAN_VT = {
     .construct = snowman_construct, .living_update = snowman_living_update, .ranged_attack = snowman_ranged,
     .process_interact = snowman_interact, .read_nbt = snowman_read, .write_nbt = snowman_write, .ambient_sound = snowman_ambient,
     .hurt_sound = snowman_hurt, .death_sound = snowman_death, .loot_table = snowman_loot, .eye_height = snowman_eye,
-    .get_int = snowman_get_int, .set_int = snowman_set_int, .fall = no_fall,
+    .get_int = snowman_get_int, .set_int = snowman_set_int, .fall = entity_no_fall,
 };
 
 /* ================================================================== registration */

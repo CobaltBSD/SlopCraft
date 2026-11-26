@@ -7,18 +7,13 @@
 #include "util.h"
 #include "blocks_internal.h"
 #include "tile_tick.h"
+#include "advancements.h"
+#include "commands.h"
+#include "maps.h"
+#include "stats.h"
+#include "entity_internal.h"
 #include <stdlib.h>
 #include <string.h>
-
-void furnace_set_lit(World *w, int x, int y, int z, int lit);
-void tile_put_back(World *w, int x, int y, int z, Nbt *t);   /* tileentity.c */
-Nbt *nbt_clone(const Nbt *t);
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
-/* maps.c: RecipeBookCloning / RecipesMapCloning / RecipesMapExtending (registered before the JSON recipes) */
-int  maps_crafting_match(const ItemStack *grid, int w, int h, ItemStack *out);
-int  potion_is_valid(int potion);                                            /* potion.c: Potion.getPotionById != null */
-const char *potion_type_canonical(const char *name, char *out, size_t n);   /* potion.c: PotionType registry name */
-int  maps_crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *remaining);
 
 #define WILDCARD 32767
 
@@ -43,7 +38,6 @@ typedef struct {
 static Recipe *g_recipes;
 static int g_recipe_count, g_recipe_cap, g_loaded;
 static void apply_removals(void);          /* [luaevents] below */
-Nbt *commands_parse_snbt(const char *text, char *err, int errlen);   /* commands.c: JsonToNBT */
 static void resolve_all_pending(void);   /* a mod's recipes, after vanilla's (below) */
 
 /* ShapedRecipes.deserializeItem; returns 0 on failure */
@@ -1507,11 +1501,6 @@ float furnace_smelting_xp(const ItemStack *out) {
     return 0.0f;
 }
 
-double java_math_random(void);                                                   /* entity.c */
-Entity *entity_spawn_xp_orb(World *w, double x, double y, double z, int value);   /* mobs_misc.c */
-int xp_orb_split(int value);                                                      /* EntityXPOrb.getXPSplit */
-void stat_add_item(struct Player *p, const char *prefix, int item_id, int amount);   /* stats.c */
-
 /* SlotFurnaceOutput.onCrafting for n items taken: ItemStack.onCrafting's stat.craftItem, then on the server the
  * smelting experience - floor(n * xp) plus one more with the probability of the fraction (Math.random) when xp < 1,
  * n when xp >= 1 - as EntityXPOrb.getXPSplit orbs at the player (posY + 0.5, posZ + 0.5) */
@@ -1712,7 +1701,7 @@ void tile_items_save(World *w, Nbt *tile, const ItemStack *slots, int count) {
 
 /* ------------------------------------------------------------------ furnace ticking */
 typedef struct { World *w; int x, y, z, value, used; } BurnCache;
-static __thread BurnCache g_burn_cache[512];   /* per thread: the client and the integrated server run this at once */
+static SC_THREAD_LOCAL BurnCache g_burn_cache[512];   /* per thread: the client and the integrated server run this at once */
 
 static BurnCache *burn_cache(World *w, int x, int y, int z, int create) {
     unsigned h = ((unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)z * 83492791u) % 512u;
@@ -1877,8 +1866,6 @@ int crafting_recipe_registry_name(int index, char *out, size_t n) {
     else snprintf(out, n, "%s", p);
     return 1;
 }
-
-int adv_player_recipe_unlocked(struct Player *p, const char *recipe);   /* advancements.c: RecipeBook.isUnlocked */
 
 /* Container.slotChangedCraftingGrid on the server: with the doLimitedCrafting rule a recipe that is not dynamic gives
  * no result unless the player's recipe book has it */

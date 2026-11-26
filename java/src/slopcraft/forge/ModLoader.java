@@ -29,6 +29,10 @@ import net.minecraftforge.fml.common.event.*;
 public final class ModLoader {
     private ModLoader() {}
     public static final List<SCModContainer> MODS = new ArrayList<>();
+    /** the mods Loader.disableRequestedMods switched off ("modid=false" in config/fmlModState.properties, or in the
+     *  fml.modStates property): ModState.DISABLED - in Loader.getModList, never constructed, never sent an event,
+     *  not in getActiveModList, isModLoaded false, and not "installed" to another mod's requirements */
+    public static final List<SCModContainer> OFF = new ArrayList<>();
     /** the loaded mods, for the parts of the layer that walk them (Registrar gives the engine their jars) */
     public static List<SCModContainer> containers() { return MODS; }
     public static final SCModContainer MINECRAFT = new SCModContainer("minecraft", null, null, null);
@@ -123,7 +127,7 @@ public final class ModLoader {
         List<File> candidates = new ArrayList<>();
         for (File f : files) {
             String n = f.getName().toLowerCase(Locale.ROOT);
-            if (f.isFile() && (n.endsWith(".jar") || n.endsWith(".zip"))) candidates.add(f);
+            if (f.isFile() && (n.endsWith(".jar") || n.endsWith(".zip")) && !SkippedJars.skipped(f)) candidates.add(f);
         }
         // coremods first: their transformers have to be in place before any mod (or game) class is defined - the C
         // side had Coremods load them as the JVM came up, and this is the list of jars that hold mods
@@ -157,7 +161,7 @@ public final class ModLoader {
         Thread.currentThread().setContextClassLoader(classLoader);
         Coremods.makeContainers();          // before the sort: a mod may require a coremod's container (MixinBooter)
         sort(found);
-        return MODS.size() + Coremods.FOREIGN.size();
+        return MODS.size() + OFF.size() + Coremods.FOREIGN.size();
     }
 
     private static List<SCModContainer> scanJar(File f) throws IOException {
@@ -264,6 +268,9 @@ public final class ModLoader {
         for (ClassScanner.Annotation a : ci.annotations) asmData.addASMData(c, descToName(a.desc), cn, cn, Compat.asmValues(a.values));
         for (ClassScanner.Member f : ci.fields) for (ClassScanner.Annotation a : f.annotations) asmData.addASMData(c, descToName(a.desc), cn, f.name, Compat.asmValues(a.values));
         for (ClassScanner.Member m : ci.methods) for (ClassScanner.Annotation a : m.annotations) asmData.addASMData(c, descToName(a.desc), cn, m.name + m.desc, Compat.asmValues(a.values));
+        // ASMModParser.sendToTable: each interface the class implements, under its internal name, the class's internal
+        // name with it (a mod looks its implementations up as getAll("its/own/Interface"))
+        if (ci.interfaces != null) for (String i : ci.interfaces) asmData.addASMData(c, i, ci.name, null, null);
     }
 
     static String descToName(String desc) { return desc.substring(1, desc.length() - 1).replace('/', '.'); }
@@ -277,6 +284,43 @@ public final class ModLoader {
     }
 
     /* ------------------------------------------------------------------ ordering */
+    /** Loader.disableRequestedMods: config/fmlModState.properties (read as UTF-8), then the system property
+     *  fml.modStates over it ("id=state" pairs split at ';' and ':'); each state that names a mod sets its enabled
+     *  state to Boolean.parseBoolean(state), and a name that is no mod is passed over. A mod switched off moves from
+     *  byId to OFF (FMLModContainer.registerBus refuses it, LoadController.buildModList makes it DISABLED), so
+     *  sortModList, which walks the active mods, neither checks its requirements nor counts it as installed. */
+    private static void disableRequestedMods(Map<String, SCModContainer> byId) {
+        Map<String, String> states = new HashMap<>();
+        File file = new File(Host.configDir(), "fmlModState.properties");
+        if (file.exists() && file.isFile()) {
+            Properties p = new Properties();
+            try (Reader in = new InputStreamReader(new FileInputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+                p.load(in);
+            } catch (Exception e) {
+                Host.log(0, "forge: an error occurred reading the fmlModState.properties file: " + e);
+            }
+            for (String k : p.stringPropertyNames()) states.put(k, p.getProperty(k));
+        }
+        // Splitter.on(CharMatcher.anyOf(";:")).omitEmptyStrings().trimResults().withKeyValueSeparator("=")
+        for (String s : System.getProperty("fml.modStates", "").split("[;:]")) {
+            s = s.trim();
+            if (s.isEmpty()) continue;
+            int eq = s.indexOf('=');
+            if (eq < 0 || s.indexOf('=', eq + 1) >= 0) throw new IllegalArgumentException("fml.modStates: not a key=value pair: " + s);
+            states.put(s.substring(0, eq).trim(), s.substring(eq + 1).trim());
+        }
+        for (Map.Entry<String, String> e : states.entrySet()) {
+            SCModContainer m = byId.get(e.getKey());
+            if (m == null) continue;
+            boolean enabled = Boolean.parseBoolean(e.getValue());
+            Host.log(0, "forge: setting mod " + e.getKey() + " to enabled state " + enabled);
+            if (enabled) continue;
+            Host.log(1, "forge: mod " + e.getKey() + " has been disabled through configuration");   // buildModList
+            byId.remove(e.getKey());
+            OFF.add(m);
+        }
+    }
+
     private static void sort(List<SCModContainer> found) {
         Map<String, SCModContainer> byId = new LinkedHashMap<>();
         for (SCModContainer m : found) {
@@ -290,6 +334,7 @@ public final class ModLoader {
             }
             byId.put(m.modid, m);
         }
+        disableRequestedMods(byId);
         /* Loader.sortModList: every mod's required mods are installed, and each mod it names that is installed has a
          * version it accepts. When one is not, FML loads none of the mods - MissingModsException (or, for more than
          * one mod, MultipleModsErrored) comes before any is constructed, the event bus is shut down, and the game
@@ -373,9 +418,17 @@ public final class ModLoader {
     /* ------------------------------------------------------------------ construction */
     static void construct() {
         state = LoaderState.CONSTRUCTING;
+        // Minecraft.init's OpenGlHelper.initializeTextures, which comes before FMLClientHandler.beginMinecraftLoading
+        // constructs the mods: a mod finds what the GL context offers from its constructor on - a proxy made there
+        // (Ice and Fire's sky renderer, VertexBuffers) the buffer target OpenGlHelper.GL_ARRAY_BUFFER, which is 0
+        // before (the GL rejects it: GL_INVALID_ENUM, and the buffers stay empty), and a pre-initialisation the
+        // shaders (Avaritia makes its shader there, if shaders are)
+        try { Class.forName("slopcraft.forge.Registrar").getMethod("initGl").invoke(null); }
+        catch (ClassNotFoundException e) { /* the loader-only shim */ }
+        catch (Throwable t) { Host.log(1, "forge: OpenGlHelper.initializeTextures: " + t); }
         Compat.injectCapabilities(asmData);
-        // the coremods' own containers first, as FML lists them before the mods: MixinBooter queues its late mixins
-        // (the ones aimed at mods' classes) here, before any mod class is loaded
+        // the coremods' own containers first, as FML lists them before the mods: MixinBooter's early mixins are
+        // queued by then (its late ones come from a mixin into FML's LoadController, which this loader is instead of)
         Coremods.postForeign(new FMLConstructionEvent(classLoader, asmData, null));
         // LoadController.propogateStateMessage's bar: one step per mod, on the loading screen
         ProgressManager.ProgressBar bar = ProgressManager.push(description(FMLConstructionEvent.class), MODS.size(), true);
@@ -564,11 +617,6 @@ public final class ModLoader {
         try { Class.forName("slopcraft.forge.ChunkLoading").getMethod("config").invoke(null); }
         catch (ClassNotFoundException e) { /* the loader-only shim */ }
         catch (Throwable t) { Host.log(1, "forge: ForgeChunkManager's configuration: " + t); }
-        // Minecraft.init's OpenGlHelper.initializeTextures, which comes before FML loads the mods: a mod's
-        // pre-initialisation finds what the GL context offers (Avaritia makes its shader there, if shaders are)
-        try { Class.forName("slopcraft.forge.Registrar").getMethod("initGl").invoke(null); }
-        catch (ClassNotFoundException e) { /* the loader-only shim */ }
-        catch (Throwable t) { Host.log(1, "forge: OpenGlHelper.initializeTextures: " + t); }
         Coremods.postForeign(new FMLPreInitializationEvent());
         dispatchStage(FMLPreInitializationEvent.class, () -> new FMLPreInitializationEvent());
         ObjectHolders.apply();

@@ -4,10 +4,7 @@
  * for a world and written back by villages_save / villages_free. */
 #include "entity_internal.h"
 #include "village.h"
-
-/* the server's PlayerProfileCache (server_props.c, misc sweep) */
-int server_profile_by_uuid(const char *uuid, char *name, size_t n);
-int server_profile_by_name(const char *name, char uuid[37]);
+#include "server.h"
 
 typedef struct VillageCollection {
     World *world;
@@ -118,7 +115,7 @@ static void village_read_nbt(VillageCollection *c, Village *v, const Nbt *t) {
         memset(&r, 0, sizeof r);
         if (nbt_has(pt, "UUID")) {
             const char *uuid = nbt_string(pt, "UUID", NULL);
-            if (!uuid || !uuid_from_string(uuid, &r.most, &r.least)) continue;
+            if (!uuid || !uuid_parse_java(uuid, &r.most, &r.least)) continue;
             int known = server_profile_by_uuid(uuid, r.name, sizeof r.name);   /* getProfileByUUID */
             if (known == 0) continue;
             if (known < 0) {
@@ -170,7 +167,7 @@ static Nbt *village_write_nbt(VillageCollection *c, const Village *v) {
         int known = r->has_uuid;
         char cached[37];
         if (!known && r->name[0] && !strstr(r->name, "\xC2\xA7") && server_profile_by_name(r->name, cached) > 0 &&
-            uuid_from_string(cached, &most, &least))
+            uuid_parse_java(cached, &most, &least))
             known = 1;   /* a name only (an old {Name, S} entry): its profile */
         for (int k = 0; !known && c->world && k < world_entity_count(c->world); k++) {
             Entity *e = world_entity_at(c->world, k);
@@ -182,7 +179,7 @@ static Nbt *village_write_nbt(VillageCollection *c, const Village *v) {
         }
         if (!known) continue;
         char uuid[40];
-        uuid_to_string(most, least, uuid);
+        uuid_format(most, least, uuid);
         Nbt *pt = nbt_new(TAG_COMPOUND, NULL);
         nbt_set_string(pt, "UUID", uuid);
         nbt_set_int(pt, TAG_INT, "S", r->s);

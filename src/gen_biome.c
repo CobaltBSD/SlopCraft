@@ -952,6 +952,10 @@ int gen_face_up_solid(int id, int meta) {
     case B_SEA_LANTERN: case B_BEACON: return 1;
     case B_HOPPER: case B_CAULDRON: return 0;
     case B_FARMLAND: case B_GRASS_PATH: return 0;
+    case 29: case 33: return !(meta & 8) || (meta & 7) == 0;   /* BlockPistonBase: retracted, or facing down */
+    case 34: return (meta & 7) == 1;                           /* BlockPistonExtension: SOLID on its facing side */
+    case B_TRAPDOOR: case 167: return (meta & 8) && !(meta & 4);   /* BlockTrapDoor: top half and closed */
+    /* (a closed shulker box is SOLID too, from its tile entity; generation never places one) */
     default: return gen_is_full_cube(id, meta);
     }
 }

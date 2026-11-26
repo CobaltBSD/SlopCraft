@@ -120,6 +120,17 @@ Multitexture (GL~1.3): \gl{glActiveTexture}, \gl{glClientActiveTexture} & The li
   \texttt{SC\_NO\_MULTIDRAW=1}. \\
 \gl{glCopyBufferSubData} (GL~3.1) & Growing a full region buffer on the GPU. & The region is repacked from the CPU
   copies of its sections instead. \\
+\gl{glMultiDrawElementsBaseVertex} (GL~3.2 or \texttt{ARB\_\allowbreak{}draw\_\allowbreak{}elements\_\allowbreak{}base\_\allowbreak{}vertex}) and
+  framebuffer objects & The region buffers' ranges as indexed triangles through one shared index buffer, with the
+  diagonal a start-up probe finds this driver's \texttt{GL\_QUADS} use (Section~\ref{sec:rend-regions}). &
+  \texttt{GL\_QUADS}; also when the probe finds no split that draws its quads exactly. \\
+\gl{glBufferStorage} (GL~4.4 or \texttt{ARB\_\allowbreak{}buffer\_\allowbreak{}storage}), \gl{glMapBufferRange}, fences
+  (GL~3.2 or \texttt{ARB\_sync}) & The batcher threads' finished meshes written into a persistently mapped staging
+  ring and copied into the region buffers on the GPU (Section~\ref{sec:rend-regions}). & Uploads with
+  \gl{glBufferSubData}. \\
+Pixel buffer objects (GL~2.1 or \texttt{ARB\_\allowbreak{}pixel\_\allowbreak{}buffer\_\allowbreak{}object}) & A tick's animated
+  sprite frames handed to \gl{glTexSubImage2D} from one buffer object (Section~\ref{sec:rend-anim}). & From client
+  memory, as vanilla. \\
 GLSL~1.20 (GL~2.1) with vertex buffers and multitexture & UltraFPS only: the terrain program and its 16-byte vertex
   (Section~\ref{sec:rend-tsh}). & UltraFPS draws terrain the normal way. \\
 \texttt{ARB\_timer\_query} (GL~3.3): \gl{glQueryCounter} & \texttt{SC\_GPUTIME=1} only: GPU time stamps between
@@ -131,9 +142,9 @@ Framebuffer objects (GL~3.0, \texttt{ARB\_framebuffer\_object} or \texttt{EXT\_f
   or the three ARB shader extensions), \gl{glBlendEquation}, \gl{glBlendFuncSeparate} & \java{ShaderGroup}: the
   spectator's creeper, spider and enderman views and the glowing entity outlines, from vanilla's own JSON and GLSL
   (Section~\ref{sec:rend-post}). Only with the \texttt{fboEnable} option on, as \java{isFramebufferEnabled}.
-  \texttt{SC\_NO\_SHADERS=1} forces the fallback. & Vanilla shows neither. Here the spectator views are evaluated on
-  the CPU and the outlines are drawn with the stencil buffer. With framebuffers and GLSL there but the option off,
-  nothing is drawn, as in vanilla. \\
+  \texttt{SC\_NO\_SHADERS=1} forces the fallback. & Vanilla shows neither, and neither does normal mode. Under
+  \flag{--ultrafps} the spectator views are evaluated on the CPU and the outlines are drawn with the stencil buffer.
+  With framebuffers and GLSL there but the option off, nothing is drawn in either mode, as in vanilla. \\
 \texttt{GL\_NV\_fog\_distance} & Radial fog, set by \java{EntityRenderer.\allowbreak{}setupFog} exactly where vanilla sets it
   (Section~\ref{sec:rend-fog}). & Eye-plane fog --- which is also what vanilla has on such a driver. \\
 \texttt{GL\_SRC\_COLOR} as a source factor (GL~1.4 or \texttt{NV\_blend\_square}) & The enchantment glint's
@@ -165,10 +176,12 @@ Vertex buffer objects for chunk layers (\java{OpenGlHelper.\allowbreak{}useVbo})
 The lightmap on texture unit~1 (\java{OpenGlHelper.\allowbreak{}lightmapTexUnit}) & Applied on the CPU: folded into chunk vertex
   colours, and into the current colour for entities, block entities, items and the hand
   (Section~\ref{sec:rend-lightmap}). \\
-A framebuffer and the \texttt{entity\_outline} shader for glowing entities & The stencil buffer
-  (Section~\ref{sec:rend-outline}). \\
-\java{ShaderGroup} post-processing & The spectator's creeper, spider and enderman views, evaluated pass by pass on the
-  CPU (\src{render\_post.c}). \\
+A framebuffer and the \texttt{entity\_outline} shader for glowing entities & No outlines, as vanilla; under
+  \flag{--ultrafps}, the stencil buffer (Section~\ref{sec:rend-outline}). \\
+\java{ShaderGroup} post-processing & No spectator view, as vanilla; under \flag{--ultrafps}, the creeper, spider and
+  enderman views evaluated pass by pass on the CPU (\src{render\_post.c}). \\
+Texture environment combiners on three units (OpenGL~1.3--1.4) for the hurt tint & A second, depth-equal pass in the
+  tint colour (Section~\ref{sec:rend-living}). \\
 \gl{GL\_TEXTURE\_MAX\_LEVEL} to cap the mip chain & A complete chain down to $1\times1$
   (Section~\ref{sec:rend-mips}). \\
 \gl{glBlendFunc}\texttt{(GL\_SRC\_COLOR, GL\_ONE)} for the glint & \texttt{(GL\_ONE, GL\_ONE)} with a pre-squared
@@ -176,11 +189,11 @@ A framebuffer and the \texttt{entity\_outline} shader for glowing entities & The
 \bottomrule
 \end{longtable}
 
-\noindent Two things differ from vanilla on every driver, and neither changes a pixel: the hurt tint is a second pass
-over the model instead of texture environment combiners on three units (Section~\ref{sec:rend-living}), and what
-vanilla builds in a \java{BufferBuilder} is collected into an array here rather than built by a
-\java{BufferBuilder} (Section~\ref{sec:rend-fast}). The sky planes and the star field are display lists where
-vanilla uses buffer objects under \java{useVbo}; every entity model part is a display list, as in vanilla.
+\noindent One thing differs from vanilla on every driver, and it changes no pixel: what vanilla builds in a
+\java{BufferBuilder} is collected into an array here rather than built by a \java{BufferBuilder}
+(Section~\ref{sec:rend-fast}). The sky planes and the star field are buffer objects under \java{useVbo} and display
+lists without it, as in vanilla; every entity model part is a display list, as in vanilla, and is drawn from a
+copy of the same vertices in one shared vertex buffer where the driver has buffer objects (Section~\ref{sec:rend-fast}).
 
 One rule deserves stating on its own because it is easy to break by accident: in OpenGL~1.1, \texttt{GL\_SRC\_COLOR}
 and \texttt{GL\_ONE\_MINUS\_SRC\_COLOR} are valid only as \emph{destination} blend factors, and
@@ -191,10 +204,8 @@ two places, both for the enchantment glint; both take the fallback when the driv
 \texttt{(GL\_DST\_COLOR, GL\_SRC\_COLOR)} and the credits vignette's \texttt{(GL\_ZERO, GL\_ONE\_MINUS\_SRC\_COLOR)} are
 valid 1.1 combinations and are used unchanged.
 
-\begin{deviation}{sky geometry is display lists; chunk geometry is batched differently}
-Vanilla puts the sky planes and the star field in buffer objects when \java{useVbo} is on. Here they are display lists
-(vanilla's own non-VBO form); buffer objects for them were built, drew the same pixels and cost more CPU
-(Chapter~\ref{ch:performance}, Section~\ref{sec:negative}). Chunk geometry is split into per-facing groups on the CPU (Section~\ref{sec:rend-facegroups}) and batched per
+\begin{deviation}{chunk geometry is batched differently}
+Chunk geometry is split into per-facing groups on the CPU (Section~\ref{sec:rend-facegroups}) and batched per
 8$\times$8-column region rather than per section (Section~\ref{sec:rend-regions}). The submitted vertices are the same
 and the image is identical; only the transfer path differs. DESIGN.md exception~4 (performance, no visible
 difference).
@@ -209,7 +220,14 @@ draw calls --- and for normal mode to keep vanilla's pixels while doing it. The 
 resolved at run time like the rest of this chapter, all keep the OpenGL~1.1 path behind them, and all are in
 \src{render\_gl.c} except where noted. Each is registered under a short name with \rid{glx_register} so that it can be
 switched off for a measurement or a comparison: \texttt{SC\_GLOFF=batch} at start, or the developer script op
-\texttt{glpath NAME 0|1} mid-run.
+\texttt{glpath NAME 0|1} mid-run. The terrain's own, \texttt{quadtri}, \texttt{stagering} and \texttt{onebuffer}, are in \src{render\_chunks.c} and described with the region buffers (Section~\ref{sec:rend-regions}), the animated
+sprites' \texttt{animpbo} in \src{model.c} (Section~\ref{sec:rend-anim}); the frame's own ---
+\texttt{flush}, the world pass's \gl{glFlush} on Windows, in \src{game.c}, \texttt{guiclear},
+the overlay's depth clears, in \src{gui.c}, and \texttt{depthquad}, the depth clears before the hand and the GUI
+made as a quad on Windows (\rid{glx_clear}) --- are measured in
+Chapter~\ref{ch:performance} (Section~\ref{sec:perf-frame}); the entities' \texttt{partvbo} (the model parts, in
+\src{model\_entity.c}) and \texttt{entbatch} (their primitive blocks, \src{render\_mobs.c}) are below and in
+Section~\ref{sec:perf-ents}; UltraFPS's \texttt{terrainshader} is below.
 
 \subsection{Batches instead of immediate mode}
 
@@ -234,6 +252,26 @@ The batch is drawn from client memory, which OpenGL~1.1 already has, so this pat
 Streaming it through a buffer object instead was built and measured and does not pay
 (Section~\ref{sec:negative}).
 
+The entity pass's own primitive blocks go the same way under a switch of their own, \texttt{entbatch}
+(\rid{rm_begin} in \src{render\_mobs.c}): the shadows, the fire, the leashes, the backing of a name tag, and the item
+frame, painting, arrow and experience orb quads. Between the models' buffer draws an immediate-mode block costs this
+driver a switch of the vertex source each time, which an array draw does not.
+
+\subsection{Model parts from one buffer}
+
+\java{ModelRenderer.\allowbreak{}compileDisplayList} gives every part a display list of its own, and this client
+compiles them as vanilla does. To this driver each list is a buffer of its own: a \gl{glCallList} binds it and sets
+its vertex format up again, on top of the new modelview every part is drawn under. When a part is compiled, its
+quads are also appended to one vertex buffer shared by all the parts (\src{model\_entity.c}, \texttt{partvbo}) ---
+the positions, texture coordinates and normals the list holds, in the list's order --- and the part is drawn from
+there with \gl{glDrawArrays}. The arrays are set up at the first part a model render draws and taken down when the
+outermost \texttt{model\_render} or \texttt{mp\_render} returns, or a run of a block entity's parts
+(\texttt{mp\_group\_begin}) ends, so a model's parts share one set-up; nothing but parts is drawn inside one. The
+list's colour is the current colour, and so is the arrays' (there is no colour array); the list leaves its last
+normal and texture coordinate current, so the set-up's end makes them current by hand. A render that finds another
+client array on (a colour array, or the lightmap's coordinates on unit~1 --- which a list ignores and
+\gl{glDrawArrays} would read) keeps the lists, as does a GL without buffer objects.
+
 \subsection{How they are checked}
 
 A pixel comparison between two runs is spoiled by everything that moves: particles, rain, clouds, the animated
@@ -257,7 +295,9 @@ send, attribute by attribute.
 
 \texttt{SC\_GPUTIME=1} puts GPU time stamps (\gl{glQueryCounter}, read back three frames later so nothing waits)
 between the stretches of the frame --- clear, sky, terrain, entities, particles, translucent, hand, GUI --- and logs
-milliseconds of GPU time per frame for each once a second. On a machine whose CPU is shared the stamps include the
+milliseconds of GPU time per frame for each once a second, with a stamp after the buffer swap and the gap to the
+next frame's first stamp (\texttt{between}); beside it, a \texttt{cputime:} line gives the drawing thread's own CPU time
+over the same stretches (Chapter~\ref{ch:performance}, Section~\ref{sec:perf-driver}). On a machine whose CPU is shared the stamps include the
 bubbles the starved driver leaves, so \texttt{SC\_TERRAIN\_REPEAT=N} draws the three opaque layers $N$ times over
 themselves (the same depth, \gl{GL\_LEQUAL}: the same pixels) to keep the GPU busy with terrain alone. The results
 are in Chapter~\ref{ch:performance}, Section~\ref{sec:perf-gl}.
@@ -275,8 +315,9 @@ block. The vertex shader looks the lightmap up once per vertex (a \gl{texture2DL
 vanilla's texture matrix gives) and computes the fog factor from \texttt{gl\_Fog} with the eye-plane distance; the
 fragment shader samples the atlas once, applies the layer's alpha test as a \texttt{discard} and mixes in the fog
 colour. On a driver with no texture units in the vertex stage the lightmap is sampled per fragment instead. The
-region buffers are written in this format by \rid{arena_write} for the whole session; \texttt{SC\_GLOFF=terrainshader}
-keeps the normal format and the fixed-function path.
+region buffers are in this format for the whole session, written by the batcher threads as they finish a build as the
+normal format is (Section~\ref{sec:rend-regions}); \texttt{SC\_GLOFF=terrainshader} keeps the normal format and the
+fixed-function path.
 
 \begin{deviation}{UltraFPS: terrain lit and fogged per vertex}
 Under \flag{--ultrafps} only. A smoothly lit face's light varies linearly in colour rather than in light level across
@@ -471,6 +512,15 @@ four occlusion values. Partial quads blend the four corner results with the bili
 (\java{getVertexBrightness}); vanilla's quirks, such as the way the zero-substitution treats a truly dark corner,
 are kept because the tests compare against values worked out by hand from the Java.
 
+\paragraph{Where the reads come from.} A build reads the world through its section cache (\texttt{WorldSectionCache},
+\src{src/world.h}): the $20^3$ window of the section and the two blocks around it, whose block states and both lights
+are copied in when the build starts --- the light a section row of sixteen nibbles at a time
+(\texttt{simd\_nibble\_rows}: SSE2, NEON or RVV), each byte what \java{World.getLightFor} returns there at that moment.
+The ambient occlusion and packed-light reads above take the cache once per block and index it directly, going to the
+world only outside the window. \texttt{SC\_LIGHTPREFILL=0} reads the light on first use instead and
+\texttt{SC\_MESHDIRECT=0} sends every read through \texttt{world\_get\_state} / \texttt{world\_get\_light\_for}; the
+meshes are the same bytes either way (Chapter~\ref{ch:performance}, ``Chunk meshing'').
+
 \paragraph{Vertex colour.} The base colour of a vertex is the face shade baked by \java{FaceBakery.\allowbreak{}getFaceShadeColor}
 --- 0.5 for down, 1.0 up, 0.8 north and south, 0.6 west and east, or 1.0 when the element has \texttt{shade:false}
 --- multiplied, with truncation to a byte as \java{BufferBuilder.\allowbreak{}putColorMultiplier} does, by the occlusion factor and
@@ -572,9 +622,11 @@ for free from the garbage collector has to be arranged here:
 a single value, it produces at worst one momentarily wrong quad in a section that is about to be rebuilt anyway,
 and it is the same race vanilla accepts.
 
-The workers run below normal thread priority (\texttt{SC\_BATCHER\_NORMAL\_PRIORITY=1} leaves them at normal): on a
-four-core machine three busy batchers otherwise preempt the simulation thread for a scheduler quantum in the middle
-of a frame. The candidate scan over every section in range is skipped while the queue is already full.
+The workers run below the game thread's priority: on a four-core machine three busy batchers otherwise preempt the
+simulation thread for a scheduler quantum in the middle of a frame. On Windows that is the game thread above normal
+and the workers at normal, so that another program's threads cannot starve a worker holding a lock
+(\S\ref{sec:perf-serverloops3}); \texttt{SC\_THREAD\_PRIORITY=0} puts the workers below normal instead, as they were,
+and \texttt{SC\_BATCHER\_NORMAL\_PRIORITY=1} then leaves them at normal. The candidate scan over every section in range is skipped while the queue is already full.
 
 The measured effect on the simulation thread, at render distance 7 on the reference machine: chunk update time per
 frame fell from 2.6--7.8\,ms to 0.1--1.5\,ms, and from up to 7.8\,ms to 0.1--0.8\,ms while terrain streams in.
@@ -701,11 +753,21 @@ The following environment variables change rendering; they are meant for compari
 \texttt{SC\_TRANSVBO} & \texttt{0} keeps the translucent layer out of the region vertex buffers and draws it from
   client memory one section at a time, which is what this client did before (Section~\ref{sec:rend-regions}); \texttt{1}
   is the default. Both arms exist in one binary so the two can be measured and compared against each other. \\
+\texttt{SC\_VERTEX28} & \texttt{0} keeps the region buffers in the 32-byte vertex with float light coordinates,
+  converted on the simulation thread at the upload, as before (Section~\ref{sec:rend-regions}); default \texttt{1}. \\
+\texttt{SC\_QUADTRI\_PATTERN} & Draws the terrain's triangles with the split given (0--3) whatever the start-up
+  probe found (Section~\ref{sec:rend-regions}). Only for showing what the wrong diagonal costs: \texttt{0} on the
+  test machine's GPU changes a fifth of a frame's pixels. \\
+\texttt{SC\_CHUNKUPD} & \texttt{0} makes \texttt{chunks\_update} ask the world for every column's chunk every frame and
+  scan all of renderInfos for the sections near the eye, as before, and gives the block entities no window of the
+  columns' chunks (Chapter~\ref{ch:performance}, Section~\ref{sec:perf-driver}); default \texttt{1}. \\
+\texttt{SC\_TSBITS} & \texttt{0} makes the block entities' client ticks scan all 2048 state slots every frame instead
+  of the slots in use (the same slots in the same order); default \texttt{1}. \\
 \texttt{SC\_NO\_ANIM} & When set to any value, animated sprites --- water, lava, fire, the portal --- stay on their
   first frame. The animation advances with the tick, which is paced by the wall clock, so two runs of one binary
   reach the same scripted frame with the sprites at different phases; this is for screenshot comparisons, where that
   is tens of thousands of pixels of noise. \\
-\texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY} & Leaves the chunk batcher threads at normal priority instead of below it. \\
+\texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY} & With \texttt{SC\_THREAD\_PRIORITY=0}, leaves the chunk batcher threads at normal priority instead of below it. \\
 \texttt{SC\_FAST\_CLOUDS} & Draws the flat fast clouds even when the clouds option is Fancy. \\
 \texttt{SC\_PARTICLE\_DEMO} & Spawns a row of 22 particle types in front of the camera every second, for visual checks
   (Section~\ref{sec:rend-particles}). \\
@@ -735,7 +797,7 @@ section origin minus the camera, point \gl{glInterleavedArrays} at the mesh in c
 Vanilla's \java{VboRenderList} binds each \java{RenderChunk}'s own buffer, re-specifies the four vertex pointers and
 pushes a translation for every chunk and every layer. With a thousand sections and more in view --- render distance
 16 to 32 --- that per-section state change, not the geometry, is what the frame costs, because the driver revalidates
-its whole state at the draw call that follows it. Measured on the RX~590 at render distance~16: 1.9\,ms of terrain
+its whole state at the draw call that follows it. Measured on the test machine's discrete GPU at render distance~16: 1.9\,ms of terrain
 submission per frame, of which about half followed the matrix change and nearly all the rest the buffer and pointer
 change. Removing the matrix change alone halved the cost; removing both left 0.2\,ms.
 
@@ -754,12 +816,83 @@ ranges in exactly the same order, because \gl{glMultiDrawArrays} is defined as t
 \gl{glDrawArrays}. Its uploads are done in a pass of their own before the ranges are collected, because an upload
 can grow or repack the region's buffer and move every section in it.
 
+With water in view, consecutive sections are mostly in different regions, and most of the layer's draws are a
+region change each. The order of two of them only shows where both touch a pixel, though: the layer is drawn with
+depth writes off, so a fragment of it is tested against the opaque depth and blended over whatever colour is there,
+and nothing another section of the layer does changes what it sees except that colour. So each section's screen
+rectangle is taken --- its box grown by a block on every side (a block model may reach that far past its own block),
+the eight corners through the frame's modelview and projection in double precision, the result grown by two pixels,
+and the whole screen for a box that reaches behind the eye --- and, going back to front, a later section of the region
+being drawn is pulled forward into that region's draw when its rectangle meets none of the sections it would move
+ahead of (looking up to 48 sections ahead). Every pair whose rectangles meet keeps its order, so every pixel sees the
+same fragments in the same order, and the frame is the same to the bit (\texttt{freeze}/\texttt{glpath tlgroup}: a
+water tank under stained glass, ice and slime, day and night, five cameras each, 0~pixels). It only runs while depth
+writes are off, which the call checks; \texttt{SC\_GLOFF=tlgroup} draws region by region as above. Standing at
+spawn on the benchmark world it took the frame's region draws from 59 to 32 and the layer's CPU time from 0.139 to
+0.073\,ms (Chapter~\ref{ch:performance}, Section~\ref{sec:perf-driver}).
+
 Each region buffer is sub-allocated first fit from a free list. When a section's new mesh does not fit, the buffer
 grows on the GPU with \gl{glCopyBufferSubData}; when it is mostly free space it is reallocated instead and the live
-sections re-uploaded, packed, from their CPU copies. The uploaded vertex is a little wider than the drawn one: it
-carries the two lightmap coordinates after the position, so that the lightmap texture on unit~1 can read them
-(Section~\ref{sec:rend-lightmap}). On the CPU-lightmap path those two floats are unused and the colour is the lit
-one.
+sections re-uploaded, packed, from their CPU copies.
+
+\paragraph{One buffer for every region.} Where the GL has \gl{glCopyBufferSubData} (GL~3.1), the regions' buffers are
+not buffers of their own but ranges of one shared buffer object (\texttt{onebuffer} in \src{render\_chunks.c}): each
+region's arena of each layer is a range of it, handed out from a free list of the same kind, and the shared buffer
+grows on the GPU by copying itself into a larger one, so that no range moves. Drawing a region is then one matrix
+and one multi-draw: the buffer is bound and the vertex pointers set once a layer, and each range is addressed by
+its place in the shared buffer --- the base vertex of the indexed draw, the first vertex of
+\gl{glMultiDrawArrays}. The vertices, the per-region modelview and the order of the ranges are those of the region
+buffers, so the image is; what goes is the buffer and pointer change before each region's draw, 4.2\,kcycles of
+this driver's validation each (Chapter~\ref{ch:performance}, Section~\ref{sec:perf-frame2}). A region's range grows
+as a region buffer did, into a larger range of the shared buffer with its contents copied across, and an upload in
+the middle of the opaque layers' collection that repacks a region has the region collected again (its ranges may
+have moved). Without \gl{glCopyBufferSubData}, and with \texttt{SC\_ONEBUFFER=0}, the regions keep buffers of their
+own as above; \texttt{SC\_GLOFF=onebuffer} (or \texttt{glpath onebuffer 0}) keeps the shared buffer but binds it and
+sets the pointers at the region's offset for every region draw again, which is what the comparison in one process is
+made with.
+
+\paragraph{The vertex.} What the region buffers hold is vanilla's own \java{DefaultVertexFormats.\allowbreak{}BLOCK}: the
+position as three floats (relative to the region's corner), the colour as four bytes, the atlas coordinates as two
+floats and the lightmap coordinates as two shorts (\java{TEX\_2S}) --- 28~bytes, which unit~1 reads with
+\gl{glTexCoordPointer}\texttt{(2, GL\_SHORT, \ldots)} (Section~\ref{sec:rend-lightmap}). The light coordinates are
+whole numbers in $0\ldots240$ however they were computed --- the block renderer truncates the packed light as
+\java{BlockModelRenderer} does --- and a short texture coordinate reaches GL as the same number a float would have
+been, so the lightmap is sampled at exactly the coordinates it was before, when the vertex was 32~bytes with the two
+coordinates as floats (\texttt{SC\_VERTEX28=0} keeps that form for comparison). The batcher threads write this vertex
+themselves, region-relative, when they finish a build (\texttt{mesh\_pack}), so the upload on the simulation thread is
+a \gl{glBufferSubData} of what they made and nothing is converted there; a repack from the CPU copies, a translucent
+re-sort and the CPU-lightmap path pack on the simulation thread with the same code. On the CPU-lightmap path the
+colour is the lit one and the two shorts are unused.
+
+\paragraph{Triangles, not quads.} A buffer of \texttt{GL\_QUADS} is not something a GPU draws: the driver turns
+every quad into two triangles, and for a quad list in a buffer object it does so at the draw. Where the driver has
+\gl{glMultiDrawElementsBaseVertex} (GL~3.2), the region buffers' ranges are drawn as \texttt{GL\_TRIANGLES} instead,
+through one static index buffer of 16\,384 quads that every range shares: quad $q$ is always vertices
+$4q\ldots4q+3$, so the same six indices a quad serve every range once the base vertex moves them to the range's
+first vertex (a range longer than the buffer goes as several draws, one after the other). Which diagonal a quad is
+split along is the driver's affair and it is visible --- colour and light coordinates interpolate across the two
+triangles, and a fluid surface with its corners at four heights is not even flat. So it is not assumed: the first
+time terrain is drawn, \texttt{qt\_probe} draws three quads with four distinct colours each and a different $w$ at
+every corner as \texttt{GL\_QUADS} into an off-screen $64\times64$ framebuffer, reads them back, and draws them again
+as indexed triangles through the very call the terrain uses with each of four candidate patterns (the split along
+0--2 and along 1--3, each in two rotations); the first whose picture is the quads' to the last bit is the terrain's.
+The test machine's GPU driver splits along 1--3 (triangles 0--1--3 and 1--2--3, the split Mesa makes with the last-vertex
+convention). If no pattern matches, the terrain stays \texttt{GL\_QUADS}. The log says which (\texttt{chunks: terrain
+drawn as indexed triangles, quad 0-1-2-3 as 0-1-3 1-2-3 \ldots}). The switch is \texttt{quadtri}.
+
+\paragraph{The staging ring.} Where the driver has buffer storage (GL~4.4), the batcher threads write a finished
+build's vertices into a 32\,MB buffer the GL keeps mapped for the whole session (\texttt{MAP\_PERSISTENT},
+\texttt{MAP\_COHERENT}) rather than into the heap, and the upload on the simulation thread is a
+\gl{glCopyBufferSubData} from there into the section's place in its region buffer: the GPU moves the bytes, and the
+simulation thread neither copies them nor waits while the driver takes a copy of client memory for a buffer it is
+still drawing from. Space is handed out in order around the ring and comes back in order, once the fence placed
+after the frame that copied it has passed; a build that finds the ring full takes the heap and the ordinary
+\gl{glBufferSubData}, so a full ring costs nothing but the copy it would have saved. The switch is
+\texttt{stagering} (Section~\ref{sec:rend-fast}).
+
+Drawing each region's ranges as one indirect multi-draw from a persistently mapped command buffer was built, drew
+the same pixels, and did not pay; it was taken out again
+(Chapter~\ref{ch:performance}, Section~\ref{sec:perf-glround}).
 
 The pixels are identical either way. At the same view at render distance~16, terrain submission fell from 1.9\,ms to
 0.3\,ms a frame.
@@ -772,13 +905,71 @@ for the sort is the \emph{eye}, \java{posY + getEyeHeight()}, which is what \jav
 sorted when it is built. When the camera has moved more than one block since the last re-sort, the 15 nearest visible
 sections that contain translucent geometry are re-sorted, as vanilla schedules
 \java{updateTransparencyLater} for the first 15 in its render list; each of those sections' ranges in its region's
-vertex buffer is then written again, which is what vanilla's \java{RESORT\_TRANSPARENCY} task uploads. Standing
+vertex buffer is then written again, which is what vanilla's \java{RESORT\_TRANSPARENCY} task uploads. The sorts run
+on the simulation thread; handing them to the batcher threads was built and measured and did not pay
+(Chapter~\ref{ch:performance}, Section~\ref{sec:perf-glround}). Standing
 still, nothing is sorted and nothing is uploaded and the layer is drawn straight out of the buffers --- which is the
 whole point of keeping it there, and is measured in Chapter~\ref{ch:performance}.
 
 
 
 %% ---------------------------------------------------------------------------------------------------------------
+\section{Portals}
+\label{sec:render-portals}
+
+The seamless portals of a Lua mod (chapter~\ref{ch:modding}, \S\ref{sec:modding-portals}; \src{src/render\_portal.c})
+are drawn by rendering to a texture, which needs nothing past OpenGL 1.1 and so works on every GL the client runs
+on, the software rasteriser of the terminal front end included (it has no stencil buffer).
+
+\paragraph{A pass per portal.} Looking at an entrance from its front, an eye E sees what an eye at T(E) sees through
+the exit, T the portal's transform. At the start of \texttt{render\_world\_pass} each portal in sight (its outline,
+the entrance projected and clipped to the near plane and the screen, not empty; one-sided; within the render
+distance) gets a pass of its own: the camera becomes a copy of the view entity standing at T(E), which
+\texttt{rw\_view\_entity} answers for the length of the pass, so the sky, fog colour, clouds, weather, chunk walk and
+every entity renderer use it unchanged; its modelview is the main camera's turned by T's linear part
+($M_k = M_0\,\mathrm{Tr}(0,h,0)\,B^{-1}\,\mathrm{Tr}(0,-h,0)$, $B$ the transform's linear part and $h$ the eye height,
+so bobbing, the hurt tilt and roll carry through). The pass draws into the back buffer with the scissor on the
+bounding box of the outline and that box is copied into a texture (\gl{glCopyTexSubImage2D}; read back and uploaded
+on the software rasteriser, which lacks it). The pass leaves out the hand, the selection box and the debug views,
+does not update chunks, and draws the local player, who is not the camera there. Then the frame's own pass clears
+and draws as ever, and after its opaque world, entities and tile entities, each outline is drawn as a polygon at the
+depth of the entrance plane with its texture read at each pixel's window position: whatever stands in front of the
+portal hides it, whatever stood behind it is covered, and the translucent layer, particles and weather are drawn
+over it afterwards.
+
+\paragraph{Recursion.} The remote pass is \texttt{render\_world\_pass} itself, so it finds the portals its own camera
+sees first: a corridor that leads into itself shows itself again inside the view, to the portal's \texttt{depth}
+(at most 6 levels), at most 16 passes a frame and 4 portals a view (the nearest); past the last level a portal is
+filled with its tint. Each level keeps the cumulative transform from the main camera, its outline (the outline of
+a deeper portal is clipped to it) and its own texture slots.
+
+\paragraph{Clipping.} What lies between the remote eye and the exit plane --- the wall a doorway is in --- must not
+show: the pass's projection has its near plane replaced by the exit plane (Lengyel's oblique near-plane clip, the
+third row of the projection rewritten), which any GL clips against as it clips against the near plane. The cloud
+pass, which reloads the projection, puts the portal's back. When the remote eye is within 0.1 of the plane the
+ordinary projection is kept (the slab it would clip is thinner than the near distance). The pass's frustum has its
+side planes through the remote eye and the exit's edges, and its chunk walk starts from the sections the exit lies
+in, without the VisGraph (the remote eye may be inside a wall), kept apart from the main view's walk
+(\texttt{chunks\_portal\_view}: the walk's state is swapped out and back, Section.walked is left alone, the main
+view's cached walk is not disturbed); what such a walk reached unbuilt is handed to the next \texttt{chunks\_update}
+as rebuild candidates behind the main walk's. The translucent layer keeps the main view's sort order.
+
+\paragraph{The eye at the plane.} Between reaching an entrance and being carried through, the eye can be nearer the
+plane than the near distance (0.05), and the near clip would cut the outline away for a frame. Within 0.15 of the
+plane and over the rectangle, the outline is made from the rays alone (no near clip) and drawn in front of
+everything; nothing can stand between the eye and a plane that near.
+
+\paragraph{Both sides.} An entity half through a portal is drawn again on the other side through the transform
+(\texttt{render\_world\_entity\_xf}), the half on the wrong side of the plane clipped by the same oblique plane or
+covered by the outline; the local player is not, in the pass whose camera is where its head is going. A mirror's
+transform is a reflection, so its pass winds front faces the other way (\gl{glFrontFace}). A gravity region's roll
+is added to the camera in \texttt{rw\_setup\_camera}, eased in and out.
+
+\paragraph{Cost.} None without a portal: the calls in \texttt{render\_world\_pass}, \texttt{rw\_setup\_camera} and
+the chunk renderer are NULL tests until the first portal set exists. With portals and none in sight, a frame projects
+their corners. Each portal in sight costs a pass of the world limited to its box; the walk runs again for it every
+frame.
+
 \section{The lightmap}
 \label{sec:rend-lightmap}
 
@@ -928,8 +1119,11 @@ eye-plane depth elsewhere, exactly as in the Java client on the same driver.
 
 \subsection{The sky}
 
-\rid{rw_render_sky} is \java{RenderGlobal.\allowbreak{}renderSky}. Three display lists are built at start-up, as vanilla's
-non-VBO path builds them: the upper sky plane (a $13\times13$ grid of 64-block quads at $y=16$), the lower plane (the
+\rid{rw_render_sky} is \java{RenderGlobal.\allowbreak{}renderSky}. Three meshes are built at start-up, as
+\java{RenderGlobal.\allowbreak{}loadRenderers} builds them: in vertex buffers (three floats a vertex, drawn with the position
+pointer and \gl{glDrawArrays}\texttt{(GL\_QUADS)}) when \java{OpenGlHelper.\allowbreak{}useVbo} --- the driver has buffer
+objects and ``Use VBOs'' is on --- and in display lists otherwise, rebuilt when that answer changes
+(\texttt{SC\_SKY\_LISTS=1} keeps the display lists, for measuring): the upper sky plane (a $13\times13$ grid of 64-block quads at $y=16$), the lower plane (the
 same at $y=-16$, wound the other way) and the star field. The stars are vanilla's: a \java{Random} seeded with 10842
 draws 1500 candidate directions; those inside the unit sphere and not too close to its centre become quads of size
 $0.15\ldots0.25$ at distance 100 with a random rotation.
@@ -944,6 +1138,16 @@ up together with a small black box around the camera reaching from the plane's d
 and in any case the lower plane is drawn in the darkened sky colour
 $(0.2r+0.04,\ 0.2g+0.04,\ 0.6b+0.1)$ at the horizon's depth below the eyes. In the End, six faces of a box of radius
 100 are textured with \texttt{end\_sky.png} repeated 16 times, in colour $(40,40,40)$. The Nether has no sky.
+
+Three things about how the overworld sky reaches GL differ from vanilla's calls and not from its pixels (each
+measured in Chapter~\ref{ch:performance}, Section~\ref{sec:perf-sky}). The draws vanilla makes with texturing off
+--- the upper plane, the sunrise fan, the stars and the lower plane --- are made with texturing on and a $1\times1$
+white texture bound (sampled \texttt{GL\_NEAREST}), which \texttt{GL\_MODULATE} multiplies by exactly~1, and the shade
+model is \texttt{GL\_SMOOTH} for the whole sky (only the fan has vertices of different colours); the moon's texture
+is bound again at the end, as vanilla leaves it. The sun and the moon's phases are four-vertex draws from one more
+vertex buffer when the sky has its buffers (otherwise a client-array batch each), and the sunrise fan is a batch
+(\texttt{render\_gl.h}). \texttt{SC\_GLOFF=skywhite,sunvbo} restores vanilla's calls; the software rasteriser never
+takes the white texture.
 
 
 
@@ -961,6 +1165,190 @@ Bottoms are drawn at 0.7 of the cloud colour unless the camera is more than 5~bl
 full colour unless it is more than 5~blocks below the base, $x$-facing sides at 0.9 and $z$-facing sides at 0.8, the
 sides only on the tiles from which the camera can see them. Both passes use the same geometry: the first writes only depth (colour masked),
 the second draws colour with \gl{GL\_LEQUAL}, so overlapping cloud faces blend once, as in vanilla.
+
+Vanilla tessellates the fancy cells afresh every frame. Here the vertices are made once and kept until the texture
+offset or one of the two 5-block thresholds changes: the sub-cell offset and the height above the camera are a
+translation, applied with \gl{glTranslatef}. The colour changes with the celestial angle, which the partial tick moves
+every frame except where the daylight factor is clamped, so it is kept apart from the geometry: with
+\java{useVbo} the positions and texture coordinates are one vertex buffer and the colours --- each vertex one of the
+four shades, the floats \java{renderCloudsFancy} would pass --- a second, refilled when the colour changes, and each
+pass is one \gl{glDrawArrays}. Without vertex buffers (or with \texttt{SC\_GLOFF=cloudvbo}) the same vertices go into
+a display list, compiled again when the colour changes.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Far terrain}
+\label{sec:far-terrain}
+
+Two things a mod can ask for (Chapter~\ref{ch:modding}, \emph{How far the client sees}) draw terrain past what
+vanilla draws: a render distance past 32 chunks (\texttt{sc.view.set\_max\_distance}, at most 128), and a
+level-of-detail horizon past the loaded chunks (\texttt{sc.lod.enable}). Without a mod neither exists: the maximum is
+32, every test below is false, and the frame, the meshes and the saves are as the rest of this chapter describes
+(\src{src/render\_lod.h} is the engine's side of both).
+
+\subsection{The far pass}
+
+The near terrain's projection has its near plane at 0.05 blocks, and a 24-bit depth buffer then resolves
+$d^2/(0.05 \cdot 2^{24})$ blocks at distance $d$: a third of a block at 512 (render distance 32), five blocks at 2048,
+where the faces of a hillside would fight. So whatever is drawn past the near terrain is drawn in a pass of its own,
+\rid{render_far_pass} in \src{game.c}, after the sky and before the clouds: the same field of view and modelview, a
+projection whose near plane is a quarter of the near terrain's square (at most 64 blocks) and whose far plane reaches
+the far ring's corners or one and a half times the horizon's distance, the far ring's sections and then the horizon
+drawn into it, and the depth cleared after it. Every pixel then comes out right without any depth shared between the
+passes: what the far pass draws is all outside the square of chunks around the camera that the near terrain covers,
+and along any ray from the camera, which is inside that square, the square's points come first --- so drawing the near
+terrain over the far pass with the depth cleared is the order of distance. The clouds, drawn after it, are within 384
+blocks of the camera (their geometry's own extent), inside the square, and so in front of all of it.
+
+The sky and the clouds keep the fog they have at render distance 32 whatever the distance (\rid{rw_setup_fog} holds
+their $F$ at 512): it is what blends the sky's planes and the clouds' fixed extent into the horizon, and a farther fog
+would show their edges. The terrain's fog goes out with the distance --- and with the horizon's when it is drawn
+(\texttt{g\_lod\_fog\_far}), for the near terrain, the far ring and the horizon alike, so no seam between them is a step
+in the fog. The fog colour's and the lightmap's render-distance weights reach 1 at 32 and stay there.
+
+\subsection{The far ring}
+
+\paragraph{Walking it.} Vanilla's visibility walk (section~\ref{sec:rend-visibility}) runs on every frame the view moves.
+At render distance 32 it reaches some twenty thousand sections; at 128 it would reach a quarter of a million, and a
+walk that long on every frame would be the frame. Past 32 chunks the per-frame walk stops at 32 --- inside that square
+everything is as at 32: renderInfos, the rebuild candidates, the sections whose entities and block entities are
+drawn --- and the sections beyond are reached by the \emph{far walk} (\src{render\_chunks.c}): the same breadth-first
+walk under \java{renderChunksMany}'s rules from the eye's section over the whole distance, kept to a cone around the
+view (the field of view's half diagonal and 25~degrees more) instead of the frustum, and spread over frames,
+1.5~ms of it a frame. When it is done its sections replace the last walk's as what the far pass draws; it starts again
+when the eye's section moves, the camera turns ten degrees from where the walk began, a section it could pass through
+is built, or a chunk arrives or changes --- a still view costs nothing. Two things differ from the per-frame walk,
+both because a walk takes frames: an unbuilt section whose chunk holds no blocks there is passed as a built one would
+be (its CompiledChunk will connect every face; passing it early only changes how soon), or the walk would cross the
+air above the terrain one section per walk; and its unbuilt sections are the far ring's rebuild candidates, in the
+walk's order --- nearest first --- queued behind the per-frame walk's own.
+
+\paragraph{Drawing it.} The far walk's columns are grouped by region. In the far pass each region's box is tested
+against the frustum, then each section's, and the visible sections' face groups go into the region's multi-draw as on
+the near path (section~\ref{sec:rend-regions}); the translucent layer goes region by region from the farthest in.
+
+\paragraph{Keeping it.} Columns of the far ring that no walk has reached for a while --- the camera turned away, or
+something now hides them --- are freed, meshes, region-buffer space and the column itself: after two seconds in the
+low memory profile, twenty in the balanced one. The high profile walks every direction (no cone) and keeps everything
+while the machine has memory to spare (\rid{mesh_room}); short of it, it frees what no walk has reached for two seconds. A freed column is made
+and meshed again from its chunk, which the client still holds, when a walk reaches it again. The column table grows
+with the distance (4096 buckets at 32, 65\,536 at 128) so that a look-up stays a column or two long; the column drop
+pass runs only when a chunk has left the world, the camera's column has moved or the distance changed, and keeps each
+column's chunk while no chunk has left (\texttt{World.chunk\_unload\_epoch}), where it used to run whenever a chunk
+arrived --- every frame of the far ring's streaming.
+
+\paragraph{Reduced detail.} \texttt{sc.view.set\_far\_detail("reduced")} meshes the far ring with leaves as fast
+graphics draws them --- the batcher thread building a far-ring section sees \rid{leaves_fancy_now} answer 0 --- and
+without the plants and vines (non-cube models of those materials), a pixel or less at 500 blocks and the larger part of
+a forest's quads. A section built so is marked, and built again in full when the per-frame walk reaches it.
+
+\paragraph{The integrated server.} The client's render distance is the integrated server's view distance, as in
+vanilla, up to the raised maximum, and its PlayerChunkMap loads and sends nearest first. A view that large would have
+the server hold and tick some 66\,000 chunks, so past the simulation distance (32 unless a mod says,
+\texttt{sc.view.set\_simulation\_distance}) a chunk is sent, once lit, and then let go: when everything within two
+chunks of it is lit too (its neighbours' light checks need it loaded, and its $-x$, $-z$ neighbours' population), it
+is queued for unloading like any chunk nobody watches and the entry keeps only its watchers (\rid{sv_chunkmap_release}).
+It is loaded again, and not sent again, when a player comes back within the distance. The two lists' sort by distance
+works each entry's distance out once past 32, where its comparison worked it out twice per comparison.
+
+\paragraph{Measured.} A fresh world (seed 1234567), spectator at $0, 120, 0$ looking north, noon, the farsight mod, an
+off-screen window of $854\times480$ on a 4-core desktop with a discrete GPU, shared with other work while it
+ran. The client's resident memory and frame times once per second (\texttt{SC\_FRAMELOG}), the far ring's figures
+from the \texttt{mem} script op:
+
+\begin{longtable}{@{}lrrrr@{}}
+\toprule
+ & \textbf{32} & \textbf{64} & \textbf{128 (low)} & \textbf{128} \\
+\midrule
+\endhead
+run, seconds                                  & 150 & 150 & 240 & 240 \\
+client chunks loaded (of $(2d+1)^2$)          & 4225 / 4225 & 15\,791 / 16\,641 & 16\,187 / 66\,049 & 16\,457 / 66\,049 \\
+integrated server's chunks                    & 4225 & 5309 & 6465 & 6471 \\
+resident, peak                                & 855\,MB & 2304\,MB & 2328\,MB & 2368\,MB \\
+section vertices near / far ring              & 332\,MB / --- & 544 / 471\,MB & 544 / 590\,MB & 544 / 590\,MB \\
+far walk, sections / time over its slices     & --- & 93\,638 / 26\,ms & 95\,121 / 28\,ms & 96\,601 / 33\,ms \\
+frame, mean / p50 / p99 (last 30\,s)          & 2.8 / 2.5 / 5.8\,ms & 15.4 / 13.8 / 31\,ms & 16.4 / 14.7 / 30\,ms & 16.9 / 15.1 / 37\,ms \\
+\bottomrule
+\end{longtable}
+
+\noindent (The far ring with reduced detail, the farsight mod's default. At 64 and 128 the frames are the GPU's: 3.8 and
+4.2~million quads. The worst single frames while streaming, 0.1--0.6\,s, are the shared region buffer doubling on the
+GPU once it is past a gigabyte.) Without a mod nothing of this runs: the benchmark scene at render distance 12, the
+main tree's client against this one, interleaved, four rounds with the order alternated each round, 32 one-second
+windows each: 1.166 against 1.134\,ms a frame (render 0.958 against 0.933\,ms), the spread of either arm covering
+the other.
+
+\noindent The client's own chunks are the largest part --- 64\,KB a chunk as vanilla holds them, 4.2\,GB for the
+66\,049 chunks of render distance 128 --- and nothing here changes that: the far ring is meshed from them, and a
+column the far walk reaches again is meshed from them again. The region buffers live in the driver's memory and are
+not in the resident figure. Streaming is the integrated server's pace: generating, populating and lighting run at
+70--130 chunks a second here, so a 128-chunk view takes ten minutes and more to fill in from a fresh world, nearest
+first; the server's tick is behind while it does (the generation budget is vanilla's 50\,ms a tick).
+
+\subsection{The horizon}
+
+\paragraph{What it is.} \src{render\_lod.c} divides the world into tiles of 128 blocks (8 by 8 chunks). A tile is a
+grid of cells 2, 4, 8, 16 or 32 blocks wide, by its distance from the camera: cells of $2^k$ blocks out to $128 \cdot
+\textit{detail} \cdot 2^{k-1}$ blocks, with 32 blocks of hysteresis at each ring's edge. A cell is one height --- the
+highest top block among its columns --- and one colour, their average, and it is meshed as a block: a top face, and a
+wall down to each neighbour that is lower (across a tile's edge from that tile's cells), shaded as vanilla shades a
+block's faces --- top 1.0, north and south 0.8, east and west 0.6. The vertices are grouped by chunk, so the draw can
+leave out with one range each the chunks the chunk renderer draws (\rid{chunks_column_covered}: it has the column and
+the topmost section with blocks in it is built); tiles every chunk of which is well inside the render distance are not
+made at all. The faces are pairs of triangles of 16-byte vertices (three floats and a colour), every tile's in one
+shared buffer with positions from one origin, so that the whole horizon is one bind, one set of pointers and one
+multi-draw (without \gl{glCopyBufferSubData} a tile has a buffer of its own); drawn with no texture, through the
+lightmap texture on unit~1 at full sky light and no block light: the lightmap is the one the terrain is drawn
+through, so the sun, the moon, the sky's colour and a gamma change reach the horizon as they reach the terrain.
+
+\paragraph{Where its cells come from.} Best first: the chunks the client holds, read on the client's thread (the
+height map, the block under it --- under a snow layer, snow --- and the chunk's biome); the save's region files for the
+chunks it has not got, single player only (\rid{region_read_chunk} on a worker, safe beside the integrated server's
+writer: its locks and its queue of chunks waiting to be written, which a read takes first); and the world generator for
+land nothing has generated --- \rid{gen_lod_heights}, the overworld's density field and biomes evaluated at each cell's
+centre's 4-block grid point, the same noises and the same biome weighting as \java{setBlocksInChunk}, with the
+surface where it puts stone, the sea where that is below the sea level, the biome's top block or snow where it is cold
+enough at that height. Nothing is generated and nothing is written. \texttt{tests/test\_luaview.c} checks those heights
+against \java{setBlocksInChunk}'s own on a 7-chunk grid: every point the same. A biome whose decorator plants trees
+gets a canopy, the oak leaves' colour mixed in by how many and the height of a small tree on top, since the cells
+from real chunks have their trees in the height map. Each worker has a generator of its own, built on the client's
+thread from the integrated server's seed and options; a flat world's top layer is the same everywhere; the Nether's,
+the End's and a mod's own generators cannot answer without generating and have no horizon. A mod's sampler
+(\texttt{sc.lod.sampler}) takes the generator's place, asked on the client's thread with the mods' lock, two
+milliseconds a frame.
+
+\paragraph{Its colours.} A block's colour on the horizon is the average of the up face's sprite of its model --- the
+atlas read back once with \gl{glGetTexImage} when the horizon is first drawn, each sprite averaged by its alpha --- times
+its tint, BlockColors' for the vanilla blocks: the biome's grass colour for grass, tall grass, double plants, vines and
+reeds, its foliage colour for leaves (spruce's and birch's fixed ones), its water colour for water. So where the
+horizon meets the terrain the colours are what the terrain's textures average to under the same tint, and the seam
+is a change of shape, not of colour. With no pixels to read (the null GL of the headless build) MapColor stands in.
+
+\paragraph{How it is built.} Two worker threads of its own; a tile is sampled (the client's chunks on the client's
+thread, then the rest on a worker), then meshed on a worker with its neighbours' edge cells copied in for the walls
+across the edge, then uploaded. Tiles are taken nearest first, a few jobs per worker out at a time and two
+milliseconds of the client's thread a frame; a tile whose ring changes is sampled and meshed again at its new size
+while the old mesh is drawn; one near the loaded square whose chunks have reached the client since it was sampled is
+sampled again; tiles past the distance are freed, and \texttt{sc.lod.disable} frees everything.
+
+\paragraph{Measured.} The same machine and scene at render distance 12:
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+ & \textbf{no horizon} & \textbf{2048 blocks} & \textbf{8192 blocks} \\
+\midrule
+\endhead
+tiles (all meshed after)                      & --- & 909 (45\,s) & 13\,261 (90\,s) \\
+cells drawn                                   & --- & 117\,929 & 238\,848 \\
+GPU / CPU memory                              & --- & 30.4 / 0.9\,MB & 66.2 / 2.0\,MB \\
+cells from client / saved chunks / generator  & --- & 754 / 205 / 166\,416 & 843 / 249 / 390\,080 \\
+the client's thread a frame, settled: taking tiles in / drawing & --- & 0.01 / 0.3\,ms & 0.01 / 1.8--3.8\,ms \\
+frame, mean / p50 / p99                       & 1.0 / 0.9 / 2.6\,ms & 1.4 / 1.3 / 2.7\,ms & 5.2 / 4.9 / 7.5\,ms \\
+resident, peak                                & 300\,MB & 304\,MB & 315\,MB \\
+\bottomrule
+\end{longtable}
+
+\noindent A worker meshes a tile in 0.01--0.04\,ms. At 8192 blocks the draw is the driver's: some 4500 ranges in the
+one multi-draw, a microsecond or so each.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Weather}
@@ -1030,16 +1418,18 @@ the translation; \java{applyRotations} (yaw, the death tilt growing as $\sqrt{(\
 the scale $(-1,-1,1)$, the renderer's \java{preRenderCallback} and the translation by $-1.501$; the limb swing (tripled
 for children); the model's living animations and angles; the model; then every layer; and finally the name tag.
 
-\java{setBrightness} arms a tint overlay: red at alpha~0.3 while the entity is hurt or dying, or the renderer's
-\java{getColorMultiplier} colour (the creeper's white flash) when its alpha is non-zero. Layers get the overlay only
-when they are registered as combining textures.
-
-\begin{deviation}{the hurt tint is a second pass}
-Vanilla mixes the tint into the texture colour with texture environment combiners on three texture units, before the
-lightmap is applied. Here the model is drawn normally and then drawn again, untextured and unlit, in the tint colour,
-with \gl{GL\_EQUAL} depth testing and alpha blending, the lightmap applied to both passes; that produces the same mix.
-The only cost is a second draw of the model; there is no visible difference. DESIGN.md exception~4.
-\end{deviation}
+\java{setBrightness} tints the model: red at weight~0.3 while the entity is hurt or dying, or the renderer's
+\java{getColorMultiplier} colour (the creeper's white flash) when its alpha is non-zero. Layers are tinted only when
+they are registered as combining textures. It is vanilla's texture environment, unit by unit
+(\rid{combiners_set}): unit~0 multiplies the texture by the lit colour and keeps the texture's alpha; the lightmap's
+unit~1 interpolates between that and \gl{GL\_TEXTURE\_ENV\_COLOR}, the tint with its weight in the alpha; unit~2 binds a
+white $16\times16$ texture (\java{TEXTURE\_BRIGHTNESS}) and multiplies by the lightmap through the crossbar
+(\texttt{GL\_TEXTURE1} as a source), so the light still comes after the tint. \java{unsetBrightness} puts units 0 and~1
+back to modulating and switches unit~2 off. In the inventory's player preview
+(\java{GuiInventory.\allowbreak{}drawEntityOnScreen}) the lightmap's unit is off; \java{setBrightness} switches it on,
+as vanilla's \java{enableTexture2D} does, so a hurt preview is darkened by the light at the last lightmap coordinates
+(the hand's) until \java{drawEntityOnScreen} switches it off again --- a vanilla quirk kept as it is. Only on the
+OpenGL~1.1 fallback, without the units or the combiners, is the tint a second, depth-equal pass in the tint colour.
 
 Name tags (\java{Render.\allowbreak{}renderLivingLabel}) are drawn for players and, for other living entities, when a custom name is
 set and either marked always visible or the entity is under the crosshair; within 64~blocks (32 while sneaking). The
@@ -1091,16 +1481,16 @@ drawn in the entity pass it is added to a list; afterwards, where the driver has
         \texttt{(SRC\_ALPHA, ONE\_MINUS\_SRC\_ALPHA, ZERO, ONE)}, before the view entity's shader.
 \end{enumerate}
 
-\noindent Without framebuffers or GLSL, vanilla draws no outline at all. The fallback \rid{render_outlines_stencil}
-uses the stencil buffer instead: pass~1 marks the silhouettes with colour writes off, pass~2 draws the same models as
+\noindent Without framebuffers or GLSL, vanilla draws no outline at all, and neither does normal mode. Under
+\flag{--ultrafps} the fallback \rid{render_outlines_stencil} uses the stencil buffer instead: pass~1 marks the silhouettes with colour writes off, pass~2 draws the same models as
 3-pixel-wide lines where the stencil is \emph{not} set, coloured by a linear fog from $-2$ to $-1$ whose factor clamps
 to 0 --- every fragment takes the fog colour, set to the entity's team colour --- leaving a ring just outside each
 silhouette.
 
-\begin{deviation}{OpenGL 1.1 fallback: glowing outlines}
-On a driver without framebuffers or GLSL the outline is a hard-edged ring about 3 pixels wide in the team colour, drawn
-through walls like vanilla's but without the blur, and none at all without a stencil buffer. DESIGN.md exception~4:
-vanilla itself shows nothing on such a driver.
+\begin{deviation}{UltraFPS, OpenGL 1.1: glowing outlines}
+Under \flag{--ultrafps} on a driver without framebuffers or GLSL the outline is a hard-edged ring about 3 pixels wide
+in the team colour, drawn through walls like vanilla's but without the blur, and none at all without a stencil buffer.
+Vanilla shows nothing on such a driver, and normal mode shows nothing either.
 \end{deviation}
 
 \subsection{Models}
@@ -1110,7 +1500,8 @@ a texture size, a rotation point, rotation angles, an offset, visibility flags, 
 \texttt{mp\_add\_box} builds a box's six quads with vanilla's texture layout (including mirroring, which swaps the
 $x$ extents and reverses the vertex order) and computes each quad's normal from its vertices as
 \java{TexturedQuad.\allowbreak{}draw} does. The first time a part is rendered, its quads are compiled into a display list at that
-scale (\java{compileDisplayList}); rendering then translates to the rotation point, rotates about $z$, $y$ and $x$ in
+scale (\java{compileDisplayList}), and copied into the parts' shared vertex buffer it is drawn from
+(Section~\ref{sec:rend-fast}); rendering then translates to the rotation point, rotates about $z$, $y$ and $x$ in
 that order, calls the list and renders the children; \java{renderWithRotation} rotates $y$, $x$, $z$ and
 \java{postRender} applies the same transform without drawing, for attaching held items and heads. Every entity and
 tile entity model of 1.12.2 is built in \src{model\_entity\_passive.c}, \src{model\_entity\_hostile.c},
@@ -1132,6 +1523,14 @@ back) and poses the arms by each player's own main hand. The cape swings from \j
 position, the walk and the camera yaw. The first-person arm is \java{RenderPlayer.\allowbreak{}renderRightArm}: the arm and its
 sleeve from the same model, so an Alex-type skin shows the slim arm.
 
+The body is drawn at \java{renderYawOffset} and the head at \java{rotationYawHead}, for the local player as for any
+other living entity: \rid{living_update_body} is the end of \java{EntityLivingBase.\allowbreak{}onUpdate}, which the local
+player's tick (\src{player.c}) runs as well. The body turns 30\,\% a tick towards the direction of the tick's
+horizontal move (the opposite one when walking backwards, the look while an arm swings), and
+\java{updateDistance} keeps it within 75 degrees of the look, pulling it a fifth further round past 50; the head is
+the look (\java{EntityPlayer.\allowbreak{}updateEntityActionState}). So in the third-person views a player strafing
+sideways turns about 49 degrees towards the side it walks to, and one turning the camera drags the body along.
+
 \src{skins.c} decides the textures:
 
 \begin{itemize}[nosep]
@@ -1142,21 +1541,26 @@ sleeve from the same model, so an Alex-type skin shows the slim arm.
         read here from \texttt{yggdrasil\_session\_pubkey.der} in the launcher's authlib library --- for the same
         profile, with every URL on a Mojang domain; offline-mode servers' unsigned properties are ignored, as vanilla
         ignores them.
-  \item The skin, cape and elytra are then looked up in the launcher's skin cache,
+  \item The skin, cape and elytra are then looked up in the skin cache,
         \texttt{assets/skins/}\emph{hash[0..2]}\texttt{/}\emph{hash}, exactly where \java{ThreadDownloadImageData}
-        keeps them, and a skin goes through \java{ImageBufferDownload}: a 64$\times$32 legacy skin gets the mirrored
+        keeps them; one that is not there is downloaded from the URL the property named into that file, on a thread
+        of its own, as vanilla's ``Texture Downloader'' thread does. Until it is in, the player has the default skin of
+        its UUID; a reply that is not 2xx leaves it so for the session without a word, and a failed connection
+        likewise, with ``Couldn't download http texture'' in the log. The client never builds a URL of its own: it
+        fetches only what a signed property names, on a Mojang domain. A skin goes through \java{ImageBufferDownload}: a 64$\times$32 legacy skin gets the mirrored
         1.8 leg and arm copies, the base layer is made opaque and an entirely opaque legacy hat cleared. The
         \texttt{model} metadata of the skin chooses the slim renderer.
-  \item Skulls use their owner's cached texture when the profile carries one, else the default skin of the owner's
-        UUID, or of the offline UUID of its name. The player list's heads use the same skins; the spectator menu's
+  \item Skulls use their owner's texture when the profile carries one --- the legacy Steve while it downloads, as
+        \java{SkinManager.\allowbreak{}loadSkin}'s texture object shows its placeholder --- else the default skin of the
+        owner's UUID, or of the offline UUID of its name. The player list's heads use the same skins; the spectator menu's
         heads, which vanilla downloads by name, show the default skin of the name's offline UUID.
 \end{itemize}
 
-\begin{deviation}{skins that are not cached are not downloaded}
-A skin or cape that is not in the launcher's cache would be fetched from \texttt{textures.minecraft.net} (and the
-spectator menu's heads from \texttt{skins.minecraft.net}). Those are requests to Microsoft's servers, which SlopCraft
-does not make: DESIGN.md exception~1. Such a player keeps the default skin, which is what vanilla shows until its
-download completes; a skin the vanilla launcher has cached is shown exactly as vanilla shows it.
+\begin{deviation}{the spectator menu's heads are not downloaded by name}
+\java{AbstractClientPlayer.\allowbreak{}getDownloadImageSkin} asks \texttt{skins.minecraft.net} for a skin by a player's
+name, a URL the client makes up rather than one a server's signed profile names: a request to Microsoft's servers
+of the client's own making, which SlopCraft does not make (DESIGN.md exception~1). Those heads keep the default skin of
+the name's offline UUID, which is what vanilla shows until its download completes.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -1210,11 +1614,13 @@ at render distance 8 or less):
 The hand is drawn by \rid{render_hand}, which ports \java{EntityRenderer.\allowbreak{}renderHand} together with
 \java{ItemRenderer.\allowbreak{}renderItemInFirstPerson}. It is drawn
 only in first person, not while sleeping, with the HUD shown and outside spectator mode, with its own projection (the
-field of view without the options setting, far plane twice the fog distance), view bobbing, the delayed arm rotation
-(10\,\% of the difference between the view and the interpolated arm angles) and the standard item lights. The main
+field of view without the options setting, far plane twice the fog distance), the hurt tilt and view bobbing, the
+delayed arm rotation (10\,\% of the difference between the current view angles and the interpolated
+\java{renderArmPitch} / \java{renderArmYaw}) and the standard item lights. The main
 hand and the off hand are drawn in turn with their swing progress and equip progress; a bow being drawn hides the other
 hand. The transforms are vanilla's: \java{transformSideFirstPerson}, \java{transformFirstPerson} for the swing,
-\java{transformEatFirstPerson} for eating and drinking, and the bow's pull. An empty main hand shows the arm, placed like
+\java{transformEatFirstPerson} for eating and drinking, and the bow's pull. An empty main hand shows the arm (not while
+the player is invisible), placed like
 \java{renderArmFirstPerson} and drawn by \java{RenderPlayer.\allowbreak{}renderRightArm} with the player's skin
 (Section~\ref{sec:rend-skins}). Everything in the hand is lit by the lightmap at the eye's block
 (\java{ItemRenderer.\allowbreak{}setLightmap}), as a unit-1 coordinate, or folded in as a colour per channel on the
@@ -1224,7 +1630,9 @@ fallback, so items and the arm show the warm tint of torch light and the blue of
 The equip animation is \java{ItemRenderer.\allowbreak{}updateEquippedItem}, run once a tick with the renderer's update
 (\rid{item_renderer_update_equipped}). One state per client, kept across worlds and respawns: each hand's progress
 and the stack it shows, which lags the stack it holds. The main hand moves towards the cube of
-\java{getCooledAttackStrength(1)} --- it dips after every swing and comes back up as the attack recharges --- and the
+\java{getCooledAttackStrength(1)} --- it dips after every swing and comes back up as the attack recharges, counted by
+the client's own player (\java{EntityPlayer.\allowbreak{}onUpdate}'s \texttt{++ticksSinceLastSwing}, reset when the main
+hand changes to another item) --- and the
 off hand towards~1, each by at most 0.4 a tick; when the held stack is no longer the shown one (another hotbar slot,
 or a stack the server replaced, whose identity is new) the target is~0, and once the hand is below 0.1 the new stack
 is shown and rises. A stack changed in place, a block placed or a tool worn, keeps its identity and does not dip;
@@ -1350,16 +1758,16 @@ Settings'' list (\java{SHADERS\_TEXTURES}) has no caller in 1.12.2. The other us
 (Section~\ref{sec:rend-outline}).
 
 With ``Use FBOs'' turned off on a driver that has them, vanilla's groups have no framebuffers to draw through and
-nothing of them is seen; so here. Where the driver has no framebuffers or GLSL, vanilla shows neither effect. The
-fallback evaluates the three
+nothing of them is seen; so here. Where the driver has no framebuffers or GLSL, vanilla shows neither effect, and
+neither does normal mode. Under \flag{--ultrafps} the fallback evaluates the three
 spectator groups' passes on the CPU: the finished image is read back with \gl{glReadPixels}, every pass is computed per
 pixel with its program's float arithmetic over 8-bit targets sampled nearest and clamped, and the result is drawn back
 with \gl{glDrawPixels}.
 
-\begin{deviation}{OpenGL 1.1 fallback: the spectator views on the CPU}
-On a driver without framebuffers or GLSL the creeper, spider and enderman views are computed on the CPU. They match the
-shaders up to a GPU's own rounding of a coordinate exactly on a texel edge, but cost tens of milliseconds a frame at
-large window sizes. DESIGN.md exception~4: vanilla shows no view at all there.
+\begin{deviation}{UltraFPS, OpenGL 1.1: the spectator views on the CPU}
+Under \flag{--ultrafps} on a driver without framebuffers or GLSL the creeper, spider and enderman views are computed on
+the CPU. They match the shaders up to a GPU's own rounding of a coordinate exactly on a texel edge, but cost tens of
+milliseconds a frame at large window sizes. Vanilla shows no view at all there, and normal mode shows none either.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -1493,8 +1901,10 @@ run on a pure 1.1 driver.
 \end{deviation}
 
 \subsection{Animated sprites}
+\label{sec:rend-anim}
 
-\rid{models_tick_animations} runs once per client tick, as \java{TextureMap.\allowbreak{}tick} does. The animation metadata is
+\rid{models_tick_animations_n} runs once per client tick, as \java{TextureMap.\allowbreak{}tick} does (after a frame that ran
+several ticks it advances the sprites by all of them at once and uploads only each sprite's last frame). The animation metadata is
 parsed as \java{AnimationMetadataSection}: a default \texttt{frametime} (at least 1), an optional \texttt{interpolate}
 flag, and an optional \texttt{frames} list of indices or \texttt{\{index, time\}} objects; invalid entries reject the
 sprite as vanilla does. Each tick advances the sprite's counter; when it reaches the current frame's time, the frame
@@ -1502,7 +1912,22 @@ index advances and, if the new frame differs from the old one, all its mip level
 rectangle with \gl{glTexSubImage2D} (\java{TextureAtlasSprite.\allowbreak{}updateAnimation}). Between frame changes, interpolated
 sprites upload a blend of the current and next frame with weight $1 - \textit{tick}/\textit{frameTime}$ per colour
 channel, alpha taken from the current frame (\java{updateAnimationInterpolated}); 1.12.2 uses this for rough
-prismarine, magma and the command blocks. Copying the frames on the GPU instead of uploading them was built and
+prismarine, magma and the command blocks. Where the driver has pixel buffer objects (GL~2.1), a tick's levels are
+first gathered into one buffer object and the same \gl{glTexSubImage2D} calls, in the same order and on the same
+tick, then name offsets into it instead of client memory (two buffers in turn, each orphaned before it is filled);
+the texels written are the same bytes (switch \texttt{animpbo}). Since the driver's cost is per call, not per byte, the
+client keeps a copy of every GL mip level of the atlas as it uploaded it (anaglyph colours and the UltraFPS
+resolution skip included), writes a tick's sprite levels into that copy, and sends a few rectangles per level --- the
+sprite levels that changed, merged into their bounding boxes while a merge adds fewer than 12\,000 texels that no
+sprite wrote (\texttt{animmerge}; without it, one rectangle per level) --- with one \gl{glTexSubImage2D} each, through
+the same buffer object; the texels inside a rectangle that no sprite changed are sent with the bytes they already
+hold, so the texture after the tick is the one the per-sprite calls leave (Chapter~\ref{ch:performance}, ``One
+rectangle per mip level'', and Section~\ref{sec:perf-hud}). Nothing
+else in the engine writes into the atlas; a Forge mod's own GL that may (a texel upload, a copy or a mipmap
+generation while the atlas is bound, or the atlas named for a framebuffer or a copy) sends the sprites back to the
+per-sprite calls until the next atlas upload. \texttt{SC\_ANIMBAND=0} keeps no copy and makes the per-sprite calls;
+\texttt{glpath animband 0|1} switches between the two while the copy exists; the low memory profile keeps no copy,
+the balanced one none of more than 48\,MB. Copying the frames on the GPU instead of uploading them was built and
 measured, and is slower on the drivers it was measured on (Chapter~\ref{ch:performance},
 Section~\ref{sec:negative}).
 
@@ -1510,14 +1935,43 @@ Section~\ref{sec:negative}).
 \section{Not implemented}
 \label{sec:rend-missing}
 
-\begin{itemize}[nosep]
-  \item \textbf{Skin downloads} (\java{ThreadDownloadImageData}'s network half): skins and capes that the launcher has
-        not cached are not fetched from Microsoft's texture servers (DESIGN.md exception~1,
-        Section~\ref{sec:rend-skins}).
-  \item \textbf{The developer debug views} of \java{DebugRenderer} (pathfinding, water, height map, collision boxes,
-        neighbour updates, solid faces): their switches are private fields nothing in 1.12.2 sets, so no player can see
-        them. F3+G's chunk borders and F3+B's hit boxes are implemented.
-\end{itemize}
+Nothing of the renderer is missing. The one download vanilla makes that is not made here is the spectator menu's
+name-based heads (Section~\ref{sec:rend-skins}).
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The developer debug views}
+\label{sec:rend-debugviews}
+
+\java{DebugRenderer} has seven views. F3+G's chunk borders (\java{DebugRendererChunkBorder}) is the only one a player
+can switch on; the other six have private switches that nothing in 1.12.2 sets. They are implemented as vanilla draws
+them, for developers, and switched on with \flag{--debug-render} (or \texttt{SC\_DEBUG\_RENDER}), a comma-separated list
+of \texttt{pathfinding}, \texttt{water}, \texttt{heightmap}, \texttt{collision}, \texttt{neighbors}, \texttt{solidface}
+or \texttt{all}; nothing else about the client changes.
+
+\begin{description}[style=nextline,nosep]
+  \item[pathfinding] each path the client holds, for 20 seconds after it came: a 6-pixel line through the points'
+        centres shading from black along the hue, the target as a green box, each point as a flat box (red for the
+        current one, blue for the rest) whose half-size the path came with, and above each point of the path, the
+        open set (blue) and the closed set (red) its node type and cost malus --- all within 40 blocks (Manhattan) of
+        the player.
+  \item[water] every water block within 10 blocks: a white box up to its liquid height and \texttt{s} or \texttt{f}
+        (still or flowing) with its level.
+  \item[heightmap] the height map of the 81$\times$81 columns around the player: a small box at each height, blue
+        where the block below it is air, green otherwise, as one chained strip.
+  \item[collision] the outline of every collision box within 6 blocks of the player's box --- blocks, the world
+        border's and entities' (boats, shulkers).
+  \item[neighbors] each block a neighbour update reached in the last 200 ticks, its outline shrinking with age and
+        the count of updates at its newest tick written on it.
+  \item[solidface] the faces whose \java{getBlockFaceShape} is \java{SOLID}, in red, for every block within 6 blocks.
+\end{description}
+
+\noindent The client reads \texttt{MC|DebugPath}, the custom payload \java{NetHandlerPlayClient} has for the
+pathfinding view, whether the view is drawn or not. Its branch for \texttt{MC|DebugNeighborsUpdate} can never run, in
+vanilla as here: the name is 23 characters and \java{SPacketCustomPayload} reads a channel name of at most 20, so such a
+packet fails to decode and the connection drops. No vanilla server sends either, and vanilla's integrated server has
+no code that feeds the views; so that the two show something in single player, the integrated server here hands over, while the view is on, each path a mob's
+navigator takes (with each point's node type and cost malus for that mob, and the waypoint distance for its width as
+the boxes' half-size) and each block \java{World.\allowbreak{}neighborChanged} is called for. That feed is SlopCraft's own.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Tests}

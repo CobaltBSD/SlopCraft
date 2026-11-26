@@ -16,6 +16,7 @@
 #include "../src/assets.h"
 #include "../src/crafting.h"
 #include "../src/gui_enchant.h"
+#include "../src/enchant.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +100,21 @@ static void test_item_table(void) {
           item_enchantability(item_by_name("book")) == 1 && item_enchantability(item_by_name("fishing_rod")) == 1 &&
           item_enchantability(item_by_name("bow")) == 1, "%d %d %d", item_enchantability(item_by_name("book")),
           item_enchantability(item_by_name("fishing_rod")), item_enchantability(item_by_name("bow")));
+    /* Item.isDamageable is maxDamage > 0 && (!hasSubtypes || maxStackSize == 1): a mod's damageable item with
+     * subtypes takes BREAKABLE enchantments (mending, unbreaking) as long as it does not stack */
+    {
+        Item *pick = (Item *)item_by_name("iron_pickaxe");
+        int sub0 = pick->has_subtypes, stack0 = pick->max_stack;
+        ItemStack ps = mk("iron_pickaxe", 1, 0);
+        pick->has_subtypes = 1;
+        int one = ench_can_apply(ENCH_MENDING, &ps);
+        pick->max_stack = 16;
+        int many = ench_can_apply(ENCH_MENDING, &ps);
+        pick->has_subtypes = sub0;
+        pick->max_stack = stack0;
+        stack_free(&ps);
+        CHECK("Item.isDamageable: subtypes and a stack of one still take mending; a stacking one does not", one && !many, "%d %d", one, many);
+    }
     CHECK("enchantability: iron sword 14, gold helmet 25, stone hoe 0",
           item_enchantability(item_by_name("iron_sword")) == 14 && item_enchantability(item_by_name("golden_helmet")) == 25 &&
           item_enchantability(item_by_name("stone_hoe")) == 0, "");

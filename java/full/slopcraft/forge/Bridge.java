@@ -114,6 +114,10 @@ public final class Bridge {
         NativeBridge.teleport(e.world.sc_dim, e.sc_id, x, y, z, yaw, pitch);
     }
     public static void placeInPortal(Entity e, float yaw) { NativeBridge.placeInPortal(e.world.sc_dim, e.sc_id, yaw); }
+    public static boolean placeInExistingPortal(Entity e, float yaw) {
+        return NativeBridge.placeInExistingPortal(e.world.sc_dim, e.sc_id, yaw);
+    }
+    public static boolean makePortal(Entity e) { return NativeBridge.makePortal(e.world.sc_dim, e.sc_id); }
     public static void setHealth(EntityLivingBase e, float health) {
         Sim.prop(e, "health", true, health);
     }

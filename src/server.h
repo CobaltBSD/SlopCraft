@@ -261,7 +261,7 @@ typedef struct ServerClientSettings {
  * (c == NULL): it plays through the local client, so nothing is sent to it. */
 struct ServerPlayer {
     Player *p;
-    ServerConn *c;             /* NULL for the host */
+    ServerConn *c;             /* its connection (the host's over the loopback) */
     char name[17];
     uint8_t uuid[16];
     char uuid_str[37];
@@ -275,6 +275,9 @@ struct ServerPlayer {
     int keepalive_pending;
     int chat_spam, item_drop_threshold;
     double first_good[3], last_good[3];
+    /* portal.c: the world and the version of its portal set this player's client was last sent (SC|portal) */
+    void *portal_world;
+    unsigned portal_gen;
     Entity *lowest_ridden;
     double lowest_ridden_pos[3], lowest_ridden_pos1[3];
     int has_target;
@@ -283,6 +286,7 @@ struct ServerPlayer {
     int floating, floating_ticks, vehicle_floating, vehicle_floating_ticks;
     int move_packets, last_move_packets;
     int invulnerable_dimension_change;
+    int respawn_invulnerability_ticks;   /* EntityPlayerMP.respawnInvulnerabilityTicks: 60 for a new one */
     int queued_end_exit;
     /* World.removeEntity took the player out of its world (EntityPlayerMP.changeDimension's End exit): it is in
      * no entity list and nobody tracks it, but it keeps its world, its chunk map entry and its place in the player
@@ -504,6 +508,10 @@ void server_close_listener(void);
 int  server_start_split(Game *g, const char *world_dir, const char *level_name, const struct WorldSettings *ws,
                         char *err, size_t errlen);
 int  server_is_split(void);                       /* an integrated server runs (i.e. not the dedicated one) */
+/* the integrated server owner's DifficultyInstance.getAdditionalDifficulty at its EntityPlayerMP, written once a
+ * server tick (GuiOverlayDebug's Local Difficulty in single player); _set is 0 while the owner is not in the list */
+extern volatile float g_sv_owner_difficulty;
+extern volatile int g_sv_owner_difficulty_set;
 /* MinecraftServer.setUserMessage while server_start_split runs on the client's thread: the language key of what
  * it is doing (menu.loadingLevel, then menu.generatingTerrain), for the client's loading screen. NULL: nobody asks. */
 extern void (*g_server_user_message_hook)(const char *key);
@@ -518,6 +526,7 @@ void server_set_universe(const char *dir);        /* the dedicated server's --un
 /* IntegratedServer.tick's difficulty sync: the client's WorldClient difficulty and lock, recorded every client tick
  * and applied by the server's tick (setDifficultyForAllWorlds / the lock) */
 void server_set_client_difficulty(int difficulty, int locked);
+int  server_client_difficulty_known(void);   /* told since it started */
 /* MinecraftServer.setDifficultyForAllWorlds: every world, hardcore ones held at hard, and SPacketServerDifficulty to all */
 void server_set_difficulty_for_all_worlds(int difficulty);
 /* The server's own thread, which is the default (--no-server-thread / SC_SERVER_THREAD=0 turns it off). Started
@@ -541,10 +550,7 @@ int  server_start_dedicated(Game *g, const char *dir, const char *level, int por
 void server_request_stop(void);                  /* /stop: the tick loop leaves after this tick */
 void server_dedicated_tick(Game *g);             /* one MinecraftServer.tick on the dedicated server */
 void server_stop(void);                          /* MinecraftServer.stopServer: kicks everybody, saves, closes */
-/* this World is about to be freed (a dimension change, leaving the world): everybody in it is kicked first,
- * because their EntityPlayerMP lives in its entity list. The server keeps listening and re-binds to whatever the
- * host plays in next, so a kicked player can rejoin. */
-void server_world_closing(World *w);
+
 /* called by game.c around the integrated server's part of run_tick (no-ops while no server runs) */
 void server_tick_pre(Game *g);
 void server_tick_post(Game *g);
@@ -657,7 +663,6 @@ void sv_login_tick(ServerConn *c);                             /* NetHandlerLogi
 int  fml_server_refuses(ServerConn *c, int marker);
 int  fml_server_begin(ServerConn *c, ServerPlayer *sp);
 void fml_server_packet(ServerConn *c, int id, PRead *r);
-int  fml_server_handshaking(const ServerConn *c);
 void fml_server_tick(ServerConn *c);
 void fml_conn_free(ServerConn *c);
 void sv_initialize_connection(ServerConn *c, ServerPlayer *sp);   /* server_players.c: initializeConnectionToPlayer */
@@ -687,9 +692,19 @@ void server_player_game_state(Entity *e, int reason, float value);
 void server_sync_player_position(Entity *e);   /* EntityPlayerMP.setPositionAndUpdate */
 int server_queue_dimension_change(Entity *e, int dim);   /* 1 when the server took it */
 int server_player_changing_dimension(const Entity *e);   /* isInvulnerableDimensionChange */
+int server_player_respawn_invulnerable(const Entity *e, int dmg_type);   /* respawnInvulnerabilityTicks refuses it */
+int server_send_own_velocity(Entity *e);   /* SPacketEntityVelocity to a served player itself (server_track.c) */
 int sv_entity_change_dimension(Entity *e, int dim);   /* any other entity of a server world */
+int sv_entity_change_dimension_to(Entity *e, int dim, Entity **out);   /* the same, with the copy it spawned */
 
 /* server_progress.c */
 void server_recipe_book_remove(Entity *player, const char *const *names, int n);
+
+/* portal.h's hooks in the server (server_play.c's movement check, server_main.c's tick; portal.c sets them with the
+ * first portal set of the process, NULL before): a move packet across a portal, checked on the near side and then
+ * carried through (the portal's id, 0 none); and the players' copies of their worlds' portal sets kept current */
+extern int  (*g_portal_player_packet_hook)(ServerPlayer *sp, double *x, double *y, double *z, float *yaw, float *pitch);
+extern void (*g_portal_player_moved_hook)(ServerPlayer *sp, int portal);
+extern void (*g_portal_server_tick_hook)(void);
 
 #endif

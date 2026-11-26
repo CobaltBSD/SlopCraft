@@ -25,20 +25,6 @@
 #include <math.h>
 #include <time.h>
 
-/* ------------------------------------------------------------------ externs implemented elsewhere */
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);      /* item.c */
-int  stack_is_damageable(const ItemStack *s);
-/* projectiles.c / mobs_misc.c spawn helpers (declared in entity_internal.h, which block code does not include) */
-Entity *arrow_create(World *w, Entity *shooter, int kind);          /* 0 arrow 1 tipped 2 spectral */
-void    arrow_set_from_item(Entity *arrow, const ItemStack *st);
-void    projectile_shoot(Entity *p, double x, double y, double z, float velocity, float inaccuracy);
-Entity *throwable_create(World *w, const char *name, Entity *thrower);
-Nbt    *nbt_clone(const Nbt *t);
-void    nbt_remove(Nbt *c, const char *name);                       /* entity.c */
-void    entity_after_spawn_init(Entity *e);                         /* EntityLiving.onInitialSpawn */
-void    living_play_living_sound(Entity *e);
-
 /* Items.* / Blocks.* ids used by the registry */
 enum {
     I_FLINT_AND_STEEL = 259, I_ARROW = 262, I_BUCKET = 325, I_WATER_BUCKET = 326, I_LAVA_BUCKET = 327,
@@ -169,11 +155,8 @@ static void tile_dirty(World *w, int x, int y, int z) {
     if (BS_ID(s) != 0) world_update_comparator_output(w, x, y, z, bs_block(s));
 }
 
-int tile_dropper_insert(World *w, int x, int y, int z, int side, const ItemStack *one);   /* tile_tick.c */
-
 /* ------------------------------------------------------------------ BehaviorDefaultDispenseItem */
 /* BehaviorDefaultDispenseItem.doDispense (the EntityItem constructor draws from Math.random, not world.rand) */
-void living_set_drop_chance(Entity *e, int slot, float chance);   /* entity_living.c: EntityLiving.setDropChance */
 static void do_dispense(World *w, ItemStack st, int spread, Facing f, double px, double py, double pz) {
     py -= (f == FACE_DOWN || f == FACE_UP) ? 0.125 : 0.15625;
     if (stack_empty(&st)) {
@@ -377,8 +360,6 @@ static void dispense_boat(const Src *s, ItemStack *st) {
     world_add_entity(w, b);
     st_shrink(st, 1);
 }
-
-double java_math_random(void);   /* entity.c: Math.random */
 
 /* ItemBucket.tryPlaceContainedLiquid(null, world, pos) */
 static int try_place_contained_liquid(World *w, int x, int y, int z, int block_id) {

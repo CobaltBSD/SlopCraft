@@ -13,7 +13,7 @@
  * with instructions when it cannot find one. tests/test_deflate.c is what proves the parity claim above.
  *
  * libdeflate is optional (SC_HAVE_LIBDEFLATE: the Makefile's probe finds it in build/deps, which
- * "make fastlibs" builds) and takes the two jobs that do not need vanilla's bytes:
+ * "make fastlibs" builds, or on Unix as the system's package) and takes the two jobs that do not need vanilla's bytes:
  *   - every inflate, through inflate_raw: region chunks, NBT .dat files, packets, zip entries. Inflate is
  *     deterministic - a valid stream has exactly one decoding - so the bytes out are the bytes zlib gives, and
  *     libdeflate's one-shot decoder gives them about four times as fast (docs/manual ch. 16, "Libraries");
@@ -103,7 +103,7 @@ static struct libdeflate_decompressor *g_dec_pool[DEFLATE_POOL];
 
 static struct libdeflate_decompressor *dec_take(void) {
     for (int i = 0; i < DEFLATE_POOL; i++) {
-        struct libdeflate_decompressor *d = __atomic_exchange_n(&g_dec_pool[i], NULL, __ATOMIC_ACQ_REL);
+        struct libdeflate_decompressor *d = sc_atomic_exchange_n(&g_dec_pool[i], NULL, SC_ATOMIC_ACQ_REL);
         if (d) return d;
     }
     return libdeflate_alloc_decompressor();
@@ -112,7 +112,7 @@ static struct libdeflate_decompressor *dec_take(void) {
 static void dec_give(struct libdeflate_decompressor *d) {
     for (int i = 0; i < DEFLATE_POOL; i++) {
         struct libdeflate_decompressor *none = NULL;
-        if (__atomic_compare_exchange_n(&g_dec_pool[i], &none, d, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+        if (sc_atomic_compare_exchange_n(&g_dec_pool[i], &none, d, 0, SC_ATOMIC_ACQ_REL, SC_ATOMIC_ACQUIRE)) return;
     }
     libdeflate_free_decompressor(d);
 }
@@ -296,13 +296,13 @@ static struct libdeflate_compressor *g_net_deflaters[4];
 uint8_t *zlib_compress_fast(const uint8_t *src, size_t len, size_t *out_len) {
 #ifdef SC_HAVE_LIBDEFLATE
     struct libdeflate_compressor *c = NULL;
-    for (int i = 0; i < 4 && !c; i++) c = __atomic_exchange_n(&g_net_deflaters[i], NULL, __ATOMIC_ACQ_REL);
+    for (int i = 0; i < 4 && !c; i++) c = sc_atomic_exchange_n(&g_net_deflaters[i], NULL, SC_ATOMIC_ACQ_REL);
     if (!c) c = libdeflate_alloc_compressor(6);
     if (c) {
         size_t bound = libdeflate_zlib_compress_bound(c, len);
         uint8_t *out = xmalloc(bound);
         size_t n = libdeflate_zlib_compress(c, src, len, out, bound);
-        for (int i = 0; i < 4 && c; i++) c = __atomic_exchange_n(&g_net_deflaters[i], c, __ATOMIC_ACQ_REL);
+        for (int i = 0; i < 4 && c; i++) c = sc_atomic_exchange_n(&g_net_deflaters[i], c, SC_ATOMIC_ACQ_REL);
         if (c) libdeflate_free_compressor(c);
         if (n) {
             *out_len = n;

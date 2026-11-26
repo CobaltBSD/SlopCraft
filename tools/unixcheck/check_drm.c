@@ -30,6 +30,10 @@
 #include <sys/time.h>
 #include <dirent.h>
 
+long sysconf(int name);     /* sc_thread.h's sc_cpu_count; mingw has neither */
+#ifndef _SC_NPROCESSORS_ONLN
+#define _SC_NPROCESSORS_ONLN 503
+#endif
 #undef _WIN32
 #define __linux__ 1
 #define SC_DRM 1

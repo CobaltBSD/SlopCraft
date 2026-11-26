@@ -1,19 +1,19 @@
 /* audio_sndio.c - sndio output backend (OpenBSD, and any system with libsndio).
  * A thread asks the mix callback for a block of audio and writes it with sio_write, reopening the device if it
- * disconnects (sio_eof). Link with -lsndio -lpthread. */
+ * disconnects (sio_eof). Link with -lsndio -lpthread. The threading helpers of audio.h come from
+ * audio_thread.inc. */
 #ifndef _WIN32
 #include <sndio.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "audio.h"
+#include "audio_thread.inc"
 
 #define PERIOD_FRAMES 512
 
 static struct {
     struct sio_hdl *hdl;
-    pthread_t thread;
+    ScThread thread;
     int thread_started;
     volatile int quit;
     AudioMixCallback cb;
@@ -57,7 +57,7 @@ static int sndio_configure(int rate) {
     return 1;
 }
 
-static void *sndio_thread(void *arg) {
+static void sndio_thread(void *arg) {
     (void)arg;
     int16_t buf[PERIOD_FRAMES * 2];
     while (!S.quit) {
@@ -71,16 +71,14 @@ static void *sndio_thread(void *arg) {
                 /* the device went away (server restart, device unplugged): try to reopen once per 200 ms */
                 sio_close(S.hdl);
                 S.hdl = NULL;
-                struct timespec ts = {0, 200 * 1000000L};
-                nanosleep(&ts, NULL);
-                if (S.quit || !sndio_configure(S.rate)) return NULL;
+                sc_sleep_ms(200);
+                if (S.quit || !sndio_configure(S.rate)) return;
                 break;
             }
             p += n;
             left -= n;
         }
     }
-    return NULL;
 }
 
 int audio_device_open(int rate, AudioMixCallback cb, void *user) {
@@ -91,7 +89,7 @@ int audio_device_open(int rate, AudioMixCallback cb, void *user) {
     S.cb = cb;
     S.user = user;
     S.open = 1;
-    if (pthread_create(&S.thread, NULL, sndio_thread, NULL) != 0) {
+    if (!sc_thread_start(&S.thread, sndio_thread, NULL)) {
         sio_close(S.hdl);
         memset(&S, 0, sizeof S);
         return 0;
@@ -103,57 +101,12 @@ int audio_device_open(int rate, AudioMixCallback cb, void *user) {
 void audio_device_close(void) {
     if (!S.open) return;
     S.quit = 1;
-    if (S.thread_started) pthread_join(S.thread, NULL);
+    if (S.thread_started) sc_thread_join(&S.thread);
     if (S.hdl) {
         sio_stop(S.hdl);
         sio_close(S.hdl);
     }
     memset(&S, 0, sizeof S);
-}
-
-struct AudioMutex { pthread_mutex_t m; };
-
-AudioMutex *audio_mutex_create(void) {
-    AudioMutex *m = malloc(sizeof *m);
-    if (m && pthread_mutex_init(&m->m, NULL) != 0) { free(m); return NULL; }
-    return m;
-}
-void audio_mutex_destroy(AudioMutex *m) { if (m) { pthread_mutex_destroy(&m->m); free(m); } }
-void audio_mutex_lock(AudioMutex *m) { pthread_mutex_lock(&m->m); }
-void audio_mutex_unlock(AudioMutex *m) { pthread_mutex_unlock(&m->m); }
-
-struct AudioThread { pthread_t t; void (*fn)(void *); void *arg; };
-
-static void *thread_trampoline(void *p) {
-    AudioThread *t = p;
-    t->fn(t->arg);
-    return NULL;
-}
-
-AudioThread *audio_thread_start(void (*fn)(void *arg), void *arg) {
-    AudioThread *t = malloc(sizeof *t);
-    if (!t) return NULL;
-    t->fn = fn; t->arg = arg;
-    if (pthread_create(&t->t, NULL, thread_trampoline, t) != 0) { free(t); return NULL; }
-    return t;
-}
-
-void audio_thread_join(AudioThread *t) {
-    if (!t) return;
-    pthread_join(t->t, NULL);
-    free(t);
-}
-
-void audio_sleep_ms(int ms) {
-    if (ms < 0) ms = 0;
-    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
-
-double audio_time_seconds(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 #else

@@ -1,6 +1,6 @@
 /* net.minecraft.world.DimensionType, with Forge's register(). Vanilla's three are constants of the enum as they
  * are in vanilla; a mod's (DimensionType.register) cannot be a new constant of a compiled enum without the
- * reflection Forge's EnumHelper uses, which Java 9 and later refuse on a static final field. So a mod's type is a
+ * reflection Forge's EnumHelper uses (sun.reflect's constructor accessors, Field.modifiers). So a mod's type is a
  * real instance of this enum, made the way the JVM makes an enum constant (Unsafe.allocateInstance) and given its
  * name and ordinal, and kept in a list getById and byName consult as well as values(). A mod holds it, compares
  * it with ==, calls its methods: all as in Forge. Only values() does not list it. */

@@ -214,6 +214,9 @@ const char *nbt_string(const Nbt *c, const char *name, const char *def) {
     return t && t->type == TAG_STRING ? t->str : def;
 }
 
+int nbt_has(const Nbt *c, const char *name) { return c && nbt_get(c, name) != NULL; }
+float nbt_float(const Nbt *c, const char *name, float def) { return (float)nbt_double(c, name, def); }
+
 /* ---- construction ---- */
 Nbt *nbt_new(TagType type, const char *name) {
     Nbt *t = xcalloc(1, sizeof *t);
@@ -246,6 +249,65 @@ Nbt *nbt_set_int(Nbt *c, TagType t, const char *name, int64_t v) { Nbt *n = nbt_
 Nbt *nbt_set_double(Nbt *c, TagType t, const char *name, double v) { Nbt *n = nbt_new(t, name); n->v.d = v; return nbt_add(c, n); }
 Nbt *nbt_set_string(Nbt *c, const char *name, const char *s) {
     Nbt *n = nbt_new(TAG_STRING, name); free(n->str); n->str = xstrdup(s); return nbt_add(c, n);
+}
+
+/* ---- copy, equals, removeTag ---- */
+Nbt *nbt_clone(const Nbt *t) {
+    if (!t) return NULL;
+    Nbt *c = xcalloc(1, sizeof *c);
+    c->type = t->type;
+    c->name = t->name ? xstrdup(t->name) : NULL;
+    c->v = t->v;
+    c->str = t->str ? xstrdup(t->str) : NULL;
+    c->count = t->count;
+    c->list_type = t->list_type;
+    if (t->bytes) { c->bytes = xmalloc((size_t)t->count + 1); memcpy(c->bytes, t->bytes, (size_t)t->count); }
+    if (t->ints) { c->ints = xmalloc(sizeof(int32_t) * ((size_t)t->count + 1)); memcpy(c->ints, t->ints, sizeof(int32_t) * (size_t)t->count); }
+    if (t->longs) { c->longs = xmalloc(sizeof(int64_t) * ((size_t)t->count + 1)); memcpy(c->longs, t->longs, sizeof(int64_t) * (size_t)t->count); }
+    if (t->children && t->count > 0) {
+        c->children = xmalloc(sizeof(Nbt *) * (size_t)t->count);
+        for (int i = 0; i < t->count; i++) c->children[i] = nbt_clone(t->children[i]);
+    }
+    return c;
+}
+
+/* a float tag compares as the float it is saved as (NBTTagFloat.equals), whatever double it was set from */
+int nbt_equal(const Nbt *a, const Nbt *b) {
+    if (a == b) return 1;
+    if (!a || !b || a->type != b->type) return 0;
+    switch (a->type) {
+    case TAG_END: return 1;
+    case TAG_BYTE: case TAG_SHORT: case TAG_INT: case TAG_LONG: return a->v.i == b->v.i;
+    case TAG_FLOAT: return (float)a->v.d == (float)b->v.d;
+    case TAG_DOUBLE: return a->v.d == b->v.d;
+    case TAG_STRING: return !strcmp(a->str ? a->str : "", b->str ? b->str : "");
+    case TAG_BYTE_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->bytes, b->bytes, (size_t)a->count));
+    case TAG_INT_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->ints, b->ints, sizeof(int32_t) * (size_t)a->count));
+    case TAG_LONG_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->longs, b->longs, sizeof(int64_t) * (size_t)a->count));
+    case TAG_LIST:
+        if (a->count != b->count || (a->count && a->list_type != b->list_type)) return 0;
+        for (int i = 0; i < a->count; i++) if (!nbt_equal(a->children[i], b->children[i])) return 0;
+        return 1;
+    case TAG_COMPOUND:
+        if (a->count != b->count) return 0;
+        for (int i = 0; i < a->count; i++) {
+            const Nbt *ca = a->children[i];
+            if (!ca->name || !nbt_equal(ca, nbt_get(b, ca->name))) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void nbt_remove(Nbt *c, const char *name) {
+    if (!c || c->type != TAG_COMPOUND) return;
+    for (int i = 0; i < c->count; i++) {
+        if (!c->children[i]->name || strcmp(c->children[i]->name, name)) continue;
+        nbt_free(c->children[i]);
+        memmove(c->children + i, c->children + i + 1, sizeof(Nbt *) * (size_t)(c->count - i - 1));
+        c->count--;
+        return;
+    }
 }
 
 /* ---- java.util.HashMap iteration order (NBTTagCompound.tagMap) ---- */
@@ -673,6 +735,16 @@ static void w64(Buf *b, uint64_t v) { w32(b, (uint32_t)(v >> 32)); w32(b, (uint3
  * boundary. */
 static void wstr(Buf *b, const char *s) {
     if (!s || !*s) { w16(b, 0); return; }
+    if (nbt_presize()) {
+        /* plain ASCII (every name a chunk has, nearly every value) is its own modified UTF-8: no copy to make */
+        size_t a = 0;
+        while (s[a] && !((unsigned char)s[a] & 0x80)) a++;
+        if (!s[a] && a <= 65535) {
+            w16(b, (uint16_t)a);
+            buf_push(b, s, a);
+            return;
+        }
+    }
     size_t n = nbt_utf8_to_mutf8(s, NULL);
     uint8_t *m = xmalloc(n + 1);
     nbt_utf8_to_mutf8(s, m);
@@ -732,8 +804,51 @@ static void write_payload(Buf *b, const Nbt *t) {
     }
 }
 
+/* what wstr and write_payload write, in bytes (at least that: an over-long string is counted uncut) */
+static size_t str_size(const char *s) { return 2 + (s && *s ? nbt_utf8_to_mutf8(s, NULL) : 0); }
+static size_t payload_size(const Nbt *t) {
+    size_t n = 0;
+    switch (t->type) {
+    case TAG_BYTE: return 1;
+    case TAG_SHORT: return 2;
+    case TAG_INT: case TAG_FLOAT: return 4;
+    case TAG_LONG: case TAG_DOUBLE: return 8;
+    case TAG_BYTE_ARRAY: return 4 + (size_t)(t->count > 0 ? t->count : 0);
+    case TAG_STRING: return str_size(t->str);
+    case TAG_INT_ARRAY: return 4 + 4 * (size_t)(t->count > 0 ? t->count : 0);
+    case TAG_LONG_ARRAY: return 4 + 8 * (size_t)(t->count > 0 ? t->count : 0);
+    case TAG_LIST:
+        n = 5;
+        for (int i = 0; i < t->count; i++) n += payload_size(t->children[i]);
+        return n;
+    case TAG_COMPOUND:
+        n = 1;
+        for (int i = 0; i < t->count; i++) n += 1 + str_size(t->children[i]->name) + payload_size(t->children[i]);
+        return n;
+    default: return 0;
+    }
+}
+
+/* SC_PRESIZE=0: the buffer grows from 256 bytes by doubling as it is written (a 60-100 KB chunk is nine reallocs and
+ * their copies, each a trip through the process heap's lock), and every string is copied once to be measured; the
+ * same bytes either way. Read once. */
+int nbt_presize(void) {
+    static int v = -1;   /* (two threads racing on the first call store the same value) */
+    if (v < 0) {
+        const char *e = getenv("SC_PRESIZE");
+        v = !(e && *e && atoi(e) == 0);
+    }
+    return v;
+}
+
 uint8_t *nbt_serialize(const Nbt *root, size_t *len) {
     Buf b = {0};
+    if (nbt_presize()) {
+        /* the whole size first (a walk of the tree, no bytes copied), then one allocation of exactly that */
+        size_t need = 1 + str_size(root->name ? root->name : "") + payload_size(root);
+        b.data = xmalloc(need);
+        b.cap = need;
+    }
     w8(&b, (uint8_t)root->type);
     wstr(&b, root->name ? root->name : "");
     write_payload(&b, root);

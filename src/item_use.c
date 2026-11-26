@@ -11,14 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int   item_use_action(const ItemStack *s);     /* 0 none, 1 eat, 2 drink, 3 block, 4 bow */
-int   item_use_duration(const ItemStack *s);
-int   stack_food_heal(const ItemStack *s);
-float stack_food_saturation(const ItemStack *s);
-void  entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks);   /* projectiles (mob system) */
-void  entity_food_effects(Entity *player, const ItemStack *food);                  /* golden apples, pufferfish... */
-void  entity_potion_drink(Entity *player, const ItemStack *potion);                /* potion / milk effects */
-
 /* EntityLivingBase.activeHand / activeItemStack live in the Player (using_hand, using_id, using_damage): with the
  * client/server split the client's player and the server's EntityPlayerMP are two players on two threads, and a
  * served player's shield or bow must not be the local player's */
@@ -52,8 +44,6 @@ static void reset_active_hand(Player *p) {
     p->item_in_use_count = 0;
 }
 
-double java_math_random(void);   /* entity.c: the one shared Random behind java.lang.Math.random() */
-
 /* EntityPlayer.playSound: world.playSound(this, ...) - the player hears its own client's copy and the server's goes
  * to everyone else (NULL here sent it back to the player as well: every sip and bite twice); another player's copy
  * on a client plays nothing (WorldClient.playSound only answers for mc.player) */
@@ -78,20 +68,20 @@ void entity_update_item_use(Entity *e, const ItemStack *st, int particles) {
             /* EntityLivingBase.updateItemUse draws these from the ENTITY's Random, not world.rand; only the
              * vertical velocity comes from Math.random(), which is a global Random of its own. */
             double vx = ((double)jr_next_float(&e->rand) - 0.5) * 0.1, vy = java_math_random() * 0.1 + 0.1, vz = 0.0;
-            /* rotatePitch then rotateYaw */
-            double c = cos(pitch), s = sin(pitch);
+            /* Vec3d.rotatePitch then rotateYaw, each with MathHelper.cos / sin of its float angle */
+            double c = (double)mh_cos(pitch), s = (double)mh_sin(pitch);
             double ty = vy * c + vz * s, tz = vz * c - vy * s;
             vy = ty; vz = tz;
-            c = cos(yaw); s = sin(yaw);
+            c = (double)mh_cos(yaw); s = (double)mh_sin(yaw);
             double tx = vx * c + vz * s; tz = vz * c - vx * s;
             vx = tx; vz = tz;
             /* vanilla evaluates d (the y offset) before the x component of vec3d2, so the draws go in this order */
             double py = (double)(-jr_next_float(&e->rand)) * 0.6 - 0.3;
             double px = ((double)jr_next_float(&e->rand) - 0.5) * 0.3, pz = 0.6;
-            c = cos(pitch); s = sin(pitch);
+            c = (double)mh_cos(pitch); s = (double)mh_sin(pitch);
             ty = py * c + pz * s; tz = pz * c - py * s;
             py = ty; pz = tz;
-            c = cos(yaw); s = sin(yaw);
+            c = (double)mh_cos(yaw); s = (double)mh_sin(yaw);
             tx = px * c + pz * s; tz = pz * c - px * s;
             px = tx; pz = tz;
             world_spawn_particle(w, PT_ITEM_CRACK, px + e->posX, py + e->posY + (double)entity_get_eye_height(e), pz + e->posZ, vx,
@@ -105,17 +95,17 @@ void entity_update_item_use(Entity *e, const ItemStack *st, int particles) {
 static void update_item_use(Player *p, ItemStack *st, int particles) { entity_update_item_use(&p->e, st, particles); }
 
 /* whether the engine calls a Forge item's use code for this player: always on the client; on the server only without
- * the Forge layer's entity simulation, which keeps the server player's use in its Java (Sim.tickUse, Sim.release) */
-static int mod_use_here(Player *p) {
-    return (p->e.world && p->e.world->is_remote) || !g_mods_player_release_hook;
-}
-
+ * the Forge layer's entity simulation, which keeps the server player's use in its Java (Sim.tickUse, Sim.release) */
+static int mod_use_here(Player *p) {
+    return (p->e.world && p->e.world->is_remote) || !g_mods_player_release_hook;
+}
+
 /* a front end's item (a Forge item): its own onUsingTick / onPlayerStoppedUsing / onItemUseFinish. 1 for a mod's
- * item, whether or not it was called here (mod_use_here) */
-static int mod_use(Player *p, ItemStack *st, int op) {
-    const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
-    if (!it || it->mod_handle <= 0 || !g_item_mod_hooks || !g_item_mod_hooks->use_event) return 0;
-    if (mod_use_here(p)) g_item_mod_hooks->use_event(&p->e, active_hand, op, p->item_in_use_count);
+ * item, whether or not it was called here (mod_use_here) */
+static int mod_use(Player *p, ItemStack *st, int op) {
+    const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
+    if (!it || it->mod_handle <= 0 || !g_item_mod_hooks || !g_item_mod_hooks->use_event) return 0;
+    if (mod_use_here(p)) g_item_mod_hooks->use_event(&p->e, active_hand, op, p->item_in_use_count);
     return 1;
 }
 

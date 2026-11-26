@@ -9,8 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-void sound_play_ui(const char *name, float pitch);   /* game.c */
-
 #define WIN_W 252
 #define WIN_H 140
 #define IN_W 234
@@ -544,8 +542,9 @@ static void adv_screen_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass ADV_SCREEN_CLASS = {"GuiScreenAdvancements", adv_screen_init, adv_screen_draw, adv_screen_tick,
-                                             adv_screen_key, adv_screen_mouse_down, NULL, NULL, NULL, adv_screen_close, 1, adv_screen_closed};
+static const ScreenClass ADV_SCREEN_CLASS = {.name = "GuiScreenAdvancements", .init = adv_screen_init,
+    .draw = adv_screen_draw, .tick = adv_screen_tick, .key = adv_screen_key, .mouse_down = adv_screen_mouse_down,
+    .close = adv_screen_close, .pauses_game = 1, .closed = adv_screen_closed};
 
 Screen *screen_advancements(void) {
     AdvScreen *d = xcalloc(1, sizeof *d);
@@ -706,7 +705,9 @@ static int advancement_toast_draw(ToastInstance *t, double l) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     if (n <= 1) {
+        font_keep_run(1);   /* one glyph run for the two lines (gui.c) */
         font_draw(i18n(key), 30.0f, 7.0f, col | 0xFF000000u);
+        font_keep_run(0);
         font_draw(title, 30.0f, 18.0f, 0xFFFFFFFFu);
     } else if (l < 1500.0) {
         double f = (1500.0 - l) / 300.0;
@@ -736,7 +737,9 @@ static int recipe_toast_draw(ToastInstance *t, double l) {
     glColor4f(1, 1, 1, 1);
     tex_bind("textures/gui/toasts.png");
     gui_draw_tex(0, 0, 0, 32, 160, 32);
+    font_keep_run(1);
     font_draw(i18n("recipe.toast.title"), 30.0f, 7.0f, (uint32_t)-11534256);
+    font_keep_run(0);
     font_draw(i18n("recipe.toast.description"), 30.0f, 18.0f, (uint32_t)-16777216);
     long long per = 5000 / t->output_count;
     int idx = (int)(((long long)l / (per > 0 ? per : 1)) % t->output_count);
@@ -755,7 +758,9 @@ static int system_toast_draw(ToastInstance *t, double l) {
     if (!t->has_subtitle) {
         font_draw(t->title, 18.0f, 12.0f, (uint32_t)-256);
     } else {
+        font_keep_run(1);
         font_draw(t->title, 18.0f, 7.0f, (uint32_t)-256);
+        font_keep_run(0);
         font_draw(t->subtitle, 18.0f, 18.0f, (uint32_t)-1);
     }
     glDisable(GL_BLEND);
@@ -775,7 +780,9 @@ static int tutorial_toast_draw(ToastInstance *t, double l) {
     if (!t->has_subtitle) {
         font_draw(t->title, 30.0f, 12.0f, (uint32_t)-11534256);
     } else {
+        font_keep_run(1);
         font_draw(t->title, 30.0f, 7.0f, (uint32_t)-11534256);
+        font_keep_run(0);
         font_draw(t->subtitle, 30.0f, 18.0f, (uint32_t)-16777216);
     }
     if (t->has_progress) {

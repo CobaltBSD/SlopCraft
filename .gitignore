@@ -1,6 +1,4 @@
-# Mojang's game files (including the default resources imported from the client jar) and the player's worlds:
-# never part of the repository
-/1.12.2/
+# Mojang's game files (including the default resources imported from the client jar): never part of the repository
 /assets/
 /libraries/
 /resources/
@@ -9,10 +7,7 @@
 /tools/*
 !/tools/gen/
 !/tools/unixcheck/
-!/tools/remap.py
-!/tools/genverify.c
-!/tools/testworlds.c
-!/tools/testworlds.sh
+!/tools/memtrack.py
 
 # The Windows dependency build (zlib, libpng, libogg, libvorbis, LibreSSL). The recipe is kept - fetch.sh says how
 # to build them and manifest.txt pins the exact tarballs and their SHA-256s, and both have to be reviewable in the
@@ -48,7 +43,19 @@ __pycache__/
 /docs/manual/build/
 /docs/manual/*.pdf
 
-# Runtime output when the client is run from the repository root (a game directory's own
-# logs/ and crash-reports/ live under that directory, not here).
+# The game directory is the directory the game is started in (or --gamedir). Run from the repository root, it
+# makes these there - the player's worlds, settings and output, never part of the repository. A game directory
+# elsewhere keeps its own.
+/saves/
+/options.txt
+/ultrafps.txt
+/servers.dat
+/hotbar.nbt
+/resourcepacks/
+/server-resource-packs/
+/screenshots/
+/debug/
+/mods/
+/config/
 /logs/
 /crash-reports/

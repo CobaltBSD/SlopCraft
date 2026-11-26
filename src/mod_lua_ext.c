@@ -44,13 +44,12 @@
 #include <lua.h>
 #include <lualib.h>
 #include "mod_lua_internal.h"
+#include "server_internal.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-World *sv_world(int dim);                  /* server_net.c */
-int server_is_running(void);
 
 static const char K_BLOCKS = 0;      /* "mod:name" -> the block's definition table */
 static const char K_TILES = 0;       /* tile id -> {def = table, mod = "id"} */
@@ -77,7 +76,7 @@ static int face_index(const char *s) {
 }
 
 /* fn and nargs arguments on the stack: runs as mod, in world w; nres results left on success, nothing on failure */
-static int run_as(const char *mod, World *w, int nargs, int nres) {
+int run_as(const char *mod, World *w, int nargs, int nres) {
     char saved_mod[64];
     World *saved_w = g_cur_world;
     int ok;
@@ -92,7 +91,7 @@ static int run_as(const char *mod, World *w, int nargs, int nres) {
 }
 
 /* "name" in the running mod's namespace unless it has one */
-static void full_name(lua_State *ls, const char *name, char *out, size_t cap) {
+void full_name(lua_State *ls, const char *name, char *out, size_t cap) {
     if (strchr(name, ':')) snprintf(out, cap, "%s", name);
     else snprintf(out, cap, "%s:%s", cur_mod(ls), name);
 }
@@ -970,8 +969,9 @@ static const char *cap_key(lua_State *ls, char *out, size_t cap) {
     return out;
 }
 
-/* sc.capabilities.register{name, default = function(kind, ...) or table, persist = true} */
-static int l_cap_register(lua_State *ls) {
+/* sc.capabilities.register{name, default = function(kind, ...) or table, persist = true}; mod_lua_ent.c's (the one
+ * registered) adds item stacks */
+int modlua_l_cap_register(lua_State *ls) {
     char name[96];
     luaL_checktype(ls, 1, LUA_TTABLE);
     full_name(ls, tstr(ls, 1, "name", ""), name, sizeof name);
@@ -1041,9 +1041,9 @@ static int cap_lookup(lua_State *ls, int create) {
 }
 
 /* sc.capabilities.get(name, kind, ...) -> the data table (made from the default the first time) */
-static int l_cap_get(lua_State *ls) { return cap_lookup(ls, 1); }
-static int l_cap_has(lua_State *ls) { cap_lookup(ls, 0); lua_pushboolean(ls, !lua_isnil(ls, -1)); return 1; }
-static int l_cap_remove(lua_State *ls) {
+int modlua_l_cap_get(lua_State *ls) { return cap_lookup(ls, 1); }
+int modlua_l_cap_has(lua_State *ls) { cap_lookup(ls, 0); lua_pushboolean(ls, !lua_isnil(ls, -1)); return 1; }
+int modlua_l_cap_remove(lua_State *ls) {
     char key[96];
     const char *name = luaL_checkstring(ls, 1);
     cap_key(ls, key, sizeof key);
@@ -2014,75 +2014,17 @@ static int l_net_channel(lua_State *ls) {
 
 /* ================================================================== chunk generators */
 
-static uint16_t *g_primer;
+/* the chunk a generate is handed: set, get, fill and height are mod_lua_struct.c's primer binding (which reads a block
+ * leniently here, as this one always did), biome is this one's own */
+static ModLuaPrimer g_gen_chunk = {NULL, "a chunk is only there while its generate runs", 1};
 static uint8_t *g_biomes;
-/* a few block names' legacy values, by the (interned) string pointer and properties-less */
-static const char *g_cache_name[8];
-static uint16_t g_cache_val[8];
-static int g_cache_next;
 
-static uint16_t legacy_of(lua_State *ls, int name_idx, int props_idx) {
-    const char *name = luaL_checkstring(ls, name_idx), *bad;
-    const Block *b;
-    BState s;
-    int id = 0, meta;
-    if (!props_idx) for (int i = 0; i < 8; i++) if (g_cache_name[i] == name) return g_cache_val[i];
-    b = block_by_name(name);
-    if (!b) { luaL_error(ls, "no such block \"%s\"", name); return 0; }
-    s = props_idx ? with_props(ls, b->default_state, props_idx, &bad) : b->default_state;
-    meta = block_state_to_legacy(s, &id);
-    if (!props_idx) { g_cache_name[g_cache_next] = name; g_cache_val[g_cache_next] = (uint16_t)((id << 4) | meta); g_cache_next = (g_cache_next + 1) & 7; }
-    return (uint16_t)((id << 4) | (meta & 15));
-}
-
-static uint16_t *need_primer(lua_State *ls) {
-    if (!g_primer) luaL_error(ls, "a chunk is only there while its generate runs");
-    return g_primer;
-}
-#define PIDX(x, y, z) (((x) & 15) << 12 | ((z) & 15) << 8 | ((y) & 255))
-
-/* chunk:set(x, y, z, block [, props]) - chunk-local x, z */
-static int l_chunk_set(lua_State *ls) {
-    uint16_t *p = need_primer(ls);
-    int x = (int)luaL_checknumber(ls, 2), y = (int)luaL_checknumber(ls, 3), z = (int)luaL_checknumber(ls, 4);
-    uint16_t v = legacy_of(ls, 5, lua_istable(ls, 6) ? 6 : 0);
-    if (x >= 0 && x < 16 && z >= 0 && z < 16 && y >= 0 && y < 256) p[PIDX(x, y, z)] = v;
-    return 0;
-}
-static int l_chunk_get(lua_State *ls) {
-    uint16_t *p = need_primer(ls);
-    int x = (int)luaL_checknumber(ls, 2), y = (int)luaL_checknumber(ls, 3), z = (int)luaL_checknumber(ls, 4);
-    uint16_t v = x >= 0 && x < 16 && z >= 0 && z < 16 && y >= 0 && y < 256 ? p[PIDX(x, y, z)] : 0;
-    push_block_name(ls, block_by_id(v >> 4));
-    lua_pushinteger(ls, v & 15);
-    return 2;
-}
-/* chunk:fill(x0, y0, z0, x1, y1, z1, block [, props]) */
-static int l_chunk_fill(lua_State *ls) {
-    uint16_t *p = need_primer(ls);
-    int a[6];
-    uint16_t v;
-    for (int i = 0; i < 6; i++) a[i] = (int)luaL_checknumber(ls, 2 + i);
-    v = legacy_of(ls, 8, lua_istable(ls, 9) ? 9 : 0);
-    for (int x = a[0] < 0 ? 0 : a[0]; x <= a[3] && x < 16; x++)
-        for (int z = a[2] < 0 ? 0 : a[2]; z <= a[5] && z < 16; z++)
-            for (int y = a[1] < 0 ? 0 : a[1]; y <= a[4] && y < 256; y++) p[PIDX(x, y, z)] = v;
-    return 0;
-}
 /* chunk:biome(x, z [, id]) -> the biome id */
 static int l_chunk_biome(lua_State *ls) {
     int x = (int)luaL_checknumber(ls, 2) & 15, z = (int)luaL_checknumber(ls, 3) & 15;
-    need_primer(ls);
+    if (!g_gen_chunk.data) return luaL_error(ls, "%s", g_gen_chunk.absent);
     if (lua_isnumber(ls, 4)) g_biomes[x + z * 16] = (uint8_t)lua_tonumber(ls, 4);
     lua_pushinteger(ls, g_biomes[x + z * 16]);
-    return 1;
-}
-/* chunk:height(x, z) -> the highest y with a block, or -1 */
-static int l_chunk_height(lua_State *ls) {
-    uint16_t *p = need_primer(ls);
-    int x = (int)luaL_checknumber(ls, 2) & 15, z = (int)luaL_checknumber(ls, 3) & 15;
-    for (int y = 255; y >= 0; y--) if (p[PIDX(x, y, z)]) { lua_pushinteger(ls, y); return 1; }
-    lua_pushinteger(ls, -1);
     return 1;
 }
 
@@ -2115,10 +2057,10 @@ static int lg_generate(void *ctx, const char *name, World *w, int cx, int cz, ui
     lua_pushnumber(L, w ? (lua_Number)(uint32_t)(uint64_t)w->info.seed : 0); lua_setfield(L, -2, "seed_lo");
     reg_get(&K_CHUNK_MT);
     lua_setmetatable(L, -2);
-    g_primer = primer;
+    g_gen_chunk.data = primer;
     g_biomes = biomes;
     ok = run_as(mod, w, 1, 0);
-    g_primer = NULL;
+    g_gen_chunk.data = NULL;
     g_biomes = NULL;
     return ok;
 }
@@ -2218,8 +2160,6 @@ uint8_t *modlua_transform_source(const char *mod_id, const char *file, const uin
 
 /* ================================================================== install */
 
-static void set_fns(lua_State *ls, const luaL_Reg *r) { for (; r->name; r++) { lua_pushcfunction(ls, r->func); lua_setfield(ls, -2, r->name); } }
-
 /* a metatable whose __index is a table of these methods */
 static void make_mt(const char *key, const luaL_Reg *methods) {
     lua_newtable(L);
@@ -2245,32 +2185,34 @@ static void sc_table(const char *name) {
  * makes tables of JSON's objects and arrays (null is nil); encode writes a table whose keys are 1..n as an array and
  * any other as an object. */
 
-static void push_jval(lua_State *ls, const JVal *v) {
-    if (!v) { lua_pushnil(ls); return; }
+/* depth: how much deeper it may nest (past that, nil) */
+static void push_jval(lua_State *ls, const JVal *v, int depth) {
+    if (!v || depth < 0) { lua_pushnil(ls); return; }
     switch (v->type) {
     case J_BOOL: lua_pushboolean(ls, v->boolean); break;
     case J_NUM: lua_pushnumber(ls, v->num); break;
     case J_STR: lua_pushstring(ls, v->str ? v->str : ""); break;
     case J_ARR:
         lua_createtable(ls, v->count, 0);
-        for (int i = 0; i < v->count; i++) { push_jval(ls, v->items[i]); lua_rawseti(ls, -2, i + 1); }
+        for (int i = 0; i < v->count; i++) { push_jval(ls, v->items[i], depth - 1); lua_rawseti(ls, -2, i + 1); }
         break;
     case J_OBJ:
         lua_createtable(ls, 0, v->count);
         for (int i = 0; i < v->count; i++) {
             if (!v->keys[i]) continue;
-            push_jval(ls, v->items[i]);
+            push_jval(ls, v->items[i], depth - 1);
             lua_setfield(ls, -2, v->keys[i]);
         }
         break;
     default: lua_pushnil(ls); break;
     }
 }
+void modlua_push_jval(lua_State *ls, const JVal *v, int max_depth) { push_jval(ls, v, max_depth); }
 
 static int l_json_decode(lua_State *ls) {
     JVal *v = json_parse(luaL_checkstring(ls, 1));
     if (!v) { lua_pushnil(ls); lua_pushliteral(ls, "not JSON"); return 2; }
-    push_jval(ls, v);
+    push_jval(ls, v, INT_MAX);   /* json_parse's own limit is the only one */
     json_free(v);
     return 1;
 }
@@ -2368,11 +2310,12 @@ void modlua_ext_open(void) {
         {"depth_mask", l_d_depth_mask}, {"blend_func", l_d_blend_func}, {"line_width", l_d_line_width},
         {"lightmap", l_d_lightmap}, {"light", l_d_light}, {"blend_func_separate", l_d_blend_func_separate},
         {"draw", l_d_draw}, {"line", l_d_line}, {"box", l_d_box}, {"rect", l_d_rect}, {"text", l_d_text}, {NULL, NULL}};
-    static const luaL_Reg CHUNK_M[] = {{"set", l_chunk_set}, {"get", l_chunk_get}, {"fill", l_chunk_fill}, {"biome", l_chunk_biome}, {"height", l_chunk_height}, {NULL, NULL}};
     static const luaL_Reg WORLD_F[] = {{"get_state", l_get_state}, {"set_state", l_set_state}, {"get_property", l_get_property}, {"set_property", l_set_property}, {NULL, NULL}};
     static const luaL_Reg BLOCKS_F[] = {{"schedule", l_schedule_block}, {"properties", l_block_properties}, {NULL, NULL}};
     static const luaL_Reg TILES_F[] = {{"register", l_tiles_register}, {"get", l_tiles_get}, {NULL, NULL}};
-    static const luaL_Reg CAPS_F[] = {{"register", l_cap_register}, {"get", l_cap_get}, {"has", l_cap_has}, {"remove", l_cap_remove}, {NULL, NULL}};
+    /* mod_lua_ent.c's: they add item stacks to this file's modlua_l_cap_* */
+    static const luaL_Reg CAPS_F[] = {{"register", modlua_ent_l_cap_register}, {"get", modlua_ent_l_cap_get},
+                                      {"has", modlua_ent_l_cap_has}, {"remove", modlua_ent_l_cap_remove}, {NULL, NULL}};
     static const luaL_Reg KEYS_F[] = {{"register", l_keys_register}, {NULL, NULL}};
     static const luaL_Reg RENDER_F[] = {{"on", l_render_on}, {NULL, NULL}};
     static const luaL_Reg MODELS_F[] = {{"sprite", l_models_sprite}, {"cube", l_models_cube}, {"block", l_models_block}, {NULL, NULL}};
@@ -2397,7 +2340,12 @@ void modlua_ext_open(void) {
     make_mt(&K_CHANNEL_MT, CH_M);
     make_mt(&K_KEY_MT, KEY_M);
     make_mt(&K_DRAW_MT, DRAW_M);
-    make_mt(&K_CHUNK_MT, CHUNK_M);
+    lua_newtable(L);
+    lua_newtable(L);
+    modlua_primer_methods(L, &g_gen_chunk);
+    lua_pushcfunction(L, l_chunk_biome); lua_setfield(L, -2, "biome");
+    lua_setfield(L, -2, "__index");
+    reg_set(&K_CHUNK_MT);
 
     lua_getglobal(L, "sc");
     sc_table("world"); set_fns(L, WORLD_F); lua_pop(L, 1);
@@ -2433,11 +2381,14 @@ void modlua_ext_open(void) {
     mods_listen(MOD_EV_WORLD_SAVE, MOD_PRIO_LOWEST, 1, cap_world_listener, NULL);
     mods_listen(MOD_EV_WORLD_UNLOAD, MOD_PRIO_LOWEST, 1, cap_world_listener, NULL);
     modlua_sys_open();   /* [luasys] the fourth part of the API (mod_lua_sys.c) */
+    modlua_view_open();  /* sc.view and sc.lod (mod_lua_view.c) */
+    modlua_body_open();  /* [bodies] bodies and vehicles (mod_lua_body.c) */
 }
 
 void modlua_ext_lifecycle(const char *phase) {
     modlua_ent_lifecycle(phase);   /* [luaent] */
     modlua_sys_lifecycle(phase);   /* [luasys] */
+    modlua_body_lifecycle(phase);  /* [bodies] */
     /* by "ready" the registries are frozen and the mods' blocks have their ids ("init" runs before the blocks are
      * registered): the tiles' blocks are known; tile types with a render draw */
     if (!strcmp(phase, "ready")) {
@@ -2452,7 +2403,9 @@ void modlua_ext_lifecycle(const char *phase) {
 }
 
 void modlua_ext_close(void) {
+    modlua_view_close();  /* sc.view and sc.lod: back to vanilla's */
     modlua_sys_close();   /* [luasys] */
+    modlua_body_close();  /* [bodies] */
     modlua_ent_close();   /* [luaent] */
     g_tile_count = 0;
     g_tile_provider = -1;
@@ -2464,11 +2417,9 @@ void modlua_ext_close(void) {
     g_remote_tiles = 0;
     g_models_hooked = 0;
     g_core_phase = 0;
-    for (int i = 0; i < 8; i++) g_cache_name[i] = NULL;
 }
 
 /* ================================================================== [luaent] what mod_lua_ent.c shares of this file */
-int  modlua_run_as(const char *mod, World *w, int nargs, int nres) { return run_as(mod, w, nargs, nres); }
 void modlua_push_nbt(lua_State *ls, const Nbt *t) { push_nbt(ls, t); }
 Nbt *modlua_to_nbt(lua_State *ls, int idx, const char *name) { return to_nbt(ls, idx, name, 0); }
 void modlua_push_props(lua_State *ls, BState s) { push_props(ls, s); }
@@ -2480,7 +2431,6 @@ int  modlua_tile_get_obj(World *w, int x, int y, int z) { return tile_get_obj(w,
 World *modlua_tile_world(lua_State *ls, int idx) { return tile_world(ls, idx); }
 void modlua_tile_pos(lua_State *ls, int idx, int *x, int *y, int *z) { tile_pos(ls, idx, x, y, z); }
 void modlua_push_tile_mt(void) { reg_get(&K_TILE_MT); }
-void modlua_ctx_entity(Entity *e, const char *field) { ctx_entity(e, field); }
 
 #else
 

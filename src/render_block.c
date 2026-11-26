@@ -1,13 +1,8 @@
 /* render_block.c - BlockRendererDispatcher.renderBlock, BlockModelRenderer (renderModelSmooth / renderModelFlat,
  * AmbientOcclusionFace, EnumNeighborInfo, VertexTranslations, fillQuadBounds) and BlockFluidRenderer.renderFluid
- * from 1.12.2, writing into CPU chunk meshes (RMesh), plus the immediate-mode model helpers from render.h.
- *
- * Internal exports (used by render_chunks.c):
- *   int  blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
- *   int  blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok);
- *   void blockrender_reset_cache(void);
- * Needs from render_chunks.c:
- *   const uint8_t *chunks_lightmap_table(void);
+ * from 1.12.2, writing into CPU chunk meshes (RMesh), plus the immediate-mode model helpers from render.h. The
+ * section-mesh half (blockrender_block, blockrender_block_hidden, blockrender_reset_cache, for render_chunks.c) is
+ * declared in render.h with the rest of the section-mesh internals.
  */
 #include "render.h"
 #include "render_gl.h"
@@ -17,34 +12,28 @@
 #include <string.h>
 #include <math.h>
 
-/* ---- keep in sync with render_util.c / render_chunks.c ---- */
-typedef struct RVAttr { float sky, blk; uint8_t r, g, b, a; } RVAttr;
-typedef struct RMesh { Vertex *v; RVAttr *a; int count, cap; } RMesh;
-
-void rmesh_reserve(RMesh *m, int extra);
-void rmesh_push(RMesh *m, float x, float y, float z, float u, float v,
-                uint8_t r, uint8_t g, uint8_t b, uint8_t a, float sky, float blk);
-void lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
-int  render_packed_light(World *w, BState s, int x, int y, int z);
-const uint8_t *chunks_lightmap_table(void);
-
-int  blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
-int  blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok);
-void blockrender_reset_cache(void);
-int  models_get_state_sets(BState s, const ModelVariantSet **out, int max);       /* model.c */
-extern const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);   /* model.c */
+/* a hook pointer (mods.h, defined in model.c), declared here so that the block renderer needs nothing of mods.h */
+extern const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);
 
 #define MAX_PARTS 32
 
 /* ======================================================================== small helpers */
 
 static BState st(World *w, int x, int y, int z) { return world_get_state(w, x, y, z); }
-static float ao_value_at(World *w, int x, int y, int z) {
-    BState s = st(w, x, y, z);
+/* the state at x, y, z from the mesh build's section cache when it is installed (sc, from world_section_cache_for:
+ * the same answer world_get_state gives) */
+static inline BState stc(const WorldSectionCache *sc, World *w, int x, int y, int z) {
+    int i = sc ? world_scache_index(sc, x, y, z) : -1;
+    return i >= 0 ? sc->state[i] : world_get_state(w, x, y, z);
+}
+static float ao_value_at(const WorldSectionCache *sc, World *w, int x, int y, int z) {
+    BState s = stc(sc, w, x, y, z);
     const Block *b = bs_block(s);
     return b->cls->ao_light_value(b, s);
 }
-static int translucent_at(World *w, int x, int y, int z) { return (bs_block(st(w, x, y, z))->flags & BF_TRANSLUCENT) != 0; }
+static int translucent_at(const WorldSectionCache *sc, World *w, int x, int y, int z) {
+    return (bs_block(stc(sc, w, x, y, z))->flags & BF_TRANSLUCENT) != 0;
+}
 
 /* FaceBakery.getFaceShadeColor: vertex colour byte baked into the quad */
 static int face_shade_byte(Facing f) {
@@ -173,46 +162,47 @@ static int vertex_brightness(int n, int n2, int n3, int n4, float f, float f2, f
     return n5 << 16 | n6;
 }
 
-static void ao_update(AOFace *ao, World *w, BState s, int x, int y, int z, Facing face, const float *farr, int flag0, int flag1) {
+static void ao_update(AOFace *ao, const WorldSectionCache *sc, World *w, BState s, int x, int y, int z, Facing face,
+                      const float *farr, int flag0, int flag1) {
     int dx = FACE_DX[face], dy = FACE_DY[face], dz = FACE_DZ[face];
     int px = flag0 ? x + dx : x, py = flag0 ? y + dy : y, pz = flag0 ? z + dz : z;
     const uint8_t *cn = AO_CORNERS[face];
     int cx[4], cy[4], cz[4];
     for (int i = 0; i < 4; i++) { cx[i] = px + FACE_DX[cn[i]]; cy[i] = py + FACE_DY[cn[i]]; cz[i] = pz + FACE_DZ[cn[i]]; }
-    int n5 = render_packed_light(w, s, cx[0], cy[0], cz[0]);
-    int n6 = render_packed_light(w, s, cx[1], cy[1], cz[1]);
-    int n7 = render_packed_light(w, s, cx[2], cy[2], cz[2]);
-    int n8 = render_packed_light(w, s, cx[3], cy[3], cz[3]);
-    float f5 = ao_value_at(w, cx[0], cy[0], cz[0]);
-    float f6 = ao_value_at(w, cx[1], cy[1], cz[1]);
-    float f7 = ao_value_at(w, cx[2], cy[2], cz[2]);
-    float f8 = ao_value_at(w, cx[3], cy[3], cz[3]);
-    int bl = translucent_at(w, cx[0] + dx, cy[0] + dy, cz[0] + dz);
-    int bl2 = translucent_at(w, cx[1] + dx, cy[1] + dy, cz[1] + dz);
-    int bl3 = translucent_at(w, cx[2] + dx, cy[2] + dy, cz[2] + dz);
-    int bl4 = translucent_at(w, cx[3] + dx, cy[3] + dy, cz[3] + dz);
+    int n5 = render_packed_light_sc(sc, w, s, cx[0], cy[0], cz[0]);
+    int n6 = render_packed_light_sc(sc, w, s, cx[1], cy[1], cz[1]);
+    int n7 = render_packed_light_sc(sc, w, s, cx[2], cy[2], cz[2]);
+    int n8 = render_packed_light_sc(sc, w, s, cx[3], cy[3], cz[3]);
+    float f5 = ao_value_at(sc, w, cx[0], cy[0], cz[0]);
+    float f6 = ao_value_at(sc, w, cx[1], cy[1], cz[1]);
+    float f7 = ao_value_at(sc, w, cx[2], cy[2], cz[2]);
+    float f8 = ao_value_at(sc, w, cx[3], cy[3], cz[3]);
+    int bl = translucent_at(sc, w, cx[0] + dx, cy[0] + dy, cz[0] + dz);
+    int bl2 = translucent_at(sc, w, cx[1] + dx, cy[1] + dy, cz[1] + dz);
+    int bl3 = translucent_at(sc, w, cx[2] + dx, cy[2] + dy, cz[2] + dz);
+    int bl4 = translucent_at(sc, w, cx[3] + dx, cy[3] + dy, cz[3] + dz);
     float f4, f3, f2, f;
     int n4, n3, n2, n;
     const int c2 = cn[2], c3 = cn[3];
     if (bl3 || bl) {
         int qx = cx[0] + FACE_DX[c2], qy = cy[0] + FACE_DY[c2], qz = cz[0] + FACE_DZ[c2];
-        f4 = ao_value_at(w, qx, qy, qz); n4 = render_packed_light(w, s, qx, qy, qz);
+        f4 = ao_value_at(sc, w, qx, qy, qz); n4 = render_packed_light_sc(sc, w, s, qx, qy, qz);
     } else { f4 = f5; n4 = n5; }
     if (bl4 || bl) {
         int qx = cx[0] + FACE_DX[c3], qy = cy[0] + FACE_DY[c3], qz = cz[0] + FACE_DZ[c3];
-        f3 = ao_value_at(w, qx, qy, qz); n3 = render_packed_light(w, s, qx, qy, qz);
+        f3 = ao_value_at(sc, w, qx, qy, qz); n3 = render_packed_light_sc(sc, w, s, qx, qy, qz);
     } else { f3 = f5; n3 = n5; }
     if (bl3 || bl2) {
         int qx = cx[1] + FACE_DX[c2], qy = cy[1] + FACE_DY[c2], qz = cz[1] + FACE_DZ[c2];
-        f2 = ao_value_at(w, qx, qy, qz); n2 = render_packed_light(w, s, qx, qy, qz);
+        f2 = ao_value_at(sc, w, qx, qy, qz); n2 = render_packed_light_sc(sc, w, s, qx, qy, qz);
     } else { f2 = f6; n2 = n6; }
     if (bl4 || bl2) {
         int qx = cx[1] + FACE_DX[c3], qy = cy[1] + FACE_DY[c3], qz = cz[1] + FACE_DZ[c3];
-        f = ao_value_at(w, qx, qy, qz); n = render_packed_light(w, s, qx, qy, qz);
+        f = ao_value_at(sc, w, qx, qy, qz); n = render_packed_light_sc(sc, w, s, qx, qy, qz);
     } else { f = f6; n = n6; }
-    int n9 = render_packed_light(w, s, x, y, z);
-    if (flag0 || !blk_opaque(st(w, x + dx, y + dy, z + dz))) n9 = render_packed_light(w, s, x + dx, y + dy, z + dz);
-    float f9 = flag0 ? ao_value_at(w, px, py, pz) : ao_value_at(w, x, y, z);
+    int n9 = render_packed_light_sc(sc, w, s, x, y, z);
+    if (flag0 || !blk_opaque(stc(sc, w, x + dx, y + dy, z + dz))) n9 = render_packed_light_sc(sc, w, s, x + dx, y + dy, z + dz);
+    float f9 = flag0 ? ao_value_at(sc, w, px, py, pz) : ao_value_at(sc, w, x, y, z);
     const uint8_t *vt = AO_VT[face];
     float f10 = (f8 + f5 + f3 + f9) * 0.25f;
     float f11 = (f7 + f5 + f4 + f9) * 0.25f;
@@ -251,6 +241,7 @@ typedef struct BlockCtx {
     int tint_cached, tint_color;
     int tint_index_cached;
     int full_cube;
+    const WorldSectionCache *sc;   /* the build's section cache, read directly (NULL: the world calls) */
 } BlockCtx;
 
 int g_anaglyph_enable;   /* EntityRenderer.anaglyphEnable (set each frame from the option) */
@@ -300,7 +291,7 @@ static void emit_quad(BlockCtx *c, const BakedQuad *q, const int *bright, const 
 static void quads_smooth(BlockCtx *c, const BakedQuad *q, float *farr, AOFace *ao) {
     int flag0 = 0, flag1 = 0;
     fill_quad_bounds(c->full_cube, q, farr, &flag0, &flag1);
-    ao_update(ao, c->w, c->s, c->x, c->y, c->z, q->face, farr, flag0, flag1);
+    ao_update(ao, c->sc, c->w, c->s, c->x, c->y, c->z, q->face, farr, flag0, flag1);
     float tr = 1.0f, tg = 1.0f, tb = 1.0f;
     if (q->tint_index >= 0) quad_tint(c, q, &tr, &tg, &tb);
     emit_quad(c, q, ao->bright, ao->mul, q->tint_index >= 0, tr, tg, tb);
@@ -310,8 +301,8 @@ static void quads_flat(BlockCtx *c, const BakedQuad *q, int light, int general) 
     if (general) {
         int flag0 = 0, flag1 = 0;
         fill_quad_bounds(c->full_cube, q, NULL, &flag0, &flag1);
-        if (flag0) light = render_packed_light(c->w, c->s, c->x + FACE_DX[q->face], c->y + FACE_DY[q->face], c->z + FACE_DZ[q->face]);
-        else light = render_packed_light(c->w, c->s, c->x, c->y, c->z);
+        if (flag0) light = render_packed_light_sc(c->sc, c->w, c->s, c->x + FACE_DX[q->face], c->y + FACE_DY[q->face], c->z + FACE_DZ[q->face]);
+        else light = render_packed_light_sc(c->sc, c->w, c->s, c->x, c->y, c->z);
     }
     int br[4] = {light, light, light, light};
     float tr = 1.0f, tg = 1.0f, tb = 1.0f;
@@ -347,7 +338,7 @@ static int render_model(BlockCtx *c, const BakedModel **parts, int np, int smoot
             if (!have_bb) { bb = c->b->cls->bounding_box(c->b, c->s, c->w, c->x, c->y, c->z); have_bb = 1; }
             if (!block_default_side_with_box(&bb, c->w, c->x, c->y, c->z, (Facing)f)) continue;
         } else if (!c->b->cls->should_side_render(c->b, c->s, c->w, c->x, c->y, c->z, (Facing)f)) continue;
-        int light = use_ao ? 0 : render_packed_light(c->w, c->s, c->x + FACE_DX[f], c->y + FACE_DY[f], c->z + FACE_DZ[f]);
+        int light = use_ao ? 0 : render_packed_light_sc(c->sc, c->w, c->s, c->x + FACE_DX[f], c->y + FACE_DY[f], c->z + FACE_DZ[f]);
         for (int p = 0; p < np; p++)
             for (int i = 0; i < parts[p]->quad_count; i++) {
                 const BakedQuad *q = &parts[p]->quads[i];
@@ -371,7 +362,11 @@ static int render_model(BlockCtx *c, const BakedModel **parts, int np, int smoot
 static int g_spr_cached;
 static int g_spr_water[2], g_spr_lava[2], g_spr_overlay;
 
-void blockrender_reset_cache(void) { g_spr_cached = 0; }
+void blockrender_reset_cache(void) {
+    g_spr_cached = 0;
+    const char *e = getenv("SC_MESHDIRECT");   /* read here, where no build runs (render_chunks.c: apply_settings) */
+    g_mesh_direct = !(e && !strcmp(e, "0"));
+}
 
 static const Sprite *sprite_or_missing(int idx) {
     const Sprite *sp = idx >= 0 ? models_sprite(idx) : NULL;
@@ -561,6 +556,7 @@ int blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, 
     c.by = (float)((double)y + off.y - (double)oy);
     c.bz = (float)((double)z + off.z - (double)oz);
     c.full_cube = c.b->cls->is_full_cube(c.b, s);
+    c.sc = g_mesh_direct ? world_section_cache_for(w) : NULL;
     return render_model(&c, parts, np, smooth);
 }
 

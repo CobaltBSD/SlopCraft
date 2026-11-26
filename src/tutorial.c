@@ -24,8 +24,6 @@
 
 #define SECT "\xC2\xA7"
 
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
-
 enum { ID_PLANKS_ITEM = 5, ID_LOG_ITEM = 17, ID_LEAVES_ITEM = 18, ID_LEAVES2_ITEM = 161, ID_LOG2_ITEM = 162 };
 
 typedef struct {

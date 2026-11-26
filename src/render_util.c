@@ -1,37 +1,19 @@
 /* render_util.c - GL 1.1 helpers shared by the world/GUI renderers (VertexBuf, Frustum) plus internal helpers used
  * by render_block.c / render_chunks.c: the chunk mesh builder (RMesh), CPU lightmap sampling, a monotonic clock and
- * the ChunkCache-style packed light lookup (Block.getPackedLightmapCoords and its overrides).
- *
- * Internal (not in render.h), shared by render_*.c:
- *   typedef struct RVAttr / RMesh              (duplicated verbatim in render_block.c and render_chunks.c)
- *   void   rmesh_reserve(RMesh *m, int extra);
- *   void   rmesh_push(RMesh *m, float x, float y, float z, float u, float v,
- *                     uint8_t r, uint8_t g, uint8_t b, uint8_t a, float sky, float blk);
- *   void   rmesh_free(RMesh *m);
- *   void   lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
- *   double render_now_seconds(void);
- *   int    render_packed_light(World *w, BState s, int x, int y, int z);
+ * the ChunkCache-style packed light lookup (Block.getPackedLightmapCoords and its overrides). All of it is declared in
+ * render.h, the internal half under "section meshes".
  */
 #include "render.h"
 #include "blocks_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>   /* QueryPerformanceCounter */
+#else
 #include <time.h>
 #endif
-
-/* ---- keep in sync with render_block.c / render_chunks.c ---- */
-typedef struct RVAttr { float sky, blk; uint8_t r, g, b, a; } RVAttr;
-typedef struct RMesh { Vertex *v; RVAttr *a; int count, cap; } RMesh;
-
-void   rmesh_reserve(RMesh *m, int extra);
-void   rmesh_push(RMesh *m, float x, float y, float z, float u, float v,
-                  uint8_t r, uint8_t g, uint8_t b, uint8_t a, float sky, float blk);
-void   rmesh_free(RMesh *m);
-void   lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
-double render_now_seconds(void);
-int    render_packed_light(World *w, BState s, int x, int y, int z);
 
 /* ======================================================================== VertexBuf */
 
@@ -56,8 +38,6 @@ void vb_draw(const VertexBuf *b, GLenum mode) {
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);
 }
-
-void vb_free(VertexBuf *b) { free(b->v); b->v = NULL; b->count = b->cap = 0; }
 
 /* ======================================================================== Frustum */
 
@@ -161,34 +141,49 @@ double render_now_seconds(void) {
 
 /* ======================================================================== packed light (ChunkCache semantics) */
 
+int g_mesh_direct = 1;
+
+/* sc: the mesh build's section cache (world.h world_section_cache_for), read directly inside its window - the same
+ * answers world_get_state and world_get_light_for give, without a call and a thread-local read each; NULL (any
+ * caller outside a build, or SC_MESHDIRECT=0) goes through the world calls */
+static inline BState cc_state(const WorldSectionCache *sc, World *w, int x, int y, int z) {
+    int i = sc ? world_scache_index(sc, x, y, z) : -1;
+    return i >= 0 ? sc->state[i] : world_get_state(w, x, y, z);
+}
+
 /* ChunkCache.getLightFor */
-static int cc_light_for(World *w, LightType t, int x, int y, int z) {
+static int cc_light_for(const WorldSectionCache *sc, World *w, LightType t, int x, int y, int z) {
     if (y < 0 || y >= 256) return t == LIGHT_SKY ? 15 : 0;
+    int i = sc ? world_scache_index(sc, x, y, z) : -1;
+    if (i >= 0) {
+        uint8_t v = (t == LIGHT_SKY ? sc->sky : sc->blk)[i];
+        if (v != 0xFF) return v;   /* 0xFF: not read yet (SC_LIGHTPREFILL=0), which the world call does */
+    }
     return world_get_light_for(w, t, x, y, z);
 }
 
 /* ChunkCache.getLightForExt */
-static int cc_light_ext(World *w, LightType t, int x, int y, int z) {
+static int cc_light_ext(const WorldSectionCache *sc, World *w, LightType t, int x, int y, int z) {
     if (t == LIGHT_SKY && !w->has_sky_light) return 0;
     if (y < 0 || y >= 256) return t == LIGHT_SKY ? 15 : 0;
-    BState s = world_get_state(w, x, y, z);
+    BState s = cc_state(sc, w, x, y, z);
     const Block *b = bs_block(s);
     if (b->cls->use_neighbor_brightness(b, s)) {
         int n = 0;
         for (int f = 0; f < 6; f++) {
-            int v = cc_light_for(w, t, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f]);
+            int v = cc_light_for(sc, w, t, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f]);
             if (v > n) n = v;
             if (n >= 15) return n;
         }
         return n;
     }
-    return cc_light_for(w, t, x, y, z);
+    return cc_light_for(sc, w, t, x, y, z);
 }
 
 /* ChunkCache.getCombinedLight */
-static int cc_combined(World *w, int x, int y, int z, int min_block) {
-    int sky = cc_light_ext(w, LIGHT_SKY, x, y, z);
-    int blk = cc_light_ext(w, LIGHT_BLOCK, x, y, z);
+static int cc_combined(const WorldSectionCache *sc, World *w, int x, int y, int z, int min_block) {
+    int sky = cc_light_ext(sc, w, LIGHT_SKY, x, y, z);
+    int blk = cc_light_ext(sc, w, LIGHT_BLOCK, x, y, z);
     if (blk < min_block) blk = min_block;
     return sky << 20 | blk << 4;
 }
@@ -196,11 +191,11 @@ static int cc_combined(World *w, int x, int y, int z, int min_block) {
 /* IBlockState.getPackedLightmapCoords(access, pos) for the state `s` being rendered, evaluated at x,y,z.
  * Overrides: BlockLiquid (max of pos and pos.up), BlockMagma (0xF000F0), Block default incl. the BlockSlab
  * fallback to the block below. (BlockStairs delegates to its model state, which uses the default path.) */
-int render_packed_light(World *w, BState s, int x, int y, int z) {
+int render_packed_light_sc(const WorldSectionCache *sc, World *w, BState s, int x, int y, int z) {
     const Block *b = bs_block(s);
     int id = b->id;
     if (id == ID_FLOWING_WATER || id == ID_WATER || id == ID_FLOWING_LAVA || id == ID_LAVA) {
-        int n = cc_combined(w, x, y, z, 0), n2 = cc_combined(w, x, y + 1, z, 0);
+        int n = cc_combined(sc, w, x, y, z, 0), n2 = cc_combined(sc, w, x, y + 1, z, 0);
         int n3 = n & 0xFF, n4 = n2 & 0xFF, n5 = n >> 16 & 0xFF, n6 = n2 >> 16 & 0xFF;
         return (n3 > n4 ? n3 : n4) | (n5 > n6 ? n5 : n6) << 16;
     }
@@ -208,16 +203,20 @@ int render_packed_light(World *w, BState s, int x, int y, int z) {
      * above it, below a gas */
     if (b->flags & BF_FLUID_LIGHT) {
         int dy = b->flags & BF_FLUID_LIGHT_DOWN ? -1 : 1;
-        int n = cc_combined(w, x, y, z, 0), n2 = cc_combined(w, x, y + dy, z, 0);
+        int n = cc_combined(sc, w, x, y, z, 0), n2 = cc_combined(sc, w, x, y + dy, z, 0);
         int n3 = n & 0xFF, n4 = n2 & 0xFF, n5 = n >> 16 & 0xFF, n6 = n2 >> 16 & 0xFF;
         return (n3 > n4 ? n3 : n4) | (n5 > n6 ? n5 : n6) << 16;
     }
     if (id == ID_MAGMA) return 0xF000F0;
-    int n = cc_combined(w, x, y, z, b->cls->light_value(b, s));
+    int n = cc_combined(sc, w, x, y, z, b->cls->light_value(b, s));
     if (n == 0 && b->cls->java_name && !strncmp(b->cls->java_name, "BlockSlab", 9)) {
-        BState below = world_get_state(w, x, y - 1, z);
+        BState below = cc_state(sc, w, x, y - 1, z);
         const Block *bb = bs_block(below);
-        return cc_combined(w, x, y - 1, z, bb->cls->light_value(bb, below));
+        return cc_combined(sc, w, x, y - 1, z, bb->cls->light_value(bb, below));
     }
     return n;
+}
+
+int render_packed_light(World *w, BState s, int x, int y, int z) {
+    return render_packed_light_sc(g_mesh_direct ? world_section_cache_for(w) : NULL, w, s, x, y, z);
 }

@@ -1,15 +1,17 @@
 /* gui_chat.c - GuiChat: the chat input line with sent-message history (GuiNewChat.getSentMessages), tab completion
- * (TabCompleter / ChatTabCompleter, shared with gui_command.c: the integrated server's commands_tab_complete_at in
- * single player, CPacketTabComplete on a server) and the GuiNewChat scroll position used by the HUD chat drawing.
+ * (TabCompleter / ChatTabCompleter, shared with gui_command.c: CPacketTabComplete to the server, single player's
+ * integrated one included; commands_tab_complete_at answers directly only where there is no connection at all, the
+ * tests' in-process world) and the GuiNewChat scroll position used by the HUD chat drawing.
  *
- * Lines starting with '/' run through game_run_command, anything else is sent as chat (or echoed as
- * "<Player> message" in single player). Clicking a chat component runs GuiScreen.handleComponentClick: web links
+ * Lines starting with '/' run through game_run_command, anything else is sent to the server as chat (single player
+ * too: it runs over the loopback). Clicking a chat component runs GuiScreen.handleComponentClick: web links
  * (only with "Web Links" on) go through GuiConfirmOpenLink when "Prompt on Links" is on, then to the platform opener;
  * file links (the screenshot message) open directly.
  *
- * Also NarratorChatListener: the narrator needs a text-to-speech engine, which this client does not have, so it
- * behaves like vanilla with the unsupported-platform Narrator (NarratorDummy): never active, the option reads
- * "Not available", and toggling it only shows the "Narrator Disabled / Not available" toast. */
+ * Also NarratorChatListener: the messages and the mode toasts go to narrator.c's text2speech narrator (SAPI on
+ * Windows, as vanilla's NarratorWindows; eSpeak or speech-dispatcher elsewhere); where no engine is found it is
+ * vanilla's NarratorDummy - never active, the option reads "Not available", and toggling it only shows the
+ * "Narrator Disabled / Not available" toast. */
 #include "gui_screens.h"
 #include "mods.h"
 #include "net.h"
@@ -183,7 +185,7 @@ static void tabcomp_complete(TabCompleter *tc, TextField *t) {
             tc->serial = g_net.completion_serial;
             return;
         }
-        /* the integrated server (MinecraftServer.getTabCompletions) answers at once */
+        /* no connection (a test's in-process world): MinecraftServer.getTabCompletions answers at once */
         static char words[TC_MAX][64];
         int pos[3] = {x, y, z};
         int n = commands_tab_complete_at(g, prefix, tc->has_target_block, has_pos ? pos : NULL, words, TC_MAX);
@@ -249,10 +251,10 @@ static void chat_init(Screen *s, Game *g) {
     if (d->sleep) bl_add(&d->buttons, 1, s->width / 2 - 100, s->height - 40, 200, 20, i18n("multiplayer.stopSleeping"));
 }
 
-/* GuiSleepMP.wakeFromSleep: CPacketEntityAction STOP_SLEEPING (the integrated server wakes the player) */
+/* GuiSleepMP.wakeFromSleep: CPacketEntityAction STOP_SLEEPING (the server wakes the player) */
 static void sleep_wake(Game *g) {
-    if (net_active()) net_send_entity_action(EA_STOP_SLEEPING);
-    else if (g->player && g->player->sleeping) player_wake_up_ex(g->player, 0, 1);   /* the server's STOP_SLEEPING */
+    (void)g;
+    net_send_entity_action(EA_STOP_SLEEPING);
 }
 
 static void chat_tick(Screen *s, Game *g) {
@@ -279,31 +281,20 @@ static void chat_history(ChatData *d, int dir) {
 /* [luaevents] mods.h: a Lua mod's client command (1 = it was one) */
 int (*g_mods_client_command_hook)(const char *line);
 
-/* GuiScreen.sendChatMessage(msg, addToChat) */
+/* GuiScreen.sendChatMessage(msg, addToChat). The mods' chat event and NetHandlerPlayServer.processChatMessage's
+ * "<name> message" are the server's (server_play.c), single player's integrated one included. With no connection
+ * at all - only a test's in-process world - the line is echoed the way that handler would print it. */
 static void send_message_ex(Game *g, const char *msg, int add_to_history);
 
 static void send_message_ex(Game *g, const char *msg, int add_to_history) {
-    char *replaced = NULL;
-    char buf[1100];
     if (add_to_history) add_sent(msg);
-    /* The mods' chat event, for the single-player path - the integrated server has its own call site in
-     * server_play.c for messages that arrive over a connection. A no-op with no mods loaded. */
-    if (msg[0] != '/' && !net_active()) {
-        if (!mods_event_chat(sb_player_name(), msg, &replaced)) return;
-        if (replaced) {
-            snprintf(buf, sizeof buf, "%s", replaced);
-            free(replaced);
-            msg = buf;
-        }
-    }
     /* [luaevents] ClientCommandHandler.executeCommand, before the line goes to the server: a Lua mod's client command
      * (sc.commands.register{client = true}) is run here and the server never sees it */
     if (msg[0] == '/' && g_mods_client_command_hook && g_mods_client_command_hook(msg + 1)) return;
     if (msg[0] == '/') game_run_command(g, msg);
     else if (net_active()) net_send_chat(msg);
     else if (g->player) {
-        /* NetHandlerPlayServer.processChatMessage: chat.type.text with the player's display name, formatted by its
-         * scoreboard team (commands agent) */
+        /* chat.type.text with the player's display name, formatted by its scoreboard team */
         char name[160];
         sb_display_name(&g->player->e, sb_player_name(), name, sizeof name);
         game_chat(g, "%s", i18n_fmt("chat.type.text", name, msg));
@@ -334,15 +325,17 @@ static void chat_key(Screen *s, Game *g, int key, uint32_t chr) {
         if (msg[0]) send_message(g, msg);
     } else if (key == KEY_ESCAPE) {
         game_display_screen(g, NULL);
-    } else if (key == KEY_RETURN) {
+    } else if (key == KEY_RETURN || key == 156) {
+        /* Enter or keypad Enter: sendChatMessage, then displayGuiScreen(null) - in that order, so a screen the message
+         * opens (a mod's client command) is closed again, as vanilla closes it */
         char msg[257];
         const char *p = d->input.text;
         while (*p && (unsigned char)*p <= ' ') p++;
         snprintf(msg, sizeof msg, "%s", p);
         size_t l = strlen(msg);
         while (l && (unsigned char)msg[l - 1] <= ' ') msg[--l] = 0;
-        game_display_screen(g, NULL);   /* frees this screen */
         if (msg[0]) send_message(g, msg);
+        game_display_screen(g, NULL);   /* frees this screen (or the one the message opened) */
     } else if (key == KEY_UP) {
         chat_history(d, -1);
     } else if (key == KEY_DOWN) {
@@ -532,8 +525,9 @@ static void chat_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass CHAT_CLASS = {"GuiChat", chat_init, chat_draw, chat_tick, chat_key, chat_mouse_down,
-                                       NULL, NULL, chat_wheel, chat_close, 0, chat_closed};
+static const ScreenClass CHAT_CLASS = {.name = "GuiChat", .init = chat_init, .draw = chat_draw, .tick = chat_tick,
+    .key = chat_key, .mouse_down = chat_mouse_down, .wheel = chat_wheel, .close = chat_close, .pauses_game = 0,
+    .closed = chat_closed};
 
 Screen *screen_chat(const char *initial) {
     ChatData *d = xcalloc(1, sizeof *d);
@@ -544,8 +538,9 @@ Screen *screen_chat(const char *initial) {
 }
 
 /* GuiSleepMP: GuiChat plus a "Leave Bed" button; opened by Minecraft.runTick while the player sleeps */
-static const ScreenClass SLEEP_CLASS = {"GuiSleepMP", chat_init, chat_draw, chat_tick, chat_key, chat_mouse_down,
-                                        NULL, NULL, chat_wheel, chat_close, 0, chat_closed};
+static const ScreenClass SLEEP_CLASS = {.name = "GuiSleepMP", .init = chat_init, .draw = chat_draw, .tick = chat_tick,
+    .key = chat_key, .mouse_down = chat_mouse_down, .wheel = chat_wheel, .close = chat_close, .pauses_game = 0,
+    .closed = chat_closed};
 
 Screen *screen_sleep_mp(void) {
     ChatData *d = xcalloc(1, sizeof *d);

@@ -13,11 +13,12 @@ The mode is \emph{off} unless the client is started with \flag{--ultrafps}. With
 applies: every place the mode touches asks \src{src/ultrafps.h} first, and the answer is always the vanilla value
 when the flag was not given. The other chapters describe the client in that state.
 
-\section{What it never changes}
+\section{What it changes, and what it never does}
 \label{sec:ultra-never}
 
-UltraFPS is a client-side and resource-side mode. Three things are out of its reach, and the code is arranged so that
-they cannot drift into it:
+UltraFPS is first of all a client-side and resource-side mode. Two things are out of its reach whatever its settings
+say, and a third --- the simulation --- is out of its reach unless the player turns on one of the settings that are
+allowed to touch it; the code is arranged so that none of them can drift into it:
 
 \begin{itemize}
   \item \textbf{Compatibility.} Saves are read and written by the same code in both modes; the network protocol,
@@ -26,15 +27,29 @@ they cannot drift into it:
         UltraFPS settings have a file of their own (Section~\ref{sec:ultra-start}).
   \item \textbf{World generation.} No file under \src{src/gen\_*.c} has an UltraFPS hook; terrain, structures and
         population are bit-identical, which \src{tests/test\_gen.c} keeps checking.
-  \item \textbf{The simulation.} The integrated server, the client's tick, block updates, redstone, mobs and items
-        have no hook either. Where the client makes random calls while deciding what to draw --- the particle
-        level rolls of \java{RenderGlobal.spawnParticle0} --- the UltraFPS cull comes \emph{after} them, so the
-        client's random sequence is the same whether a particle is then kept or not.
+  \item \textbf{The simulation, until it is asked for.} With Far Mob AI and Turbo Redstone at their defaults
+        (off), the integrated server, the client's tick, block updates, light, redstone, mobs and items are
+        vanilla's: those two hooks answer vanilla's way first, and nothing else in the server or the tick reads an
+        UltraFPS setting. Where the client makes random calls while deciding what to draw --- the particle level
+        rolls of \java{RenderGlobal.spawnParticle0} --- the UltraFPS cull comes \emph{after} them, so the client's
+        random sequence is the same whether a particle is then kept or not.
 \end{itemize}
 
+\paragraph{The simulation settings.} DESIGN.md allows the mode to change gameplay --- ``everything else is fair
+game'' --- and two of its settings do (Section~\ref{sec:ultra-sim}): Far Mob AI, with its Far Mob Range, and Turbo
+Redstone. The rule they follow is short. They are \emph{opt-in}: off until the player turns them on. They act
+\emph{only on the integrated server} of the client that was started with \flag{--ultrafps}: each hook asks
+\texttt{ultra\_sim\_*} (vanilla's answer whenever \texttt{g\_ultrafps} is 0) and also requires a world that is not
+a client's copy (\texttt{World.is\_remote} 0), and the dedicated server has no \flag{--ultrafps} at all. A client
+playing on a dedicated server, on another player's LAN world or on any remote server therefore changes nothing
+there, nor in its own copy of that world; a world it opens to LAN is its own integrated server, whose guests play
+under the host's settings. And they change \emph{when and in what order} the server does its work, never what is
+saved or sent: a world played with them on loads in vanilla like any other.
+
 \noindent Every hook reads the mode through one of two forms: \texttt{UF\_ON(field)}, which is 1 whenever
-\texttt{g\_ultrafps} is 0, and the \texttt{ultra\_*} accessors, each of which returns the vanilla value it is handed
-when the mode is off. A \texttt{grep} for those names over \src{src/} is therefore the complete list of what the mode
+\texttt{g\_ultrafps} is 0, and the \texttt{ultra\_*} accessors (\texttt{ultra\_sim\_*} for the simulation), each of
+which returns the vanilla value it is handed when the mode is off. A \texttt{grep} for those names over \src{src/} is
+therefore the complete list of what the mode
 can change, and is how \src{docs/parity/ultrafps.md} was made. \src{tests/test\_ultrafps.c} sets every setting to an
 extreme value, turns the mode off and checks that every accessor still answers vanilla's value; then turns it on and
 checks that they follow the settings.
@@ -62,11 +77,13 @@ the flag.
 \label{sec:ultra-screen}
 
 Under the flag, Video Settings' bottom row holds two buttons, \emph{UltraFPS Settings\dots} and \emph{Done}, 150
-pixels wide each as on vanilla's other two-button screens; without the flag it is vanilla's single Done. The
+pixels wide each as on vanilla's other two-button screens; without the flag the row is vanilla's one Done, and the
+same screen with only its last button, Memory (the memory profile, \S\ref{sec:memprofile}), is the Config of the
+``SlopCraft'' entry on the Mods screen, which opens it in both modes. The
 UltraFPS screen is built the way \java{GuiVideoSettings} is --- a \java{GuiOptionsRowList} of two 150-pixel option
 buttons and sliders a row, slot height 25, title centred at the top, Done at the bottom --- and behaves the same way:
 a button cycles forward on a click, a slider follows the mouse while it is held, Escape leaves to the game and Done
-returns to Video Settings.
+returns to Video Settings (opened from the Mods screen, both go back to it).
 
 A change applies at once where it can. Biome Blend and Mesh Copies rebuild the chunk meshes, as Graphics or Smooth
 Lighting do. Textures and Atlas Limit need the atlas stitched again, which waits for Done (a resource reload, as
@@ -80,8 +97,10 @@ They were chosen by asking where a constrained machine spends its time and memor
 control per real cost: fill rate (render scale), draw calls and vertices (distances, detail), CPU work per frame
 (chunk updates, lightmap, animations), threads, and memory (atlas, meshes, sound). The defaults are what
 \flag{--ultrafps} alone gives: every setting that changes the picture starts at vanilla's value, the two caps that
-cost nothing visible on an ordinary scene start lower, and the memory settings, which are invisible, start at their
-saving values.
+cost nothing visible on an ordinary scene start lower, the memory settings, which are invisible, start at their
+saving values, Batched Models (a rounding step at most) starts on, and the simulation settings start off. On the
+software rasteriser's front ends (tty and DRM built with src/gl\_soft.c) the clouds start off, because there every
+pixel is the CPU's.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.19\linewidth}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.55\linewidth}@{}}
 \toprule
@@ -125,6 +144,18 @@ Sound Channels    & 4--28 (28) & simultaneous non-streaming sounds; the mixer's 
 Sound Cache       & Unlimited, 8--256\,MB (32) & decoded sound kept in memory (Section~\ref{sec:ultra-memory}). \\
 Mesh Copies       & Drop, Keep (Drop) & whether the CPU copy of an opaque section mesh is kept after upload
                                         (Section~\ref{sec:ultra-memory}). \\
+Batched Models    & On, Off (On) & an entity or block entity model's parts transformed on the CPU and drawn as one
+                                        array per model render instead of a display list per part
+                                        (Section~\ref{sec:ultra-models}). \\
+Clouds            & Video Settings, Fast, Off (Off on the software rasteriser's front ends, else Video
+                    Settings) & caps the clouds at fast or leaves them out, whatever Video Settings' Clouds says. \\
+Far Mob AI        & every 1--4 ticks (every tick) & how often a far mob runs its AI's task lists;
+                                        integrated server only (Section~\ref{sec:ultra-sim}). \\
+Far Mob Range     & 16--128 blocks (48) & ``far'': this far from every player. \\
+Turbo Redstone    & On, Off (Off) & a wire network's power solved at once; integrated server only. \\
+Memory            & Low, Balanced, High (Balanced) & the memory profile, which is not UltraFPS's and is saved in
+                                        options.txt (\S\ref{sec:memprofile}); under Low the copies go whatever Mesh
+                                        Copies says, and the smaller of the two sound caps applies. \\
 \bottomrule
 \end{longtable}
 
@@ -146,18 +177,19 @@ down.
 \section{Memory}
 \label{sec:ultra-memory}
 
-UltraFPS keeps less resident in three places, all invisible:
+UltraFPS keeps less resident in three places, all invisible (the first of them is now normal mode's too):
 
 \begin{itemize}
-  \item \textbf{Mesh copies.} Normal mode keeps every section's mesh on the CPU after uploading it --- 36 bytes a
-        vertex (the \texttt{Vertex} and its \texttt{RVAttr}) --- because a fragmented region buffer is repacked
-        from those copies. Vanilla keeps none (its \java{RegionRenderCacheBuilder} buffers are reused, only the
-        translucent layer's sort state is kept). Under UltraFPS an opaque layer's copy is freed as soon as it is
-        in its region's vertex buffer, and a region is compacted on the GPU instead: every live section is copied
-        from the old buffer to its packed place with \gl{glCopyBufferSubData}. The translucent layer keeps its copy,
-        because its back-to-front sort is redone on the CPU. This needs GL~3.1's \gl{glCopyBufferSubData} and the
-        lightmap texture path (on the CPU-lightmap path the colours are rewritten from the copies); without them the
-        copies are kept whatever the setting says.
+  \item \textbf{Mesh copies.} Normal mode used to keep every section's mesh on the CPU after uploading it --- 36
+        bytes a vertex (the \texttt{Vertex} and its \texttt{RVAttr}) --- because a fragmented region buffer was
+        repacked from those copies. Vanilla keeps none (its \java{RegionRenderCacheBuilder} buffers are reused, only
+        the translucent layer's sort state is kept). An opaque layer's copy is now freed as soon as it is in its
+        region's vertex buffer, in normal mode as under UltraFPS, and a region is compacted on the GPU instead:
+        every live section is copied from the old buffer to its packed place with \gl{glCopyBufferSubData}
+        (Chapter~\ref{ch:performance}, \S\ref{sec:perf-memory}). The translucent layer keeps its copy, because its
+        back-to-front sort is redone on the CPU. This needs GL~3.1's \gl{glCopyBufferSubData} and the lightmap
+        texture path (on the CPU-lightmap path the colours are rewritten from the copies); without them the copies
+        are kept. UltraFPS's Mesh Copies: Keep keeps them anyway, as normal mode did before.
   \item \textbf{Decoded sound.} Vanilla's sound system keeps every sound it has decoded for the rest of the session;
         a long one grows towards every sound the game has. The Sound Cache setting caps the total (default
         32\,MB) and drops the least recently started sound that no channel is playing and no paused sound may
@@ -185,7 +217,8 @@ normal mode             & 273.2 / 275.2 / 275.6\,MB & 402.6--404.5\,MB & 47.2\,M
 \bottomrule
 \end{longtable}
 
-\noindent That is 44\,MB (16\,\%) less resident and 45\,MB less committed. The rest of the in-world footprint, for
+\noindent That is 44\,MB (16\,\%) less resident and 45\,MB less committed. (Measured while normal mode still kept the
+mesh copies; it no longer does, so the meshes are no longer a difference between the two.) The rest of the in-world footprint, for
 the record: the client's own chunk store (625 chunks, 3866 non-empty sections, 45.3\,MB of block and light arrays,
 which the integrated server holds a second copy of, as vanilla's does), about 41\,MB of vertices in 66\,MB of region
 buffers on the GPU, and the 73\,MB the client already has at the main menu (the GL driver, the models, the atlas, the
@@ -213,7 +246,7 @@ frames a second at the 90th percentile; frame counts per second measured the con
 render times held still where the frame counts did not, so the comparison below rests on them, and the frame counts
 are given only so that the spread is visible.
 
-\paragraph{GPU (RX~590), render distance~12, 854$\times$480.}
+\paragraph{Discrete GPU, render distance~12, 854$\times$480.}
 
 \begin{longtable}{@{}lll@{}}
 \toprule
@@ -233,7 +266,7 @@ Textures Half and Stars off. The defaults cost nothing measurable (2.47 against 
 arm); one ultra run that came out at 32\,fps was looked into with the game's own counters, and nothing of the mode's
 was doing anything in it --- no particle over the limit, no sound evicted, no change of focus --- so it is the
 machine. ``Lite'' takes 11\,\% off the CPU's frame. Render Scale on its own costs this GPU slightly more than it
-saves (+5\,\% of CPU time for the copy and the extra quad): at 854$\times$480 an RX~590 is nowhere near its fill
+saves (+5\,\% of CPU time for the copy and the extra quad): at 854$\times$480 the test GPU is nowhere near its fill
 rate, and the setting is not for it.
 
 \paragraph{Software rendering (Mesa llvmpipe).} The same binary with Mesa's \texttt{opengl32.dll} beside it
@@ -245,18 +278,153 @@ p90 4--5 against 5--6\,fps) --- a third of the frame, which is what the setting 
 rasteriser driving a large window. On geometry-bound machines the levers are Render Distance (vanilla's) and the
 distances and detail settings above.
 
+\section{Batched models}
+\label{sec:ultra-models}
+
+Vanilla draws a model part --- a \java{ModelRenderer} --- by compiling its boxes into a display list the first time it
+is drawn and then, every frame, pushing the matrix, translating to its rotation point, rotating by up to three
+angles, calling the list and popping again; a mob is ten to twenty parts, and its layers (armour, wool, the spider's
+and the enderman's eyes) draw the model again. With six hundred mobs on screen the drawing thread spent two thirds of
+its time inside the driver doing that (the research of Chapter~\ref{ch:performance}).
+
+\emph{Batched Models} (on by default) keeps vanilla's sequence of matrices but does the arithmetic itself: a model's
+\java{render} opens a batch, every part's quads are transformed on the CPU by the matrix the batch has built so far
+(rotation point, angles and offset as \java{ModelRenderer.render} applies them, and the model's own push, translate,
+rotate and scale calls, which the model files make through \texttt{mb\_*} instead of GL), their normals by that
+matrix's inverse transpose, and the whole render is drawn as one \gl{glDrawArrays} of client-side arrays under the
+modelview the renderer had set. Any other GL call inside a model's render --- the dragon's face culling, the boat's
+colour mask --- draws what was collected first. A part drawn on its own (a held item's arm, a chest lid) is a batch of
+one. Without the setting, and always in normal mode, the calls are vanilla's, one for one.
+
+What changes on screen is rounding: the vertices go through the same matrices in float, but not necessarily in the
+order the driver multiplies them. Drawn both ways in one frozen frame of the mob scene below (the script's
+\texttt{glpath modelbatch 0|1}), 31 of the 409{,}920 pixels differed by more than the one to three levels that two
+shots of the same arm differ by (a quarter to a third of the frame, sky and terrain included), all of them on mobs.
+
+\paragraph{Measured.} 600 mobs of eight kinds (cows, pigs, sheep, chickens, creepers, spiders, endermen, villagers,
+without AI) on a glass floor under the camera, render distance~8, $854\times480$, the discrete GPU, each run from a fresh
+copy of the reference world, the drawing thread's own CPU per frame (\texttt{framecpu}) over 30 settled seconds,
+three runs per arm interleaved with the order rotated:
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Arm} & \textbf{main thread, ms/frame (runs)} & \textbf{median} \\
+\midrule
+\endhead
+normal mode                         & 33.96, 33.99, 34.10 & 33.99\,ms (11\,fps) \\
+\flag{--ultrafps}, Batched Models off & 33.42, 34.32, 33.64 & 33.64\,ms (11\,fps) \\
+\flag{--ultrafps}, Batched Models on  & 26.46, 26.45, 26.80 & 26.46\,ms (16\,fps) \\
+\bottomrule
+\end{longtable}
+
+\noindent 21\,\% of the drawing thread's frame. What is left of the driver's time in that scene is mostly the
+renderers' own state changes per entity (texture, colour, lightmap coordinates, blending for the eye layers) and
+the \gl{glDrawArrays} calls themselves --- about one per model render, so roughly twice the number of mobs. Batching
+across entities would need those states per vertex; that is not done.
+
+\section{The software rasteriser's front ends}
+\label{sec:ultra-soft}
+
+On the tty and DRM front ends built with src/gl\_soft.c every pixel is the CPU's. The research found the fancy clouds
+at 18.5\,\% of such a frame, so there \emph{Clouds} starts at Off (and Video Settings everywhere else; options.txt's
+own Clouds is never touched). Measured on the tty front end (854$\times$480 rendered, render distance~8, the drawing
+thread's CPU per frame, interleaved runs): looking level at the sky, a frame took 180\,ms with fancy clouds, 136 with
+fast ones and 131 with none (27\,\% less); looking down from just below the cloud layer, where little of them is in
+view, 208, 201 and 200.
+
+The research also proposed nearest-only sampling and no fog for far terrain there. The first was already the case ---
+the block atlas magnifies with \gl{GL\_NEAREST} and src/gl\_soft.c keeps no mip levels --- and drawing the terrain
+without fog, built as a setting and measured in the downward view, took 196 against 200\,ms (2\,\% less) for terrain
+that ends at the render distance's edge instead of fading out; it was removed. That frame is geometry and per-pixel
+texturing, of which fog is a few vector operations.
+
+\section{The simulation settings}
+\label{sec:ultra-sim}
+
+Both are off by default, act only on the integrated server (Section~\ref{sec:ultra-never}) and leave saves and
+packets as they are; what they change is \emph{when} the server does work and in what order.
+
+\paragraph{Far Mob AI and Far Mob Range.} A mob farther than the range (16 to 128 blocks, default 48) from every
+player, spectators included, runs its two task lists --- \java{targetTasks.onUpdateTasks} (the target searches) and
+\java{tasks.onUpdateTasks} (goal selection, and the running goals' updates, which is where paths are asked for) ---
+only every second, third or fourth tick, the ticks spread over the mobs by entity id. Everything else of
+\java{updateEntityActionState} runs every tick: despawning, the navigator's path following, the mob's own
+\java{updateAITasks}, the move, look and jump helpers; so does all of \java{onLivingUpdate}'s physics. A far mob
+therefore keeps walking along the path it has and reacts later: it notices a target, starts or stops wandering,
+breeding, fleeing, following or attacking, and re-plans, up to $N-1$ ticks later than in vanilla, and since its AI
+draws its random numbers less often, it takes other paths. A mob farm or a contraption whose mobs are beyond the
+range from every player runs at other timings. Inside the range nothing changes.
+
+Measured on the deterministic mob harness of Chapter~\ref{ch:performance} (600 mobs of six kinds, 400 entity ticks,
+no player, so every mob is far; the thread's cycles; six interleaved runs per arm): 3.92\,G~cycles with the AI every
+tick, 3.35, 3.08 and 2.97 with it every second, third and fourth tick (15, 21 and 24\,\% less). Normal mode gave the
+same state hashes as the tree before this work (the harness itself is not perfectly repeatable in vanilla's path:
+across six runs each, both builds ended most often in the same two states), and the mobs suite checks the counts: a
+mob inside the range runs its lists every tick, one beyond it every fourth, and with the setting or the mode off,
+every tick.
+
+\paragraph{Turbo Redstone.} Vanilla recomputes one wire at a time (\java{BlockRedstoneWire.calculateCurrentChanges}):
+a wire whose power changes moves by at most one level per recomputation, sets its state and notifies the
+neighbours of itself and of its six neighbours, and every wire among those recomputes in turn --- a recursion as deep
+as the wire is long, which revisits each wire many times while power drains away. Its outcome does not depend on
+that order. A wire's power at rest is $\max(i, m-1)$, $i$ the power it gets from everything but wire (read with
+\java{canProvidePower} off, as vanilla reads it) and $m$ the highest power among the wires it connects to; and since
+the step is one level, that system has exactly one solution --- a wire above its own input needs a strictly higher
+neighbour, and the highest such wire cannot have one. Turbo Redstone computes that solution directly:
+
+\begin{itemize}
+  \item a wire told of a change first checks whether its power already is $\max(i, m-1)$; if so it does nothing,
+        which is also what vanilla's recomputation would do;
+  \item otherwise every wire connected to it is gathered (one block away horizontally, at its level or one up or
+        down; at most 8192 --- beyond that vanilla's recursion runs), each one's input read once, and the levels
+        relaxed upwards from the inputs until nothing changes (at most fifteen rounds);
+  \item the wires whose power changed are set with flag~2, as vanilla sets them, and then each changed wire and its
+        six neighbours are notified once (\java{notifyNeighborsOfStateChange}), in the order the network was
+        gathered; a wire of the network told of that finds itself at rest and stops.
+\end{itemize}
+
+\noindent Wires come to rest at exactly vanilla's levels: tests/test\_blocks.c builds a random layout of wire, raised
+wire, redstone blocks and stone twice, switches its sources sixty times, and compares every wire's power after each
+round, vanilla against Turbo; and does the same for a $32\times32$ sheet. What changes for the player is the
+transient: a wire goes straight to its final level instead of stepping through the levels between, and its
+neighbours hear of it once rather than many times, in another order. Observers, update-detecting pistons, repeaters
+and comparators that would have scheduled a tick on an intermediate level, and contraptions built on vanilla's wire
+update order (some piston doors, zero-tick pulses) can therefore behave differently.
+
+Measured: the $32\times32$ sheet fed from one corner, 20 switchings, took 147\,ms of CPU with vanilla's wire and 34
+with Turbo (tests/test\_blocks.c). In the game the same sheet, switched twice a second for 30\,s from the script, cost
+the server thread 47, 49, 47\,ms of CPU a second with vanilla's wire and 39, 38, 38 with Turbo (three interleaved runs
+each; the scene settled, 38--50): about 4.5\,ms less a switch, and with Turbo the switching no longer shows against
+the settled scene.
+
+\paragraph{Batched light: built, measured and dropped.} The research proposed a Phosphor-style queue:
+\java{World.setBlockState} queueing its \java{checkLight} instead of running it, the queue run at the next light read
+or the end of the tick. It was built (each position once, in the order queued, never during chunk loading or
+population) and measured on a harness that builds a $16\times16\times16$ stone cube in the air, takes it down, carves a
+$14\times6\times14$ room underground with nine glowstones and fills it back: 0.72 against 0.85\,G~cycles
+(15\,\% less), nearly all of it in the refill. But vanilla's \java{checkLight} only floods 17 blocks from where it
+starts and stops at any block whose light is already right. Run against a burst's final blocks, the first
+glowstone's check reaches the second glowstone, lights it and its surroundings out to the edge of its own reach, and the second
+glowstone's check then finds itself lit and floods nothing: 469 air cells of the caves beside the room stayed
+darker than their light, where vanilla --- checking each change as it happens --- left none. Batching safely needs a
+relighter that propagates without that bound, a light engine of its own; and outside such bursts there is nothing
+to batch. The setting was removed.
+
 \section{Deviations}
 \label{sec:ultra-deviations}
 
 Everything below happens only under \flag{--ultrafps}, and each item is allowed by DESIGN.md's ``UltraFPS Mode''
-section: it changes what is drawn, heard or kept in memory, never compatibility, world generation or the simulation.
+section. All but one change what is drawn, heard or kept in memory; that one changes the simulation, and only when
+the player turns it on. None changes compatibility or world generation.
 
 \begin{deviation}{UltraFPS: the picture}
 Render Scale draws the world at a fraction of the window and stretches it, bilinear. Sky, Stars, Sun \& Moon, Fog,
 Weather and Vignette leave their part of the picture out (the world border warning, and the fogs of water, lava and
 blindness, stay). Biome Blend Off colours by the block's own biome. Animated Textures Off freezes animated sprites.
-Textures and Atlas Limit lower the block atlas's resolution. Lightmap updates it every few ticks.
-Allowed under DESIGN.md's UltraFPS Mode: drawing only, off by default, nothing a world, a save or a server sees.
+Textures and Atlas Limit lower the block atlas's resolution. Lightmap updates it every few ticks. Batched Models
+draws entity models from CPU-transformed arrays (a vertex can move by a rounding step); Clouds caps or removes the
+clouds.
+Allowed under DESIGN.md's UltraFPS Mode: drawing only, nothing a world, a save or a server sees.
 \end{deviation}
 
 \begin{deviation}{UltraFPS: what is drawn how far}
@@ -271,6 +439,14 @@ Frame Cap and Unfocused Cap replace the Max Framerate slider's pacing; Chunk Upd
 the mesh work is spread over frames and threads; Sound Channels lowers the number of simultaneous sounds and Sound
 Cache drops decoded sounds that a later play decodes again.
 Allowed under DESIGN.md's UltraFPS Mode: no tick, no packet and no save changes; the tick rate stays 20\,Hz.
+\end{deviation}
+
+\begin{deviation}{UltraFPS: the simulation, when asked for}
+Far Mob AI runs a far mob's target and goal selection every second to fourth tick; Turbo Redstone sends a wire
+network straight to its resting levels with fewer, differently ordered block updates. Off by default, on the
+integrated server only.
+Allowed under DESIGN.md's UltraFPS Mode (``everything else is fair game''): worldgen and saves are untouched, a
+dedicated or remote server never runs them, and the levels wires come to rest at are vanilla's.
 \end{deviation}
 
 \begin{deviation}{UltraFPS: the screens and the Forge layer}
@@ -290,7 +466,11 @@ Allowed under DESIGN.md's UltraFPS Mode, which excludes the Forge layer by name.
   \item \textbf{No smaller vertex format.} Packing the region buffers' 32-byte vertices tighter (short positions,
         byte light coordinates) would roughly halve their size, but it belongs to the vertex pipeline and the GL
         work of the renderer, not to this mode's settings; it is listed for that work.
-  \item \textbf{Nothing in the integrated server.} Its chunk cache, entity lists and tick are the simulation.
+  \item \textbf{Nothing in the integrated server's memory.} Its chunk cache and entity lists are the
+        simulation's; the two simulation settings change when its work is done, not what it keeps.
+  \item \textbf{No batched light.} Queueing the light checks was built and dropped: it gained 15\,\% only in bursts
+        of block changes, and against a burst's final blocks vanilla's bounded checks leave cells darker than their
+        light (Section~\ref{sec:ultra-sim}).
 \end{itemize}
 
 \section{Parity tables}

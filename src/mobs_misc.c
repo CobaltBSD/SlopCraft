@@ -12,20 +12,15 @@
 #include "tile_tick.h"    /* the mods' item handlers (a hopper minecart pulls from a Forge machine) */
 #include "game.h"         /* g_game.world: the client world the moving sounds belong to */
 #include "stats.h"        /* [items] stat.useItem of a spawn egg used on a liquid */
-void maps_frame_removed(World *w, ItemStack *st, int frame_entity_id);   /* maps.c: EntityItemFrame.removeFrameFromMap */
-
-int nbt_equal(const Nbt *a, const Nbt *b);                                       /* item.c */
+#include "commands.h"
+#include "lang.h"
+#include "maps.h"
 
 static JRandom *R(Entity *e) { return &e->rand; }
 static const int FACE_OFF[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
 static int no_collide(const Entity *e) { (void)e; return 0; }
 static int yes_collide(const Entity *e) { return !e->isDead; }
 
-static void shrink_unless_creative(Entity *player, ItemStack *st) {
-    if (entity_is_creative(player)) return;
-    st->count--;
-    if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
-}
 /* ItemStack.hasDisplayName -> setCustomNameTag(getDisplayName()) (an empty name counts too) */
 static void apply_custom_name_from_stack(Entity *e, const ItemStack *st) {
     if (!st->tag) return;
@@ -328,8 +323,9 @@ static int living_sky_filter(Entity *o, void *ctx) {
 /* WorldServer.updateBlocks thunder part for one chunk; called by world_random_ticks (world.c) before the chunk's
  * ice-and-snow roll and random ticks, so the world RNG and update LCG are drawn in vanilla's order per chunk */
 void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thundering) {
-    if (!w || w->dimension != 0 || !w->has_sky_light) return;
-    if (!raining || !thundering) return;
+    /* no dimension test: a Nether or End opened in a thunderstorm keeps isRaining and isThundering (their strengths
+     * never move, world_initial_weather) and draws here as vanilla's does; isRainingAt then refuses its biomes */
+    if (!w || !raining || !thundering) return;
     {
         if (jr_next_int_n(&w->rand, 100000) != 0) return;
         w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
@@ -411,19 +407,23 @@ void area_effect_cloud_setup(Entity *c, float radius, float radius_on_use, int w
     if (radius_per_tick_mode == 1) d->radius_per_tick = -radius / (float)d->duration;
     else if (radius_per_tick_mode == 2) d->radius_per_tick = (7.0f - radius) / (float)d->duration;
 }
+/* EntityAreaEffectCloud.updateFixedColor: the colour of the potion type's effects and the custom ones together, while
+ * no Color was set (setPotion and addEffect call it) */
+static void cloud_update_color(CloudData *d) {
+    if (d->color_set) return;
+    PotionSpec sp[16];
+    Effect all[32];
+    int n = d->potion[0] ? potion_type_effects(d->potion, sp, 16) : 0;
+    for (int i = 0; i < n; i++) { all[i].potion = sp[i].potion; all[i].duration = sp[i].duration; all[i].amplifier = sp[i].amplifier; all[i].ambient = sp[i].ambient; all[i].particles = sp[i].particles; }
+    for (int i = 0; i < d->effect_count; i++) all[n++] = d->effects[i];
+    d->color = potion_color_of(all, n);
+}
 void area_effect_cloud_add_effect(Entity *c, int potion, int duration, int amplifier, int ambient, int particles) {
     CloudData *d = CD(c);
     if (d->effect_count >= 16 || potion <= 0 || potion >= EFF_COUNT) return;
     Effect *ef = &d->effects[d->effect_count++];
     ef->potion = potion; ef->duration = duration; ef->amplifier = amplifier; ef->ambient = ambient; ef->particles = particles;
-    if (!d->color_set) {
-        PotionSpec sp[16];
-        Effect all[32];
-        int n = d->potion[0] ? potion_type_effects(d->potion, sp, 16) : 0;
-        for (int i = 0; i < n; i++) { all[i].potion = sp[i].potion; all[i].duration = sp[i].duration; all[i].amplifier = sp[i].amplifier; all[i].ambient = sp[i].ambient; all[i].particles = sp[i].particles; }
-        for (int i = 0; i < d->effect_count; i++) all[n++] = d->effects[i];
-        d->color = potion_color_of(all, n);
-    }
+    cloud_update_color(d);
 }
 /* EntityAreaEffectCloud.getOwner: cached entity, else the UUID lookup */
 static Entity *cloud_owner(Entity *c) {
@@ -471,7 +471,7 @@ Entity *area_effect_cloud_from_potion(Entity *pe, const ItemStack *st) {
     d->wait_time = 10;
     d->radius_per_tick = -d->radius / (float)d->duration;
     if (st->tag) {
-        snprintf(d->potion, sizeof d->potion, "%s", nbt_string(st->tag, "Potion", ""));
+        potion_type_canonical(nbt_string(st->tag, "Potion", NULL), d->potion, sizeof d->potion);   /* setPotion */
         const Nbt *ce = nbt_get(st->tag, "CustomPotionEffects");
         for (int i = 0; ce && i < ce->count; i++) {
             Nbt *x = ce->children[i];
@@ -529,7 +529,7 @@ static void cloud_tick(Entity *e) {
     Entity *local[64], **list;
     int c;
     list = world_entities_in_aabb_alloc(w, NULL, e->bb, cloud_living_filter, NULL, local, 64, &c);
-    Entity *owner = d->owner_id ? world_entity_by_id(w, d->owner_id) : NULL;
+    Entity *owner = cloud_owner(e);   /* getOwner: the cached entity, else the OwnerUUID lookup */
     for (int i = 0; i < c; i++) {
         Entity *t = list[i];
         int already = 0;
@@ -576,21 +576,34 @@ static void cloud_read(Entity *e, const Nbt *t) {
     d->radius_per_tick = nbt_float(t, "RadiusPerTick", 0.0f);
     cloud_set_radius(e, nbt_float(t, "Radius", 0.0f));
     d->has_owner = nbt_get_uuid(t, "OwnerUUID", &d->owner_most, &d->owner_least);
+    /* the particle and its two parameters only for a Particle EnumParticleTypes knows */
     const char *pn = nbt_string(t, "Particle", NULL);
-    if (pn) for (int i = 0; i < 49; i++) if (!strcmp(PARTICLE_NAMES[i], pn)) { d->particle = i; break; }
-    d->particle_p1 = (int)nbt_int(t, "ParticleParam1", 0);
-    d->particle_p2 = (int)nbt_int(t, "ParticleParam2", 0);
+    for (int i = 0; pn && i < 49; i++)
+        if (!strcmp(PARTICLE_NAMES[i], pn)) {
+            d->particle = i;
+            d->particle_p1 = (int)nbt_int(t, "ParticleParam1", 0);
+            d->particle_p2 = (int)nbt_int(t, "ParticleParam2", 0);
+            break;
+        }
     if (nbt_has(t, "Color")) { d->color = (int)nbt_int(t, "Color", 0); d->color_set = 1; }
-    snprintf(d->potion, sizeof d->potion, "%s", nbt_string(t, "Potion", ""));
+    /* setPotion(PotionUtils.getPotionTypeFromNBT): the registry's name for it (an unknown one is empty), and the
+     * colour follows unless one was set */
+    const char *pt = nbt_string(t, "Potion", NULL);
+    if (pt) {
+        potion_type_canonical(pt, d->potion, sizeof d->potion);
+        cloud_update_color(d);
+    }
+    /* Effects replaces the list (effects.clear(), then addEffect for each that reads as a potion) */
     const Nbt *ef = nbt_get(t, "Effects");
-    for (int i = 0; ef && i < ef->count && d->effect_count < 16; i++) {
-        Nbt *x = ef->children[i];
-        Effect *o = &d->effects[d->effect_count++];
-        o->potion = (int)(nbt_int(x, "Id", 0) & 0xFF);
-        o->amplifier = (int)(int8_t)nbt_int(x, "Amplifier", 0);
-        o->duration = (int)nbt_int(x, "Duration", 0);
-        o->ambient = nbt_int(x, "Ambient", 0) != 0;
-        o->particles = nbt_has(x, "ShowParticles") ? nbt_int(x, "ShowParticles", 1) != 0 : 1;
+    if (ef && ef->type == TAG_LIST) {
+        d->effect_count = 0;
+        for (int i = 0; i < ef->count; i++) {
+            Nbt *x = ef->children[i];
+            area_effect_cloud_add_effect(e, (int)(nbt_int(x, "Id", 0) & 0xFF), (int)nbt_int(x, "Duration", 0),
+                                         (int)(int8_t)nbt_int(x, "Amplifier", 0), nbt_int(x, "Ambient", 0) != 0,
+                                         nbt_has(x, "ShowParticles") ? nbt_int(x, "ShowParticles", 1) != 0 : 1);
+        }
+        cloud_update_color(d);
     }
 }
 static void cloud_write(Entity *e, Nbt *t) {
@@ -1005,8 +1018,10 @@ static void boat_update_passenger(Entity *e, Entity *p) {
         f = idx == 0 ? 0.2f : -0.6f;
         if (p->type && (p->type->flags & ETF_ANIMAL)) f = (float)((double)f + 0.2);
     }
+    /* new Vec3d(f, 0, 0).rotateYaw(-rotationYaw * PI / 180 - PI / 2): x * cos, z = 0 * cos - x * sin, with
+     * MathHelper's table - so the front seat is ahead of the boat, along its facing */
     float ang = -e->rotationYaw * RAD - 1.5707964f;
-    double vx = (double)f * cos(ang), vz = (double)f * sin(ang);
+    double vx = (double)f * (double)mh_cos(ang), vz = -(double)f * (double)mh_sin(ang);
     entity_set_position(p, e->posX + vx, e->posY + (double)f1, e->posZ + vz);
     p->rotationYaw += d->delta_rotation;
     p->rotationYawHead += d->delta_rotation;
@@ -1041,7 +1056,6 @@ static int boat_get_float(const Entity *e, const char *k, float *o) {
     if (!strcmp(k, "boat.rocking")) { *o = 0.0f; return 1; }
     return 0;
 }
-static Entity *first_passenger(Entity *e) { return e->passenger_count ? e->passengers[0] : NULL; }
 
 static int boat_set_int(Entity *e, const char *k, int v) {
     BoatData *d = BOD(e);
@@ -1063,7 +1077,7 @@ const EntityVT BOAT_VT = {
     .construct = boat_construct, .tick = boat_tick, .attack_from = boat_attack_from, .process_interact = boat_interact,
     .solid_box = boat_solid_box, .collision_box_vs = boat_box_vs, .can_be_collided_with = yes_collide, .can_be_pushed = boat_pushable,
     .mounted_y_offset = boat_mounted, .can_fit_passenger = boat_can_fit, .update_passenger = boat_update_passenger,
-    .controlling_passenger = first_passenger, .read_nbt = boat_read, .write_nbt = boat_write, .get_int = boat_get_int,
+    .controlling_passenger = entity_first_passenger, .read_nbt = boat_read, .write_nbt = boat_write, .get_int = boat_get_int,
     .get_float = boat_get_float, .set_int = boat_set_int, .set_float = boat_set_float,
 };
 
@@ -1247,7 +1261,7 @@ static void minecart_add_loot(Entity *e, Entity *player) {
     d->loot_table[0] = 0;                        /* this.lootTable = null, before fillInventory */
     if (!size) { d->loot_seed = 0; return; }
     JRandom r;
-    jr_seed(&r, d->loot_seed != 0 ? d->loot_seed : e->world ? jr_next_long(&e->world->rand) : (int64_t)rand() << 16 ^ rand());
+    jr_seed(&r, d->loot_seed != 0 ? d->loot_seed : java_new_random_seed());   /* new Random(): never World.rand */
     d->loot_seed = 0;
     float luck = player ? (float)entity_attribute(player, ATTR_LUCK) : 0.0f;
     loot_fill_slots(table, &r, luck, d->items, size);
@@ -1498,9 +1512,6 @@ static int strncasecmp_ascii(const char *a, const char *b, size_t n) {
     return 0;
 }
 
-/* CommandBlockBaseLogic.trigger for the cart's logic: at most once per world tick (LastExecution), the cart as the
- * sender entity, SuccessCount and (while TrackOutput) LastOutput kept in the logic's NBT */
-int commands_run_logic(World *w, Entity *entity, double x, double y, double z, const char *command, char *out, int out_len);
 /* CommandBlockBaseLogic.trigger: lastExecution is the saved LastExecution only while UpdateLastExecution is set (else
  * -1); the "Searge" easter egg answers #itzlipofutzli (SuccessCount 1, no LastExecution update); otherwise LastOutput
  * is cleared, the command runs (SuccessCount; while TrackOutput the last message becomes LastOutput) and LastExecution
@@ -1718,20 +1729,6 @@ static void cart_hopper_tick(Entity *e) {
     }
 }
 
-/* Exposed for tile_tick.c: the chest / hopper minecart occupying a block, so a hopper can use it as a source or a
- * target (TileEntityHopper.getInventoryAtPosition entity part). Its slots are minecart_inventory(). */
-static int container_cart_filter(Entity *e, void *ctx) {
-    (void)ctx;
-    if (e->isDead || e->kind != ENT_VEHICLE || !e->data || !strstr(entity_type_name(e), "minecart")) return 0;
-    int mt = CAD(e)->mtype;
-    return mt == MC_CHEST || mt == MC_HOPPER;
-}
-Entity *minecart_container_at(World *w, int x, int y, int z) {
-    Entity *list[1];
-    AABB box = aabb(x, y, z, x + 1.0, y + 1.0, z + 1.0);
-    return world_entities_in_aabb(w, NULL, box, container_cart_filter, NULL, list, 1) > 0 ? list[0] : NULL;
-}
-
 /* getTeamCollisionPredicate(cart) (commands agent: scoreboard team collisionRule) */
 static int cart_team_filter(Entity *o, void *ctx) { return entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
 
@@ -1778,7 +1775,7 @@ static void cart_tick_body(Entity *e) {
     e->rotationPitch = 0.0f;
     double dx = e->prevPosX - e->posX, dz = e->prevPosZ - e->posZ;
     if (dx * dx + dz * dz > 0.001) {
-        e->rotationYaw = (float)(atan2(dz, dx) * 180.0 / M_PI);
+        e->rotationYaw = (float)(mh_atan2(dz, dx) * 180.0 / M_PI);
         if (d->in_reverse) e->rotationYaw += 180.0f;
     }
     double dy = (double)wrapf(e->rotationYaw - e->prevRotationYaw);
@@ -1883,8 +1880,8 @@ static void cart_apply_collision(Entity *e, Entity *o) {
 
 /* InventoryHelper.spawnItemStack with InventoryHelper's own static Random: a 0.1..0.9 offset, parts of 10..30 */
 static void inventory_helper_spawn(World *w, double x, double y, double z, ItemStack st) {
-    static __thread JRandom r;
-    static __thread int init;
+    static SC_THREAD_LOCAL JRandom r;
+    static SC_THREAD_LOCAL int init;
     if (!init) { jr_seed(&r, 0x5DEECE66DLL ^ 31337LL); init = 1; }
     float fx = jr_next_float(&r) * 0.8f + 0.1f, fy = jr_next_float(&r) * 0.8f + 0.1f, fz = jr_next_float(&r) * 0.8f + 0.1f;
     while (st.count > 0) {
@@ -1988,7 +1985,7 @@ static int cart_interact(Entity *e, Entity *player, int hand) {
     case MC_FURNACE: {
         ItemStack *st = living_slot(player, hand ? EQ_OFFHAND : EQ_MAINHAND);
         if (!stack_empty(st) && st->id == 263 && d->fuel + 3600 <= 32000) {
-            shrink_unless_creative(player, st);
+            stack_shrink_unless_creative(player, st);
             d->fuel += 3600;
         }
         d->push_x = e->posX - player->posX;
@@ -2007,8 +2004,6 @@ static int cart_interact(Entity *e, Entity *player, int hand) {
  * and the lock check is skipped for spectators. Once the loot has been rolled the window opens to view: clicks are
  * dropped by processClickWindow's spectator branch, and openInventory/closeInventory are no-ops on a cart anyway.
  * Returns 1 when the interaction was handled. */
-const char *i18n(const char *key);
-void player_send_status_key(Entity *player, const char *key, const char *color, int action_bar);   /* glue.c */
 int minecart_spectator_open(Entity *e, Entity *player) {
     if (!e || !e->data || !e->type || e->isDead || e->kind != ENT_VEHICLE) return 0;
     if (!strstr(entity_type_name(e), "minecart")) return 0;
@@ -2202,7 +2197,7 @@ const EntityVT MINECART_VT = {
     .attack_from = cart_attack_from,
     .process_interact = cart_interact, .apply_collision = cart_apply_collision, .fall = cart_fall, .solid_box = cart_solid_box,
     .collision_box_vs = cart_box_vs, .can_be_collided_with = yes_collide, .can_be_pushed = boat_pushable,
-    .mounted_y_offset = cart_mounted, .controlling_passenger = first_passenger, .read_nbt = cart_read, .write_nbt = cart_write,
+    .mounted_y_offset = cart_mounted, .controlling_passenger = entity_first_passenger, .read_nbt = cart_read, .write_nbt = cart_write,
     .get_int = cart_get_int, .get_float = cart_get_float, .set_int = cart_set_int, .set_float = cart_set_float,
 };
 
@@ -2431,7 +2426,7 @@ static int hang_interact(Entity *e, Entity *player, int hand) {
             d->item.count = 1;
             d->rotation = 0;
             entity_play_sound(e, "entity.itemframe.add_item", 1.0f, 1.0f);
-            shrink_unless_creative(player, st);
+            stack_shrink_unless_creative(player, st);
         }
     } else {
         entity_play_sound(e, "entity.itemframe.rotate_item", 1.0f, 1.0f);
@@ -2503,7 +2498,6 @@ static const char *hang_get_string(const Entity *e, const char *k) {
 }
 static const ItemStack *hang_display(const Entity *e) { return &HGD(e)->item; }
 static int hang_pushable(const Entity *e) { (void)e; return 0; }
-static void hang_no_fall(Entity *e, float a, float b) { (void)e; (void)a; (void)b; }
 
 static int hang_set_int(Entity *e, const char *k, int v) {
     if (!strcmp(k, "item_frame.rotation")) { HGD(e)->rotation = v & 7; return 1; }
@@ -2521,7 +2515,7 @@ const EntityVT HANGING_VT = {
     .construct = hang_construct, .tick = hang_tick, .free_data = hang_free, .attack_from = hang_attack_from,
     .hit_by_entity = hang_hit_by_entity, .process_interact = hang_interact, .read_nbt = hang_read, .write_nbt = hang_write,
     .get_int = hang_get_int, .get_string = hang_get_string, .set_int = hang_set_int, .set_stack = hang_set_stack, .display_item = hang_display, .can_be_collided_with = yes_collide,
-    .can_be_pushed = hang_pushable, .fall = hang_no_fall, .eye_height = hang_eye,
+    .can_be_pushed = hang_pushable, .fall = entity_no_fall, .eye_height = hang_eye,
 };
 
 /* ================================================================== armor stand */
@@ -2887,8 +2881,8 @@ static void firework_tick(Entity *e) {
         entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
     }
     float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-    e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * 57.29577951308232);
-    e->rotationPitch = (float)(atan2(e->motionY, (double)f) * 57.29577951308232);
+    e->rotationYaw = (float)(mh_atan2(e->motionX, e->motionZ) * 57.2957763671875);
+    e->rotationPitch = (float)(mh_atan2(e->motionY, (double)f) * 57.2957763671875);
     while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
     while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
     while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
@@ -3083,11 +3077,11 @@ static void eye_tick(Entity *e) {
     entity_base_update(e);
     e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;
     float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-    e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * 57.29577951308232);
-    e->rotationPitch = (float)(atan2(e->motionY, (double)f) * 57.29577951308232);
+    e->rotationYaw = (float)(mh_atan2(e->motionX, e->motionZ) * 57.2957763671875);
+    e->rotationPitch = (float)(mh_atan2(e->motionY, (double)f) * 57.2957763671875);
     double dx = d->tx - e->posX, dz = d->tz - e->posZ;
     float f1 = (float)sqrt(dx * dx + dz * dz);
-    float f2 = (float)atan2(dz, dx);
+    float f2 = (float)mh_atan2(dz, dx);
     double d0 = (double)f + (double)(f1 - f) * 0.0025;
     if (f1 < 1.0f) { d0 *= 0.8; e->motionY *= 0.8; }
     e->motionX = cos((double)f2) * d0;
@@ -3169,7 +3163,6 @@ static Entity *spawn_egg_creature(World *w, ItemStack *stack, double x, double y
  * [adv] Whether SpawnPotentials changes along is the logic's business (tile_tick.c tile_spawner_set_entity_id): it
  * does where spawnData is one of potentialSpawns' entries or the list is empty, and not where spawnData is an
  * object of its own, which the next resetTimer replaces with a potential again. */
-void tile_spawner_set_entity_id(World *w, int x, int y, int z, const char *rl);   /* tile_tick.c (tile_tick.h) */
 static void spawner_set_entity_id(World *w, int x, int y, int z, const ItemStack *stack) {
     Nbt *te = tile_get(w, x, y, z);
     const Nbt *et = stack->tag ? nbt_get(stack->tag, "EntityTag") : NULL;
@@ -3196,7 +3189,7 @@ int spawn_egg_right_click(World *w, Entity *player, ItemStack *stack) {
     if (!wb_contains_block(world_border(w), h.x, h.z) ||          /* World.isBlockModifiable */
         !player_can_edit(player, h.x, h.y, h.z, h.face, stack)) return -1;
     if (!spawn_egg_creature(w, stack, h.x + 0.5, h.y + 0.5, h.z + 0.5)) return 0;
-    shrink_unless_creative(player, stack);
+    stack_shrink_unless_creative(player, stack);
     stat_use_item(player, 383);   /* addStat(getObjectUseStats(this)) on SUCCESS */
     return 1;
 }
@@ -3216,7 +3209,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         /* a mob spawner's TileEntityMobSpawner takes the egg's id, and the egg is used up */
         if (BS_ID(world_get_state(w, x, y, z)) == 52 && tile_get(w, x, y, z)) {
             spawner_set_entity_id(w, x, y, z, stack);
-            shrink_unless_creative(player, stack);
+            stack_shrink_unless_creative(player, stack);
             return 1;
         }
         /* getYOffset: the top of the block collision boxes in the column from one block below the spawn position up to
@@ -3234,7 +3227,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
             free(l.boxes);
         }
         /* spawnCreature found nothing to spawn: the use still succeeds, and the egg is kept */
-        if (spawn_egg_creature(w, stack, px + 0.5, py + yoff, pz + 0.5)) shrink_unless_creative(player, stack);
+        if (spawn_egg_creature(w, stack, px + 0.5, py + yoff, pz + 0.5)) stack_shrink_unless_creative(player, stack);
         return 1;
     }
     if (id == 420) {   /* ItemLead.onItemUse: fences only */
@@ -3248,12 +3241,12 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         if (!is_rail(s)) return -1;
         int shape = rail_shape(s);
         double yo = shape >= 2 && shape <= 5 ? 0.5 : 0.0;
-        if (w->is_remote) { shrink_unless_creative(player, stack); return 1; }
+        if (w->is_remote) { stack_shrink_unless_creative(player, stack); return 1; }
         Entity *c = minecart_create(w, id, x + 0.5, y + 0.0625 + yo, z + 0.5);
         if (!c) return -1;
         apply_custom_name_from_stack(c, stack);
         world_add_entity(w, c);
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         return 1;
     }
     if (id == 321 || id == 389) {
@@ -3275,10 +3268,10 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         }
         hang_set_facing(e, face_to_hindex(face));
         if (!hang_valid_surface(e)) { entity_free(e); return -1; }
-        if (w->is_remote) { entity_free(e); shrink_unless_creative(player, stack); return 1; }
+        if (w->is_remote) { entity_free(e); stack_shrink_unless_creative(player, stack); return 1; }
         entity_play_sound(e, id == 321 ? "entity.painting.place" : "entity.itemframe.place", 1.0f, 1.0f);
         world_add_entity(w, e);
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         return 1;
     }
     if (id == 416) {
@@ -3288,7 +3281,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         if (!is_air_or_replaceable(w, px, py, pz) || !is_air_or_replaceable(w, px, py + 1, pz)) return -1;
         Entity *list[2];
         if (world_entities_in_aabb(w, NULL, aabb(px, py, pz, px + 1.0, py + 2.0, pz + 1.0), any_entity, NULL, list, 2) > 0) return -1;
-        if (w->is_remote) { shrink_unless_creative(player, stack); return 1; }
+        if (w->is_remote) { stack_shrink_unless_creative(player, stack); return 1; }
         world_set_air(w, px, py, pz);
         world_set_air(w, px, py + 1, pz);
         Entity *e = entity_create_by_name(w, "armor_stand");
@@ -3300,7 +3293,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         apply_custom_name_from_stack(e, stack);
         world_add_entity(w, e);
         world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.armorstand.place", SC_BLOCKS, 0.75f, 0.8f);
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         return 1;
     }
     if (id == 426) {
@@ -3315,13 +3308,13 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         }
         Entity *list[2];
         if (world_entities_in_aabb_parts(w, NULL, aabb(x, y + 1.0, z, x + 1.0, y + 3.0, z + 1.0), any_entity, NULL, list, 2) > 0) return -1;
-        if (w->is_remote) { shrink_unless_creative(player, stack); return 1; }
+        if (w->is_remote) { stack_shrink_unless_creative(player, stack); return 1; }
         Entity *c = entity_create_by_name(w, "ender_crystal");
         if (!c) return -1;
         entity_set_location_and_angles(c, x + 0.5, y + 1.0, z + 0.5, 0.0f, 0.0f);
         CRY(c)->show_bottom = 0;
         world_add_entity(w, c);
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         dragon_fight_try_respawn(w);                  /* ItemEndCrystal.onItemUse */
         return 1;
     }
@@ -3330,7 +3323,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         Entity *f = firework_create(w, (double)((float)x + hx), (double)((float)y + hy), (double)((float)z + hz), stack);
         if (!f) return -1;
         world_add_entity(w, f);
-        shrink_unless_creative(player, stack);
+        stack_shrink_unless_creative(player, stack);
         return 1;
     }
     return 0;

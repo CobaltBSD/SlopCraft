@@ -1,5 +1,5 @@
 /* test_integration.c - headless end-to-end check: registries, assets, model baking, world loading, player physics.
- * World: the halloween copy under build/testgame/saves (tests/testworlds.h; never 1.12.2/saves). This one wants a
+ * World: the halloween copy under build/testgame/saves (tests/testworlds.h; never the user's saves). This one wants a
  * save a real client wrote - real chunks, a real saved player - because loading one end to end is the point.
  * Pass another declared world name as the second argument to open that one instead.
  *
@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
     }
     printf("states with model locations: %d, missing models: %d\n", total, missing);
 
-    /* build/testgame only: tests never open the real 1.12.2/saves */
+    /* build/testgame only: tests never open the user's own saves */
     World *w = testworld_open(root, save);
     if (!w) return 1;
     w->read_only = 1;

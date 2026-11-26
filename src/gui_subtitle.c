@@ -9,6 +9,7 @@
 #include "gui.h"
 #include "sound.h"
 #include "textures.h"
+#include "mathx.h"   /* MathHelper.sin / cos */
 #include <math.h>
 #include <string.h>
 
@@ -60,11 +61,11 @@ typedef struct { double x, y, z; } V3;
 static V3 v3(double x, double y, double z) { V3 v = {x, y, z}; return v; }
 /* Vec3d.rotatePitch / rotateYaw */
 static V3 rot_pitch(V3 v, float a) {
-    float c = cosf(a), s = sinf(a);
+    float c = mh_cos(a), s = mh_sin(a);   /* MathHelper.cos / sin, as Vec3d has them */
     return v3(v.x, v.y * (double)c + v.z * (double)s, v.z * (double)c - v.y * (double)s);
 }
 static V3 rot_yaw(V3 v, float a) {
-    float c = cosf(a), s = sinf(a);
+    float c = mh_cos(a), s = mh_sin(a);   /* MathHelper.cos / sin, as Vec3d has them */
     return v3(v.x * (double)c + v.z * (double)s, v.y, v.z * (double)c - v.x * (double)s);
 }
 static double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }

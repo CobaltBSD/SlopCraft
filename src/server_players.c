@@ -11,9 +11,9 @@
  *   SPacketSpawnPosition, the weather packets when it is raining, and finally SPacketWindowItems for window 0
  *   (EntityPlayerMP.addSelfToInternalCraftingInventory -> Container.addListener).
  *
- * The host of a LAN world has a ServerPlayer too, with conn == NULL: it is in the player list and sees chat, but
- * nothing is sent to it and it is not in the chunk map - its own client loads and renders the world directly, and
- * putting it in the chunk map would generate the same chunks a second time, outside the client's frame budget. */
+ * The host of a single player or LAN world joins like any other client, over the loopback to the integrated server
+ * (dimension.c says the same of its travel), so every ServerPlayer is made with its connection (sv_accept_player
+ * below); the "!sp->c" tests that remain are guards, from before the host had one. */
 #include "server_internal.h"
 #include "maps.h"
 #include "commands.h"   /* commands_execute_remote: server_exec_as_owner */
@@ -21,13 +21,12 @@
 #include "mods.h"
 #include "world.h"
 #include "util.h"
+#include "advancements.h"
+#include "stats.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* game.c / player.c entry points without a public prototype */
-void game_chat(Game *g, const char *fmt, ...);
 
 /* ------------------------------------------------------------------ lookups */
 static int ci_equal(const char *a, const char *b) {
@@ -67,7 +66,7 @@ ServerPlayer *sv_player_of(const Entity *e) {
 /* ------------------------------------------------------------------ chat (PlayerList.sendMessage) */
 void sv_send_chat_json(ServerPlayer *sp, const char *json, int type) {
     if (!sp) return;
-    if (!sp->c) {                                    /* the host: straight into its own chat */
+    if (!sp->c) {                                    /* no connection to send it over: straight into the local chat */
         Game *g = g_server.g;
         char *text = net_text_format_json(json);
         if (g && type != CHAT_GAME_INFO) game_chat(g, "%s", text);
@@ -148,10 +147,6 @@ void sv_update_permission_level(ServerPlayer *sp) {
  * rather than in the single-player globals of stats.c / advancements.c, so that a LAN guest keeps its own and the
  * server thread never touches the client's.  Each module fills in its own pointer the first time it needs one;
  * this file only creates the holder and frees the three of them on logout. */
-void stats_player_free(void *table);                           /* stats.c */
-void adv_player_free(void *progress);                          /* advancements.c */
-void adv_recipe_book_player_free(void *book);                  /* advancements.c */
-
 ServerProgress *server_player_progress(const Entity *e) {
     if (!g_server.running || !e || e->kind != ENT_PLAYER) return NULL;
     ServerPlayer *sp = sv_player_of(e);
@@ -295,6 +290,7 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
     if (!w) { sv_disconnect_tr(c, "multiplayer.disconnect.generic"); return; }
     sp->p = player_create(w);
     sp->p->is_mp = 1;
+    sp->respawn_invulnerability_ticks = 60;
     sp->p->e.dimension = w->dimension;
     player_set_game_type(sp->p, g_server.game_type_override >= 0 ? g_server.game_type_override : w->info.game_type);
     /* before anything reads the save: sv_player_of has to find this player, so that its statistics, advancements
@@ -345,10 +341,12 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
     sv_send_world_border_init(sp);
     sv_send_time(sp, w);
     sv_send_spawn_position(sp, w);
-    if (w->info.raining) {
+    /* worldServer.isRaining() (the strength, not WorldInfo's flag), getRainStrength(1.0f), getThunderStrength(1.0f):
+     * the thunder strength is scaled by the rain's. A Nether or End keeps what it was given at load (sv_world_open). */
+    if ((double)w->rain_strength > 0.2) {
         sv_send_game_state(sp, 1, 0.0f);
         sv_send_game_state(sp, 7, w->rain_strength);
-        sv_send_game_state(sp, 8, w->thunder_strength);
+        sv_send_game_state(sp, 8, w->thunder_strength * w->rain_strength);
     }
     if (g_server.resource_pack_url[0]) sv_send_resource_pack(sp, g_server.resource_pack_url, g_server.resource_pack_hash);
     /* PlayerList.initializeConnectionToPlayer's tail: the recipe book, the advancements and the scoreboard */
@@ -632,8 +630,7 @@ void server_player_game_state(Entity *e, int reason, float value) {
 }
 
 /* EntityPlayerMP.setPositionAndUpdate: something outside the network layer moved this player (a command, a
- * teleport), so its client has to be told, or the next CPacketPlayer puts it back where it thought it was. The
- * host of a LAN world and single player have no connection to tell, and return here. */
+ * teleport), so its client has to be told, or the next CPacketPlayer puts it back where it thought it was. */
 void server_sync_player_position(Entity *e) {
     if (!g_server.running || !e) return;
     ServerPlayer *sp = sv_player_of(e);
@@ -646,7 +643,7 @@ void server_sync_player_position(Entity *e) {
 int server_queue_dimension_change(Entity *e, int dim) {
     if (!g_server.running) return 0;
     ServerPlayer *sp = sv_player_of(e);
-    if (!sp || !sp->c) return 0;                 /* not ours: the host travels through dimension.c */
+    if (!sp || !sp->c) return 0;                 /* not a served player: a WorldClient's, which the server moves */
     sp->has_pending_dimension = 1;
     sp->pending_dimension = dim;
     return 1;
@@ -657,6 +654,16 @@ int server_player_changing_dimension(const Entity *e) {
     if (!g_server.running || !e || e->kind != ENT_PLAYER) return 0;
     ServerPlayer *sp = sv_player_of(e);
     return sp && sp->c && sp->invulnerable_dimension_change;
+}
+
+/* EntityPlayerMP.attackEntityFrom's second test: for the first 60 ticks of a new EntityPlayerMP (the login, and
+ * recreatePlayerEntity's respawn and End exit) nothing but the void hurts it - and on a dedicated server with pvp
+ * on, a fall neither */
+int server_player_respawn_invulnerable(const Entity *e, int dmg_type) {
+    if (!g_server.running || !e || e->kind != ENT_PLAYER) return 0;
+    ServerPlayer *sp = sv_player_of(e);
+    if (!sp || !sp->c || sp->respawn_invulnerability_ticks <= 0 || dmg_type == DMG_OUT_OF_WORLD) return 0;
+    return !(g_server.dedicated && g_server.pvp && dmg_type == DMG_FALL);
 }
 
 /* Entity.changeDimension for an entity that is not a player (Entity.onEntityUpdate's portal travel, BlockEndPortal):
@@ -675,7 +682,12 @@ static double border_clamp_z(World *to, double v) {
     return clampd(v, wb_min_z(b) + 16.0, wb_max_z(b) - 16.0);
 }
 
-int sv_entity_change_dimension(Entity *e, int dim) {
+int sv_entity_change_dimension(Entity *e, int dim) { return sv_entity_change_dimension_to(e, dim, NULL); }
+
+/* the same, with the copy in the other world in *out (NULL when there is none: the journey was cancelled, the
+ * world would not open, or the copy could not be made) - the Forge bridge's Entity.changeDimension hands it back */
+int sv_entity_change_dimension_to(Entity *e, int dim, Entity **out) {
+    if (out) *out = NULL;
     if (!g_server.running || !e || e->kind == ENT_PLAYER || e->isDead) return 0;
     World *from = e->world;
     if (!from || from->is_remote || sv_world(from->dimension) != from) return 0;
@@ -705,7 +717,7 @@ int sv_entity_change_dimension(Entity *e, int dim) {
         iz = iz < -29999872 ? -29999872 : iz > 29999872 ? 29999872 : iz;
         float yaw = e->rotationYaw;
         entity_set_location_and_angles(e, (double)ix, e->posY, (double)iz, 90.0f, 0.0f);
-        world_request_chunks(to, ix >> 4, iz >> 4, 1, 64);
+        /* loads or generates every chunk its search covers, as vanilla's world.getBlockState does */
         dimension_place_in_existing_portal(to, e, yaw);
         bx = floor_i(e->posX); by = floor_i(e->posY); bz = floor_i(e->posZ);
     }
@@ -721,6 +733,11 @@ int sv_entity_change_dimension(Entity *e, int dim) {
     if (ne) {
         ne->dimension = to->dimension;
         ne->portal_cooldown = e->portal_cooldown;
+        /* copyDataFromOld: lastPortalPos, lastPortalVec and teleportDirection, which no NBT carries */
+        ne->last_portal_x = e->last_portal_x; ne->last_portal_y = e->last_portal_y; ne->last_portal_z = e->last_portal_z;
+        ne->have_last_portal = e->have_last_portal;
+        ne->portal_vec_x = e->portal_vec_x; ne->portal_vec_y = e->portal_vec_y;
+        ne->teleport_direction = e->teleport_direction;
         if (i == 1 && dim == 1) {
             bx = to->info.spawn_x; bz = to->info.spawn_z;
             world_request_chunks(to, bx >> 4, bz >> 4, 0, 16);
@@ -728,7 +745,10 @@ int sv_entity_change_dimension(Entity *e, int dim) {
         }
         /* moveToBlockPosAndAngles: the middle of the block, its own rotation */
         entity_set_location_and_angles(ne, bx + 0.5, (double)by, bz + 0.5, ne->rotationYaw, ne->rotationPitch);
-        world_add_entity(to, ne);                     /* forceSpawn: whether or not the chunk is loaded */
+        /* spawnEntity with forceSpawn: whether or not the chunk was loaded, getChunkFromChunkCoords loads it */
+        world_get_chunk(to, bx >> 4, bz >> 4);
+        world_add_entity(to, ne);
+        if (out) *out = ne;
     }
     e->isDead = 1;
     /* resetUpdateEntityTick on both worlds */
@@ -838,7 +858,13 @@ void sv_player_tick(ServerPlayer *sp) {
     /* EntityPlayerMP.onUpdate, which WorldServer.tickPlayers runs for the players in World.playerEntities - so not
      * for one the End's exit portal took out (remove_player_from_world): no digging, no spectator camera */
     int in_world = !sp->removed_from_world;
-    if (in_world) sv_dig_tick(sp);   /* EntityPlayerMP.onUpdate: interactionManager.updateBlockRemoving() first */
+    if (in_world) {
+        sv_dig_tick(sp);   /* EntityPlayerMP.onUpdate: interactionManager.updateBlockRemoving() first */
+        /* then --respawnInvulnerabilityTicks and its own hurtResistantTime countdown - a second one beside
+         * EntityLivingBase.onEntityUpdate's (player_server_tick), so a player's hit immunity lasts 10 ticks */
+        sp->respawn_invulnerability_ticks--;
+        if (sp->p->e.hurtResistantTime > 0) sp->p->e.hurtResistantTime--;
+    }
     sv_player_portal_tick(sp);
     if (in_world) sv_spectator_tick(sp);
     sv_player_sync(sp);
@@ -981,10 +1007,12 @@ static void update_time_and_weather(ServerPlayer *sp, World *w) {
     sv_send_world_border_init(sp);
     sv_send_time(sp, w);
     sv_send_spawn_position(sp, w);
-    if (w->info.raining) {
+    /* worldServer.isRaining() (the strength, not WorldInfo's flag), getRainStrength(1.0f), getThunderStrength(1.0f):
+     * the thunder strength is scaled by the rain's. A Nether or End keeps what it was given at load (sv_world_open). */
+    if ((double)w->rain_strength > 0.2) {
         sv_send_game_state(sp, 1, 0.0f);
         sv_send_game_state(sp, 7, w->rain_strength);
-        sv_send_game_state(sp, 8, w->thunder_strength);
+        sv_send_game_state(sp, 8, w->thunder_strength * w->rain_strength);
     }
 }
 
@@ -1010,7 +1038,7 @@ static void prepare_player(ServerPlayer *sp, World *to) {
  * end_exit is EntityPlayerMP.queuedEndExit - leaving the End through the exit portal rather than dying - which
  * lands in the same code with the inventory kept (recreatePlayerEntity's conqueredEnd = true). */
 void sv_respawn(ServerPlayer *sp, int end_exit) {
-    if (!sp || !sp->p || !sp->c) return;             /* the host respawns through its own client (game_respawn_player) */
+    if (!sp || !sp->p || !sp->c) return;
     Player *p = sp->p;
     World *from = p->e.world;
     /* a dead player is always recreated in dimension 0, and the bed spawn is validated against that world */
@@ -1020,12 +1048,16 @@ void sv_respawn(ServerPlayer *sp, int end_exit) {
     move_player_between_worlds(sp, from, to);
     /* the new EntityPlayerMP starts with invulnerableDimensionChange false; the End exit had set it on the old one */
     sp->invulnerable_dimension_change = 0;
+    sp->respawn_invulnerability_ticks = 60;            /* and respawnInvulnerabilityTicks 60 */
     if (end_exit) {
         /* conqueredEnd: the player keeps what it is carrying and is put at the world spawn (or its bed) */
         sp->queued_end_exit = 0;
         p->dead = 0;
         p->e.health = p->e.health > 0.0f ? p->e.health : 20.0f;
         p->e.isDead = 0;
+    } else {
+        /* a new EntityPlayerMP: copyFrom keeps lastPortalPos, lastPortalVec and teleportDirection only for keepEverything */
+        p->e.have_last_portal = 0;
     }
     /* EntityPlayer.getBedSpawnLocation with its "tile.bed.notValid" fallback, the world-spawn search, the XP and
      * inventory rules of copyFrom, and the "move up out of anything solid" loop - all of it is player_respawn,
@@ -1070,7 +1102,7 @@ void sv_change_dimension(ServerPlayer *sp, int dim) { sv_change_dimension_ex(sp,
  * it where it wants */
 /* transferEntityToWorld's clamp: 16 blocks inside the destination world's border */
 void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
-    if (!sp || !sp->p || !sp->c) return;             /* the host travels through dimension.c */
+    if (!sp || !sp->p || !sp->c) return;
     Player *p = sp->p;
     World *from = p->e.world;
     if (!from) return;
@@ -1149,12 +1181,14 @@ void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
         x = clampd((double)(int)x, -29999872.0, 29999872.0);
         z = clampd((double)(int)z, -29999872.0, 29999872.0);
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
-        world_request_chunks(to, floor_i(x) >> 4, floor_i(z) >> 4, 1, 64);
+        /* the search loads or generates every chunk within 128 blocks first, as vanilla's does; then the chunks
+         * around where the player ended up */
         dimension_place_in_portal(to, &p->e, yaw);
+        world_request_chunks(to, floor_i(p->e.posX) >> 4, floor_i(p->e.posZ) >> 4, 1, 64);
     }
     else if (dim != -1 && dim != 0 && dim != 1)
         world_request_chunks(to, floor_i(p->e.posX) >> 4, floor_i(p->e.posZ) >> 4, 1, 64);
-    p->portal.have_last = 0;
+    /* lastPortalPos / lastPortalVec / teleportDirection stay as they are (the same EntityPlayerMP travels on) */
     p->portal.time_until_portal = entity_portal_cooldown(&p->e);
 
     prepare_player(sp, to);
@@ -1209,7 +1243,7 @@ void sv_spectate_teleport(ServerPlayer *sp, Entity *target) {
  * dimension (sendPacketToAllPlayersInDimension), and rain starting or stopping to every player, as vanilla sends it. */
 void sv_weather_broadcast(World *w) {
     if (!g_server.running || !w) return;
-    int was = w->prev_rain_strength > 0.2f, is = w->rain_strength > 0.2f;
+    int was = (double)w->prev_rain_strength > 0.2, is = (double)w->rain_strength > 0.2;   /* World.isRaining */
     for (int i = 0; i < g_server.player_count; i++) {
         ServerPlayer *sp = g_server.players[i];
         if (!sp || !sp->p) continue;

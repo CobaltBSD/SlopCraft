@@ -351,6 +351,10 @@ does not protect a mob, and the nearest player is the nearest non-spectator.
         distance (spiders are exempt, \java{EntitySpider.setInWeb}).
   \item A sneaking player on the ground is kept on its edge: each horizontal component is reduced in steps of 0.05
         while the box moved by it and lowered by the step height would have nothing to stand on.
+  \item A player's box is resized at the end of every tick (\java{EntityPlayer.updateSize}): $0.6\times0.6$ gliding,
+        $0.2\times0.2$ asleep, $0.6\times1.65$ sneaking and $0.6\times1.8$ otherwise, each only when the box grown
+        from the old one's lower corner touches no block --- so a player who stops sneaking under a ceiling 1.7
+        blocks up stays 1.65 tall, and with the sneaking eye height of 1.54, until there is room.
   \item The move is clipped against the block and entity collision boxes (boats, shulkers and minecarts) in the
         order $y$, $x$, $z$.
   \item If the entity has a step height, was on the ground (or is moving down onto it) and was blocked
@@ -1594,7 +1598,9 @@ lightning does nothing to it.
 
 \section{Items, falling blocks and TNT}
 
-\paragraph{Dropped items.} \java{EntityItem} (\src{entity.c}) spawns with a random motion from \java{Math.random},
+\paragraph{Dropped items.} \java{EntityItem} (\src{entity.c}) spawns with a random motion from \java{Math.random}
+(one generator for the process, seeded from the clock at start-up as Java's is, so the first drops of two sessions
+do not fly the same way),
 5 health and a pickup delay (10 by default, 40 for a player's throw). Each tick: gravity 0.04, pushed out of solid
 blocks, drag 0.98 (times the slipperiness on the ground), a bounce of $-0.5$ on landing, and every 25 ticks or on
 entering a new block it merges with equal stacks within 0.5 blocks and jumps out of lava. It despawns at age 6000
@@ -1689,7 +1695,9 @@ its beam; destroying that crystal deals the dragon 10 damage.
 5 & sitting, flaming & breathes a dragon's-breath cloud (radius 5, 200 ticks, Instant Damage I) for 200 ticks; takes
   off after four breaths \\
 6 & sitting, scanning & turns towards a player within 20 blocks and attacks after 25 ticks; with nobody for 100 ticks
-  takes off or charges a player within 150 \\
+  takes off or charges a player within 150. As everywhere the dragon looks for a player
+  (\java{World.getNearestAttackablePlayer}), the vertical limit is compared with its \emph{square}: a player 10
+  blocks out may stand up to 100 above or below \\
 7 & sitting, attacking & growls, and after 40 ticks flames \\
 8 & charging player & dives at a player, then circles again \\
 9 & dying & flies to the podium, explodes in particles and drops its experience \\

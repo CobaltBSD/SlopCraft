@@ -722,6 +722,16 @@ void sv_userlists_load(void) {
     sv_usercache_load();
 }
 
+void sv_userlists_free(void) {
+    ServerUserList *all[] = {&g_server.ops, &g_server.whitelist, &g_server.banned_players, &g_server.banned_ips,
+                             &g_server.usercache};
+    for (int i = 0; i < (int)(sizeof all / sizeof all[0]); i++) {
+        free(all[i]->v);
+        all[i]->v = NULL;
+        all[i]->n = all[i]->cap = 0;
+    }
+}
+
 ServerUser *sv_userlist_add(ServerUserList *l) {
     if (l->n == l->cap) {
         l->cap = l->cap ? l->cap * 2 : 8;
@@ -842,7 +852,7 @@ int server_profile_by_name(const char *name, char uuid[37]) {
     uint64_t most = 0, least = 0;
     sv_offline_uuid(name, id);
     for (int i = 0; i < 8; i++) { most = most << 8 | id[i]; least = least << 8 | id[8 + i]; }
-    uuid_to_string((int64_t)most, (int64_t)least, uuid);
+    uuid_format((int64_t)most, (int64_t)least, uuid);
     sv_usercache_add(name, uuid);
     return 1;
 }

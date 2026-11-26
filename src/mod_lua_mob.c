@@ -28,17 +28,14 @@
 #include <lua.h>
 #include <lualib.h>
 #include "mod_lua_internal.h"
+#include "server_internal.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-World *sv_world(int dim);                  /* server_net.c */
-int server_is_running(void);
-
 static const char K_MOBS = 0;        /* "mod:name" -> {ai = fn, animate = fn, mod} */
 static const char K_TASKS = 0;       /* handle -> {def = table, self = table, mod, id, dim} */
-static const char K_ORIG = 0;        /* sc.entities.register as mod_lua.c made it */
 
 static Entity *g_constructing;       /* the mob whose initEntityAI is running: not in its world yet */
 static int g_task_next = 1, g_task_live;
@@ -89,7 +86,7 @@ static int task_call(Entity *e, AITask *t, const char *fn, int def) {
             snprintf(mod, sizeof mod, "%s", tstr(L, entry, "mod", ""));
             push_entity(L, e);
             lua_getfield(L, entry, "self");
-            if (modlua_run_as(mod, e->world, 2, 1) && !lua_isnil(L, -1)) r = lua_toboolean(L, -1);
+            if (run_as(mod, e->world, 2, 1) && !lua_isnil(L, -1)) r = lua_toboolean(L, -1);
         }
     }
     lua_settop(L, top);
@@ -352,7 +349,7 @@ static void lua_mob_created(const ModEntityDef *d, Entity *e) {
             Entity *saved = g_constructing;
             g_constructing = e;
             push_entity(L, e);
-            modlua_run_as(d->mod, e->world, 1, 0);
+            run_as(d->mod, e->world, 1, 0);
             g_constructing = saved;
         } else lua_pop(L, 1);
     }
@@ -664,7 +661,7 @@ static void mob_frame(void *ctx, int passes, float partial, int width, int heigh
             lua_pushnumber(L, rl_swing_progress(e, partial)); lua_setfield(L, -2, "swing_progress");
             lua_pushboolean(L, ent_is_child(e)); lua_setfield(L, -2, "child");
             lua_pushinteger(L, e->hurtTime); lua_setfield(L, -2, "hurt_time");
-            modlua_run_as(mod, w, 3, 0);
+            run_as(mod, w, 3, 0);
         }
         /* what the function left in the pose table, read back - raw and without raising ([luaevents]: the pose is
          * the mod's table, and pose.claw.rx = "x" ended the process from here, outside any protected call) */
@@ -681,8 +678,9 @@ static void mob_frame(void *ctx, int passes, float partial, int width, int heigh
     mods_unlock();
 }
 
-/* sc.entities.register: a model table and an ai function are this file's; the rest is mod_lua.c's as it was */
-static int l_entity_register(lua_State *ls) {
+/* sc.entities.register (registered in mod_lua.c): a model table and an ai function are this file's; the rest is
+ * mod_lua.c's modlua_l_entity_register, as it was */
+int modlua_mob_l_entity_register(lua_State *ls) {
     luaL_checktype(ls, 1, LUA_TTABLE);
     const char *name = tstr(ls, 1, "name", "");
     LuaModelDef *md = NULL;
@@ -703,12 +701,7 @@ static int l_entity_register(lua_State *ls) {
         lua_insert(ls, -2);
         lua_rawset(ls, -4);
     }
-    int copy = lua_gettop(ls);
-    reg_get(&K_ORIG);
-    lua_getfield(ls, -1, "entity_register");
-    lua_remove(ls, -2);
-    lua_pushvalue(ls, copy);
-    lua_call(ls, 1, 1);
+    modlua_call_c(ls, modlua_l_entity_register, 1, 1);   /* mod_lua.c's, on the copy */
     const char *full = lua_tostring(ls, -1);
     if (md) {
         g_models = xrealloc(g_models, sizeof *g_models * (size_t)(g_model_count + 1));
@@ -736,19 +729,11 @@ void modlua_mob_open(void) {
         {"stop", l_ai_stop}, {"no_path", l_ai_no_path}, {"look_at", l_ai_look_at}, {NULL, NULL}};
     lua_newtable(L); reg_set(&K_MOBS);
     lua_newtable(L); reg_set(&K_TASKS);
-    lua_newtable(L); reg_set(&K_ORIG);
     lua_getglobal(L, "sc");
     lua_newtable(L);
-    for (const luaL_Reg *r = AI_F; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, AI_F);
     lua_setfield(L, -2, "ai");
-    lua_getfield(L, -1, "entities");
-    reg_get(&K_ORIG);
-    lua_getfield(L, -2, "register");
-    lua_setfield(L, -2, "entity_register");
     lua_pop(L, 1);
-    lua_pushcfunction(L, l_entity_register);
-    lua_setfield(L, -2, "register");
-    lua_pop(L, 2);
     g_mods_lua_entity_created_hook = lua_mob_created;
     g_mods_entity_render_hook = lua_mob_renderer;
     ModDrawHooks h;

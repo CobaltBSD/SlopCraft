@@ -15,50 +15,28 @@
  * the origin, like vanilla's RenderGlobal); each section is drawn with glTranslatef(origin - camera). The Frustum
  * passed in must therefore be built (frustum_from_gl) with that same camera-relative modelview.
  *
- * Internal exports:
- *   const uint8_t *chunks_lightmap_table(void);
- *   int chunks_debug_build_section(World *w, int cx, int sy, int cz, int layer_quad_counts[LAYER_COUNT]);
- *   int chunks_debug_vertex(int layer, int index, float out[10]);   x,y,z,u,v,r,g,b,sky,blk of the last debug build
- *   int chunks_debug_resort(int cx, int sy, int cz, double cam_x, double cam_y, double cam_z);
+ * The internal exports (chunks_lightmap_table for render_block.c, the chunks_debug_* entry points for the tests) are
+ * declared in render.h, and so is what this file uses of render_util.c and render_block.c (RMesh and the section
+ * mesher).
  */
 #include "render.h"
 #include "blocks_internal.h"
 #include "platform.h"   /* plat_gl_proc for the vertex buffer entry points */
 #include "options.h"
 #include "ultrafps.h"   /* UltraFPS: builder threads, uploads per frame, biome blend, mesh copies */
+#include "memprofile.h" /* the memory profile: mesh copies (low), the prefetch and the parked columns (high) */
 #include "render_gl.h"   /* UltraFPS: the GLSL terrain program and its vertex */
 #include "render_shader.h"   /* gl_caps: which of the entry points below the GL really has */
+#include "sc_thread.h"  /* the chunk batcher's threads, queue lock and condition variable */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <limits.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <pthread.h>
-#include <unistd.h>
+#ifndef _WIN32
 #include <time.h>       /* clock_gettime(CLOCK_THREAD_CPUTIME_ID) for SC_MESHLOG */
 #endif
-
-/* ---- keep in sync with render_util.c / render_block.c ---- */
-typedef struct RVAttr { float sky, blk; uint8_t r, g, b, a; } RVAttr;
-typedef struct RMesh { Vertex *v; RVAttr *a; int count, cap; } RMesh;
-
-void   rmesh_reserve(RMesh *m, int extra);
-void   rmesh_free(RMesh *m);
-void   lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
-double render_now_seconds(void);
-int    blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
-int    blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok);
-void   blockrender_reset_cache(void);
-void   render_colors_set_biome_blend(int enabled);
-
-const uint8_t *chunks_lightmap_table(void);
-int chunks_debug_build_section(World *w, int cx, int sy, int cz, int layer_quad_counts[LAYER_COUNT]);
-int chunks_debug_vertex(int layer, int index, float out[10]);
 
 /* ======================================================================== state */
 
@@ -74,21 +52,25 @@ typedef struct FaceGroup { int start, count; float plane_min, plane_max; } FaceG
 static float g_eye_height;
 void chunks_set_eye_height(float eye) { g_eye_height = eye; }
 
+/* The fields are in the order the per-frame passes read them, not in the order they were added: the visibility
+ * walk touches some 20 000 sections a walk at render distance 32, once each (walk_settle: renderInfos' place, and
+ * the copies walk_capture takes of built, vis, the layer counts and arena offsets), so those sit together in the
+ * first lines of the struct's 600-odd bytes instead of at either end of it. */
 typedef struct Section {
     uint8_t built, dirty;
     uint8_t queued;        /* a build for this section is in the batcher's queue or running */
+    uint8_t vbo_ok[LAYER_COUNT];       /* uploaded and current */
+    uint8_t lite;          /* built with the far ring's reduced detail (g_far_lite): rebuilt in full near the camera */
+    uint64_t vis;          /* SetVisibility: bit (from * 6 + to) set when faces connect through the section */
+    int walked;            /* the walk (g_walk_no) that put it in renderInfos */
+    int walk_idx;          /* and its place in renderInfos */
     RMesh layer[LAYER_COUNT];
-    FaceGroup group[LAYER_COUNT][7];
-    int lm_rev[LAYER_COUNT];
     /* RenderChunk's uploaded geometry: where the layer's vertices sit in its region's vertex buffer (see the arena
      * section). Every layer is uploaded, the translucent one included: when its sort is redone (resort_translucent)
      * its range is rewritten, which is what vanilla's RESORT_TRANSPARENCY task does. */
     int arena_off[LAYER_COUNT], arena_cnt[LAYER_COUNT];
-    uint8_t vbo_ok[LAYER_COUNT];       /* uploaded and current */
-    uint64_t vis;          /* SetVisibility: bit (from * 6 + to) set when faces connect through the section */
-    int frame;             /* last BFS frame that reached this section */
-    int walked;            /* the walk (g_walk_no) that put it in renderInfos */
-    int walk_idx;          /* and its place in renderInfos */
+    FaceGroup group[LAYER_COUNT][7];
+    int lm_rev[LAYER_COUNT];
 } Section;
 
 /* ARB_vertex_buffer_object, resolved at run time. Without it every visible section re-specifies its vertex array
@@ -115,6 +97,47 @@ typedef void (APIENTRY *PFNCopyBufferSubData)(GLenum, GLenum, ptrdiff_t, ptrdiff
 static PFNCopyBufferSubData p_copy_buffer_sub_data;   /* GL 3.1: growing a region buffer without re-uploading it */
 #define SC_COPY_READ_BUFFER 0x8F36
 static int g_vbo_ok;
+/* the shared vertex buffer of the region arenas ("onebuffer", see the arena section) */
+static int g_pool_on;                /* the arenas are ranges of g_pool_buf */
+static int g_pool_draw = 1;          /* the "onebuffer" switch: one bind and one set of pointers a layer */
+static GLuint g_pool_buf;
+static GLuint g_ptr_buf;             /* the buffer the terrain's vertex pointers were last set into, 0 none */
+
+/* The region buffers' vertex format (see the arena section), decided once in vbo_init: the buffers are in one format
+ * for the whole session. GV_16 is UltraFPS's TerrainVertex16 (the GLSL program), GV_28 GpuVertex, GV_32 the
+ * float-light GpuVertex32 that SC_VERTEX28=0 keeps for the comparison. */
+enum { GV_32, GV_28, GV_16 };
+static int g_gv_fmt = GV_28;
+/* the batcher threads write the region buffers' vertices (mesh_pack) instead of the game thread converting them in
+ * arena_write: GV_28 and GV_16 with the lightmap texture (the colours are then the unlit ones, which the build
+ * already has), and region buffers to put them in */
+static int g_gv_direct;
+static size_t gv_size(void);
+/* the staging ring the batcher threads write finished meshes into (see ring_alloc), persistently mapped */
+#define RING_BYTES ((size_t)32 << 20)
+static GLuint g_ring_buf;
+static uint8_t *g_ring_map;
+/* GL 4.4: buffer storage mapped for good, and fences (persist_init) - for the staging ring */
+#define SC_MAP_WRITE_BIT 0x0002
+#define SC_MAP_PERSISTENT_BIT 0x0040
+#define SC_MAP_COHERENT_BIT 0x0080
+#define SC_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#define SC_SYNC_FLUSH_COMMANDS_BIT 0x0001
+#define SC_ALREADY_SIGNALED 0x911A
+#define SC_CONDITION_SATISFIED 0x911C
+typedef struct ScSync *ScSync;  /* GLsync */
+typedef void (APIENTRY *PFNBufferStorage)(GLenum, ptrdiff_t, const void *, GLbitfield);
+typedef void *(APIENTRY *PFNMapBufferRange)(GLenum, ptrdiff_t, ptrdiff_t, GLbitfield);
+typedef ScSync (APIENTRY *PFNFenceSync)(GLenum, GLbitfield);
+typedef GLenum (APIENTRY *PFNClientWaitSync)(ScSync, GLbitfield, uint64_t);
+typedef void (APIENTRY *PFNDeleteSync)(ScSync);
+static PFNBufferStorage p_buffer_storage;
+static PFNMapBufferRange p_map_buffer_range;
+static PFNFenceSync p_fence_sync;
+static PFNClientWaitSync p_client_wait_sync;
+static PFNDeleteSync p_delete_sync;
+static int g_persist_ok;        /* the GL 4.4 entry points above (also the staging ring's) */
+
 
 /* The lightmap as a texture on unit 1, as vanilla does (EntityRenderer.lightmapTexture, OpenGlHelper.lightmapTexUnit,
  * texture matrix scale 1/256 + translate 8): each vertex carries (sky, block) as texture coordinates and GL_LINEAR
@@ -139,28 +162,41 @@ static void vbo_init(void) {
      * (GLX hands out stubs for any name) */
     const GlCaps *caps = gl_caps();
     int v = caps->version;
-    p_active_texture = (PFNActiveTexture)gl_proc_checked(v >= 13, "glActiveTexture", caps->multitexture, "glActiveTextureARB");
-    p_client_active_texture = (PFNActiveTexture)gl_proc_checked(v >= 13, "glClientActiveTexture", caps->multitexture,
+    p_active_texture = (PFNActiveTexture)(uintptr_t)gl_proc_checked(v >= 13, "glActiveTexture", caps->multitexture, "glActiveTextureARB");
+    p_client_active_texture = (PFNActiveTexture)(uintptr_t)gl_proc_checked(v >= 13, "glClientActiveTexture", caps->multitexture,
                                                                 "glClientActiveTextureARB");
     if (!getenv("SC_NO_MULTIDRAW"))
-        p_multi_draw_arrays = (PFNMultiDrawArrays)gl_proc_checked(v >= 14, "glMultiDrawArrays", caps->multi_draw,
+        p_multi_draw_arrays = (PFNMultiDrawArrays)(uintptr_t)gl_proc_checked(v >= 14, "glMultiDrawArrays", caps->multi_draw,
                                                                   "glMultiDrawArraysEXT");
     /* ARB_copy_buffer names its entry point without a suffix */
-    p_copy_buffer_sub_data = (PFNCopyBufferSubData)gl_proc_checked(caps->copy_buffer, "glCopyBufferSubData", 0, NULL);
+    p_copy_buffer_sub_data = (PFNCopyBufferSubData)(uintptr_t)gl_proc_checked(caps->copy_buffer, "glCopyBufferSubData", 0, NULL);
     g_mt = p_active_texture && p_client_active_texture && getenv("SC_NO_LIGHTMAP_TEX") == NULL;
     log_info("chunks: lightmap %s", g_mt ? "texture on unit 1" : "applied on the CPU");
     if (!g_options.use_vbo) { log_info("chunks: vertex buffers disabled by useVbo"); return; }
-    p_gen_buffers = (PFNGenBuffers)gl_proc_checked(v >= 15, "glGenBuffers", caps->vbo_arb, "glGenBuffersARB");
-    p_delete_buffers = (PFNDeleteBuffers)gl_proc_checked(v >= 15, "glDeleteBuffers", caps->vbo_arb, "glDeleteBuffersARB");
-    p_bind_buffer = (PFNBindBuffer)gl_proc_checked(v >= 15, "glBindBuffer", caps->vbo_arb, "glBindBufferARB");
-    p_buffer_data = (PFNBufferData)gl_proc_checked(v >= 15, "glBufferData", caps->vbo_arb, "glBufferDataARB");
-    p_buffer_sub_data = (PFNBufferSubData)gl_proc_checked(v >= 15, "glBufferSubData", caps->vbo_arb, "glBufferSubDataARB");
+    p_gen_buffers = (PFNGenBuffers)(uintptr_t)gl_proc_checked(v >= 15, "glGenBuffers", caps->vbo_arb, "glGenBuffersARB");
+    p_delete_buffers = (PFNDeleteBuffers)(uintptr_t)gl_proc_checked(v >= 15, "glDeleteBuffers", caps->vbo_arb, "glDeleteBuffersARB");
+    p_bind_buffer = (PFNBindBuffer)(uintptr_t)gl_proc_checked(v >= 15, "glBindBuffer", caps->vbo_arb, "glBindBufferARB");
+    p_buffer_data = (PFNBufferData)(uintptr_t)gl_proc_checked(v >= 15, "glBufferData", caps->vbo_arb, "glBufferDataARB");
+    p_buffer_sub_data = (PFNBufferSubData)(uintptr_t)gl_proc_checked(v >= 15, "glBufferSubData", caps->vbo_arb, "glBufferSubDataARB");
     g_vbo_ok = p_gen_buffers && p_delete_buffers && p_bind_buffer && p_buffer_data && p_buffer_sub_data;
     log_info("chunks: vertex buffers %s", g_vbo_ok ? "enabled" : "unavailable, using client arrays");
     /* UltraFPS (ultrafps.h): the region buffers hold 16-byte vertices drawn by a GLSL program where the GL has one
      * (render_terrain_glsl.c). It reads the lightmap texture, so only on the multitexture path. Decided once: the
      * buffers are in one format or the other for the whole session. */
     if (g_vbo_ok && g_mt) tsh_init(g_ultrafps);
+    /* the region buffers' vertex (see the arena section): vanilla's 28-byte BLOCK vertex, written by the batcher
+     * threads; SC_VERTEX28=0 keeps the 32-byte one with the light coordinates as floats, converted on this thread as
+     * before, so that the two can be measured out of one binary */
+    const char *e28 = getenv("SC_VERTEX28");
+    g_gv_fmt = tsh_active() ? GV_16 : e28 && !atoi(e28) ? GV_32 : GV_28;
+    g_gv_direct = g_vbo_ok && g_mt && g_gv_fmt != GV_32;
+    /* the shared buffer (see "onebuffer" in the arena section): it grows by glCopyBufferSubData */
+    const char *e1 = getenv("SC_ONEBUFFER");
+    g_pool_on = g_vbo_ok && p_copy_buffer_sub_data && !(e1 && !atoi(e1));
+    if (g_pool_on) glx_register("onebuffer", &g_pool_draw);
+    if (g_vbo_ok)
+        log_info("chunks: %d-byte vertices, %s", (int)gv_size(),
+                 g_gv_direct ? "written by the batcher threads" : "converted on the upload");
 }
 
 /* Uploads the lightmap texture if it changed: texel (s, t) = (sky, block), so a vertex's RVAttr {sky, blk} is
@@ -222,7 +258,7 @@ static PFNMultiTexCoord2f p_multi_tex_coord2f;
 int chunks_lightmap_tex(void) {
     vbo_init();
     if (!p_multi_tex_coord2f && g_mt)
-        p_multi_tex_coord2f = (PFNMultiTexCoord2f)plat_gl_proc("glMultiTexCoord2f");
+        p_multi_tex_coord2f = (PFNMultiTexCoord2f)(uintptr_t)plat_gl_proc("glMultiTexCoord2f");
     return g_mt && p_multi_tex_coord2f != NULL;
 }
 
@@ -247,12 +283,15 @@ void chunks_lightmap_texturing(int on) {
 }
 
 static int g_uploads_frame;     /* instrumentation */
+static int g_update_no;         /* counts chunks_update calls (Column.update_no) */
 static int g_frontier_ccx, g_frontier_ccz;   /* the camera column of the last chunks_update, for chunks_frontier */
 
 struct Region;
+/* Everything but the sections comes first, so that a hash chain walk (col_find) and the once-a-frame passes over
+ * every column read one cache line of a Column rather than both ends of ten kilobytes. */
 typedef struct Column {
     int cx, cz;
-    Section sec[CHUNK_SECTIONS];
+    struct Column *next;
     int in_flight;          /* builds queued or running for this column: it must not be freed while non-zero */
     /* What chunks_update's scan for sections to rebuild would find here, without reading the sections. A Section
      * is a few hundred bytes, so the scan's sixteen-per-column walk over every column in range reads tens of
@@ -263,15 +302,64 @@ typedef struct Column {
      * step by col_mark at the four places built, dirty or queued change on a live column. */
     uint16_t todo, qmask;
     struct Region *rgn;     /* the 8x8-column region whose vertex buffers hold this column's opaque layers */
-    struct Column *next;
+    /* the drop pass's answer to "is its chunk still loaded", for the candidate scan right after it in the same
+     * chunks_update (update_no): nothing loads or unloads a chunk in between, so asking the world again would
+     * only be a second hash look-up per column a frame */
+    Chunk *chunk_now;
+    int update_no;
+    /* the world's chunk_set_epoch when chunk_now was last looked up (0: not looked up). The world changes the epoch
+     * whenever a chunk goes into its table or out of it, so while it is unchanged the look-up would find the same
+     * chunk (or none) again: the drop pass takes chunk_now instead of asking (SC_CHUNKUPD=0 asks every frame) */
+    uint64_t chunk_epoch;
+    /* the memory profile's parked columns (high): a column that left the view, kept with its meshes for a return,
+     * oldest first; park_bytes is what it holds, counted when it was parked */
+    struct Column *park_prev, *park_next;
+    long long park_bytes;
+    /* the far walk (a render distance past FAR_NEAR, which only a mod's maximum allows): the sections of this column
+     * the last finished walk reached (fw_mask) and the walk under way has reached so far (fw_next), and the column's
+     * places in the two walks' column lists, plus one (0: not in it) */
+    uint16_t fw_mask, fw_next;
+    int fw_cur1, fw_nxt1;
+    double fw_seen;             /* when a far walk that reached it began (far_sweep frees what none has for a while) */
+    Section sec[CHUNK_SECTIONS];
 } Column;
 
+static unsigned g_sec_gen;      /* changed whenever a live section's built, dirty or queued may have (col_mark) */
 static void col_mark(Column *c, int sy) {
     const Section *s = &c->sec[sy];
+    g_sec_gen++;
     uint16_t bit = (uint16_t)(1u << sy);
     if (s->queued) c->qmask |= bit; else c->qmask = (uint16_t)(c->qmask & ~bit);
     if (!s->queued && (!s->built || s->dirty)) c->todo |= bit; else c->todo = (uint16_t)(c->todo & ~bit);
 }
+
+/* The far ring (render_lod.h). Past FAR_NEAR chunks - vanilla's own maximum, so only with a mod's larger one - the
+ * per-frame visibility walk below stops, and the sections beyond it are reached by the far walk instead (see "the far
+ * walk" further down): the same rules, without the frustum, spread over frames. g_fw_stamp invalidates the far walk's
+ * column cache whenever a column goes; g_fw_dirty asks for a new walk once the one under way is done. */
+#define FAR_NEAR 32
+static int g_far_on;                    /* the render distance is past FAR_NEAR (chunks_update) */
+static int g_fw_stamp = 1, g_fw_dirty = 1, g_fw_built;
+/* The far ring's detail (chunks_set_far_detail, a mod's sc.view.set_far_detail): 0 full, as near; 1 reduced - leaves
+ * as fast graphics draws them and no plants (the cross-shaped and other non-cube models of the plant and vine
+ * materials: grass, flowers, crops, saplings, vines), which at 500 blocks and more are a pixel or less and the larger
+ * part of a forest's quads. Only sections outside the near square are ever built so; one that comes inside it is built
+ * again in full (walk_settle). g_far_lite_want is what was asked, taken in by chunks_update. */
+static int g_far_lite, g_far_lite_want;
+static struct Column **g_fwn_cols, **g_fwc_cols;   /* the columns the walk under way / the last finished one reached */
+static int g_fwn_n, g_fwn_cap, g_fwc_n, g_fwc_cap;
+/* the last finished walk's columns grouped by region (fw_finish), for the far pass: g_frg_idx[start .. start + count)
+ * index g_fwc_cols; sy0..sy1 bound the sections reached */
+typedef struct FarRgn { struct Region *r; int start, count, sy0, sy1; } FarRgn;
+static FarRgn *g_frg;
+static int g_frg_n, g_frg_cap, *g_frg_idx, g_frg_idx_cap;
+static int g_fw_running;                /* a far walk is under way */
+static int g_draw_far;                  /* chunks_draw_far: chunks_draw_layer draws the far walk's sections */
+static int g_far_drawn, g_far_quads;    /* the far pass's sections with geometry in the frustum, and its quads */
+static void far_clear(void);
+static void far_update(double cam_x, double cam_y, double cam_z);
+static int fw_queue(double cam_x, double cam_y, double cam_z, int queue_max);
+static void far_sweep(void);
 
 /* SC_REBUILD_ALL=1 goes back to taking every section inside the render distance as a rebuild candidate, rather
  * than only the ones the visibility walk reached, so the two can be measured out of one binary. */
@@ -306,44 +394,30 @@ static int col_mask_on(void) {
  * 3x3 columns a build reads, and world.c holds an unload over until the last build finishes) and the tearing half
  * is the same accepted race as vanilla's. The mesh itself is built into the job's own buffers and swapped into the
  * Section by the game thread, so drawing never sees a half-built section. */
-#ifdef _WIN32
-typedef CRITICAL_SECTION Mutex;
-typedef CONDITION_VARIABLE Cond;
-static void mutex_init(Mutex *m) { InitializeCriticalSection(m); }
-static void mutex_lock(Mutex *m) { EnterCriticalSection(m); }
-static void mutex_unlock(Mutex *m) { LeaveCriticalSection(m); }
-static void cond_init(Cond *c) { InitializeConditionVariable(c); }
-static void cond_wait(Cond *c, Mutex *m) { SleepConditionVariableCS(c, m, INFINITE); }
-static void cond_broadcast(Cond *c) { WakeAllConditionVariable(c); }
-#else
-typedef pthread_mutex_t Mutex;
-typedef pthread_cond_t Cond;
-static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
-static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
-static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
-static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
-static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
-static void cond_broadcast(Cond *c) { pthread_cond_broadcast(c); }
-#endif
-
 typedef struct BuildJob {
     int cx, sy, cz;
     double cam_x, cam_y, cam_z;
     Chunk *refs[9];             /* the 3x3 columns the build reads, pinned for its lifetime */
     Section out;                /* staging: only the mesh, groups and vis are filled in */
     int quads;
+    int prefetch;               /* queued by the prefetch walk (memory profile: high), not by renderInfos */
+    int far_walk;               /* queued by the far walk (fw_queue), not by renderInfos */
+    int lite;                   /* meshed with the far ring's reduced detail (g_far_lite) */
+    void *gpu[LAYER_COUNT];     /* each layer in the region buffers' format, packed by the batcher (g_gv_direct) */
+    int ring_rec;               /* gpu[] are in the staging ring under this record (ring_alloc), or -1: malloc'd */
     struct BuildJob *next;
 } BuildJob;
+static void job_free(BuildJob *j);
 
 #define MAX_WORKERS 8
-static Mutex g_q_lock;
-static Cond g_q_cond;
+static ScMutex g_q_lock;
+static ScCond g_q_cond;
 static BuildJob *g_todo_head, *g_todo_tail;   /* game thread -> workers, nearest first */
 static BuildJob *g_done_head, *g_done_tail;   /* workers -> game thread */
 static int g_todo_count, g_running;
 static int g_workers, g_pool_quit, g_pool_ready;
 #ifdef _WIN32
-static HANDLE g_worker_handles[MAX_WORKERS];   /* for pool_drain's priority boost */
+static ScThread g_worker_handles[MAX_WORKERS]; /* for pool_drain's priority boost */
 static int g_low_priority;                    /* the batcher threads run below the game thread's priority */
 #endif
 static void pool_start(void);
@@ -382,11 +456,17 @@ static void meshlog_add(uint64_t ticks, int quads) {   /* under g_q_lock */
     if (++g_mesh_sections % 1000 == 0) meshlog_report();
 }
 
-#define COL_BUCKETS 4096
+/* The column table: 4096 buckets, which is what render distance 32 - vanilla's whole range - needs. A mod's larger
+ * maximum grows it with the distance (col_table_fit, chunks_update) so that a chain stays a column or two long: at 128
+ * there are some 66 000 columns. The parked table (memory profile: high) grows with it. */
+#define COL_BUCKETS_MIN 4096
+static struct Column *g_cols_min[COL_BUCKETS_MIN], *g_parked_min[COL_BUCKETS_MIN];
+static unsigned g_col_buckets = COL_BUCKETS_MIN;
+#define COL_BUCKETS ((int)g_col_buckets)
 
 static World *g_w;
 static RenderSettings g_set = {8, 2, 1, 4, 1};
-static Column *g_cols[COL_BUCKETS];
+static Column **g_cols = g_cols_min;
 static uint8_t g_lightmap[768];
 static int g_lm_rev = 1;
 static uint8_t *g_lut;          /* (blk * 241 + sky) * 3, for integer coords, built lazily per revision */
@@ -403,13 +483,31 @@ static void recolour(RMesh *m);
 /* RenderGlobal.renderInfos: the sections the last walk reached, in walk order (s is NULL for a start section whose
  * column has no mesh yet), and per layer the indices of those that have geometry in it */
 struct Column;
-typedef struct Walk { Section *s; struct Column *col; int cx, sy, cz; uint8_t dirs; int8_t from; } Walk;
+/* built, layers, vis and arena_off are the Section's own, copied when the walk expands the entry (walk_settle): the
+ * walk, the draw lists and the region sort read them from here, in order, rather than going back to a Section a
+ * few hundred bytes wide - one of tens of megabytes of them at render distance 32 - three more times. Nothing
+ * changes a Section while setup_terrain runs, which is everything that reads the copies. */
+typedef struct Walk {
+    Section *s; struct Column *col; int cx, sy, cz; uint8_t dirs; int8_t from;
+    uint8_t built, layers;          /* layers: bit l set when layer l has geometry */
+    uint64_t vis;
+    int arena_off[LAYER_COUNT];
+} Walk;
 static Walk *g_walk;
 static int g_walk_cap, g_walk_n, g_frame_no;
 static int g_walk_no;          /* counts the walks: Section.walked == g_walk_no means "in the current renderInfos" */
+static int g_walk_ccx, g_walk_ccz, g_walk_r;   /* the camera column and render distance the last walk used */
 static int *g_list[LAYER_COUNT], g_list_cap[LAYER_COUNT], g_list_n[LAYER_COUNT];
+/* portal views (render_portal.c; the section before setup_terrain): one is drawing while g_pv_depth > 0, its walk
+ * starting from g_pv_seed; what they reached unbuilt waits in g_pv_cand for chunks_update */
+static int g_pv_depth;                 /* > 0 while a portal view draws */
+#define PV_SEEDS 64
+static int g_pv_seed[PV_SEEDS][3], g_pv_seeds;
+#define PV_CANDS 128
+static int g_pv_cand[PV_CANDS][3], g_pv_cand_n;
 
-static uint32_t col_hash(int cx, int cz) { return ((uint32_t)cx * 0x9E3779B1u ^ (uint32_t)cz * 0x85EBCA77u) & (COL_BUCKETS - 1); }
+static uint32_t col_hash_raw(int cx, int cz) { return (uint32_t)cx * 0x9E3779B1u ^ (uint32_t)cz * 0x85EBCA77u; }
+static uint32_t col_hash(int cx, int cz) { return col_hash_raw(cx, cz) & (g_col_buckets - 1); }
 
 static Column *col_find(int cx, int cz) {
     for (Column *c = g_cols[col_hash(cx, cz)]; c; c = c->next)
@@ -417,12 +515,76 @@ static Column *col_find(int cx, int cz) {
     return NULL;
 }
 
+/* The memory profile's parked columns (memprofile.h, high): columns the drop pass took out of the view, kept whole -
+ * meshes, vis and their places in the region buffers - in a table of their own that nothing but col_get and the
+ * region repack looks in, oldest first in a list for the eviction. See col_park below. */
+static Column **g_parked = g_parked_min;
+static Column *g_park_old, *g_park_new;
+static int g_parked_n;
+static long long g_parked_bytes;
+
+static Column *park_find(int cx, int cz) {
+    for (Column *c = g_parked[col_hash(cx, cz)]; c; c = c->next)
+        if (c->cx == cx && c->cz == cz) return c;
+    return NULL;
+}
+
+/* The tables made larger for render distance r (only ever larger; never called at 32 or less, where 4096 holds). */
+static void col_table_fit(int r) {
+    unsigned want = COL_BUCKETS_MIN;
+    while (want < (unsigned)((2 * r + 3) * (2 * r + 3)) / 2u) want <<= 1;
+    if (want <= g_col_buckets) return;
+    Column **nc = xcalloc(want, sizeof *nc), **np = xcalloc(want, sizeof *np);
+    for (unsigned i = 0; i < g_col_buckets; i++) {
+        for (Column *c = g_cols[i], *n; c; c = n) {
+            n = c->next;
+            uint32_t h = col_hash_raw(c->cx, c->cz) & (want - 1);
+            c->next = nc[h];
+            nc[h] = c;
+        }
+        for (Column *c = g_parked[i], *n; c; c = n) {
+            n = c->next;
+            uint32_t h = col_hash_raw(c->cx, c->cz) & (want - 1);
+            c->next = np[h];
+            np[h] = c;
+        }
+    }
+    if (g_cols != g_cols_min) free(g_cols);
+    if (g_parked != g_parked_min) free(g_parked);
+    g_cols = nc;
+    g_parked = np;
+    g_col_buckets = want;
+    log_info("chunks: the column table has %u buckets for render distance %d", want, r);
+}
+
+/* every column with vertices in a region buffer, parked ones included: what a repack has to move */
+static Column *col_find_any(int cx, int cz) {
+    Column *c = col_find(cx, cz);
+    return c ? c : g_parked_n ? park_find(cx, cz) : NULL;
+}
+
+/* The prefetch walk's state (memory profile: high; see prefetch_queue). g_pf_on 0 means "start again on the next
+ * frame that has nothing else to build". */
+typedef struct PfEntry { int cx, cz; int8_t sy, from; uint8_t dirs; } PfEntry;
+typedef struct PfCand { int cx, cz, sy; } PfCand;
+static PfEntry *g_pf;
+static int g_pf_n, g_pf_cap, g_pf_head;
+static PfCand *g_pf_cand;
+static int g_pf_cand_n, g_pf_cand_cap, g_pf_cand_pos;
+static int g_pf_on, g_pf_ccx, g_pf_ccz, g_pf_esy, g_pf_r;
+static int g_pf_built;          /* sections built (by anything) since the walk began: what a new walk could pass */
+static int g_pf_inflight;       /* prefetch builds queued or running (job_new to collect_one / pool_cancel_queued) */
+static int g_pf_starved;        /* the prefetch stopped for want of memory with sections left to build */
+static int g_pf_stamp = 1;      /* the column cache below is valid for this stamp; bumped when a column goes */
+static void pf_reset(void) { g_pf_on = 0; g_pf_stamp++; g_pf_starved = 0; }
+static int prefetch_queue(double cam_x, double cam_y, double cam_z, int queue_max);
+
 
 /* ======================================================================== vertex buffer arenas
  * Vanilla's VboRenderList binds each RenderChunk's buffer, re-specifies the four vertex pointers and pushes a
  * translation for every chunk and layer. With a thousand and more sections in view (render distance 16-32) that
  * per-section state change, not the geometry, is what the frame costs: the driver revalidates everything at the
- * next draw call. Measured on the RX 590 at render distance 16: 1.9 ms of terrain submission a frame, of which
+ * next draw call. Measured on the test GPU at render distance 16: 1.9 ms of terrain submission a frame, of which
  * about half follows the matrix change and nearly all the rest the buffer and pointer change; with neither it
  * is 0.2 ms. So the opaque layers of all sections in an 8x8-column region share one vertex buffer per layer, with
  * positions relative to the region's corner: a region is one matrix, one bind, one set of pointers and one
@@ -430,11 +592,22 @@ static Column *col_find(int cx, int cz) {
  *
  * Each buffer is sub-allocated first-fit from a free list; when nothing fits it grows on the GPU (arena_repack), or,
  * when it is mostly free space, is reallocated and the live sections re-uploaded packed from their CPU copies.
- * Vertices are interleaved as GpuVertex: the lightmap
- * texture path stores the unlit base colour and the lightmap coordinates, the CPU-lightmap path the lit colour. */
-typedef struct GpuVertex { float u, v; uint8_t r, g, b, a; float x, y, z; float sky, blk; } GpuVertex;
+ *
+ * Vertices are interleaved as GpuVertex, which is vanilla's own DefaultVertexFormats.BLOCK: three float positions,
+ * four colour bytes, two float atlas coordinates and the lightmap coordinates as two shorts (TEX_2S) - 28 bytes.
+ * The lightmap texture path stores the unlit base colour, the CPU-lightmap path the lit colour. The light
+ * coordinates are integers in 0..240 however they were computed (render_block.c truncates the packed light, as
+ * BlockModelRenderer does), and glTexCoordPointer(GL_SHORT) hands GL exactly those integers as floats, so unit 1
+ * samples at the very coordinates the 32-byte float form (GpuVertex32, kept behind SC_VERTEX28=0 for the
+ * comparison) gave it. On that path the batcher threads write the region-relative vertices themselves (mesh_pack,
+ * BuildJob.gpu), so uploading a section is one glBufferSubData of what they made and no conversion pass is left on
+ * the game thread. */
+typedef struct GpuVertex { float x, y, z; uint8_t r, g, b, a; float u, v; int16_t sky, blk; } GpuVertex;
+typedef struct GpuVertex32 { float u, v; uint8_t r, g, b, a; float x, y, z; float sky, blk; } GpuVertex32;
 typedef struct Span { int start, count; } Span;
-typedef struct Arena { GLuint buf; int cap, live; Span *free; int nfree, free_cap; } Arena;
+/* buf: the region's own buffer; with the shared buffer (g_pool_on) none, and the arena is the range [base, base + cap)
+ * of g_pool_buf instead. cap > 0 when there is one. */
+typedef struct Arena { GLuint buf; int base, cap, live; Span *free; int nfree, free_cap; } Arena;
 #define REGION_SHIFT 3
 #define REGION_COLS (1 << REGION_SHIFT)
 #define RGN_BUCKETS 256
@@ -442,16 +615,88 @@ typedef struct Region {
     int rx, rz, refs;                   /* refs: columns in the region */
     Arena ar[LAYER_COUNT];
     int slot_frame[LAYER_COUNT], slot[LAYER_COUNT];   /* scratch for grouping the draw lists by region */
+    /* a section of this layer has had its CPU copy dropped (mesh_drop_cpu), so a repack has to move the vertices
+     * on the GPU: set for good, since the profile can change while such sections are still in the buffer */
+    uint8_t copies_dropped[LAYER_COUNT];
+    /* the far pass: the region's place in g_frg plus one (0: none), and the walk that grouped it */
+    int fw_slot1, fw_group;
     struct Region *next;
 } Region;
 static Region *g_rgns[RGN_BUCKETS];
-static GpuVertex *g_stage;
-static int g_stage_cap;
-static TerrainVertex16 *g_stage16;   /* UltraFPS: the same staged in the GLSL program's format */
-static int g_stage16_cap;
+/* ---- the shared buffer ("onebuffer")
+ * Every region's arena of every layer as a range of one buffer object. A region draw then needs no buffer bind and
+ * no new vertex pointers: the pointers are set once a layer, and each range is addressed by its place in the shared
+ * buffer (the base vertex of draw_runs_tri, the first vertex of glMultiDrawArrays). The vertices, the per-region
+ * modelview and the ranges' order are what they were, so the pixels are; what goes is the 4.2 kcycles of driver
+ * validation a new buffer and its pointers cost at each region draw (the performance chapter). The shared buffer is
+ * sub-allocated with the arenas' own span lists (g_pool), in units of a vertex, and grows on the GPU by
+ * glCopyBufferSubData (GL 3.1) - without that the regions keep buffers of their own, as before. Decided once, as the
+ * buffers are laid out one way for the session: SC_ONEBUFFER=0 keeps the per-region buffers. With the shared
+ * buffer, the "onebuffer" switch (SC_GLOFF=onebuffer, "glpath onebuffer 0") draws each region with the bind and the
+ * pointers as before, at the region's offset, for a comparison inside one process. */
+static Arena g_pool;                 /* the free ranges of g_pool_buf (buf, base unused) */
+static void *g_stage;                /* a section's vertices in the region buffers' format, for the game thread */
+static size_t g_stage_cap;
 
-/* the size of one vertex in the region buffers: GpuVertex, or TerrainVertex16 under the UltraFPS program */
-static size_t gv_size(void) { return tsh_active() ? sizeof(TerrainVertex16) : sizeof(GpuVertex); }
+
+/* the size of one vertex in the region buffers */
+static size_t gv_size(void) {
+    return g_gv_fmt == GV_16 ? sizeof(TerrainVertex16) : g_gv_fmt == GV_28 ? sizeof(GpuVertex) : sizeof(GpuVertex32);
+}
+
+/* A section layer's vertices in the region buffers' format, moved to region-relative positions: on the batcher
+ * threads for a finished build (g_gv_direct), on the game thread for everything else (a repack from the CPU copies,
+ * a translucent re-sort, the CPU lightmap path). The same arithmetic either way, so the bytes are the same. lit: the
+ * colour is the CPU path's lit one in Vertex rather than the base colour in RVAttr. */
+static void mesh_pack(const RMesh *m, int cx, int sy, int cz, int lit, void *out) {
+    int n = m->count;
+    float dx = (float)((cx - ((cx >> REGION_SHIFT) << REGION_SHIFT)) * 16), dy = (float)(sy * 16);
+    float dz = (float)((cz - ((cz >> REGION_SHIFT) << REGION_SHIFT)) * 16);
+    if (g_gv_fmt == GV_16) {     /* UltraFPS: the 16-byte vertex (the program only runs with the lightmap texture) */
+        TerrainVertex16 *o = out;
+        for (int i = 0; i < n; i++) {
+            const Vertex *v = &m->v[i];
+            const RVAttr *a = &m->a[i];
+            tsh_pack(&o[i], v->x + dx, v->y + dy, v->z + dz, v->u, v->v, &a->r, a->sky, a->blk);
+        }
+    } else if (g_gv_fmt == GV_28) {
+        GpuVertex *o = out;
+        for (int i = 0; i < n; i++, o++) {
+            const Vertex *v = &m->v[i];
+            const RVAttr *a = &m->a[i];
+            o->x = v->x + dx; o->y = v->y + dy; o->z = v->z + dz;
+            if (lit) { o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a; }
+            else { o->r = a->r; o->g = a->g; o->b = a->b; o->a = a->a; }
+            o->u = v->u; o->v = v->v;
+            /* BufferBuilder.lightmap's (short): the coordinates are whole numbers (see GpuVertex) */
+            o->sky = (int16_t)(int)a->sky; o->blk = (int16_t)(int)a->blk;
+        }
+    } else {
+        GpuVertex32 *o = out;
+        for (int i = 0; i < n; i++, o++) {
+            const Vertex *v = &m->v[i];
+            const RVAttr *a = &m->a[i];
+            o->u = v->u; o->v = v->v;
+            if (lit) { o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a; }
+            else { o->r = a->r; o->g = a->g; o->b = a->b; o->a = a->a; }
+            o->x = v->x + dx; o->y = v->y + dy; o->z = v->z + dz;
+            o->sky = a->sky; o->blk = a->blk;
+        }
+    }
+}
+
+/* What the section meshes hold, CPU copies and region-buffer vertices together, for every live and parked column:
+ * kept as they change (collect_one, mesh_drop_cpu, col_free) so the high memory profile's prefetch can stop at its
+ * budget without walking every column to find out where it stands. */
+static long long g_mesh_bytes;
+static long long sec_bytes(const Section *s) {
+    long long n = 0;
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        if (s->layer[l].v) n += (long long)s->layer[l].cap * (long long)(sizeof(Vertex) + sizeof(RVAttr));
+        n += (long long)s->arena_cnt[l] * (long long)gv_size();
+    }
+    return n;
+}
 
 static uint32_t rgn_hash(int rx, int rz) { return ((uint32_t)rx * 0x9E3779B1u ^ (uint32_t)rz * 0x85EBCA77u) & (RGN_BUCKETS - 1); }
 
@@ -467,12 +712,15 @@ static Region *region_get(int cx, int cz) {
     return r;
 }
 
+static void pool_free(int start, int count);
 static void region_release(Region *r) {
     if (!r || --r->refs > 0) return;
+    if (r->fw_slot1 > 0 && r->fw_slot1 <= g_frg_n && g_frg[r->fw_slot1 - 1].r == r) g_frg[r->fw_slot1 - 1].r = NULL;
     for (Region **pp = &g_rgns[rgn_hash(r->rx, r->rz)]; *pp; pp = &(*pp)->next)
         if (*pp == r) { *pp = r->next; break; }
     for (int l = 0; l < LAYER_COUNT; l++) {
-        if (r->ar[l].buf && p_delete_buffers) p_delete_buffers(1, &r->ar[l].buf);
+        if (g_pool_on) { if (r->ar[l].cap) pool_free(r->ar[l].base, r->ar[l].cap); }
+        else if (r->ar[l].buf && p_delete_buffers) p_delete_buffers(1, &r->ar[l].buf);
         free(r->ar[l].free);
     }
     free(r);
@@ -519,42 +767,79 @@ static void span_insert(Arena *a, int start, int count) {
     }
 }
 
-/* Writes a section layer's vertices, moved to region-relative positions, at its place in the bound buffer. */
-static void arena_write(const Column *c, int sy, int l) {
+/* The shared buffer's ranges (see "onebuffer" above), in vertices. pool_alloc grows the buffer on the GPU when no
+ * free range fits - every range keeps its place, so nothing that points into it moves; only the buffer's name
+ * changes, and with it any vertex pointers set into the old one (g_ptr_buf). */
+static void pool_grow(int need) {
+    size_t vs = gv_size();
+    int cap = g_pool.cap * 2;
+    if (cap < g_pool.cap + need + need / 2) cap = g_pool.cap + need + need / 2;
+    if (cap < (1 << 20)) cap = 1 << 20;          /* 28 MB of 28-byte vertices to start with */
+    GLuint nb;
+    p_gen_buffers(1, &nb);
+    p_bind_buffer(SC_ARRAY_BUFFER, nb);
+    p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(vs * (size_t)cap), NULL, SC_STATIC_DRAW);
+    if (g_pool_buf) {
+        p_bind_buffer(SC_COPY_READ_BUFFER, g_pool_buf);
+        p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER, 0, 0, (ptrdiff_t)(vs * (size_t)g_pool.cap));
+        p_bind_buffer(SC_COPY_READ_BUFFER, 0);
+        p_delete_buffers(1, &g_pool_buf);
+    }
+    g_pool_buf = nb;
+    int old = g_pool.cap;
+    g_pool.cap = cap;
+    span_insert(&g_pool, old, cap - old);
+    g_ptr_buf = 0;
+    g_timing.repacks++;
+}
+static int pool_alloc(int need) {
+    int at = span_alloc(&g_pool, need);
+    if (at < 0) { pool_grow(need); at = span_alloc(&g_pool, need); }
+    return at;
+}
+static void pool_free(int start, int count) {
+    span_insert(&g_pool, start, count);
+    g_pool.live -= count;
+}
+/* the buffer an arena's vertices are in, and where its range starts in it */
+static GLuint arena_buf(const Arena *a) { return g_pool_on ? g_pool_buf : a->buf; }
+static int arena_base(const Arena *a) { return g_pool_on ? a->base : 0; }
+
+/* Writes a section layer's vertices, moved to region-relative positions, at its place in the bound buffer: the ones
+ * a batcher thread already packed (mesh_pack) when there are some, else packed here from the CPU copy. */
+static void arena_write(const Column *c, int sy, int l, const void *packed) {
     const Section *s = &c->sec[sy];
     const RMesh *m = &s->layer[l];
     int n = m->count;
-    float dx = (float)((c->cx - (c->rgn->rx << REGION_SHIFT)) * 16), dy = (float)(sy * 16);
-    float dz = (float)((c->cz - (c->rgn->rz << REGION_SHIFT)) * 16);
-    if (tsh_active()) {     /* UltraFPS: the 16-byte vertex (the program only runs with the lightmap texture) */
-        if (n > g_stage16_cap) { g_stage16_cap = n + n / 2; g_stage16 = xrealloc(g_stage16, sizeof(TerrainVertex16) * (size_t)g_stage16_cap); }
-        for (int i = 0; i < n; i++) {
-            const Vertex *v = &m->v[i];
-            const RVAttr *a = &m->a[i];
-            tsh_pack(&g_stage16[i], v->x + dx, v->y + dy, v->z + dz, v->u, v->v, &a->r, a->sky, a->blk);
-        }
-        p_buffer_sub_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(TerrainVertex16) * (size_t)s->arena_off[l]),
-                          (ptrdiff_t)(sizeof(TerrainVertex16) * (size_t)n), g_stage16);
-        g_uploads_frame++;
-        return;
+    size_t vs = gv_size();
+    int base = arena_base(&c->rgn->ar[l]);
+    double t0 = render_now_seconds();
+    if (!packed) {
+        if ((size_t)n * vs > g_stage_cap) { g_stage_cap = (size_t)n * vs * 3 / 2; g_stage = xrealloc(g_stage, g_stage_cap); }
+        mesh_pack(m, c->cx, sy, c->cz, !g_mt, g_stage);
+        packed = g_stage;
     }
-    if (n > g_stage_cap) { g_stage_cap = n + n / 2; g_stage = xrealloc(g_stage, sizeof(GpuVertex) * (size_t)g_stage_cap); }
-    for (int i = 0; i < n; i++) {
-        const Vertex *v = &m->v[i];
-        const RVAttr *a = &m->a[i];
-        GpuVertex *o = &g_stage[i];
-        o->u = v->u; o->v = v->v;
-        if (g_mt) { o->r = a->r; o->g = a->g; o->b = a->b; o->a = a->a; }
-        else { o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a; }
-        o->x = v->x + dx; o->y = v->y + dy; o->z = v->z + dz;
-        o->sky = a->sky; o->blk = a->blk;
+    const uint8_t *pb = packed;
+    if (g_ring_map && pb >= g_ring_map && pb < g_ring_map + RING_BYTES) {
+        /* in the staging ring (ring_alloc): the GPU copies it from there, and this thread copies nothing */
+        p_bind_buffer(SC_COPY_READ_BUFFER, g_ring_buf);
+        p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER, (ptrdiff_t)(pb - g_ring_map),
+                               (ptrdiff_t)(vs * (size_t)(base + s->arena_off[l])), (ptrdiff_t)(vs * (size_t)n));
+        p_bind_buffer(SC_COPY_READ_BUFFER, 0);
+    } else {
+        p_buffer_sub_data(SC_ARRAY_BUFFER, (ptrdiff_t)(vs * (size_t)(base + s->arena_off[l])), (ptrdiff_t)(vs * (size_t)n),
+                          packed);
     }
-    p_buffer_sub_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(GpuVertex) * (size_t)s->arena_off[l]),
-                      (ptrdiff_t)(sizeof(GpuVertex) * (size_t)n), g_stage);
     g_uploads_frame++;
+    g_timing.u_upload += render_now_seconds() - t0;
 }
 
 static Column *col_find(int cx, int cz);
+
+static uint8_t *ring_alloc(size_t bytes, int *rec);
+static void ring_done(int rec, int copied);
+static void ring_frame(void);
+static void ring_init(void);
 
 /* Reallocates a region's buffer for a layer with room for `extra` more vertices and re-uploads its live sections
  * packed from the start. */
@@ -564,10 +849,25 @@ static void arena_repack(Region *r, int l, int extra) {
     int cap = a->cap * 2;
     if (cap < a->live + extra + extra / 2) cap = a->live + extra + extra / 2;
     if (cap < 16384) cap = 16384;
-    if (a->buf && a->live * 2 >= a->cap && p_copy_buffer_sub_data) {
+    if (a->cap && a->live * 2 >= a->cap && p_copy_buffer_sub_data) {
         /* mostly full: grow it on the GPU (glCopyBufferSubData), keeping every section where it is. Re-uploading
          * the region from the CPU instead cost up to 10 ms in one frame while terrain streamed in. */
         if (cap < a->cap + extra) cap = a->cap + extra;
+        if (g_pool_on) {                /* a larger range of the shared buffer, the old one copied to its start */
+            size_t vs = gv_size();
+            int nbase = pool_alloc(cap);
+            p_bind_buffer(SC_ARRAY_BUFFER, g_pool_buf);
+            p_bind_buffer(SC_COPY_READ_BUFFER, g_pool_buf);
+            p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER, (ptrdiff_t)(vs * (size_t)a->base),
+                                   (ptrdiff_t)(vs * (size_t)nbase), (ptrdiff_t)(vs * (size_t)a->cap));
+            p_bind_buffer(SC_COPY_READ_BUFFER, 0);
+            pool_free(a->base, a->cap);
+            a->base = nbase;
+            int old = a->cap;
+            a->cap = cap;
+            span_insert(a, old, cap - old);
+            return;
+        }
         GLuint nb;
         p_gen_buffers(1, &nb);
         p_bind_buffer(SC_ARRAY_BUFFER, nb);
@@ -582,33 +882,48 @@ static void arena_repack(Region *r, int l, int extra) {
         span_insert(a, old, cap - old);
         return;
     }
-    if (a->buf && p_copy_buffer_sub_data && !ultra_keep_mesh_copies()) {
-        /* UltraFPS with the mesh copies dropped (mesh_drop_cpu): there is nothing on the CPU to re-upload from, so
-         * the live sections are packed on the GPU instead, each copied from the old buffer to its new place */
-        GLuint nb;
-        p_gen_buffers(1, &nb);
-        p_bind_buffer(SC_ARRAY_BUFFER, nb);
-        p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(GpuVertex) * (size_t)cap), NULL, SC_STATIC_DRAW);
-        p_bind_buffer(SC_COPY_READ_BUFFER, a->buf);
+    if (a->cap && p_copy_buffer_sub_data && r->copies_dropped[l]) {
+        /* the mesh copies dropped (mesh_drop_cpu: the default, and UltraFPS unless it keeps them): there is nothing
+         * on the CPU to re-upload from, so the live sections are packed on the GPU instead, each copied from the old
+         * buffer to its new place. (The sizes are gv_size()'s, as everywhere else in the arenas: this path used
+         * GpuVertex's, which is not the UltraFPS program's 16-byte vertex.) */
+        size_t vs = gv_size();
+        GLuint nb = 0;
+        int obase = a->base, nbase = 0;
+        if (g_pool_on) {                /* a new range of the shared buffer, the old one given back after */
+            nbase = pool_alloc(cap);
+            p_bind_buffer(SC_ARRAY_BUFFER, g_pool_buf);
+            p_bind_buffer(SC_COPY_READ_BUFFER, g_pool_buf);
+        } else {
+            p_gen_buffers(1, &nb);
+            p_bind_buffer(SC_ARRAY_BUFFER, nb);
+            p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(vs * (size_t)cap), NULL, SC_STATIC_DRAW);
+            p_bind_buffer(SC_COPY_READ_BUFFER, a->buf);
+        }
         int at = 0;
         for (int x = 0; x < REGION_COLS; x++)
             for (int z = 0; z < REGION_COLS; z++) {
-                Column *c = col_find((r->rx << REGION_SHIFT) + x, (r->rz << REGION_SHIFT) + z);
+                Column *c = col_find_any((r->rx << REGION_SHIFT) + x, (r->rz << REGION_SHIFT) + z);
                 if (!c || c->rgn != r) continue;
                 for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
                     Section *s = &c->sec[sy];
                     if (s->arena_cnt[l] == 0) continue;
                     p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER,
-                                           (ptrdiff_t)(sizeof(GpuVertex) * (size_t)s->arena_off[l]),
-                                           (ptrdiff_t)(sizeof(GpuVertex) * (size_t)at),
-                                           (ptrdiff_t)(sizeof(GpuVertex) * (size_t)s->arena_cnt[l]));
+                                           (ptrdiff_t)(vs * (size_t)(obase + s->arena_off[l])),
+                                           (ptrdiff_t)(vs * (size_t)(nbase + at)),
+                                           (ptrdiff_t)(vs * (size_t)s->arena_cnt[l]));
                     s->arena_off[l] = at;
                     at += s->arena_cnt[l];
                 }
             }
         p_bind_buffer(SC_COPY_READ_BUFFER, 0);
-        p_delete_buffers(1, &a->buf);
-        a->buf = nb;
+        if (g_pool_on) {
+            pool_free(obase, a->cap);
+            a->base = nbase;
+        } else {
+            p_delete_buffers(1, &a->buf);
+            a->buf = nb;
+        }
         a->cap = cap;
         a->live = at;
         a->nfree = 0;
@@ -617,21 +932,27 @@ static void arena_repack(Region *r, int l, int extra) {
     }
     /* empty, or fragmented to less than half live: pack the live sections from the start */
     g_timing.repacks_cpu++;
-    if (!a->buf) p_gen_buffers(1, &a->buf);
-    p_bind_buffer(SC_ARRAY_BUFFER, a->buf);
-    p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(gv_size() * (size_t)cap), NULL, SC_STATIC_DRAW);
+    if (g_pool_on) {
+        if (a->cap) pool_free(a->base, a->cap);
+        a->base = pool_alloc(cap);
+        p_bind_buffer(SC_ARRAY_BUFFER, g_pool_buf);
+    } else {
+        if (!a->buf) p_gen_buffers(1, &a->buf);
+        p_bind_buffer(SC_ARRAY_BUFFER, a->buf);
+        p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(gv_size() * (size_t)cap), NULL, SC_STATIC_DRAW);
+    }
     a->cap = cap;
     int at = 0;
     for (int x = 0; x < REGION_COLS; x++)
         for (int z = 0; z < REGION_COLS; z++) {
-            Column *c = col_find((r->rx << REGION_SHIFT) + x, (r->rz << REGION_SHIFT) + z);
+            Column *c = col_find_any((r->rx << REGION_SHIFT) + x, (r->rz << REGION_SHIFT) + z);
             if (!c || c->rgn != r) continue;
             for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
                 Section *s = &c->sec[sy];
                 if (s->arena_cnt[l] == 0) continue;
                 s->arena_off[l] = at;
                 at += s->arena_cnt[l];
-                arena_write(c, sy, l);
+                arena_write(c, sy, l, NULL);
             }
         }
     a->live = at;
@@ -660,7 +981,7 @@ static void section_release(Column *c, int sy, int l) {
 }
 
 /* ChunkRenderDispatcher.uploadVertexBuffer for one layer of a section. */
-static void section_upload(Column *c, int sy, int l) {
+static void section_upload(Column *c, int sy, int l, const void *packed) {
     Section *s = &c->sec[sy];
     int n = s->layer[l].count;
     if (!g_vbo_ok || (l == LAYER_TRANSLUCENT && !translucent_vbo())) { s->vbo_ok[l] = 0; return; }
@@ -677,28 +998,43 @@ static void section_upload(Column *c, int sy, int l) {
         s->arena_cnt[l] = n;
     }
     if (n == 0) return;
-    p_bind_buffer(SC_ARRAY_BUFFER, a->buf);
-    arena_write(c, sy, l);
+    p_bind_buffer(SC_ARRAY_BUFFER, arena_buf(a));
+    arena_write(c, sy, l, packed);
     s->vbo_ok[l] = 1;
 }
 
-/* UltraFPS (mesh_copies off): once an opaque layer is in its region's vertex buffer, the CPU copy is only needed to
- * re-upload it - which the lightmap texture path never does (the colours on the GPU are the unlit base colours) and
- * arena_repack then does on the GPU. So the copy is freed and only its vertex count kept; the next rebuild of the
- * section brings a new mesh as always. The translucent layer keeps its copy: its sort is redone on the CPU. */
-static void mesh_drop_cpu(Section *s, int l) {
-    if (ultra_keep_mesh_copies() || l == LAYER_TRANSLUCENT || !g_mt || !p_copy_buffer_sub_data || !s->vbo_ok[l]) return;
+/* Normal mode, and UltraFPS unless its mesh_copies keeps them (and even then in the low memory profile): once an opaque
+ * layer is in its region's vertex buffer, the CPU copy is only needed to re-upload it - which the lightmap texture
+ * path never does (the colours on the GPU are the unlit base colours) and arena_repack then does on the GPU. So the
+ * copy is freed and only its vertex count kept; the next rebuild of the section brings a new mesh as always. The
+ * translucent layer keeps its copy: its sort is redone on the CPU. */
+static void mesh_drop_cpu(Column *c, Section *s, int l) {
+    if ((ultra_keep_mesh_copies() && memp_keep_mesh_copies()) || l == LAYER_TRANSLUCENT || !g_mt ||
+        !p_copy_buffer_sub_data || !s->vbo_ok[l])
+        return;
     RMesh *m = &s->layer[l];
+    if (!m->v) return;
+    g_mesh_bytes -= (long long)m->cap * (long long)(sizeof(Vertex) + sizeof(RVAttr));
     free(m->v);
     free(m->a);
     m->v = NULL;
     m->a = NULL;
     m->cap = 0;
+    c->rgn->copies_dropped[l] = 1;
 }
 
+static Column *park_take(int cx, int cz);
+static unsigned g_col_gen;      /* changed whenever a column is made, freed, parked or comes back from the parked list */
 static Column *col_get(int cx, int cz) {
     Column *c = col_find(cx, cz);
     if (c) return c;
+    g_col_gen++;
+    if (g_parked_n && (c = park_take(cx, cz)) != NULL) {   /* a parked column comes back as it was */
+        uint32_t h = col_hash(cx, cz);
+        c->next = g_cols[h];
+        g_cols[h] = c;
+        return c;
+    }
     c = xcalloc(1, sizeof *c);
     c->cx = cx; c->cz = cz;
     c->todo = 0xFFFFu;              /* nothing is built yet, so every section is a candidate */
@@ -723,13 +1059,155 @@ static Column *col_reach(int cx, int cz) {
     return col_get(cx, cz);
 }
 
+static long long col_bytes(const Column *c);
+
+/* a column that is freed or parked leaves the far walk's lists and its column cache (both hold its address) */
+static void col_far_forget(Column *c) {
+    if (c->fw_cur1 > 0 && c->fw_cur1 <= g_fwc_n && g_fwc_cols[c->fw_cur1 - 1] == c) g_fwc_cols[c->fw_cur1 - 1] = NULL;
+    if (c->fw_nxt1 > 0 && c->fw_nxt1 <= g_fwn_n && g_fwn_cols[c->fw_nxt1 - 1] == c) g_fwn_cols[c->fw_nxt1 - 1] = NULL;
+    c->fw_cur1 = c->fw_nxt1 = 0;
+    c->fw_mask = c->fw_next = 0;
+    g_fw_stamp++;
+}
+
 static void col_free(Column *c) {
+    g_col_gen++;
+    if (g_far_on || c->fw_cur1 || c->fw_nxt1) col_far_forget(c);
+    g_mesh_bytes -= col_bytes(c);
     for (int s = 0; s < CHUNK_SECTIONS; s++) {
         for (int l = 0; l < LAYER_COUNT; l++) section_release(c, s, l);
         for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&c->sec[s].layer[l]);
     }
     region_release(c->rgn);
     free(c);
+}
+
+/* ---- the parked columns (memory profile: high) ----
+ * A column the drop pass takes out of the view - its chunk unloaded, or the camera moved more than a column past the
+ * render distance - is freed at once in the other profiles, and a return to the place meshes it again from nothing,
+ * section by section as the frontier reaches it, after the server has sent the chunk again. Parked, it keeps its
+ * meshes and its places in the region buffers, and col_get hands it back the moment the walk reaches its position
+ * again, which is the moment the chunk is loaded again (col_reach makes no column for a chunk that is not). Every
+ * section that was built comes back built and marked dirty: it is drawn at once from what it was, and rebuilt from
+ * the world as it is now through the ordinary queue, so the picture once that has run is exactly the one a fresh
+ * column gives - what parking buys is that the place is not empty in the meantime. It is the same thing vanilla
+ * shows while a RenderChunk is rebuilt after a block change: the old mesh until the new one is uploaded.
+ *
+ * The parked table has no size of its own: it keeps every column the session has meshed for as long as the machine
+ * has memory to spare (memp_cache_room), and gives the oldest back first when it has less - whatever took it. It is
+ * emptied by anything that would make the old meshes wrong rather than just old: a settings change or a resource
+ * reload (chunks_settings_changed), and a new world (chunks_shutdown). Eviction frees a few columns a frame, more the
+ * further over it is, which also keeps the frees of a row of columns off any one frame. */
+static long long col_bytes(const Column *c) {
+    long long n = 0;
+    for (int s = 0; s < CHUNK_SECTIONS; s++) n += sec_bytes(&c->sec[s]);
+    return n;
+}
+
+static int col_any_built(const Column *c) {
+    for (int s = 0; s < CHUNK_SECTIONS; s++) if (c->sec[s].built) return 1;
+    return 0;
+}
+
+/* the column is already out of g_cols */
+static void col_park(Column *c) {
+    g_col_gen++;
+    if (g_far_on || c->fw_cur1 || c->fw_nxt1) col_far_forget(c);
+    uint32_t h = col_hash(c->cx, c->cz);
+    c->next = g_parked[h];
+    g_parked[h] = c;
+    c->park_prev = g_park_new;
+    c->park_next = NULL;
+    if (g_park_new) g_park_new->park_next = c; else g_park_old = c;
+    g_park_new = c;
+    c->park_bytes = col_bytes(c);
+    g_parked_n++;
+    g_parked_bytes += c->park_bytes;
+}
+
+static void park_unlink(Column *c) {
+    for (Column **pp = &g_parked[col_hash(c->cx, c->cz)]; *pp; pp = &(*pp)->next)
+        if (*pp == c) { *pp = c->next; break; }
+    if (c->park_prev) c->park_prev->park_next = c->park_next; else g_park_old = c->park_next;
+    if (c->park_next) c->park_next->park_prev = c->park_prev; else g_park_new = c->park_prev;
+    c->next = c->park_prev = c->park_next = NULL;
+    g_parked_n--;
+    g_parked_bytes -= c->park_bytes;
+}
+
+static Column *park_take(int cx, int cz) {
+    Column *c = park_find(cx, cz);
+    if (!c) return NULL;
+    park_unlink(c);
+    for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
+        if (c->sec[sy].built) c->sec[sy].dirty = 1;   /* drawn as it was, rebuilt from the world as it is */
+        col_mark(c, sy);
+    }
+    c->chunk_now = NULL;
+    c->chunk_epoch = 0;
+    c->update_no = 0;
+    return c;
+}
+
+/* The GPU's free memory where the driver says (GL_NVX_gpu_memory_info's current available video memory,
+ * GL_ATI_meminfo's free VBO memory; -1 elsewhere, and on the software and null GLs), read at most twice a second on
+ * this, the GL thread. Between two readings the meshes' own growth is taken off it, as memp_cache_room does. */
+#define SC_GPU_AVAILABLE_VIDMEM_NVX 0x9049
+#define SC_VBO_FREE_MEMORY_ATI 0x87FB
+static long long g_gpu_free = -1, g_gpu_mesh_at;
+static long long gpu_free_bytes(void) {
+    static int kind = -1;
+    static double at;
+    if (kind < 0) {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        kind = !ext ? 0 : strstr(ext, "GL_NVX_gpu_memory_info") ? 1 : strstr(ext, "GL_ATI_meminfo") ? 2 : 0;
+    }
+    if (!kind) return -1;
+    double now = render_now_seconds();
+    if (at == 0.0 || now - at >= 0.5) {
+        GLint q[4] = {0, 0, 0, 0};
+        glGetIntegerv(kind == 1 ? SC_GPU_AVAILABLE_VIDMEM_NVX : SC_VBO_FREE_MEMORY_ATI, q);   /* KB */
+        g_gpu_free = q[0] > 0 ? (long long)q[0] * 1024 : -1;
+        g_gpu_mesh_at = g_mesh_bytes;
+        at = now;
+    }
+    return g_gpu_free < 0 ? -1 : g_gpu_free - (g_mesh_bytes - g_gpu_mesh_at);
+}
+
+/* What the section meshes may grow by, or must give back (memprofile.h, memp_cache_room): the machine's memory, and
+ * on a GPU with memory of its own that memory too - the region buffers live there, and a driver that runs out of it
+ * pages them over the bus, which costs more than meshing again. 256 MB of the GPU's is left free, and as much again
+ * is the band in which the meshes hold. */
+static long long mesh_room(void) {
+    long long room = memp_cache_room(MEMP_CACHE_MESHES, g_mesh_bytes);
+    if (memp_get() != MEMP_HIGH) return room;
+    long long g = gpu_free_bytes();
+    if (g < 0) return room;
+    long long spare = g - (256LL << 20), groom = spare < 0 ? spare : spare > 256LL << 20 ? spare - (256LL << 20) : 0;
+    return groom < room ? groom : room;
+}
+
+long long chunks_gpu_free(void) { return memp_get() == MEMP_HIGH ? gpu_free_bytes() : -1; }
+
+/* frees the oldest parked columns while the meshes are `want` bytes or more short of what the machine can spare
+ * (mesh_room), at most `most` of them */
+static void park_evict(int most, long long want) {
+    long long room = mesh_room();
+    while (g_park_old && most-- > 0 && room < want) {
+        Column *c = g_park_old;
+        long long b = col_bytes(c);
+        park_unlink(c);
+        col_free(c);
+        room += b;
+    }
+}
+
+static void park_flush(void) {
+    while (g_park_old) {
+        Column *c = g_park_old;
+        park_unlink(c);
+        col_free(c);
+    }
 }
 
 static void default_lightmap(void) {
@@ -752,7 +1230,7 @@ static void apply_settings(const RenderSettings *s) {
 
 /* BlockLeaves.getRenderLayer depends on the graphics setting */
 static RenderLayer block_layer(const Block *b) {
-    if (b->id == ID_LEAVES || b->id == ID_LEAVES2 || (b->flags & BF_LEAVES)) return g_leaves_fancy ? LAYER_CUTOUT_MIPPED : LAYER_SOLID;
+    if (b->id == ID_LEAVES || b->id == ID_LEAVES2 || (b->flags & BF_LEAVES)) return leaves_fancy_now() ? LAYER_CUTOUT_MIPPED : LAYER_SOLID;
     return b->layer;
 }
 
@@ -790,9 +1268,8 @@ void chunks_shutdown(void) {
     if (g_w) g_w->rendered = 0;
     for (BuildJob *j = g_done_head; j;) {
         BuildJob *n = j->next;
-        for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&j->out.layer[l]);
         for (int i = 0; i < 9; i++) world_chunk_render_ref(j->refs[i], -1);
-        free(j);
+        job_free(j);
         j = n;
     }
     g_done_head = g_done_tail = NULL;
@@ -802,6 +1279,11 @@ void chunks_shutdown(void) {
         while (c) { Column *n = c->next; col_free(c); c = n; }
         g_cols[i] = NULL;
     }
+    park_flush();
+    pf_reset();
+    far_clear();
+    g_mesh_bytes = 0;   /* nothing is left to hold any */
+    g_pf_inflight = 0;  /* and no build is in flight */
     g_walk_dirty = 1;
     g_walk_n = 0;
     memset(g_list_n, 0, sizeof g_list_n);
@@ -832,10 +1314,36 @@ void chunks_settings_changed(const RenderSettings *s) {
     for (int i = 0; i < COL_BUCKETS; i++)
         for (Column *c = g_cols[i]; c; c = c->next)
             for (int sy = 0; sy < CHUNK_SECTIONS; sy++) { c->sec[sy].dirty = 1; col_mark(c, sy); }
+    park_flush();   /* parked meshes made with the old settings or the old atlas would be wrong, not just old */
+    pf_reset();
+    g_fw_running = 0;   /* the far walk starts again from the eye (its result is still drawn until it is done) */
+    g_fw_dirty = 1;
+}
+
+void chunks_parked(int *columns, long long *bytes) {
+    if (columns) *columns = g_parked_n;
+    if (bytes) *bytes = g_parked_bytes;
+}
+
+/* memprofile.h: a change of profile in the settings screen. Low drops the CPU copies the live columns hold now
+ * rather than as each section is next rebuilt; anything but high frees the parked columns. Leaving low brings the
+ * copies back one rebuild at a time (a region whose copies went keeps repacking on the GPU, which is as correct). */
+void chunks_memory_profile_changed(void) {
+    thread_guard_client_only("chunks_memory_profile_changed");
+    if (!memp_park_columns()) park_flush();
+    pf_reset();
+    if (!memp_keep_mesh_copies())
+        for (int i = 0; i < COL_BUCKETS; i++)
+            for (Column *c = g_cols[i]; c; c = c->next)
+                for (int sy = 0; sy < CHUNK_SECTIONS; sy++)
+                    for (int l = 0; l < LAYER_COUNT; l++)
+                        if (!c->sec[sy].queued) mesh_drop_cpu(c, &c->sec[sy], l);
+    memp_heap_trim_soon();
 }
 
 void chunks_mark_dirty(int x0, int y0, int z0, int x1, int y1, int z1) {
     thread_guard_client_only("chunks_mark_dirty");
+    g_fw_dirty = 1;   /* the far walk looks again once the one under way is done (far ring only) */
     x0 -= 1; y0 -= 1; z0 -= 1; x1 += 1; y1 += 1; z1 += 1;
     int sy0 = clampi(y0 >> 4, 0, CHUNK_SECTIONS - 1), sy1 = clampi(y1 >> 4, 0, CHUNK_SECTIONS - 1);
     if (y1 < 0 || y0 > 255) return;
@@ -960,8 +1468,8 @@ static int cmp_quad_desc(const void *a, const void *b) {
 
 /* [simperf] scratch for sort_quads and group_mesh, kept per thread (they run on the batcher threads, and sort_quads
  * on the game thread too) instead of four to six mallocs per layer of every section built: grows, never shrinks */
-static __thread void *t_rc_scratch[4];
-static __thread size_t t_rc_scratch_cap[4];
+static SC_THREAD_LOCAL void *t_rc_scratch[4];
+static SC_THREAD_LOCAL size_t t_rc_scratch_cap[4];
 static void *rc_scratch(int k, size_t n) {
     if (n > t_rc_scratch_cap[k]) {
         free(t_rc_scratch[k]);
@@ -1126,12 +1634,13 @@ static void group_mesh(RMesh *m, FaceGroup *groups, int enabled) {
 /* RenderChunk.rebuildChunk for one section. Returns total quads. */
 static int build_section(World *w, Section *sec, Chunk *ch, int cx, int sy, int cz, double cam_x, double cam_y, double cam_z) {
     for (int l = 0; l < LAYER_COUNT; l++) { sec->layer[l].count = 0; sec->lm_rev[l] = 0; sec->vbo_ok[l] = 0; }
+    int lite = g_leaves_lite_any && t_leaves_lite;   /* the far ring's reduced detail (batcher_main sets it) */
     ChunkSection *cs = ch ? ch->sections[sy] : NULL;
     int ox = cx * 16, oy = sy * 16, oz = cz * 16;
     int smooth = g_set.smooth_lighting > 0;
     if (cs && cs->block_ref_count > 0) {
         /* the section and the two blocks around it, read once (world.h, WorldSectionCache); one per thread */
-        static __thread WorldSectionCache *tls_cache;
+        static SC_THREAD_LOCAL WorldSectionCache *tls_cache;
         if (!tls_cache) tls_cache = xmalloc(sizeof *tls_cache);
         world_section_cache_begin(w, tls_cache, ox - 2, oy - 2, oz - 2);
         BState hidden_memo = (BState)-1;
@@ -1145,6 +1654,7 @@ static int build_section(World *w, Section *sec, Chunk *ch, int cx, int sy, int 
                     const Block *b = bs_block(s);
                     /* BlockRendererDispatcher.renderBlock: getRenderType() is asked of the state being rendered */
                     if (b->cls->render_type(b, s) == RENDER_INVISIBLE) continue;
+                    if (lite && (b->material == &MAT_PLANTS || b->material == &MAT_VINE) && !blk_full_cube(s)) continue;
                     /* a plain model buried in opaque cubes draws nothing (blockrender_block_hidden) */
                     const uint8_t *op = &tls_cache->opaque[((ly + 2) * WORLD_SCACHE_N + lz + 2) * WORLD_SCACHE_N + lx + 2];
                     if (op[-1] & op[1] & op[-WORLD_SCACHE_N] & op[WORLD_SCACHE_N] &
@@ -1172,41 +1682,180 @@ static int build_section(World *w, Section *sec, Chunk *ch, int cx, int sy, int 
     sec->vis = compute_visibility(cs);
     sec->built = 1;
     sec->dirty = 0;
+    sec->lite = (uint8_t)lite;
     /* Chunk.dirty_sections is the game thread's: it is cleared where the build is started, not here, so a change
      * that lands while a batcher thread is working still queues another pass. */
     return quads;
 }
 
-/* ---- the batcher's threads ---- */
+/* ---- the staging ring ----------------------------------------------------------------------------------------
+ * Where the GL has buffer storage (GL 4.4: glBufferStorage, a mapping that stays, fences), the batcher threads write
+ * a finished build's vertices (mesh_pack) straight into a buffer object of 32 MB that is mapped for good, and the
+ * game thread's upload is a glCopyBufferSubData from there into the section's place in its region buffer: the GPU
+ * moves the bytes, and the game thread neither converts them nor hands the driver a copy to take (glBufferSubData).
+ * The bytes are the same; vanilla's upload budget still counts sections, as before.
+ *
+ * Space is handed out in order around the ring (ring_alloc, under its own lock, on the batcher threads) and given
+ * back in the same order: a record is free once its build was thrown away, or once it was copied (collect_one) and
+ * the fence chunks_update puts after that frame's copies has passed - the GPU has read it. A build that finds the
+ * ring full, or more records out than the table holds, takes the heap as before, so a full ring costs nothing but
+ * the copy it would have saved. The switch "stagering" (SC_GLOFF=stagering) turns it off for new builds. */
+#define RING_RECS 4096
+typedef struct RingRec { long long start, end; int state, frame; } RingRec;   /* state: 0 out, 1 copied, 2 done */
+static ScMutex g_ring_lock;
+static int g_ring_on = 1;
+static RingRec g_ring_rec[RING_RECS];
+static int g_ring_rh, g_ring_rt;          /* records: next to hand out, oldest not yet free (both count up) */
+static long long g_ring_head, g_ring_tail; /* bytes: next to hand out, oldest not yet free (both count up) */
+static int g_ring_frame, g_ring_copied;   /* chunks_update's count; the frame copied something */
+#define RING_FENCES 8
+static ScSync g_ring_fence[RING_FENCES];
+static int g_ring_fence_frame[RING_FENCES], g_ring_nf, g_ring_done_frame = -1;
 
-static int cpu_count(void) {
-#ifdef _WIN32
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    return (int)si.dwNumberOfProcessors;
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int)n : 1;
-#endif
+/* glBufferStorage, glMapBufferRange and the fences, where the GL is 4.4 (or has ARB_buffer_storage and ARB_sync) */
+static void persist_init(void) {
+    const GlCaps *caps = gl_caps();
+    int v = caps->version;
+    int storage = v >= 44 || gl_has_extension("GL_ARB_buffer_storage");
+    int sync = v >= 32 || gl_has_extension("GL_ARB_sync");
+    int map = v >= 30 || gl_has_extension("GL_ARB_map_buffer_range");
+    if (!g_vbo_ok || !storage || !sync || !map) return;
+    p_buffer_storage = (PFNBufferStorage)(uintptr_t)plat_gl_proc("glBufferStorage");
+    p_map_buffer_range = (PFNMapBufferRange)(uintptr_t)plat_gl_proc("glMapBufferRange");
+    p_fence_sync = (PFNFenceSync)(uintptr_t)plat_gl_proc("glFenceSync");
+    p_client_wait_sync = (PFNClientWaitSync)(uintptr_t)plat_gl_proc("glClientWaitSync");
+    p_delete_sync = (PFNDeleteSync)(uintptr_t)plat_gl_proc("glDeleteSync");
+    g_persist_ok = p_buffer_storage && p_map_buffer_range && p_fence_sync && p_client_wait_sync && p_delete_sync &&
+                   p_copy_buffer_sub_data;
 }
 
-#ifdef _WIN32
-static DWORD WINAPI batcher_main(LPVOID arg)
-#else
-static void *batcher_main(void *arg)
-#endif
-{
+static void ring_init(void) {
+    if (!g_persist_ok || !g_gv_direct) return;
+    p_gen_buffers(1, &g_ring_buf);
+    p_bind_buffer(SC_COPY_READ_BUFFER, g_ring_buf);
+    p_buffer_storage(SC_COPY_READ_BUFFER, (ptrdiff_t)RING_BYTES, NULL,
+                     SC_MAP_WRITE_BIT | SC_MAP_PERSISTENT_BIT | SC_MAP_COHERENT_BIT);
+    uint8_t *map = p_map_buffer_range(SC_COPY_READ_BUFFER, 0, (ptrdiff_t)RING_BYTES,
+                                      SC_MAP_WRITE_BIT | SC_MAP_PERSISTENT_BIT | SC_MAP_COHERENT_BIT);
+    p_bind_buffer(SC_COPY_READ_BUFFER, 0);
+    if (!map) { p_delete_buffers(1, &g_ring_buf); g_ring_buf = 0; return; }
+    glx_register("stagering", &g_ring_on);
+    g_ring_map = map;   /* last: the batcher threads read it to decide whether there is a ring */
+    log_info("chunks: meshes staged by the batcher threads in a persistently mapped %d MB ring", (int)(RING_BYTES >> 20));
+}
+
+/* batcher threads: `bytes` of the ring, or NULL; *rec is the record to hand back (ring_done), -1 with NULL */
+static uint8_t *ring_alloc(size_t bytes, int *rec) {
+    *rec = -1;
+    if (!g_ring_map || !g_ring_on || bytes > RING_BYTES / 4) return NULL;
+    sc_mutex_lock(&g_ring_lock);
+    uint8_t *p = NULL;
+    long long start = g_ring_head;
+    size_t off = (size_t)(start % (long long)RING_BYTES);
+    if (off + bytes > RING_BYTES) start += (long long)(RING_BYTES - off);   /* never across the end */
+    if (g_ring_rh - g_ring_rt < RING_RECS && start + (long long)bytes - g_ring_tail <= (long long)RING_BYTES) {
+        RingRec *r = &g_ring_rec[g_ring_rh % RING_RECS];
+        r->start = start; r->end = start + (long long)bytes; r->state = 0; r->frame = 0;
+        *rec = g_ring_rh++;
+        g_ring_head = r->end;
+        p = g_ring_map + (size_t)(start % (long long)RING_BYTES);
+    }
+    sc_mutex_unlock(&g_ring_lock);
+    return p;
+}
+
+/* game thread: a record's bytes were copied this frame (copied 1), or are not wanted (0) */
+static void ring_done(int rec, int copied) {
+    sc_mutex_lock(&g_ring_lock);
+    RingRec *r = &g_ring_rec[rec % RING_RECS];
+    if (r->state == 0) {
+        r->state = copied ? 1 : 2;
+        r->frame = g_ring_frame;
+    }
+    sc_mutex_unlock(&g_ring_lock);
+    if (copied) g_ring_copied = 1;
+}
+
+/* game thread, once a frame (chunks_update): a fence after the last frame's copies, and the records whose copies
+ * have been done given back, oldest first */
+static void ring_frame(void) {
+    if (!g_ring_map) return;
+    if (g_ring_copied) {
+        if (g_ring_nf == RING_FENCES) {   /* the GPU is that far behind: wait for the oldest */
+            p_client_wait_sync(g_ring_fence[0], SC_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        }
+        if (g_ring_nf < RING_FENCES) {
+            g_ring_fence[g_ring_nf] = p_fence_sync(SC_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            g_ring_fence_frame[g_ring_nf++] = g_ring_frame;
+        }
+        g_ring_copied = 0;
+    }
+    while (g_ring_nf) {
+        GLenum st = p_client_wait_sync(g_ring_fence[0], 0, 0);
+        if (st != SC_ALREADY_SIGNALED && st != SC_CONDITION_SATISFIED) break;
+        p_delete_sync(g_ring_fence[0]);
+        g_ring_done_frame = g_ring_fence_frame[0];
+        memmove(g_ring_fence, g_ring_fence + 1, sizeof g_ring_fence[0] * (size_t)(g_ring_nf - 1));
+        memmove(g_ring_fence_frame, g_ring_fence_frame + 1, sizeof g_ring_fence_frame[0] * (size_t)(g_ring_nf - 1));
+        g_ring_nf--;
+    }
+    g_ring_frame++;
+    sc_mutex_lock(&g_ring_lock);
+    while (g_ring_rt < g_ring_rh) {
+        const RingRec *r = &g_ring_rec[g_ring_rt % RING_RECS];
+        if (r->state == 0 || (r->state == 1 && r->frame > g_ring_done_frame)) break;
+        g_ring_rt++;
+    }
+    g_ring_tail = g_ring_rt < g_ring_rh ? g_ring_rec[g_ring_rt % RING_RECS].start : g_ring_head;
+    sc_mutex_unlock(&g_ring_lock);
+}
+
+/* The finished build's layers in the region buffers' format (mesh_pack), on the batcher thread that built them, so
+ * that collect_one's upload is a glBufferSubData of these and nothing more. g_gv_direct and the format are decided
+ * in vbo_init, before the first build is queued, and never change. */
+static void job_pack(BuildJob *j) {
+    j->ring_rec = -1;
+    if (!g_gv_direct) return;
+    size_t at[LAYER_COUNT], total = 0, vs = gv_size();
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        const RMesh *m = &j->out.layer[l];
+        at[l] = total;
+        if (m->count && (l != LAYER_TRANSLUCENT || translucent_vbo())) total += vs * (size_t)m->count;
+    }
+    if (!total) return;
+    /* the staging ring where there is one with room; the heap otherwise */
+    uint8_t *ring = ring_alloc(total, &j->ring_rec);
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        const RMesh *m = &j->out.layer[l];
+        if (!m->count || (l == LAYER_TRANSLUCENT && !translucent_vbo())) continue;
+        j->gpu[l] = ring ? ring + at[l] : xmalloc(vs * (size_t)m->count);
+        mesh_pack(m, j->cx, j->sy, j->cz, 0, j->gpu[l]);
+    }
+}
+
+static void job_free(BuildJob *j) {
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        rmesh_free(&j->out.layer[l]);
+        if (j->ring_rec < 0) free(j->gpu[l]);
+    }
+    if (j->ring_rec >= 0) ring_done(j->ring_rec, 0);   /* not copied (or copied and noted): its place comes back */
+    free(j);
+}
+
+/* ---- the batcher's threads ---- */
+
+static void batcher_main(void *arg) {
     (void)arg;
     for (;;) {
-        mutex_lock(&g_q_lock);
-        while (!g_todo_head && !g_pool_quit) cond_wait(&g_q_cond, &g_q_lock);
-        if (g_pool_quit) { mutex_unlock(&g_q_lock); break; }
+        sc_mutex_lock(&g_q_lock);
+        while (!g_todo_head && !g_pool_quit) sc_cond_wait(&g_q_cond, &g_q_lock);
+        if (g_pool_quit) { sc_mutex_unlock(&g_q_lock); break; }
         BuildJob *j = g_todo_head;
         g_todo_head = j->next;
         if (!g_todo_head) g_todo_tail = NULL;
         g_todo_count--;
         g_running++;
-        mutex_unlock(&g_q_lock);
+        sc_mutex_unlock(&g_q_lock);
 
         j->next = NULL;
         /* Everything below reads the world through this ChunkCache and never touches the chunk hash. */
@@ -1216,50 +1865,50 @@ static void *batcher_main(void *arg)
         memcpy(view.c, j->refs, sizeof view.c);
         world_chunk_view_begin(&view);
         uint64_t mt0 = g_meshlog > 0 ? thread_cpu_ticks() : 0;
+        t_leaves_lite = j->lite;
         j->quads = build_section(g_w, &j->out, j->refs[4], j->cx, j->sy, j->cz, j->cam_x, j->cam_y, j->cam_z);
+        t_leaves_lite = 0;
         uint64_t mt1 = g_meshlog > 0 ? thread_cpu_ticks() : 0;
         world_chunk_view_end();
+        job_pack(j);
 
-        mutex_lock(&g_q_lock);
+        sc_mutex_lock(&g_q_lock);
         if (g_meshlog > 0) meshlog_add(mt1 - mt0, j->quads);
         if (g_done_tail) g_done_tail->next = j; else g_done_head = j;
         g_done_tail = j;
         g_running--;
-        cond_broadcast(&g_q_cond);
-        mutex_unlock(&g_q_lock);
+        sc_cond_broadcast(&g_q_cond);
+        sc_mutex_unlock(&g_q_lock);
     }
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
 }
 
 static void pool_start(void) {
     if (g_pool_ready) return;
     if (g_meshlog < 0) g_meshlog = getenv("SC_MESHLOG") != NULL;   /* read here, before any worker exists */
-    mutex_init(&g_q_lock);
-    cond_init(&g_q_cond);
+    sc_mutex_init(&g_q_lock);
+    sc_mutex_init(&g_ring_lock);      /* before ring_init can hand the batcher threads a ring */
+    sc_cond_init(&g_q_cond);
     g_pool_ready = 1;
     /* Vanilla takes clamp(availableProcessors, 1, maxMemory-derived cap) batcher threads, typically one per core.
      * One fewer than the cores here, capped, so the game thread and the chunk writer keep a core of their own. */
-    int n = cpu_count() - 1;
+    int n = sc_cpu_count() - 1;
     if (n < 1) n = 1;
     n = ultra_builder_threads(n);   /* UltraFPS "Chunk Builders" */
     if (n > MAX_WORKERS) n = MAX_WORKERS;
     for (int i = 0; i < n; i++) {
+        ScThread t;
+        if (!sc_thread_start(&t, batcher_main, NULL)) break;
 #ifdef _WIN32
-        HANDLE h = CreateThread(NULL, 0, batcher_main, NULL, 0, NULL);
-        if (!h) break;
         /* Below the game thread, so a busy batcher cannot take its core for a scheduler quantum (15+ ms on Windows)
-         * in the middle of a frame; the builds still get every cycle the game thread leaves idle. */
-        g_low_priority = !getenv("SC_BATCHER_NORMAL_PRIORITY");
-        if (g_low_priority) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
-        g_worker_handles[g_workers] = h;
+         * in the middle of a frame; the builds still get every cycle the game thread leaves idle. That is the game
+         * thread above normal and the batchers at normal (util.h, thread_priority_raised); in the earlier scheme
+         * (SC_THREAD_PRIORITY=0) the batchers below normal, unless SC_BATCHER_NORMAL_PRIORITY is set. The handle is
+         * kept (the threads run for the rest of the process) for pool_drain to raise lowered ones while it waits. */
+        g_low_priority = !thread_priority_raised() && !getenv("SC_BATCHER_NORMAL_PRIORITY");
+        if (g_low_priority) SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        g_worker_handles[g_workers] = t;
 #else
-        pthread_t t;
-        if (pthread_create(&t, NULL, batcher_main, NULL) != 0) break;
-        pthread_detach(t);
+        sc_thread_detach(&t);
 #endif
         g_workers++;
     }
@@ -1273,14 +1922,15 @@ static void pool_start(void) {
  * nothing. Game thread only. */
 static void pool_cancel_queued(void) {
     if (!g_pool_ready) return;
-    mutex_lock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
     BuildJob *j = g_todo_head;
     g_todo_head = g_todo_tail = NULL;
     g_todo_count = 0;
-    mutex_unlock(&g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
     while (j) {
         BuildJob *n = j->next;
         Column *col = col_find(j->cx, j->cz);
+        if (j->prefetch) g_pf_inflight--;
         if (col) {
             Section *s = &col->sec[j->sy];
             s->queued = 0;
@@ -1289,7 +1939,7 @@ static void pool_cancel_queued(void) {
             col->in_flight--;
         }
         for (int i = 0; i < 9; i++) world_chunk_render_ref(j->refs[i], -1);
-        free(j);
+        job_free(j);
         j = n;
     }
 }
@@ -1298,9 +1948,9 @@ static void pool_cancel_queued(void) {
  * or a column. The caller drains g_done_head afterwards. */
 static void pool_drain(void) {
     if (!g_pool_ready) return;
-    mutex_lock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
     int busy = g_todo_head || g_running;
-    mutex_unlock(&g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
     if (!busy) return;
 #ifdef _WIN32
     /* The game thread is about to wait for threads that run below its priority. On a machine whose cores are busy
@@ -1310,9 +1960,9 @@ static void pool_drain(void) {
     if (g_low_priority)
         for (int i = 0; i < g_workers; i++) SetThreadPriority(g_worker_handles[i], THREAD_PRIORITY_NORMAL);
 #endif
-    mutex_lock(&g_q_lock);
-    while (g_todo_head || g_running) cond_wait(&g_q_cond, &g_q_lock);
-    mutex_unlock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
+    while (g_todo_head || g_running) sc_cond_wait(&g_q_cond, &g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
 #ifdef _WIN32
     if (g_low_priority)
         for (int i = 0; i < g_workers; i++) SetThreadPriority(g_worker_handles[i], THREAD_PRIORITY_BELOW_NORMAL);
@@ -1353,10 +2003,77 @@ int chunks_debug_group(int layer, int face, int *start, int *count, float *plane
     return 1;
 }
 
-typedef struct Cand { int cx, sy, cz; double d2; } Cand;
+typedef struct Cand { int cx, sy, cz; double d2; int walk_idx; } Cand;
+static int cmp_cand_walk(const void *a, const void *b) {
+    int x = ((const Cand *)a)->walk_idx, y = ((const Cand *)b)->walk_idx;
+    return x < y ? -1 : x > y;
+}
 static int cmp_cand(const void *a, const void *b) {
     double da = ((const Cand *)a)->d2, db = ((const Cand *)b)->d2;
     return da < db ? -1 : da > db ? 1 : 0;
+}
+
+/* The last walk's sections by column, for chunks_update's candidate scan: one WalkCol for every column the walk
+ * reached, in the order it first reached them, with a bit for each of its sections in renderInfos and, beside it,
+ * each one's place there. setupTerrain's rebuild loop runs over renderInfos every frame and finds nothing nearly
+ * every time; asked section by section that is two hash look-ups and a Section read per entry - some 20 000 of
+ * them at render distance 32, a millisecond a frame. Asked column by column it is two look-ups and a mask test per
+ * column, and only the sections the column's masks put forward are read at all (see chunks_update).
+ *
+ * Built on demand, from g_walk itself, the first time it is asked for after the walk changed - so it can never
+ * describe a different renderInfos from the one the scan would otherwise have read. Returns 0, and the scan reads
+ * renderInfos entry by entry as before, if the walk holds anything the grouping cannot represent exactly (an entry
+ * outside the walk's own window, or the same section twice). */
+typedef struct WalkCol { int cx, cz; uint16_t mask; } WalkCol;
+static WalkCol *g_wc;
+static int *g_wc_idx;                       /* [k * 16 + sy]: the walk index of g_wc[k]'s section sy */
+static int g_wc_n, g_wc_cap;
+static int *g_wc_slot, *g_wc_stamp, g_wc_cells, g_wc_gen;   /* per cell of the window: its WalkCol, when stamped */
+static int g_wc_walk_no = -1, g_wc_walk_n = -1, g_wc_ok;
+
+static int walk_columns(void) {
+    if (g_wc_walk_no == g_walk_no && g_wc_walk_n == g_walk_n) return g_wc_ok;
+    g_wc_walk_no = g_walk_no;
+    g_wc_walk_n = g_walk_n;
+    g_wc_n = 0;
+    g_wc_ok = 0;
+    if (g_walk_r <= 0) return 0;
+    int side = 2 * g_walk_r + 1;
+    if (side * side > g_wc_cells) {
+        free(g_wc_slot);
+        free(g_wc_stamp);
+        g_wc_cells = side * side;
+        g_wc_slot = xmalloc(sizeof(int) * (size_t)g_wc_cells);
+        g_wc_stamp = xcalloc((size_t)g_wc_cells, sizeof(int));
+        g_wc_gen = 0;
+    }
+    g_wc_gen++;
+    for (int i = 0; i < g_walk_n; i++) {
+        const Walk *w = &g_walk[i];
+        int dx = w->cx - g_walk_ccx + g_walk_r, dz = w->cz - g_walk_ccz + g_walk_r;
+        if (dx < 0 || dz < 0 || dx >= side || dz >= side || w->sy < 0 || w->sy >= CHUNK_SECTIONS) return 0;
+        int cell = dz * side + dx;
+        if (g_wc_stamp[cell] != g_wc_gen) {
+            g_wc_stamp[cell] = g_wc_gen;
+            if (g_wc_n == g_wc_cap) {
+                g_wc_cap = g_wc_cap ? g_wc_cap * 2 : 1024;
+                g_wc = xrealloc(g_wc, sizeof *g_wc * (size_t)g_wc_cap);
+                g_wc_idx = xrealloc(g_wc_idx, sizeof(int) * CHUNK_SECTIONS * (size_t)g_wc_cap);
+            }
+            g_wc_slot[cell] = g_wc_n;
+            g_wc[g_wc_n].cx = w->cx;
+            g_wc[g_wc_n].cz = w->cz;
+            g_wc[g_wc_n].mask = 0;
+            g_wc_n++;
+        }
+        int k = g_wc_slot[cell];
+        uint16_t bit = (uint16_t)(1u << w->sy);
+        if (g_wc[k].mask & bit) return 0;
+        g_wc[k].mask = (uint16_t)(g_wc[k].mask | bit);
+        g_wc_idx[k * CHUNK_SECTIONS + w->sy] = i;
+    }
+    g_wc_ok = 1;
+    return 1;
 }
 
 /* ChunkRenderWorker.processTask: a section more than 24 blocks from the player (its centre against
@@ -1364,6 +2081,11 @@ static int cmp_cand(const void *a, const void *b) {
  * there (isChunkExisting: not the empty chunk); nearer ones are compiled whatever is loaded around them, an unloaded
  * neighbour reading as air through the ChunkCache. g_player_block is the player's block, set by chunks_update. */
 static int g_player_block[3];
+/* what chunks_update's walk scan last ran with, and whether it found nothing */
+static int g_scan_none, g_scan_walk_no, g_scan_walk_n, g_scan_block[3];
+static unsigned g_scan_col_gen, g_scan_sec_gen;
+static uint64_t g_scan_epoch;
+static uint32_t g_scan_dirty;
 
 static int section_neighbours_ok(World *w, int cx, int sy, int cz) {
     double dx = (double)(cx * 16 + 8 - g_player_block[0]), dy = (double)(sy * 16 + 8 - g_player_block[1]),
@@ -1399,18 +2121,19 @@ static void edit_built(int cx, int sy, int cz) {
 /* swaps one finished build into its section and uploads it (ChunkRenderDispatcher.uploadChunk) */
 static void collect_one(BuildJob *j) {
     Column *col = col_find(j->cx, j->cz);
+    if (j->prefetch) g_pf_inflight--;
     if (col) {
         Section *s = &col->sec[j->sy];
+        long long before = sec_bytes(s);
         for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&s->layer[l]);
         int off[LAYER_COUNT], cnt[LAYER_COUNT];   /* the arena places are kept, and reused when the size fits */
         memcpy(off, s->arena_off, sizeof off);
         memcpy(cnt, s->arena_cnt, sizeof cnt);
-        int frame = s->frame, walked = s->walked, walk_idx = s->walk_idx;
+        int walked = s->walked, walk_idx = s->walk_idx;
         uint8_t dirty = s->dirty;           /* a block changed while the batcher was working on this section */
         *s = j->out;                        /* meshes, face groups, vis, built = 1, dirty = 0 */
         memcpy(s->arena_off, off, sizeof off);
         memcpy(s->arena_cnt, cnt, sizeof cnt);
-        s->frame = frame;
         s->walked = walked;
         s->walk_idx = walk_idx;
         s->dirty = dirty;
@@ -1420,16 +2143,27 @@ static void collect_one(BuildJob *j) {
         /* ChunkRenderDispatcher.uploadChunk: the upload is part of this time-limited step, not of drawing */
         for (int l = 0; l < LAYER_COUNT; l++) {
             if (!g_mt && s->layer[l].count) { recolour(&s->layer[l]); s->lm_rev[l] = g_lm_rev; }
-            section_upload(col, j->sy, l);
-            mesh_drop_cpu(s, l);
+            section_upload(col, j->sy, l, j->gpu[l]);
         }
-        g_walk_dirty = 1;                   /* RenderGlobal: displayListEntitiesDirty |= runChunkUploads */
+        memset(j->out.layer, 0, sizeof j->out.layer);   /* the meshes are the section's now */
+        if (j->ring_rec >= 0) {             /* copied: its ring space comes back once the GPU has done it */
+            ring_done(j->ring_rec, 1);
+            j->ring_rec = -1;
+            memset(j->gpu, 0, sizeof j->gpu);
+        }
+        g_mesh_bytes += sec_bytes(s) - before;
+        for (int l = 0; l < LAYER_COUNT; l++) mesh_drop_cpu(col, s, l);   /* which takes off what it frees */
+        /* RenderGlobal: displayListEntitiesDirty |= runChunkUploads. A prefetched section the last walk did not reach
+         * cannot change what the walk reaches - the walk only enters a section through ones it reached - so it does
+         * not run the walk again: a walk a frame for every prefetched section is what made SC_MESH_FILL cost a
+         * quarter of the frame rate. */
+        if ((!j->prefetch && !j->far_walk) || s->walked == g_walk_no) g_walk_dirty = 1;
+        g_pf_built++;
+        g_fw_built++;                       /* the far walk can pass through it now */
         if (g_edit_pending) edit_built(j->cx, j->sy, j->cz);
-    } else {
-        for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&j->out.layer[l]);
     }
     for (int i = 0; i < 9; i++) world_chunk_render_ref(j->refs[i], -1);
-    free(j);
+    job_free(j);
 }
 
 /* RenderGlobal.updateChunks' first half, ChunkRenderDispatcher.runChunkUploads: take the meshes the batcher threads
@@ -1437,13 +2171,13 @@ static void collect_one(BuildJob *j) {
 static int collect_built(double budget_seconds, double t0) {
     int taken = 0;
     for (;;) {
-        mutex_lock(&g_q_lock);
+        sc_mutex_lock(&g_q_lock);
         BuildJob *j = g_done_head;
         if (j) {
             g_done_head = j->next;
             if (!g_done_head) g_done_tail = NULL;
         }
-        mutex_unlock(&g_q_lock);
+        sc_mutex_unlock(&g_q_lock);
         if (!j) break;
         collect_one(j);
         taken++;
@@ -1460,6 +2194,7 @@ static BuildJob *job_new(Chunk *ch, Column *col, int cx, int sy, int cz, double 
     if (g_chunks_section_build_hook) g_chunks_section_build_hook(g_w, cx, sy, cz);   /* before anything reads its tints */
     BuildJob *j = xcalloc(1, sizeof *j);
     j->cx = cx; j->sy = sy; j->cz = cz;
+    j->ring_rec = -1;
     /* the build's translucency sort is RenderChunk.rebuildChunk(f, f2, f3), whose f2 is posY + getEyeHeight();
      * the eye height is folded in here rather than read on the batcher thread, which the game thread owns */
     j->cam_x = cam_x; j->cam_y = cam_y + g_eye_height; j->cam_z = cam_z;
@@ -1484,11 +2219,62 @@ static BuildJob *job_new(Chunk *ch, Column *col, int cx, int sy, int cz, double 
  * within sqrt(768) blocks of the eye is compiled at once on this thread (ChunkRenderDispatcher.updateChunkNow) and
  * is on screen this frame - a block the player breaks or places is never drawn a frame late. The rest go to the
  * batcher threads as before. */
+/* The drop pass's chunks as a window around the camera's column: g_cg[(cz - z0) * side + (cx - x0)] is the chunk
+ * of the column there, NULL where there is no column (or its chunk is gone, and the column with it). Valid while the
+ * world's chunk set and the set of columns are both what they were at the drop pass (chunks_column_chunk) */
+static Chunk **g_cg;
+static int g_cg_cap, g_cg_side, g_cg_cx0, g_cg_cz0;
+/* the last drop pass that ran (chunks_update), and what it ran with */
+static int g_dp_no, g_dp_ccx, g_dp_ccz, g_dp_r, g_dp_held;
+static uint64_t g_dp_epoch, g_dp_uepoch;
+static unsigned g_dp_col_gen;
+static uint64_t g_cg_epoch;
+static unsigned g_cg_col_gen;
+
+Chunk *chunks_column_chunk(const World *w, int cx, int cz, int *known) {
+    *known = 0;
+    if (!g_w || w != g_w || !g_cg_epoch || g_cg_epoch != g_w->chunk_set_epoch || g_cg_col_gen != g_col_gen) return NULL;
+    int gx = cx - g_cg_cx0, gz = cz - g_cg_cz0;
+    if (gx < 0 || gz < 0 || gx >= g_cg_side || gz >= g_cg_side) return NULL;
+    *known = 1;
+    return g_cg[gz * g_cg_side + gx];
+}
+
+/* SC_CHUNKUPD=0: chunks_update as it was before its shortcuts (the drop pass's cached chunk look-up and window, the
+ * near list of rebuild_near), for measuring them out of one binary */
+static int chunkupd_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SC_CHUNKUPD"); on = !(e && atoi(e) == 0); }
+    return on;
+}
+
+/* rebuild_near's distance test depends on nothing but the walk entry and the eye's block, so the entries that pass
+ * it are kept as a list, in renderInfos order, until the walk or that block changes: standing still, the loop over
+ * every entry of renderInfos (a few thousand) becomes one over the dozen or so near the eye, with the same tests on
+ * the same entries in the same order */
+static int *g_near, g_near_n, g_near_cap, g_near_walk_no = -1, g_near_walk_n = -1;
+static double g_near_e[3];
+
 static int rebuild_near(double cam_x, double cam_y, double cam_z) {
-    if (getenv("SC_NO_BUILD_NOW")) return 0;
+    static int off = -1; if (off < 0) off = getenv("SC_NO_BUILD_NOW") != NULL; if (off) return 0;   /* getenv once */
     double ex = (double)floor_i(cam_x), ey = (double)floor_i(cam_y + g_eye_height), ez = (double)floor_i(cam_z);
     int built = 0;
-    for (int i = 0; i < g_walk_n; i++) {
+    int listed = chunkupd_on();
+    if (listed && (g_near_walk_no != g_walk_no || g_near_walk_n != g_walk_n || g_near_e[0] != ex || g_near_e[1] != ey ||
+                   g_near_e[2] != ez)) {
+        g_near_walk_no = g_walk_no; g_near_walk_n = g_walk_n;
+        g_near_e[0] = ex; g_near_e[1] = ey; g_near_e[2] = ez;
+        g_near_n = 0;
+        for (int i = 0; i < g_walk_n; i++) {
+            double dx = g_walk[i].cx * 16 + 8 - ex, dy = g_walk[i].sy * 16 + 8 - ey, dz = g_walk[i].cz * 16 + 8 - ez;
+            if (dx * dx + dy * dy + dz * dz >= 768.0) continue;
+            if (g_near_n == g_near_cap) { g_near_cap = g_near_cap ? g_near_cap * 2 : 64; g_near = xrealloc(g_near, sizeof(int) * (size_t)g_near_cap); }
+            g_near[g_near_n++] = i;
+        }
+    }
+    int n = listed ? g_near_n : g_walk_n;
+    for (int k = 0; k < n; k++) {
+        int i = listed ? g_near[k] : k;
         int cx = g_walk[i].cx, sy = g_walk[i].sy, cz = g_walk[i].cz;
         double dx = cx * 16 + 8 - ex, dy = sy * 16 + 8 - ey, dz = cz * 16 + 8 - ez;
         if (dx * dx + dy * dy + dz * dz >= 768.0) continue;
@@ -1527,9 +2313,9 @@ void chunks_frontier(int *no_column, int *unbuilt, int *in_flight, int *queue_de
                 for (int sy = 0; sy < CHUNK_SECTIONS; sy++) if (!c->sec[sy].built) unb++;
             }
     }
-    mutex_lock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
     int depth = g_todo_count;
-    mutex_unlock(&g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
     if (no_column) *no_column = nocol;
     if (unbuilt) *unbuilt = unb;
     if (in_flight) *in_flight = infl;
@@ -1540,12 +2326,26 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
     if (!g_w) return;
     pool_start();
     vbo_init();
+    ring_frame();                   /* the staging ring's fences, once a frame */
     g_uploads_frame = 0;
+    g_update_no++;
     g_timing.repacks = g_timing.repacks_cpu = 0;
+    g_timing.u_upload = 0.0;
     double t0 = render_now_seconds();
     int ccx = floor_i(cam_x) >> 4, ccz = floor_i(cam_z) >> 4;
     int r = g_set.render_distance < 2 ? 2 : g_set.render_distance;
     g_frontier_ccx = ccx; g_frontier_ccz = ccz;
+    if (r > FAR_NEAR) col_table_fit(r);  /* a mod's render distance past 32 (render_lod.h) */
+    if (g_far_on != (r > FAR_NEAR)) { g_far_on = r > FAR_NEAR; far_clear(); }
+    if (g_far_lite != g_far_lite_want) {   /* the far ring's detail changed: its sections are built again */
+        g_far_lite = g_far_lite_want;
+        if (g_far_lite) g_leaves_lite_any = 1;
+        for (int i = 0; i < COL_BUCKETS; i++)
+            for (Column *c = g_cols[i]; c; c = c->next)
+                if (abs(c->cx - ccx) > FAR_NEAR || abs(c->cz - ccz) > FAR_NEAR)
+                    for (int sy = 0; sy < CHUNK_SECTIONS; sy++) { c->sec[sy].dirty = 1; col_mark(c, sy); }
+        g_fw_dirty = 1;
+    }
 
     g_player_block[0] = floor_i(cam_x); g_player_block[1] = floor_i(cam_y); g_player_block[2] = floor_i(cam_z);
     int taken = collect_built(budget_seconds, t0);
@@ -1555,9 +2355,9 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
     /* Chunks that were unloaded cannot be freed while a batcher thread might be walking the chunk hash, so they
      * wait for a moment when nothing is queued and nothing is running. That happens on its own within a frame or
      * two; if a long run of travel keeps the queue busy, stop and wait for it rather than let the list grow. */
-    mutex_lock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
     int idle = !g_todo_head && !g_running;
-    mutex_unlock(&g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
     if (!idle && world_pending_free_count() > 256) { pool_drain(); idle = 1; }
     if (idle) world_free_unreferenced_chunks();
     double tu1b = render_now_seconds();
@@ -1565,22 +2365,80 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
     /* drop meshes out of range; a column with a build in flight keeps its mesh until the result comes back */
     double drop_ms = 0.0;
     int dropped = 0;
-    for (int i = 0; i < COL_BUCKETS; i++) {
-        Column **pp = &g_cols[i];
-        while (*pp) {
-            Column *c = *pp;
-            if (!c->in_flight &&
-                (abs(c->cx - ccx) > r + 1 || abs(c->cz - ccz) > r + 1 || !world_get_chunk_if_loaded(g_w, c->cx, c->cz))) {
-                *pp = c->next;
-                double td = render_now_seconds();
-                col_free(c);
-                drop_ms += render_now_seconds() - td;
-                dropped++;
-                g_walk_dirty = 1;               /* the last walk may point into this column */
-                continue;
-            }
-            pp = &c->next;
+    uint64_t epoch = chunkupd_on() ? g_w->chunk_set_epoch : 0;
+    /* The pass finds exactly what it found last time while the camera's column and the distance are the same, the
+     * world's chunk set is (epoch) and so is the set of columns (g_col_gen), and the last pass held no column back for
+     * a build in flight: then every column it kept was in range with its chunk loaded, they still are, and the same
+     * chunks would be looked up for them. So it is not run: the columns keep the chunk_now, update_no and the window
+     * (g_cg) that pass gave them, and g_dp_no says which pass that was. A build queued since only adds to a column's
+     * in_flight, which keeps a column, never drops one. (Part of the SC_CHUNKUPD=0 shortcuts.) */
+    int dp_skip = epoch && g_dp_no && epoch == g_dp_epoch && g_col_gen == g_dp_col_gen && ccx == g_dp_ccx &&
+                  ccz == g_dp_ccz && r == g_dp_r && !g_dp_held;
+    /* The far ring: with tens of thousands of columns and chunks arriving every frame, the pass above would run every
+     * frame. But a chunk arriving or a column being made cannot drop a column - only a chunk leaving, the camera's
+     * column moving or the distance changing can, and a column held back for a build may go next time - so only those
+     * run it; and a column's chunk_now then holds while no chunk has left the world (chunk_unload_epoch), so the pass
+     * that does run asks the world only about the columns whose chunk may have gone. */
+    uint64_t vepoch = epoch;
+    if (g_far_on && epoch) {
+        vepoch = g_w->chunk_unload_epoch ? g_w->chunk_unload_epoch : 1;
+        if (!dp_skip && g_dp_no && vepoch == g_dp_uepoch && ccx == g_dp_ccx && ccz == g_dp_ccz && r == g_dp_r && !g_dp_held)
+            dp_skip = 1;
+    }
+    if (!dp_skip) {
+        int held = 0;
+        if (epoch) {
+            int side = 2 * (r + 1) + 1;
+            if (side * side > g_cg_cap) { g_cg_cap = side * side; g_cg = xrealloc(g_cg, sizeof(Chunk *) * (size_t)g_cg_cap); }
+            memset(g_cg, 0, sizeof(Chunk *) * (size_t)(side * side));
+            g_cg_side = side; g_cg_cx0 = ccx - (r + 1); g_cg_cz0 = ccz - (r + 1);
         }
+        g_cg_epoch = 0;
+        for (int i = 0; i < COL_BUCKETS; i++) {
+            Column **pp = &g_cols[i];
+            while (*pp) {
+                Column *c = *pp;
+                Chunk *ch = NULL;
+                held |= c->in_flight;
+                if (!c->in_flight &&
+                    (abs(c->cx - ccx) > r + 1 || abs(c->cz - ccz) > r + 1 ||
+                     !(ch = epoch && c->chunk_epoch == vepoch ? c->chunk_now : world_get_chunk_if_loaded(g_w, c->cx, c->cz)))) {
+                    *pp = c->next;
+                    double td = render_now_seconds();
+                    if (memp_park_columns() && col_any_built(c)) col_park(c);   /* memory profile: high */
+                    else col_free(c);
+                    drop_ms += render_now_seconds() - td;
+                    dropped++;
+                    g_walk_dirty = 1;               /* the last walk may point into this column */
+                    continue;
+                }
+                c->chunk_now = ch;                  /* NULL: in flight, not asked */
+                c->chunk_epoch = ch ? vepoch : 0;
+                c->update_no = g_update_no;
+                if (epoch) {
+                    int gx = c->cx - g_cg_cx0, gz = c->cz - g_cg_cz0;
+                    if (gx >= 0 && gz >= 0 && gx < g_cg_side && gz < g_cg_side)
+                        g_cg[gz * g_cg_side + gx] = ch ? ch : world_get_chunk_if_loaded(g_w, c->cx, c->cz);
+                }
+                pp = &c->next;
+            }
+        }
+        if (epoch) { g_cg_epoch = epoch; g_cg_col_gen = g_col_gen; }
+        g_dp_no = g_update_no;
+        g_dp_epoch = epoch; g_dp_col_gen = g_col_gen; g_dp_ccx = ccx; g_dp_ccz = ccz; g_dp_r = r; g_dp_held = held != 0;
+        g_dp_uepoch = vepoch;
+    }
+    if (dropped) {
+        g_pf_stamp++;                           /* the prefetch walk's column cache may point at one of them */
+        memp_heap_trim_soon();                  /* memory profile: low */
+    }
+    if (g_parked_n) {
+        /* Under pressure: a few columns a frame, more the further short, at some 200 KB a column. And when the
+         * prefetch stopped for want of memory with sections still to build, the oldest parked columns make room for
+         * it - the directions the camera can turn to now are worth more than a place the player left. */
+        long long room = mesh_room();
+        if (room < 0) park_evict(-room / 16 > 64LL * (200 << 10) ? 64 : 8 + (int)(-room / 16 / (200 << 10)), 0);
+        else if (g_pf_starved) park_evict(8, 1);
     }
     /* The "C:" denominator is ViewFrustum.renderChunks.length - every slot the view frustum's array holds, which
      * is fixed by the render distance alone ((2r+1)^2 columns of 16 sections) and does not move as terrain loads.
@@ -1596,9 +2454,9 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
      * list is sorted once a frame and the camera keeps moving, so a deep queue spends its time on sections the
      * player has already left. */
     int queue_max = g_workers * 4 + 4;
-    mutex_lock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
     int queue_full = g_todo_count >= queue_max;
-    mutex_unlock(&g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
     if (!queue_full && rebuild_walk_only()) {
         /* setupTerrain's own second loop: "for (ContainerLocalRenderInformation info : this.renderInfos) if
          * (renderchunk.needsUpdate()) this.chunksToUpdate.add(renderchunk)". Vanilla never builds a section the
@@ -1610,24 +2468,96 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
          *
          * The walk's Section pointers are not used here. The column drop pass above can have freed a column since
          * the walk ran, so the column is looked up again by coordinate and a walk entry whose column has gone is
-         * simply skipped; the next walk will not produce it. */
-        for (int i = 0; i < g_walk_n; i++) {
-            int cx = g_walk[i].cx, sy = g_walk[i].sy, cz = g_walk[i].cz;
+         * simply skipped; the next walk will not produce it.
+         *
+         * The scan goes column by column (walk_columns). A section can only pass the two tests below if its bit is
+         * in the column's todo (not queued, and unbuilt or dirty) or the world has marked it dirty and it is not
+         * queued (qmask) - the same conjunction the in-range scan's column skip relies on - so only the sections
+         * those masks put forward are read, and the tests themselves are then made exactly as before. The
+         * candidates come out grouped by column; put back into renderInfos order they are the very list the
+         * entry-by-entry loop builds, and so is what the distance sort makes of it. SC_COLMASK=0 restores that
+         * loop. */
+        /* The scan below found nothing last time, and nothing it reads has changed since: the walk (renderInfos), the
+         * columns (g_col_gen), the sections' built, dirty and queued (g_sec_gen: col_mark is called wherever they
+         * change), the chunks' dirty_sections (World.render_dirty_gen: bumped wherever one is set), the world's chunk
+         * set (the neighbour test) and the player's block (its distance test). Then it would find nothing again: it is
+         * not run. Most frames of a settled view are that - the scan's only finds are the sections at the edge of the
+         * loaded world, which fail the neighbour test every frame. (Part of the SC_CHUNKUPD=0 shortcuts.) */
+        uint64_t sepoch = g_w->chunk_set_epoch;
+        int scan_skip = chunkupd_on() && g_scan_none && g_scan_walk_no == g_walk_no && g_scan_walk_n == g_walk_n &&
+                        g_scan_col_gen == g_col_gen && g_scan_sec_gen == g_sec_gen && g_scan_epoch == sepoch &&
+                        g_scan_dirty == g_w->render_dirty_gen && !memcmp(g_scan_block, g_player_block, sizeof g_scan_block);
+        if (scan_skip) {
+            /* nc stays 0 */
+        } else if (col_mask_on() && walk_columns()) {
+            for (int k = 0; k < g_wc_n; k++) {
+                int cx = g_wc[k].cx, cz = g_wc[k].cz;
+                Column *col = col_find(cx, cz);
+                if (!col) continue;
+                Chunk *ch = col->update_no == g_dp_no && col->chunk_now ? col->chunk_now
+                                                                            : world_get_chunk_if_loaded(g_w, cx, cz);
+                if (!ch) continue;
+                uint16_t chd = 0;
+                for (int sy = 0; sy < CHUNK_SECTIONS; sy++)
+                    if (ch->dirty_sections[sy]) chd = (uint16_t)(chd | 1u << sy);
+                unsigned take = g_wc[k].mask & (unsigned)(col->todo | (chd & (uint16_t)~col->qmask));
+                while (take) {
+                    int sy = sc_ctz(take);
+                    take &= take - 1;
+                    Section *sec = &col->sec[sy];
+                    if (sec->queued) continue;
+                    if (sec->built && !sec->dirty && !ch->dirty_sections[sy]) continue;
+                    if (!section_neighbours_ok(g_w, cx, sy, cz)) continue;
+                    if (nc == cand_cap) { cand_cap = cand_cap ? cand_cap * 2 : 1024; cands = xrealloc(cands, sizeof(Cand) * (size_t)cand_cap); }
+                    double ex = cx * 16 + 8.0 - cam_x, ey = sy * 16 + 8.0 - cam_y, ez = cz * 16 + 8.0 - cam_z;
+                    cands[nc].cx = cx; cands[nc].sy = sy; cands[nc].cz = cz; cands[nc].d2 = ex * ex + ey * ey + ez * ez;
+                    cands[nc].walk_idx = g_wc_idx[k * CHUNK_SECTIONS + sy];
+                    nc++;
+                }
+            }
+            if (nc > 1) qsort(cands, (size_t)nc, sizeof(Cand), cmp_cand_walk);   /* walk indices are distinct */
+            g_scan_none = nc == 0;
+            g_scan_walk_no = g_walk_no; g_scan_walk_n = g_walk_n; g_scan_col_gen = g_col_gen; g_scan_sec_gen = g_sec_gen;
+            g_scan_epoch = sepoch; g_scan_dirty = g_w->render_dirty_gen;
+            memcpy(g_scan_block, g_player_block, sizeof g_scan_block);
+        } else {
+            for (int i = 0; i < g_walk_n; i++) {
+                int cx = g_walk[i].cx, sy = g_walk[i].sy, cz = g_walk[i].cz;
+                Chunk *ch = world_get_chunk_if_loaded(g_w, cx, cz);
+                if (!ch) continue;
+                Column *col = col_find(cx, cz);
+                if (!col) continue;
+                Section *sec = &col->sec[sy];
+                if (sec->queued) continue;
+                if (sec->built && !sec->dirty && !ch->dirty_sections[sy]) continue;
+                if (!section_neighbours_ok(g_w, cx, sy, cz)) continue;
+                if (nc == cand_cap) { cand_cap = cand_cap ? cand_cap * 2 : 1024; cands = xrealloc(cands, sizeof(Cand) * (size_t)cand_cap); }
+                double ex = cx * 16 + 8.0 - cam_x, ey = sy * 16 + 8.0 - cam_y, ez = cz * 16 + 8.0 - cam_z;
+                cands[nc].cx = cx; cands[nc].sy = sy; cands[nc].cz = cz; cands[nc].d2 = ex * ex + ey * ey + ez * ez;
+                cands[nc].walk_idx = i;
+                nc++;
+            }
+        }
+        nc_walk = nc;
+    }
+    /* what the portal views of the last frame reached unbuilt (chunks_portal_view), behind the walk's own */
+    if (!queue_full && g_pv_cand_n) {
+        for (int k = 0; k < g_pv_cand_n; k++) {
+            int cx = g_pv_cand[k][0], sy = g_pv_cand[k][1], cz = g_pv_cand[k][2];
             Chunk *ch = world_get_chunk_if_loaded(g_w, cx, cz);
-            if (!ch) continue;
-            Column *col = col_find(cx, cz);
+            Column *col = ch ? col_find(cx, cz) : NULL;
             if (!col) continue;
             Section *sec = &col->sec[sy];
-            if (sec->queued) continue;
-            if (sec->built && !sec->dirty && !ch->dirty_sections[sy]) continue;
+            if (sec->queued || (sec->built && !sec->dirty && !ch->dirty_sections[sy])) continue;
             if (!section_neighbours_ok(g_w, cx, sy, cz)) continue;
             if (nc == cand_cap) { cand_cap = cand_cap ? cand_cap * 2 : 1024; cands = xrealloc(cands, sizeof(Cand) * (size_t)cand_cap); }
             double ex = cx * 16 + 8.0 - cam_x, ey = sy * 16 + 8.0 - cam_y, ez = cz * 16 + 8.0 - cam_z;
             cands[nc].cx = cx; cands[nc].sy = sy; cands[nc].cz = cz; cands[nc].d2 = ex * ex + ey * ey + ez * ez;
+            cands[nc].walk_idx = 1 << 30;
             nc++;
         }
-        nc_walk = nc;
     }
+    g_pv_cand_n = 0;
     /* The in-range scan: every candidate in the render distance rather than only the ones the walk reached. It is
      * what SC_REBUILD_ALL=1 restores, and what SC_MESH_FILL=1 adds behind the frontier once the walk has asked for
      * nothing. Neither is the default: the first is what made a finished view take four times as long, and the
@@ -1668,9 +2598,9 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
      * player has already walked away from. Anything not queued this frame is picked up on a later one. */
     int queued = 0;
     for (int i = 0; i < nc; i++) {
-        mutex_lock(&g_q_lock);
+        sc_mutex_lock(&g_q_lock);
         int depth = g_todo_count;
-        mutex_unlock(&g_q_lock);
+        sc_mutex_unlock(&g_q_lock);
         if (depth >= queue_max) break;
 
         Chunk *ch = world_get_chunk_if_loaded(g_w, cands[i].cx, cands[i].cz);
@@ -1681,14 +2611,25 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
 
         BuildJob *j = job_new(ch, col, cands[i].cx, cands[i].sy, cands[i].cz, cam_x, cam_y, cam_z);
 
-        mutex_lock(&g_q_lock);
+        sc_mutex_lock(&g_q_lock);
         if (g_todo_tail) g_todo_tail->next = j; else g_todo_head = j;
         g_todo_tail = j;
         g_todo_count++;
-        cond_broadcast(&g_q_cond);
-        mutex_unlock(&g_q_lock);
+        sc_cond_broadcast(&g_q_cond);
+        sc_mutex_unlock(&g_q_lock);
         queued++;
     }
+    /* memory profile: high - what the walk has not asked for, while it asks for nothing (the far walk is that already
+     * past FAR_NEAR, for every direction: no prefetch walk beside it) */
+    if (!queue_full && nc == 0 && rebuild_walk_only() && memp_mesh_prefetch() && !g_far_on)
+        queued += prefetch_queue(cam_x, cam_y, cam_z, queue_max);
+    /* the far ring: the far walk's slice of this frame, and its candidates in whatever room the queue has left */
+    double tfar = render_now_seconds();
+    if (g_far_on) {
+        far_update(cam_x, cam_y, cam_z);
+        if (!queue_full) queued += fw_queue(cam_x, cam_y, cam_z, queue_max);
+    }
+    tfar = render_now_seconds() - tfar;
     (void)queued;
     g_stats.sections_built_last = taken;
     g_chunks_updated += taken;
@@ -1697,12 +2638,14 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
     g_timing.u_drop = drop_ms; g_timing.dropped = dropped;
     g_timing.u_queue = render_now_seconds() - tu3;
     g_timing.walk = g_timing.list = g_timing.draw = 0;
+    g_timing.walk += tfar;                  /* the far walk's slice counts as walking */
     g_timing.runs = g_timing.regions = 0;
     g_timing.uploads = g_uploads_frame;
     /* setupTerrain: displayListEntitiesDirty while chunksToUpdate is not empty. Only the walk's own candidates
      * count - vanilla has no others - or the fill below would rerun the walk every frame for sections it will
      * never reach. */
     if (nc_walk > 0 || queue_full) g_walk_dirty = 1;
+    gpt_mark("update");   /* SC_GPUTIME: RenderGlobal.updateChunks, apart from the walk and the draws ("terrain") */
 }
 
 /* ======================================================================== drawing */
@@ -1748,9 +2691,9 @@ void chunks_set_view(int spectator, float look_x, float look_y, float look_z) {
 }
 
 /* CompiledChunk.isVisible. A section with no mesh yet is CompiledChunk.DUMMY, which answers false: the walk reaches
- * it but goes no further through it. */
-static int section_passes(const Section *s, int from, int to) {
-    return s && s->built && (s->vis >> (from * 6 + to) & 1);
+ * it but goes no further through it. Read from the walk entry's copies of the Section (walk_capture). */
+static int section_passes(const Walk *w, int from, int to) {
+    return w->s && w->built && (w->vis >> (from * 6 + to) & 1);
 }
 
 /* RenderGlobal.getVisibleFacings: VisGraph of the section holding the eye, flood-filled from the eye's own cell
@@ -1801,6 +2744,18 @@ static int facing_from_vector(float x, float y, float z) {
     return best;
 }
 
+/* the Walk's copies of its Section (see Walk); a start section with no column has none: not built, no geometry */
+static void walk_capture(Walk *w) {
+    const Section *s = w->s;
+    w->built = s && s->built;
+    w->vis = s ? s->vis : 0;
+    w->layers = 0;
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        if (s && s->layer[l].count) w->layers = (uint8_t)(w->layers | 1u << l);
+        w->arena_off[l] = s ? s->arena_off[l] : -1;
+    }
+}
+
 static void walk_push(Column *c, int cx, int sy, int cz, int dirs, int from) {
     if (g_walk_n == g_walk_cap) {
         g_walk_cap = g_walk_cap ? g_walk_cap * 2 : 4096;
@@ -1808,28 +2763,64 @@ static void walk_push(Column *c, int cx, int sy, int cz, int dirs, int from) {
     }
     Walk *w = &g_walk[g_walk_n++];
     w->s = c ? &c->sec[sy] : NULL;
-    if (c) { c->sec[sy].walked = g_walk_no; c->sec[sy].walk_idx = g_walk_n - 1; }
     w->col = c;
     w->cx = cx; w->sy = sy; w->cz = cz; w->dirs = (uint8_t)dirs; w->from = (int8_t)from;
+    /* The Section is not read here but when the walk comes to expand this entry (walk_settle), thousands of
+     * entries later: asked for now, its first lines have arrived by then instead of being waited for. */
+    if (w->s) {
+        sc_prefetch(w->s, 1);
+        sc_prefetch((const char *)w->s + 64, 1);
+        sc_prefetch((const char *)w->s + 128, 1);
+    }
+}
+
+/* An entry's Section joins renderInfos: its place there, and the copies the rest of the walk reads. setup_terrain
+ * does this for every entry before anything reads either - the walk itself as it expands the entry, and only
+ * after that the draw lists, the region sort and RenderGlobal.renderEntities' look-ups. */
+static void walk_settle(Walk *w, int idx) {
+    if (w->s && !g_pv_depth) {   /* a portal view's walk leaves the main walk's marks alone */
+        w->s->walked = g_walk_no;
+        w->s->walk_idx = idx;
+        if (w->s->lite && !w->s->dirty) { w->s->dirty = 1; col_mark(w->col, w->sy); }   /* the far ring's: in full now */
+    }
+    walk_capture(w);
+}
+
+/* frustum_box_visible (render_util.c) operation for operation, so the answer is bit for bit the same; a copy only
+ * so that the walk's innermost test - made for every section the walk steps into - is not a call into another
+ * translation unit. */
+static inline int section_box_visible(const Frustum *f, float x0, float y0, float z0, float x1, float y1, float z1) {
+    for (int i = 0; i < 6; i++) {
+        const float *p = f->p[i];
+        float x = p[0] >= 0.0f ? x1 : x0, y = p[1] >= 0.0f ? y1 : y0, z = p[2] >= 0.0f ? z1 : z0;
+        if (p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0f) return 0;
+    }
+    return 1;
 }
 
 static int section_in_frustum(const Frustum *f, int cx, int sy, int cz, double cam_x, double cam_y, double cam_z) {
     if (!f) return 1;
     float x0 = (float)(cx * 16 - cam_x), y0 = (float)(sy * 16 - cam_y), z0 = (float)(cz * 16 - cam_z);
-    return frustum_box_visible(f, x0, y0, z0, x0 + 16.0f, y0 + 16.0f, z0 + 16.0f);
+    return section_box_visible(f, x0, y0, z0, x0 + 16.0f, y0 + 16.0f, z0 + 16.0f);
 }
 
 /* The opaque layers' draw lists grouped by region, regions in the order the walk first reached them and sections
  * in walk order within each: g_rg_idx[l][g_rg_start[l][i] .. g_rg_start[l][i + 1]) are region g_rg[l][i]'s. */
 static Region **g_rg[LAYER_COUNT];
 static int *g_rg_start[LAYER_COUNT], *g_rg_idx[LAYER_COUNT], g_rg_n[LAYER_COUNT], g_rg_cap[LAYER_COUNT], g_rg_idx_cap[LAYER_COUNT];
+/* What the opaque layers' draw loop reads of each entry, in g_rg_idx's order: the walk entries' first fields copied
+ * out, so that the loop reads them in sequence instead of one renderInfos entry at a random place for each section
+ * (it runs every frame; the grouping only when the walk does). The same values, read in the same order. */
+typedef struct DrawEnt { Section *s; struct Column *col; int cx, sy, cz; } DrawEnt;
+static DrawEnt *g_rg_ent[LAYER_COUNT];
+static int g_rg_ent_cap[LAYER_COUNT];
 
 /* ---- draw batching ----------------------------------------------------------------------------------------
  * The back-facing quad groups (see the grouping section) were built for a software rasteriser, where every quad
  * not submitted is fill not paid for. On a hardware driver the balance is the other way round: the groups split
  * what would be one contiguous range per section into three or four, and the whole of a render distance 24 frame
  * is then some five thousand draws inside one glMultiDrawArrays call per region - about a microsecond each in
- * the AMD driver, which measured out as most of the frame's CPU render time.
+ * the test machine's driver, which measured out as most of the frame's CPU render time.
  *
  * 0 submits every visible group as its own range, which is what the OpenGL 1.1 and software paths want. 1, the
  * default when the driver has vertex buffers and glMultiDrawArrays, bridges a culled group when the bridge is
@@ -1845,11 +2836,13 @@ static int draw_batching(void) {
     return on;
 }
 
-static int g_sort_layer;
-static int cmp_arena_off(const void *a, const void *b) {
-    const Section *sa = g_walk[*(const int *)a].s, *sb = g_walk[*(const int *)b].s;
-    int x = sa ? sa->arena_off[g_sort_layer] : -1;   /* a start section with no mesh yet sorts first */
-    int y = sb ? sb->arena_off[g_sort_layer] : -1;
+/* A draw list entry with its sort key beside it: the comparison reads the pair it is handed instead of going
+ * through renderInfos to a Section for every comparison of the sort. The key is the arena offset, and a start
+ * section with no mesh yet sorts first. qsort's permutation depends only on what the comparisons answer, and
+ * these answer exactly what comparing the Sections' offsets did, so the order is the same. */
+typedef struct ArenaKey { int key, idx; } ArenaKey;
+static int cmp_arena_key(const void *a, const void *b) {
+    int x = ((const ArenaKey *)a)->key, y = ((const ArenaKey *)b)->key;
     return x < y ? -1 : x > y;
 }
 
@@ -1894,10 +2887,23 @@ static void group_by_region(int l) {
      * affect a single pixel; only the early-z benefit of drawing front to back is given up, and only inside one
      * 128-block region. The translucent layer, which does depend on order, is not grouped by region at all. */
     if (draw_batching()) {
-        g_sort_layer = l;
+        static ArenaKey *keys;
+        static int keys_cap;
+        if (keys_cap < n) { keys_cap = n + 1024; keys = xrealloc(keys, sizeof *keys * (size_t)keys_cap); }
+        for (int i = 0; i < n; i++) {
+            keys[i].key = g_walk[g_rg_idx[l][i]].arena_off[l];   /* walk_capture: -1 with no Section */
+            keys[i].idx = g_rg_idx[l][i];
+        }
         for (int i = 0; i < nr; i++)
-            qsort(g_rg_idx[l] + g_rg_start[l][i], (size_t)(g_rg_start[l][i + 1] - g_rg_start[l][i]),
-                  sizeof(int), cmp_arena_off);
+            qsort(keys + g_rg_start[l][i], (size_t)(g_rg_start[l][i + 1] - g_rg_start[l][i]), sizeof *keys,
+                  cmp_arena_key);
+        for (int i = 0; i < n; i++) g_rg_idx[l][i] = keys[i].idx;
+    }
+    if (g_rg_ent_cap[l] < n) { g_rg_ent_cap[l] = n + 1024; g_rg_ent[l] = xrealloc(g_rg_ent[l], sizeof(DrawEnt) * (size_t)g_rg_ent_cap[l]); }
+    for (int i = 0; i < n; i++) {
+        const Walk *w = &g_walk[g_rg_idx[l][i]];
+        DrawEnt *d = &g_rg_ent[l][i];
+        d->s = w->s; d->col = w->col; d->cx = w->cx; d->sy = w->sy; d->cz = w->cz;
     }
 }
 
@@ -1919,11 +2925,11 @@ static void group_by_region(int l) {
 static int build_draw_lists(void) {
     int n[LAYER_COUNT] = {0}, drawn = 0;
     for (int i = 0; i < g_walk_n; i++) {
-        const Section *s = g_walk[i].s;
-        if (!s) continue;
+        const Walk *w = &g_walk[i];
+        if (!w->s) continue;
         int any = 0;
         for (int l = 0; l < LAYER_COUNT; l++) {
-            if (s->layer[l].count == 0) continue;
+            if (!(w->layers >> l & 1)) continue;    /* s->layer[l].count == 0 */
             any = 1;
             if (n[l] == g_list_cap[l]) {
                 g_list_cap[l] = g_list_cap[l] ? g_list_cap[l] * 2 : 1024;
@@ -1931,7 +2937,7 @@ static int build_draw_lists(void) {
             }
             g_list[l][n[l]++] = i;
         }
-        if (any && s->built) drawn++;          /* != CompiledChunk.DUMMY && !isEmpty() */
+        if (any && w->built) drawn++;          /* != CompiledChunk.DUMMY && !isEmpty() */
     }
     for (int l = 0; l < LAYER_COUNT; l++) g_list_n[l] = n[l];
     return drawn;
@@ -1955,6 +2961,7 @@ int chunks_debug_rendered_sections(const int *layers, int n) {
         for (int l = 0; l < LAYER_COUNT; l++)
             if (layers[i] >> l & 1) secs[i].layer[l].count = 4;
     }
+    for (int i = 0; i < n; i++) walk_capture(&g_walk[i]);   /* as the walk would have reached them */
     int r = build_draw_lists();
     g_walk_n = 0;
     for (int l = 0; l < LAYER_COUNT; l++) g_list_n[l] = 0;
@@ -1974,6 +2981,77 @@ int chunks_debug_rendered_sections(const int *layers, int n) {
  *    back towards a direction already taken, only into sections not yet reached this walk (marked before the
  *    frustum test, like setFrameIndex) and only into sections inside the frustum;
  *  - the distance limit is measured from the FEET's section (blockPos in setupTerrain). */
+/* ======================================================================== portal views (render_portal.c)
+ * The view through a seamless portal is the world drawn from another camera, inside the portal's outline, before the
+ * frame's own view (render_portal.c; the manual's rendering chapter, "Portals"). It needs a renderInfos of its own:
+ * the walk from the remote camera, which may stand inside a wall behind the exit, so it starts from the sections the
+ * exit lies in instead of the eye's, and it does without the VisGraph (renderChunksMany off), since what the exit
+ * opens onto need not connect to anything the remote eye's section connects to. That walk must not disturb the main
+ * view's: everything a walk leaves behind - renderInfos, the draw lists, the region grouping - is swapped out while
+ * a portal view is on (chunks_portal_view) and back afterwards, so the main view's walk, its cache in
+ * chunks_draw_layer and chunks_update's rebuild scan see exactly what they saw before. The walk does not mark the
+ * Sections either (Section.walked stays the main walk's). What a portal view reached unbuilt is handed to the next
+ * chunks_update as extra candidates (g_pv_cand), behind the main walk's own. Nothing here runs without a portal. */
+typedef struct WalkSlot {
+    Walk *walk; int walk_cap, walk_n, walk_no, ccx, ccz, r, dirty, visible;
+    int *list[LAYER_COUNT], list_cap[LAYER_COUNT], list_n[LAYER_COUNT];
+    Region **rg[LAYER_COUNT];
+    int *rg_start[LAYER_COUNT], *rg_idx[LAYER_COUNT], rg_n[LAYER_COUNT], rg_cap[LAYER_COUNT], rg_idx_cap[LAYER_COUNT];
+    DrawEnt *rg_ent[LAYER_COUNT];
+    int rg_ent_cap[LAYER_COUNT];
+} WalkSlot;
+static WalkSlot g_ws_main, g_ws_portal = {.walk_no = -2000000000};
+
+static void ws_save(WalkSlot *w) {
+    w->walk = g_walk; w->walk_cap = g_walk_cap; w->walk_n = g_walk_n; w->walk_no = g_walk_no;
+    w->ccx = g_walk_ccx; w->ccz = g_walk_ccz; w->r = g_walk_r; w->dirty = g_walk_dirty; w->visible = g_stats.sections_visible;
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        w->list[l] = g_list[l]; w->list_cap[l] = g_list_cap[l]; w->list_n[l] = g_list_n[l];
+        w->rg[l] = g_rg[l]; w->rg_start[l] = g_rg_start[l]; w->rg_idx[l] = g_rg_idx[l]; w->rg_n[l] = g_rg_n[l];
+        w->rg_cap[l] = g_rg_cap[l]; w->rg_idx_cap[l] = g_rg_idx_cap[l]; w->rg_ent[l] = g_rg_ent[l]; w->rg_ent_cap[l] = g_rg_ent_cap[l];
+    }
+}
+static void ws_load(const WalkSlot *w) {
+    g_walk = w->walk; g_walk_cap = w->walk_cap; g_walk_n = w->walk_n; g_walk_no = w->walk_no;
+    g_walk_ccx = w->ccx; g_walk_ccz = w->ccz; g_walk_r = w->r; g_walk_dirty = w->dirty; g_stats.sections_visible = w->visible;
+    for (int l = 0; l < LAYER_COUNT; l++) {
+        g_list[l] = w->list[l]; g_list_cap[l] = w->list_cap[l]; g_list_n[l] = w->list_n[l];
+        g_rg[l] = w->rg[l]; g_rg_start[l] = w->rg_start[l]; g_rg_idx[l] = w->rg_idx[l]; g_rg_n[l] = w->rg_n[l];
+        g_rg_cap[l] = w->rg_cap[l]; g_rg_idx_cap[l] = w->rg_idx_cap[l]; g_rg_ent[l] = w->rg_ent[l]; g_rg_ent_cap[l] = w->rg_ent_cap[l];
+    }
+}
+
+void chunks_portal_view(const int (*seeds)[3], int n) {
+    if (n > 0) {
+        if (g_pv_depth++ == 0) { ws_save(&g_ws_main); ws_load(&g_ws_portal); }
+        if (n > PV_SEEDS) n = PV_SEEDS;
+        memcpy(g_pv_seed, seeds, sizeof g_pv_seed[0] * (size_t)n);
+        g_pv_seeds = n;
+    } else if (g_pv_depth > 0 && --g_pv_depth == 0) {
+        ws_save(&g_ws_portal);
+        ws_load(&g_ws_main);
+        g_pv_seeds = 0;
+    }
+}
+
+int chunks_portal_view_active(void) { return g_pv_depth > 0; }
+
+/* the end of a portal view's walk: what it reached unbuilt or dirty, for chunks_update */
+static void pv_collect(void) {
+    for (int i = 0; i < g_walk_n && g_pv_cand_n < PV_CANDS; i++) {
+        const Walk *w = &g_walk[i];
+        if (w->s && w->s->built && !w->s->dirty) {
+            Chunk *ch = world_get_chunk_if_loaded(g_w, w->cx, w->cz);
+            if (!ch || !ch->dirty_sections[w->sy]) continue;   /* built, and the world has not changed it since */
+        }
+        int k = 0;
+        while (k < g_pv_cand_n && !(g_pv_cand[k][0] == w->cx && g_pv_cand[k][1] == w->sy && g_pv_cand[k][2] == w->cz)) k++;
+        if (k < g_pv_cand_n) continue;
+        g_pv_cand[k][0] = w->cx; g_pv_cand[k][1] = w->sy; g_pv_cand[k][2] = w->cz;
+        g_pv_cand_n++;
+    }
+}
+
 static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustum *f) {
     static int occlusion = -1;
     if (occlusion < 0) occlusion = getenv("SC_NO_OCCLUSION") == NULL;
@@ -1981,17 +3059,58 @@ static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustu
     g_walk_no++;
     g_walk_n = 0;
     int r = g_set.render_distance < 2 ? 2 : g_set.render_distance;
+    if (r > FAR_NEAR) r = FAR_NEAR;   /* a mod's render distance past 32: the far walk has the rest (far ring) */
     int ccx = floor_i(cam_x) >> 4, ccz = floor_i(cam_z) >> 4;
     int ex = floor_i(cam_x), ey = floor_i(cam_y + g_eye_height), ez = floor_i(cam_z);
+    g_walk_ccx = ccx; g_walk_ccz = ccz; g_walk_r = r;
     int many = occlusion;       /* Minecraft.renderChunksMany */
     int expand = 1;
-    if (ey < 0 || ey >= 256) {
+    /* The columns the walk steps into, looked up once per walk per column instead of once per step (six a
+     * section, each a hash chain walk) - ViewFrustum's array, built as the walk reaches it. col_reach cannot
+     * answer differently twice in one walk: nothing loads, unloads or frees a column while it runs.
+     *
+     * RenderChunk.setFrameIndex, the "reached this walk" mark, is a bit per position of the same window rather
+     * than a field of the Section: the walk asks it of every neighbour of every section it reaches, and a field in
+     * a Section is a cache miss each time at render distance 32, where it was the largest single cost of the walk.
+     * A position is marked under exactly the conditions the Section used to be (it has a column, and before the
+     * frustum test), so the walk takes exactly the same steps. */
+    static Column **grid_col;
+    static int *grid_stamp, grid_cells;
+    static uint64_t *seen;
+    int side = 2 * r + 1;
+    if (side * side > grid_cells) {
+        free(grid_col);
+        free(grid_stamp);
+        free(seen);
+        grid_cells = side * side;
+        grid_col = xmalloc(sizeof *grid_col * (size_t)grid_cells);
+        grid_stamp = xcalloc((size_t)grid_cells, sizeof *grid_stamp);   /* g_walk_no is never 0 here */
+        seen = xmalloc(sizeof *seen * (size_t)(grid_cells * CHUNK_SECTIONS / 64 + 1));
+    }
+    memset(seen, 0, sizeof *seen * (size_t)(side * side * CHUNK_SECTIONS / 64 + 1));
+#define SEEN_BIT(cell, sy) ((unsigned)(cell) * CHUNK_SECTIONS + (unsigned)(sy))
+#define SEEN_TEST(b) (seen[(b) >> 6] >> ((b) & 63) & 1)
+#define SEEN_SET(b) (seen[(b) >> 6] |= 1ull << ((b) & 63))
+    if (g_pv_depth > 0) {
+        /* a portal view: from the sections the exit lies in, every section in the frustum they lead to */
+        many = 0;
+        for (int k = 0; k < g_pv_seeds; k++) {
+            int sx = g_pv_seed[k][0], sy = g_pv_seed[k][1], sz = g_pv_seed[k][2];
+            if (sy < 0 || sy >= CHUNK_SECTIONS || abs(sx - ccx) > r || abs(sz - ccz) > r) continue;
+            int cell = (sz - ccz + r) * side + (sx - ccx + r);
+            if (SEEN_TEST(SEEN_BIT(cell, sy))) continue;
+            Column *c = col_reach(sx, sz);
+            if (!c) continue;
+            SEEN_SET(SEEN_BIT(cell, sy));
+            walk_push(c, sx, sy, sz, 0, -1);
+        }
+    } else if (ey < 0 || ey >= 256) {
         int sy = ey > 0 ? 15 : 0;
         for (int dx = -r; dx <= r; dx++)
             for (int dz = -r; dz <= r; dz++) {
                 Column *c = col_reach(ccx + dx, ccz + dz);
                 if (!c || !section_in_frustum(f, ccx + dx, sy, ccz + dz, cam_x, cam_y, cam_z)) continue;
-                c->sec[sy].frame = g_frame_no;
+                SEEN_SET(SEEN_BIT((dz + r) * side + (dx + r), sy));
                 walk_push(c, ccx + dx, sy, ccz + dz, 0, -1);
             }
     } else {
@@ -2003,28 +3122,40 @@ static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustu
         }
         if (faces || g_view_spectator) {
             if (g_view_spectator && blk_opaque(world_get_state(g_w, ex, ey, ez))) many = 0;
-            if (sc) sc->sec[ey >> 4].frame = g_frame_no;
+            if (sc) SEEN_SET(SEEN_BIT(((ez >> 4) - ccz + r) * side + ((ex >> 4) - ccx + r), ey >> 4));
         } else {
             expand = 0;         /* renderInfos gets the eye's section alone */
         }
         walk_push(sc, ex >> 4, ey >> 4, ez >> 4, 0, -1);
     }
-    for (int head = 0; expand && head < g_walk_n; head++) {
+    int head = 0;
+    for (; expand && head < g_walk_n; head++) {
+        walk_settle(&g_walk[head], head);
         Walk cur = g_walk[head];
         for (int face = 0; face < 6; face++) {
             if (many && (cur.dirs >> FACE_OPPOSITE[face] & 1)) continue;
-            if (many && cur.from >= 0 && !section_passes(cur.s, FACE_OPPOSITE[cur.from], face)) continue;
+            if (many && cur.from >= 0 && !section_passes(&cur, FACE_OPPOSITE[cur.from], face)) continue;
             int nx = cur.cx + FACE_DX[face], ny = cur.sy + FACE_DY[face], nz = cur.cz + FACE_DZ[face];
             if (ny < 0 || ny >= CHUNK_SECTIONS || abs(nx - ccx) > r || abs(nz - ccz) > r) continue;
-            Column *nc = col_reach(nx, nz);
+            int cell = (nz - ccz + r) * side + (nx - ccx + r);
+            if (grid_stamp[cell] != g_walk_no) {
+                grid_stamp[cell] = g_walk_no;
+                grid_col[cell] = col_reach(nx, nz);
+            }
+            Column *nc = grid_col[cell];
             if (!nc) continue;
-            Section *ns = &nc->sec[ny];
-            if (ns->frame == g_frame_no) continue;
-            ns->frame = g_frame_no;
+            unsigned bit = SEEN_BIT(cell, ny);
+            if (SEEN_TEST(bit)) continue;
+            SEEN_SET(bit);
             if (!section_in_frustum(f, nx, ny, nz, cam_x, cam_y, cam_z)) continue;
             walk_push(nc, nx, ny, nz, cur.dirs | 1 << face, face);
         }
     }
+#undef SEEN_BIT
+#undef SEEN_TEST
+#undef SEEN_SET
+    for (; head < g_walk_n; head++) walk_settle(&g_walk[head], head);   /* the eye's section alone (expand 0) */
+    if (g_pv_depth > 0) pv_collect();
     g_stats.sections_visible = build_draw_lists();
     for (int l = 0; l < LAYER_COUNT; l++)
         if (l != LAYER_TRANSLUCENT) group_by_region(l);
@@ -2036,6 +3167,567 @@ static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustu
     g_walk_dirty = reached_without_column;
 }
 
+/* ======================================================================== the prefetch walk (memory profile: high)
+ * The rebuild set is renderInfos (chunks_update), as in vanilla: a section the visibility walk has not reached is
+ * not meshed, and the walk is clipped to the frustum, so a fast turn brings unmeshed sections into view - a fifth of
+ * the frame on the worst instantaneous 45 degree snap at render distance 32, gone some tenths of a second later
+ * (the manual's performance chapter, "What it costs: the camera turned quickly"). This is the same walk with the
+ * frustum left out: from the eye's section through the sections whose VisGraph connects the faces it came in and
+ * goes out by, under renderChunksMany's rules - exactly what the real walk would reach once the camera has turned
+ * there, and nothing behind a wall that no direction of the camera would reach. Whatever it finds unbuilt is queued
+ * behind the real walk's work, on frames when the real walk asks for nothing, so the view in front is never
+ * delayed by it.
+ *
+ * It changes nothing that is drawn: the real walk, the draw lists, the translucent order and the F3 counts are
+ * computed exactly as before, and a section the prefetch built is only drawn when the real walk reaches it. What
+ * changes is that when it does reach it, it is already built - so the turn shows the world rather than the sky.
+ *
+ * SC_MESH_FILL (above) tried the cruder version of this and was taken out of the default for what it cost: every
+ * finished build ran the walk again, and the fill scanned every section in range each frame. Here a prefetched
+ * section the real walk did not reach does not set displayListEntitiesDirty (collect_one), and the walk is spread
+ * over frames - PF_STEPS entries a frame, resumed where it stopped - and run again only when what it could pass
+ * through has changed: the camera's section moved, or something was built since it began. */
+#define PF_STEPS 2048
+static Column **g_pf_grid;              /* col_reach per position of the window, valid while its stamp matches */
+static int *g_pf_grid_stamp;
+static uint64_t *g_pf_seen;             /* reached this walk: a bit per position and section, as setup_terrain's */
+static int g_pf_cells, g_pf_started;    /* the window's size; the chunks_update the walk began on */
+
+static void pf_push(int cx, int sy, int cz, int dirs, int from) {
+    if (g_pf_n == g_pf_cap) {
+        g_pf_cap = g_pf_cap ? g_pf_cap * 2 : 4096;
+        g_pf = xrealloc(g_pf, sizeof *g_pf * (size_t)g_pf_cap);
+    }
+    PfEntry *e = &g_pf[g_pf_n++];
+    e->cx = cx; e->cz = cz; e->sy = (int8_t)sy; e->from = (int8_t)from; e->dirs = (uint8_t)dirs;
+}
+
+static Column *pf_column(int cell, int cx, int cz) {
+    if (g_pf_grid_stamp[cell] != g_pf_stamp) {
+        g_pf_grid_stamp[cell] = g_pf_stamp;
+        g_pf_grid[cell] = col_reach(cx, cz);
+    }
+    return g_pf_grid[cell];
+}
+
+static void pf_start(double cam_x, double cam_y, double cam_z) {
+    int r = g_set.render_distance < 2 ? 2 : g_set.render_distance, side = 2 * r + 1;
+    if (side * side > g_pf_cells) {
+        free(g_pf_grid);
+        free(g_pf_grid_stamp);
+        free(g_pf_seen);
+        g_pf_cells = side * side;
+        g_pf_grid = xmalloc(sizeof *g_pf_grid * (size_t)g_pf_cells);
+        g_pf_grid_stamp = xcalloc((size_t)g_pf_cells, sizeof *g_pf_grid_stamp);
+        g_pf_seen = xmalloc(sizeof *g_pf_seen * (size_t)(g_pf_cells * CHUNK_SECTIONS / 64 + 1));
+    }
+    memset(g_pf_seen, 0, sizeof *g_pf_seen * (size_t)(side * side * CHUNK_SECTIONS / 64 + 1));
+    g_pf_stamp++;
+    g_pf_n = g_pf_head = 0;
+    g_pf_cand_n = g_pf_cand_pos = 0;
+    g_pf_built = 0;
+    g_pf_on = 1;
+    g_pf_started = g_update_no;
+    int ex = floor_i(cam_x), ey = floor_i(cam_y + g_eye_height), ez = floor_i(cam_z);
+    g_pf_ccx = ex >> 4; g_pf_ccz = ez >> 4; g_pf_esy = ey >> 4; g_pf_r = r;
+    /* above or below the world the real walk starts from every column at once and is not clipped by much; and an
+     * eye shut in on every side has only its own section, whichever way it looks */
+    if (ey < 0 || ey >= 256) return;
+    if (!visible_facings(ex, ey, ez) && !g_view_spectator) return;
+    int cell = r * side + r;
+    if (!pf_column(cell, g_pf_ccx, g_pf_ccz)) return;
+    unsigned bit = (unsigned)cell * CHUNK_SECTIONS + (unsigned)g_pf_esy;
+    g_pf_seen[bit >> 6] |= 1ull << (bit & 63);
+    pf_push(g_pf_ccx, g_pf_esy, g_pf_ccz, 0, -1);
+}
+
+/* setup_terrain's loop without the frustum, `steps` entries of it */
+static void pf_expand(int steps) {
+    int r = g_pf_r, side = 2 * r + 1;
+    while (g_pf_head < g_pf_n && steps-- > 0) {
+        PfEntry cur = g_pf[g_pf_head++];
+        int cell = (cur.cz - g_pf_ccz + r) * side + (cur.cx - g_pf_ccx + r);
+        Column *c = pf_column(cell, cur.cx, cur.cz);
+        if (!c) continue;
+        const Section *s = &c->sec[cur.sy];
+        if (!s->queued && (!s->built || s->dirty)) {
+            if (g_pf_cand_n == g_pf_cand_cap) {
+                g_pf_cand_cap = g_pf_cand_cap ? g_pf_cand_cap * 2 : 1024;
+                g_pf_cand = xrealloc(g_pf_cand, sizeof *g_pf_cand * (size_t)g_pf_cand_cap);
+            }
+            PfCand *pc = &g_pf_cand[g_pf_cand_n++];
+            pc->cx = cur.cx; pc->cz = cur.cz; pc->sy = cur.sy;
+        }
+        if (cur.from >= 0 && !s->built) continue;   /* CompiledChunk.DUMMY: reached, not passed */
+        for (int face = 0; face < 6; face++) {
+            if (cur.dirs >> FACE_OPPOSITE[face] & 1) continue;
+            if (cur.from >= 0 && !(s->vis >> (FACE_OPPOSITE[cur.from] * 6 + face) & 1)) continue;
+            int nx = cur.cx + FACE_DX[face], ny = cur.sy + FACE_DY[face], nz = cur.cz + FACE_DZ[face];
+            if (ny < 0 || ny >= CHUNK_SECTIONS || abs(nx - g_pf_ccx) > r || abs(nz - g_pf_ccz) > r) continue;
+            int ncell = (nz - g_pf_ccz + r) * side + (nx - g_pf_ccx + r);
+            if (!pf_column(ncell, nx, nz)) continue;
+            unsigned bit = (unsigned)ncell * CHUNK_SECTIONS + (unsigned)ny;
+            if (g_pf_seen[bit >> 6] >> (bit & 63) & 1) continue;
+            g_pf_seen[bit >> 6] |= 1ull << (bit & 63);
+            pf_push(nx, ny, nz, cur.dirs | 1 << face, face);
+        }
+    }
+}
+
+/* chunks_update, on a frame the real walk asked for nothing: the walk's next steps, and its candidates into the
+ * batcher queue as far as there is room. Returns how many were queued. */
+static int prefetch_queue(double cam_x, double cam_y, double cam_z, int queue_max) {
+    int r = g_set.render_distance < 2 ? 2 : g_set.render_distance;
+    int ex = floor_i(cam_x), ey = floor_i(cam_y + g_eye_height), ez = floor_i(cam_z);
+    int done = g_pf_head >= g_pf_n && g_pf_cand_pos >= g_pf_cand_n;
+    if (!g_pf_on || ex >> 4 != g_pf_ccx || ez >> 4 != g_pf_ccz || ey >> 4 != g_pf_esy || r != g_pf_r ||
+        (done && g_pf_built > 0 && g_update_no - g_pf_started >= 30))
+        pf_start(cam_x, cam_y, cam_z);
+    else if (done)
+        return 0;
+    pf_expand(PF_STEPS);
+    int queued = 0;
+    /* At most one prefetch build in flight for each batcher thread but one, so that the prefetch never has the whole
+     * pool: what the real walk asks for next finds a thread free, and the rest of the machine keeps a core */
+    int most = g_workers > 1 ? g_workers - 1 : 1;
+    g_pf_starved = 0;
+    while (g_pf_cand_pos < g_pf_cand_n && g_pf_inflight < most) {
+        if (mesh_room() <= 0) { g_pf_starved = 1; break; }   /* memprofile.h */
+        sc_mutex_lock(&g_q_lock);
+        int depth = g_todo_count;
+        sc_mutex_unlock(&g_q_lock);
+        if (depth >= queue_max) break;
+        const PfCand *pc = &g_pf_cand[g_pf_cand_pos++];
+        Chunk *ch = world_get_chunk_if_loaded(g_w, pc->cx, pc->cz);
+        Column *col = ch ? col_find(pc->cx, pc->cz) : NULL;
+        if (!col) continue;
+        Section *s = &col->sec[pc->sy];
+        if (s->queued || (s->built && !s->dirty && !ch->dirty_sections[pc->sy])) continue;
+        if (!section_neighbours_ok(g_w, pc->cx, pc->sy, pc->cz)) continue;
+        BuildJob *j = job_new(ch, col, pc->cx, pc->sy, pc->cz, cam_x, cam_y, cam_z);
+        j->prefetch = 1;
+        g_pf_inflight++;
+        sc_mutex_lock(&g_q_lock);
+        if (g_todo_tail) g_todo_tail->next = j; else g_todo_head = j;
+        g_todo_tail = j;
+        g_todo_count++;
+        sc_cond_broadcast(&g_q_cond);
+        sc_mutex_unlock(&g_q_lock);
+        queued++;
+    }
+    return queued;
+}
+
+/* ======================================================================== the far walk (render distance past FAR_NEAR)
+ * Vanilla's walk (setup_terrain) runs on every frame the view moves, and at render distance 32 it already reaches some
+ * twenty thousand sections. Past 32 it grows with the square of the distance - a quarter of a million sections at
+ * 128 - and a walk that long on every frame would be the frame. So when a mod's maximum lets the distance past
+ * FAR_NEAR, the per-frame walk stops at FAR_NEAR, and inside it everything is exactly as at 32 (renderInfos, the
+ * rebuild candidates, the sections whose entities and block entities are drawn); the sections beyond are reached by
+ * this walk instead: the same breadth-first walk under renderChunksMany's rules - out of a section only through a face
+ * its VisGraph connects to the face it came in by, never back towards a direction already taken - from the eye's
+ * section over the whole render distance, but without the frustum, and spread over frames: g_fw_budget seconds of it
+ * a frame, resumed where it stopped. When it is done, the columns and sections it reached replace the last walk's as
+ * what the far pass draws (fw_finish), and it starts again when the eye's section has moved, something it could pass
+ * through has been built, or a chunk has arrived or changed (g_fw_dirty) - not before, so a still view costs nothing.
+ *
+ * Without the frustum it reaches what any direction of the camera can see, which is what keeps the far ring drawn
+ * while the camera turns: a frustum walk spread over frames would always describe a view the camera has left. The
+ * frustum is applied when drawing instead, region by region and section by section (far_draw).
+ *
+ * Two things differ from the per-frame walk, both because the walk takes frames. A section that is not built yet is
+ * passed as a built one is when its chunk holds nothing there - no blocks at all, so its CompiledChunk will connect
+ * every face to every other; passing it early only changes how soon - or the walk would cross the air above the
+ * terrain one section per walk. And its unbuilt sections with blocks in them are the far ring's rebuild candidates, in
+ * the walk's order (nearest first), queued behind the per-frame walk's own (fw_queue). */
+static PfEntry *g_fw;
+static int g_fw_n, g_fw_cap, g_fw_head;
+static uint64_t *g_fw_seen;             /* reached this walk: a bit per position and section */
+static Column **g_fw_grid;              /* col_reach per position of the window, valid while its stamp is g_fw_stamp */
+static int *g_fw_grid_stamp;
+static Chunk **g_fw_gchunk;             /* the chunk per position, valid while the world's chunk set is unchanged */
+static uint64_t *g_fw_gepoch;
+static int g_fw_cells;
+static int g_fw_ccx, g_fw_ccz, g_fw_esy, g_fw_r;
+static PfCand *g_fw_cand;
+static int g_fw_cand_n, g_fw_cand_cap, g_fw_cand_pos;
+static int g_fw_walks, g_fw_group_no, g_fw_last_entries;
+static double g_fw_walk_s, g_fw_last_s;
+static double g_fw_budget = 0.0015;     /* seconds of walking a frame */
+/* The far walk's view cone: the eye and the look direction it started from, and the cosine of the half angle it keeps
+ * to - the field of view's half diagonal (chunks_set_far_cone) and FW_CONE_MARGIN more, so that a turn of the camera
+ * of up to that much is drawn from what is already built. The high memory profile walks every direction instead (the
+ * cosine -2 keeps everything). A new walk starts when the camera has turned FW_TURN degrees from where this one began. */
+#define FW_CONE_MARGIN 25.0
+#define FW_TURN 10.0
+static float g_fw_look[3];
+static double g_fw_ex, g_fw_ey, g_fw_ez, g_fw_cone_cos = -2.0, g_fw_t_start;
+static float g_far_half_diag = 50.0f;   /* degrees: game.c sets it from the field of view and the window's shape */
+void chunks_set_far_cone(float half_diagonal_degrees) { g_far_half_diag = half_diagonal_degrees; }
+
+/* whether the section's centre is inside the cone, widened by the section's own angular radius */
+static int fw_in_cone(int cx, int sy, int cz) {
+    if (g_fw_cone_cos < -1.0) return 1;
+    double dx = cx * 16 + 8 - g_fw_ex, dy = sy * 16 + 8 - g_fw_ey, dz = cz * 16 + 8 - g_fw_ez;
+    double len = sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 28.0) return 1;
+    double c = (dx * g_fw_look[0] + dy * g_fw_look[1] + dz * g_fw_look[2]) / len;
+    if (c >= g_fw_cone_cos) return 1;
+    /* the section's radius (8 sqrt 3) seen from len away, added to the cone's half angle */
+    double a = acos(g_fw_cone_cos < 1.0 ? g_fw_cone_cos : 1.0) + asin(13.86 / len);
+    return a >= M_PI || c >= cos(a);
+}
+
+static void fw_push(int cx, int sy, int cz, int dirs, int from) {
+    if (g_fw_n == g_fw_cap) {
+        g_fw_cap = g_fw_cap ? g_fw_cap * 2 : 65536;
+        g_fw = xrealloc(g_fw, sizeof *g_fw * (size_t)g_fw_cap);
+    }
+    PfEntry *e = &g_fw[g_fw_n++];
+    e->cx = cx; e->cz = cz; e->sy = (int8_t)sy; e->from = (int8_t)from; e->dirs = (uint8_t)dirs;
+}
+
+static Column *fw_column(int cell, int cx, int cz) {
+    if (g_fw_grid_stamp[cell] != g_fw_stamp) {
+        g_fw_grid_stamp[cell] = g_fw_stamp;
+        g_fw_grid[cell] = col_reach(cx, cz);
+    }
+    return g_fw_grid[cell];
+}
+
+static Chunk *fw_chunk(int cell, int cx, int cz) {
+    uint64_t e = g_w->chunk_set_epoch + 1;   /* + 1: a world that never changed (epoch 0) is still looked up once */
+    if (g_fw_gepoch[cell] != e) {
+        g_fw_gepoch[cell] = e;
+        g_fw_gchunk[cell] = world_get_chunk_if_loaded(g_w, cx, cz);
+    }
+    return g_fw_gchunk[cell];
+}
+
+/* the walk under way's columns go back to having reached nothing */
+static void fw_reset_next(void) {
+    for (int i = 0; i < g_fwn_n; i++)
+        if (g_fwn_cols[i]) { g_fwn_cols[i]->fw_next = 0; g_fwn_cols[i]->fw_nxt1 = 0; }
+    g_fwn_n = 0;
+}
+
+/* Nothing of the far ring is drawn any more: the render distance came back to FAR_NEAR or below, or the world went. */
+static void far_clear(void) {
+    fw_reset_next();
+    for (int i = 0; i < g_fwc_n; i++)
+        if (g_fwc_cols[i]) { g_fwc_cols[i]->fw_mask = 0; g_fwc_cols[i]->fw_cur1 = 0; }
+    g_fwc_n = 0;
+    for (int i = 0; i < g_frg_n; i++) if (g_frg[i].r) g_frg[i].r->fw_slot1 = 0;
+    g_frg_n = 0;
+    g_fw_running = 0;
+    g_fw_dirty = 1;
+    g_far_drawn = g_far_quads = 0;
+    g_fw_stamp++;
+}
+
+static void fw_start(double cam_x, double cam_y, double cam_z) {
+    int r = g_set.render_distance, side = 2 * r + 1;
+    if (side * side > g_fw_cells) {
+        free(g_fw_grid); free(g_fw_grid_stamp); free(g_fw_gchunk); free(g_fw_gepoch); free(g_fw_seen);
+        g_fw_cells = side * side;
+        g_fw_grid = xmalloc(sizeof *g_fw_grid * (size_t)g_fw_cells);
+        g_fw_grid_stamp = xcalloc((size_t)g_fw_cells, sizeof *g_fw_grid_stamp);
+        g_fw_gchunk = xmalloc(sizeof *g_fw_gchunk * (size_t)g_fw_cells);
+        g_fw_gepoch = xcalloc((size_t)g_fw_cells, sizeof *g_fw_gepoch);
+        g_fw_seen = xmalloc(sizeof *g_fw_seen * (size_t)(g_fw_cells * CHUNK_SECTIONS / 64 + 1));
+    }
+    memset(g_fw_seen, 0, sizeof *g_fw_seen * (size_t)(side * side * CHUNK_SECTIONS / 64 + 1));
+    memset(g_fw_gepoch, 0, sizeof *g_fw_gepoch * (size_t)(side * side));   /* the cells mean other positions now */
+    g_fw_stamp++;
+    g_fw_n = g_fw_head = 0;
+    g_fw_cand_n = g_fw_cand_pos = 0;
+    g_fw_built = 0;
+    g_fw_dirty = 0;
+    g_fw_walk_s = 0.0;
+    fw_reset_next();
+    g_fw_running = 1;
+    int ex = floor_i(cam_x), ey = floor_i(cam_y + g_eye_height), ez = floor_i(cam_z);
+    g_fw_ccx = ex >> 4; g_fw_ccz = ez >> 4; g_fw_esy = ey >> 4; g_fw_r = r;
+    g_fw_ex = cam_x; g_fw_ey = cam_y + g_eye_height; g_fw_ez = cam_z;
+    memcpy(g_fw_look, g_view_look, sizeof g_fw_look);
+    double ll = sqrt((double)g_fw_look[0] * g_fw_look[0] + (double)g_fw_look[1] * g_fw_look[1] + (double)g_fw_look[2] * g_fw_look[2]);
+    if (ll > 1e-6) for (int i = 0; i < 3; i++) g_fw_look[i] = (float)(g_fw_look[i] / ll);
+    double half = g_far_half_diag + FW_CONE_MARGIN;
+    g_fw_cone_cos = memp_get() == MEMP_HIGH || ll <= 1e-6 || half >= 180.0 ? -2.0 : cos(half * M_PI / 180.0);
+    g_fw_t_start = render_now_seconds();
+    if (ey < 0 || ey >= 256) {          /* above or below the world: every column's top or bottom section, as vanilla */
+        int sy = ey > 0 ? 15 : 0;
+        for (int dz = -r; dz <= r; dz++)
+            for (int dx = -r; dx <= r; dx++) {
+                unsigned bit = (unsigned)((dz + r) * side + (dx + r)) * CHUNK_SECTIONS + (unsigned)sy;
+                g_fw_seen[bit >> 6] |= 1ull << (bit & 63);
+                fw_push(g_fw_ccx + dx, sy, g_fw_ccz + dz, 0, -1);
+            }
+        return;
+    }
+    /* an eye shut in on every side sees its own section and nothing far */
+    if (!visible_facings(ex, ey, ez) && !g_view_spectator) return;
+    unsigned bit = (unsigned)(r * side + r) * CHUNK_SECTIONS + (unsigned)g_fw_esy;
+    g_fw_seen[bit >> 6] |= 1ull << (bit & 63);
+    fw_push(g_fw_ccx, g_fw_esy, g_fw_ccz, 0, -1);
+}
+
+/* After a far walk: the columns of the far ring that no walk has reached for a while are freed - meshes, region-buffer
+ * space and the column itself - since the camera has turned away from them or something now hides them. How long is
+ * the memory profile's (memprofile.h): low two seconds, balanced twenty; high walks every direction and keeps
+ * everything while the machine has memory to spare (mesh_room) - short of it, what no walk reached for two seconds.
+ * A column that is reached again is made again and meshed again from its chunk, which the client still holds. Inside
+ * the near square nothing is freed: the per-frame walk's rules hold there, as at 32. */
+static int g_fw_freed;
+static void far_sweep(void) {
+    int prof = memp_get();
+    double now = render_now_seconds(), keep = prof == MEMP_LOW ? 2.0 : 20.0;
+    long long room = prof == MEMP_HIGH ? mesh_room() : 0;
+    if (prof == MEMP_HIGH && room >= 0) return;
+    int ccx = g_frontier_ccx, ccz = g_frontier_ccz, nr = FAR_NEAR, freed = 0;   /* the camera's column now */
+    for (int i = 0; i < COL_BUCKETS; i++) {
+        Column **pp = &g_cols[i];
+        while (*pp) {
+            Column *c = *pp;
+            int go = !c->in_flight && !c->fw_mask && (abs(c->cx - ccx) > nr || abs(c->cz - ccz) > nr) &&
+                     (prof == MEMP_HIGH ? room < 0 && now - c->fw_seen > 2.0 : now - c->fw_seen > keep);
+            if (!go) { pp = &c->next; continue; }
+            *pp = c->next;
+            if (prof == MEMP_HIGH) room += col_bytes(c);
+            col_free(c);
+            freed++;
+        }
+    }
+    if (freed) {
+        g_fw_freed += freed;
+        g_walk_dirty = 1;
+        g_pf_stamp++;
+        memp_heap_trim_soon();
+    }
+}
+
+/* The walk done: its columns become the far pass's, grouped by region. */
+static void fw_finish(void) {
+    for (int i = 0; i < g_fwc_n; i++)
+        if (g_fwc_cols[i]) { g_fwc_cols[i]->fw_mask = 0; g_fwc_cols[i]->fw_cur1 = 0; }
+    Column **t = g_fwc_cols; g_fwc_cols = g_fwn_cols; g_fwn_cols = t;
+    int tc = g_fwc_cap; g_fwc_cap = g_fwn_cap; g_fwn_cap = tc;
+    g_fwc_n = g_fwn_n;
+    g_fwn_n = 0;
+    for (int i = 0; i < g_fwc_n; i++) {
+        Column *c = g_fwc_cols[i];
+        if (!c) continue;
+        c->fw_mask = c->fw_next;
+        c->fw_next = 0;
+        c->fw_nxt1 = 0;
+        c->fw_cur1 = i + 1;
+    }
+    for (int i = 0; i < g_frg_n; i++) if (g_frg[i].r) g_frg[i].r->fw_slot1 = 0;
+    g_frg_n = 0;
+    g_fw_group_no++;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_fwc_n; i++) {
+            Column *c = g_fwc_cols[i];
+            if (!c || !c->fw_mask) continue;
+            Region *r = c->rgn;
+            if (pass == 0) {
+                if (r->fw_group != g_fw_group_no) {
+                    r->fw_group = g_fw_group_no;
+                    if (g_frg_n == g_frg_cap) {
+                        g_frg_cap = g_frg_cap ? g_frg_cap * 2 : 256;
+                        g_frg = xrealloc(g_frg, sizeof *g_frg * (size_t)g_frg_cap);
+                    }
+                    FarRgn *nf = &g_frg[g_frg_n];
+                    nf->r = r; nf->start = nf->count = 0; nf->sy0 = CHUNK_SECTIONS - 1; nf->sy1 = 0;
+                    r->fw_slot1 = ++g_frg_n;
+                }
+                FarRgn *fr = &g_frg[r->fw_slot1 - 1];
+                fr->count++;
+                int lo = sc_ctz(c->fw_mask), hi = lo;
+                for (int sy = CHUNK_SECTIONS - 1; sy > lo; sy--) if (c->fw_mask >> sy & 1) { hi = sy; break; }
+                if (lo < fr->sy0) fr->sy0 = lo;
+                if (hi > fr->sy1) fr->sy1 = hi;
+            } else {
+                FarRgn *fr = &g_frg[r->fw_slot1 - 1];
+                g_frg_idx[fr->start + fr->count++] = i;
+            }
+        }
+        if (pass == 0) {
+            int at = 0;
+            for (int i = 0; i < g_frg_n; i++) { g_frg[i].start = at; at += g_frg[i].count; g_frg[i].count = 0; }
+            if (g_frg_idx_cap < at) { g_frg_idx_cap = at + 1024; g_frg_idx = xrealloc(g_frg_idx, sizeof(int) * (size_t)g_frg_idx_cap); }
+        }
+    }
+    g_fw_running = 0;
+    g_fw_walks++;
+    g_fw_last_entries = g_fw_n;
+    far_sweep();
+}
+
+/* setup_terrain's loop without the frustum, until the deadline or the end */
+static void fw_expand(double deadline) {
+    int r = g_fw_r, side = 2 * r + 1, steps = 0;
+    while (g_fw_head < g_fw_n) {
+        if ((++steps & 1023) == 0 && render_now_seconds() > deadline) return;
+        PfEntry cur = g_fw[g_fw_head++];
+        int cell = (cur.cz - g_fw_ccz + r) * side + (cur.cx - g_fw_ccx + r);
+        Column *c = fw_column(cell, cur.cx, cur.cz);
+        if (!c) continue;
+        Chunk *ch = fw_chunk(cell, cur.cx, cur.cz);
+        if (!ch) continue;
+        const Section *s = &c->sec[cur.sy];
+        uint16_t bit = (uint16_t)(1u << cur.sy);
+        c->fw_seen = g_fw_t_start;
+        if (!(c->fw_next & bit)) {
+            if (!c->fw_nxt1) {
+                if (g_fwn_n == g_fwn_cap) {
+                    g_fwn_cap = g_fwn_cap ? g_fwn_cap * 2 : 4096;
+                    g_fwn_cols = xrealloc(g_fwn_cols, sizeof *g_fwn_cols * (size_t)g_fwn_cap);
+                }
+                g_fwn_cols[g_fwn_n++] = c;
+                c->fw_nxt1 = g_fwn_n;
+            }
+            c->fw_next = (uint16_t)(c->fw_next | bit);
+        }
+        const ChunkSection *cs = ch->sections[cur.sy];
+        int empty = !cs || cs->block_ref_count == 0;
+        if (!empty && !s->queued && (!s->built || s->dirty || ch->dirty_sections[cur.sy])) {
+            if (g_fw_cand_n == g_fw_cand_cap) {
+                g_fw_cand_cap = g_fw_cand_cap ? g_fw_cand_cap * 2 : 4096;
+                g_fw_cand = xrealloc(g_fw_cand, sizeof *g_fw_cand * (size_t)g_fw_cand_cap);
+            }
+            PfCand *pc = &g_fw_cand[g_fw_cand_n++];
+            pc->cx = cur.cx; pc->cz = cur.cz; pc->sy = cur.sy;
+        }
+        uint64_t vis = ~0ull;           /* the start section's is not asked; an empty one connects everything */
+        if (s->built) vis = s->vis;
+        else if (!empty && cur.from >= 0) continue;   /* CompiledChunk.DUMMY: reached, not passed */
+        for (int face = 0; face < 6; face++) {
+            if (cur.dirs >> FACE_OPPOSITE[face] & 1) continue;
+            if (cur.from >= 0 && !(vis >> (FACE_OPPOSITE[cur.from] * 6 + face) & 1)) continue;
+            int nx = cur.cx + FACE_DX[face], ny = cur.sy + FACE_DY[face], nz = cur.cz + FACE_DZ[face];
+            if (ny < 0 || ny >= CHUNK_SECTIONS || abs(nx - g_fw_ccx) > r || abs(nz - g_fw_ccz) > r) continue;
+            int ncell = (nz - g_fw_ccz + r) * side + (nx - g_fw_ccx + r);
+            unsigned nb = (unsigned)ncell * CHUNK_SECTIONS + (unsigned)ny;
+            if (g_fw_seen[nb >> 6] >> (nb & 63) & 1) continue;
+            if (!fw_in_cone(nx, ny, nz)) continue;   /* before the column: none is made for a place out of view */
+            if (!fw_column(ncell, nx, nz)) continue;
+            g_fw_seen[nb >> 6] |= 1ull << (nb & 63);
+            fw_push(nx, ny, nz, cur.dirs | 1 << face, face);
+        }
+    }
+    fw_finish();
+}
+
+/* chunks_update, once a frame in the far ring: a walk is started when there is reason to, and walked for its slice */
+static void far_update(double cam_x, double cam_y, double cam_z) {
+    if (!g_w) return;
+    double t0 = render_now_seconds();
+    if (!g_fw_running) {
+        int ex = floor_i(cam_x), ey = floor_i(cam_y + g_eye_height), ez = floor_i(cam_z);
+        double dot = (double)g_view_look[0] * g_fw_look[0] + (double)g_view_look[1] * g_fw_look[1] +
+                     (double)g_view_look[2] * g_fw_look[2];
+        double ll = sqrt((double)g_view_look[0] * g_view_look[0] + (double)g_view_look[1] * g_view_look[1] +
+                         (double)g_view_look[2] * g_view_look[2]);
+        int turned = g_fw_cone_cos >= -1.0 && ll > 1e-6 && dot / ll < cos(FW_TURN * M_PI / 180.0);
+        if (g_fw_dirty || g_fw_built > 0 || turned || ex >> 4 != g_fw_ccx || ez >> 4 != g_fw_ccz ||
+            ey >> 4 != g_fw_esy || g_set.render_distance != g_fw_r || (g_fw_cone_cos < -1.0) != (memp_get() == MEMP_HIGH))
+            fw_start(cam_x, cam_y, cam_z);
+    }
+    if (!g_fw_running) return;
+    fw_expand(t0 + g_fw_budget);
+    g_fw_walk_s += render_now_seconds() - t0;
+    if (!g_fw_running) g_fw_last_s = g_fw_walk_s;
+}
+
+/* The far walk's candidates into the batcher queue, in the walk's order, as far as there is room. A candidate that
+ * cannot be built yet (its neighbours are not loaded) is left for the next walk. Returns how many were queued. */
+static int fw_queue(double cam_x, double cam_y, double cam_z, int queue_max) {
+    int queued = 0;
+    while (g_fw_cand_pos < g_fw_cand_n) {
+        sc_mutex_lock(&g_q_lock);
+        int depth = g_todo_count;
+        sc_mutex_unlock(&g_q_lock);
+        if (depth >= queue_max) break;
+        const PfCand *pc = &g_fw_cand[g_fw_cand_pos++];
+        Chunk *ch = world_get_chunk_if_loaded(g_w, pc->cx, pc->cz);
+        Column *col = ch ? col_find(pc->cx, pc->cz) : NULL;
+        if (!col) continue;
+        Section *s = &col->sec[pc->sy];
+        if (s->queued || (s->built && !s->dirty && !ch->dirty_sections[pc->sy])) continue;
+        if (!section_neighbours_ok(g_w, pc->cx, pc->sy, pc->cz)) { g_fw_dirty = 1; continue; }
+        BuildJob *j = job_new(ch, col, pc->cx, pc->sy, pc->cz, cam_x, cam_y, cam_z);
+        j->far_walk = 1;
+        int ccx = floor_i(cam_x) >> 4, ccz = floor_i(cam_z) >> 4;
+        j->lite = g_far_lite && (abs(pc->cx - ccx) > FAR_NEAR || abs(pc->cz - ccz) > FAR_NEAR);
+        sc_mutex_lock(&g_q_lock);
+        if (g_todo_tail) g_todo_tail->next = j; else g_todo_head = j;
+        g_todo_tail = j;
+        g_todo_count++;
+        sc_cond_broadcast(&g_q_cond);
+        sc_mutex_unlock(&g_q_lock);
+        queued++;
+    }
+    return queued;
+}
+
+int chunks_far_active(void) { return g_far_on && g_w != NULL; }
+void chunks_set_far_detail(int reduced) { g_far_lite_want = reduced != 0; }
+int  chunks_far_detail(void) { return g_far_lite_want; }
+
+void chunks_far_stats(ChunksFarStats *out) {
+    memset(out, 0, sizeof *out);
+    int r = g_set.render_distance < 2 ? 2 : g_set.render_distance;
+    out->near_radius = r > FAR_NEAR ? FAR_NEAR : r;
+    if (!g_far_on) return;
+    for (int i = 0; i < g_fwc_n; i++) {
+        const Column *c = g_fwc_cols[i];
+        if (!c) continue;
+        out->far_columns++;
+        for (unsigned m = c->fw_mask; m; m &= m - 1) out->far_sections++;
+    }
+    /* every column, near and far: what the meshes hold where (an instrument: walks every column) */
+    int ccx = g_frontier_ccx, ccz = g_frontier_ccz;
+    for (int i = 0; i < COL_BUCKETS; i++)
+        for (const Column *c = g_cols[i]; c; c = c->next) {
+            int fr = abs(c->cx - ccx) > FAR_NEAR || abs(c->cz - ccz) > FAR_NEAR;
+            out->columns[fr]++;
+            Chunk *sch = fr ? world_get_chunk_if_loaded(g_w, c->cx, c->cz) : NULL;
+            for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
+                const Section *s = &c->sec[sy];
+                if (!s->built) continue;
+                out->built[fr]++;
+                if (sch && sy * 16 + 16 <= sch->height_map_min) {
+                    out->buried++;
+                    for (int l = 0; l < LAYER_COUNT; l++) out->buried_bytes += (long long)s->arena_cnt[l] * (long long)gv_size();
+                }
+                out->lite += s->lite;
+                for (int l = 0; l < LAYER_COUNT; l++) out->vertex_bytes[fr] += (long long)s->arena_cnt[l] * (long long)gv_size();
+            }
+        }
+    out->far_drawn = g_far_drawn;
+    out->walk_ms = g_fw_last_s * 1e3;
+    out->walks = g_fw_walks;
+    out->walk_entries = g_fw_last_entries;
+    out->freed = g_fw_freed;
+}
+
+/* render_lod.c: whether the chunk renderer draws the column - it has a column there, the chunk is loaded and the
+ * topmost section with blocks in it is built - so that the horizon leaves it out */
+int chunks_column_covered(int cx, int cz) {
+    if (!g_w) return 0;
+    const Column *c = col_find(cx, cz);
+    if (!c) return 0;
+    Chunk *ch = world_get_chunk_if_loaded(g_w, cx, cz);
+    if (!ch) return 0;
+    for (int sy = CHUNK_SECTIONS - 1; sy >= 0; sy--) {
+        const ChunkSection *cs = ch->sections[sy];
+        if (!cs || cs->block_ref_count == 0) continue;
+        return c->sec[sy].built;
+    }
+    return 1;   /* nothing but air: the renderer draws all there is */
+}
+
 /* RenderGlobal.renderEntities iterates renderInfos: the entities of a section the last walk reached, and the block
  * entities of the compiled ones (CompiledChunk.getTileEntities is filled when the section is built). in_walk 0 asks
  * only whether the section has been built at all - the global block entity renderers (setTileEntities). */
@@ -2043,6 +3735,7 @@ static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustu
 int chunks_section_walk_index(int cx, int sy, int cz) {
     if (sy < 0 || sy >= CHUNK_SECTIONS || g_walk_no == 0) return -1;
     Column *c = col_find(cx, cz);
+    if (g_pv_depth > 0) return c ? 0 : -1;   /* a portal view: the frustum alone decides (its walk marks nothing) */
     return c && c->sec[sy].walked == g_walk_no ? c->sec[sy].walk_idx : -1;
 }
 
@@ -2287,9 +3980,217 @@ static int push_visible_groups(const Section *s, int layer, float rx, float ry_e
     return quads;
 }
 
+/* ---- terrain as indexed triangles ---------------------------------------------------------------------------
+ * GL_QUADS is not something the GPU draws: the driver turns every quad into two triangles, and for a quad list in a
+ * buffer object it does so at the draw, every frame (the performance chapter's "a display list of quads is compiled
+ * once by this driver; a buffer of quads is converted at every draw"). Here the region buffers' ranges can instead
+ * be drawn as GL_TRIANGLES through one static index buffer shared by every range - quad q is vertices 4q .. 4q+3,
+ * so the index pattern is the same for every quad and glMultiDrawElementsBaseVertex (GL 3.2 or
+ * ARB_draw_elements_base_vertex) moves it to each range's first vertex.
+ *
+ * Which diagonal a quad is split along is the driver's choice and is not specified - and it is visible, since the
+ * colour (ambient occlusion) and the light coordinates are interpolated across the two triangles, and a fluid
+ * surface whose corners are at different heights is not even flat. So the split is not assumed: at start-up
+ * (qt_probe) a few quads with four distinct colours each and a different w at every corner are drawn as GL_QUADS
+ * into an off-screen 64x64 framebuffer, read back, and drawn again as indexed triangles with each of the candidate
+ * patterns through the very call the terrain uses; the first pattern whose picture is the quads' to the last bit is
+ * taken. If none is (a driver that rasterises quads natively, or anything else), the terrain stays GL_QUADS. The
+ * switch "quadtri" (SC_GLOFF=quadtri, or "glpath quadtri 0" mid-run) goes back to the quads.
+ *
+ * Measured (the manual's performance chapter): nothing standing still, where the driver evidently keeps what it made
+ * of the same ranges; a few per cent of the frame while the camera turns and the ranges change every frame. */
+#define SC_ELEMENT_ARRAY_BUFFER 0x8893
+#define SC_FRAMEBUFFER 0x8D40
+#define SC_COLOR_ATTACHMENT0 0x8CE0
+#define SC_FRAMEBUFFER_COMPLETE 0x8CD5
+#define SC_FRAMEBUFFER_BINDING 0x8CA6
+#define QT_QUADS 16384          /* quads in the shared index buffer: 65536 vertices, all a 16-bit index reaches */
+typedef void (APIENTRY *PFNMultiDrawElementsBaseVertex)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei,
+                                                        const GLint *);
+static PFNMultiDrawElementsBaseVertex p_multi_draw_elements_bv;
+static GLuint g_qt_ibo;
+static int g_qt_on = 1;         /* the "quadtri" switch */
+static int g_qt_pattern = -1;   /* the probe's match in QT_PATTERNS, -1 none (or not probed) */
+static int g_qt_layer;          /* the layer being drawn goes through draw_runs_tri */
+static GLsizei *g_qt_cnt;
+static const void **g_qt_off;
+static GLint *g_qt_base;
+static int g_qt_cap;
+/* the two triangles of quad 0-1-2-3, both counter-clockwise like the quad: the split along 0-2 and along 1-3, each
+ * with its triangles' vertices in two rotations (which a driver's own conversion might use) */
+static const uint8_t QT_PATTERNS[4][6] = {{0, 1, 2, 0, 2, 3}, {0, 1, 2, 2, 3, 0}, {0, 1, 3, 1, 2, 3}, {1, 2, 3, 3, 0, 1}};
+
+static void qt_fill_ibo(int pattern) {
+    uint16_t *ix = xmalloc(sizeof(uint16_t) * 6 * QT_QUADS);
+    for (int q = 0; q < QT_QUADS; q++)
+        for (int k = 0; k < 6; k++) ix[q * 6 + k] = (uint16_t)(q * 4 + QT_PATTERNS[pattern][k]);
+    p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, g_qt_ibo);
+    p_buffer_data(SC_ELEMENT_ARRAY_BUFFER, (ptrdiff_t)(sizeof(uint16_t) * 6 * QT_QUADS), ix, SC_STATIC_DRAW);
+    p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, 0);
+    free(ix);
+}
+
+/* glMultiDrawElementsBaseVertex over the runs: each run's quads from the shared pattern, based at its first vertex
+ * (a run longer than the index buffer goes as several draws, one after the other, which is the same sequence) */
+static void draw_runs_tri(void) {
+    int n = 0;
+    for (int i = 0; i < g_runs; i++) {
+        int first = g_first[i], cnt = g_count[i];
+        while (cnt > 0) {
+            int c = cnt > QT_QUADS * 4 ? QT_QUADS * 4 : cnt;
+            if (n == g_qt_cap) {
+                g_qt_cap = g_qt_cap ? g_qt_cap * 2 : 1024;
+                g_qt_cnt = xrealloc(g_qt_cnt, sizeof *g_qt_cnt * (size_t)g_qt_cap);
+                g_qt_off = xrealloc(g_qt_off, sizeof *g_qt_off * (size_t)g_qt_cap);
+                g_qt_base = xrealloc(g_qt_base, sizeof *g_qt_base * (size_t)g_qt_cap);
+            }
+            g_qt_cnt[n] = c / 4 * 6;
+            g_qt_off[n] = NULL;
+            g_qt_base[n] = first;
+            n++;
+            first += c;
+            cnt -= c;
+        }
+    }
+    p_multi_draw_elements_bv(GL_TRIANGLES, g_qt_cnt, GL_UNSIGNED_SHORT, g_qt_off, n, g_qt_base);
+}
+
+typedef void (APIENTRY *PFNGenFramebuffers)(GLsizei, GLuint *);
+typedef void (APIENTRY *PFNBindFramebuffer)(GLenum, GLuint);
+typedef void (APIENTRY *PFNFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef GLenum (APIENTRY *PFNCheckFramebufferStatus)(GLenum);
+
+/* The start-up probe (see above). Everything it touches is saved and put back; it draws into its own framebuffer. */
+static void qt_probe(void) {
+    const GlCaps *caps = gl_caps();
+    int v = caps->version;
+    if (!g_vbo_ok || !p_multi_draw_arrays || v < 30) return;    /* framebuffer objects: GL 3.0 */
+    p_multi_draw_elements_bv = (PFNMultiDrawElementsBaseVertex)(uintptr_t)gl_proc_checked(
+        v >= 32, "glMultiDrawElementsBaseVertex", gl_has_extension("GL_ARB_draw_elements_base_vertex"),
+        "glMultiDrawElementsBaseVertex");
+    PFNGenFramebuffers gen_fb = (PFNGenFramebuffers)(uintptr_t)plat_gl_proc("glGenFramebuffers");
+    PFNGenFramebuffers del_fb = (PFNGenFramebuffers)(uintptr_t)plat_gl_proc("glDeleteFramebuffers");
+    PFNBindFramebuffer bind_fb = (PFNBindFramebuffer)(uintptr_t)plat_gl_proc("glBindFramebuffer");
+    PFNFramebufferTexture2D fb_tex = (PFNFramebufferTexture2D)(uintptr_t)plat_gl_proc("glFramebufferTexture2D");
+    PFNCheckFramebufferStatus fb_status = (PFNCheckFramebufferStatus)(uintptr_t)plat_gl_proc("glCheckFramebufferStatus");
+    if (!p_multi_draw_elements_bv || !gen_fb || !del_fb || !bind_fb || !fb_tex || !fb_status) {
+        log_info("chunks: terrain drawn as GL_QUADS (no glMultiDrawElementsBaseVertex)");
+        return;
+    }
+    enum { S = 64 };
+    /* x, y, z, w and a colour per corner: three quads, the last one a range of its own starting at vertex 8 */
+    typedef struct { float x, y, z, w; uint8_t r, g, b, a; } PV;
+    static const float corner[12][3] = {
+        {-0.9f, -0.8f, 1.0f}, {0.7f, -0.95f, 1.7f}, {0.85f, 0.6f, 0.6f}, {-0.6f, 0.9f, 1.3f},
+        {-0.95f, 0.1f, 0.8f}, {-0.1f, -0.3f, 1.1f}, {0.2f, 0.95f, 2.1f}, {-0.7f, 0.7f, 0.7f},
+        {0.05f, -0.9f, 1.5f}, {0.95f, -0.2f, 0.5f}, {0.6f, 0.8f, 1.0f}, {0.1f, 0.2f, 1.9f}};
+    static const uint8_t col[12][4] = {
+        {250, 10, 40, 255}, {20, 240, 60, 255}, {30, 50, 230, 255}, {200, 190, 10, 255},
+        {5, 120, 250, 255}, {240, 240, 240, 255}, {90, 0, 30, 255}, {130, 200, 70, 255},
+        {255, 128, 0, 255}, {0, 64, 128, 255}, {177, 33, 222, 255}, {60, 255, 190, 255}};
+    PV pv[12];
+    for (int i = 0; i < 12; i++) {
+        float w = corner[i][2];
+        pv[i].x = corner[i][0] * w; pv[i].y = corner[i][1] * w; pv[i].z = 0.25f * w; pv[i].w = w;
+        memcpy(&pv[i].r, col[i], 4);
+    }
+    GLint prev_fb = 0, prev_ab = 0, prev_eb = 0;
+    glGetIntegerv(SC_FRAMEBUFFER_BINDING, &prev_fb);
+    glGetIntegerv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &prev_ab);
+    glGetIntegerv(0x8895 /* GL_ELEMENT_ARRAY_BUFFER_BINDING */, &prev_eb);
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+    GLuint tex = 0, fb = 0, vb = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    gen_fb(1, &fb);
+    bind_fb(SC_FRAMEBUFFER, fb);
+    fb_tex(SC_FRAMEBUFFER, SC_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    int ok = fb_status(SC_FRAMEBUFFER) == SC_FRAMEBUFFER_COMPLETE;
+    uint8_t *ref = xmalloc(S * S * 4), *got = xmalloc(S * S * 4);
+    if (ok) {
+        glViewport(0, 0, S, S);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDisable(GL_ALPHA_TEST);
+        glDisable(GL_FOG); glDisable(GL_LIGHTING); glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glShadeModel(GL_SMOOTH);                   /* as terrain is drawn (game.c) */
+        for (int u = 1; u >= 0; u--) {
+            if (p_active_texture) p_active_texture(SC_TEXTURE0 + (GLenum)u);
+            if (p_client_active_texture) p_client_active_texture(SC_TEXTURE0 + (GLenum)u);
+            glDisable(GL_TEXTURE_2D);
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+            if (!p_active_texture) break;
+        }
+        glDisableClientState(GL_NORMAL_ARRAY);
+        p_gen_buffers(1, &vb);
+        p_bind_buffer(SC_ARRAY_BUFFER, vb);
+        p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)sizeof pv, pv, SC_STATIC_DRAW);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(4, GL_FLOAT, sizeof(PV), (const void *)offsetof(PV, x));
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(PV), (const void *)offsetof(PV, r));
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        GLint first[2] = {0, 8};
+        GLsizei count[2] = {8, 4};
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        p_multi_draw_arrays(GL_QUADS, first, count, 2);
+        glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, ref);
+        if (!g_qt_ibo) p_gen_buffers(1, &g_qt_ibo);
+        for (int p = 0; p < 4 && g_qt_pattern < 0; p++) {
+            qt_fill_ibo(p);
+            p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, g_qt_ibo);
+            g_runs = 0;
+            push_new_run(0, 8);
+            push_new_run(8, 4);
+            glClear(GL_COLOR_BUFFER_BIT);
+            draw_runs_tri();
+            g_runs = 0;
+            p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, 0);
+            glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            if (!memcmp(ref, got, S * S * 4)) g_qt_pattern = p;
+        }
+        p_bind_buffer(SC_ARRAY_BUFFER, 0);
+        p_delete_buffers(1, &vb);
+    }
+    bind_fb(SC_FRAMEBUFFER, (GLuint)prev_fb);
+    del_fb(1, &fb);
+    glDeleteTextures(1, &tex);
+    glMatrixMode(GL_PROJECTION); glPopMatrix();
+    glMatrixMode(GL_MODELVIEW); glPopMatrix();
+    glPopClientAttrib();
+    glPopAttrib();
+    p_bind_buffer(SC_ARRAY_BUFFER, (GLuint)prev_ab);
+    p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, (GLuint)prev_eb);
+    free(ref);
+    free(got);
+    /* SC_QUADTRI_PATTERN=n draws with QT_PATTERNS[n] whatever the probe found: only to show, on the screen, what
+     * the wrong diagonal costs (with "glpath quadtri 0" beside it) */
+    const char *force = getenv("SC_QUADTRI_PATTERN");
+    if (force && ok) {
+        g_qt_pattern = atoi(force) & 3;
+        log_warn("chunks: SC_QUADTRI_PATTERN: the triangle split is forced, the picture is not this driver's GL_QUADS");
+    }
+    if (g_qt_pattern >= 0) {
+        qt_fill_ibo(g_qt_pattern);
+        glx_register("quadtri", &g_qt_on);
+        log_info("chunks: terrain drawn as indexed triangles, quad 0-1-2-3 as %d-%d-%d %d-%d-%d (the start-up probe's "
+                 "match for this driver's GL_QUADS)", QT_PATTERNS[g_qt_pattern][0], QT_PATTERNS[g_qt_pattern][1],
+                 QT_PATTERNS[g_qt_pattern][2], QT_PATTERNS[g_qt_pattern][3], QT_PATTERNS[g_qt_pattern][4],
+                 QT_PATTERNS[g_qt_pattern][5]);
+    } else {
+        log_info("chunks: terrain drawn as GL_QUADS (%s)", ok ? "no triangle split drew the probe's quads exactly"
+                                                              : "the probe's framebuffer was incomplete");
+    }
+}
+
 static void draw_runs(void) {
     g_timing.runs += g_runs;
     g_timing.regions++;
+    if (g_qt_layer) { draw_runs_tri(); return; }
     if (g_runs == 1) glDrawArrays(GL_QUADS, g_first[0], g_count[0]);
     else if (p_multi_draw_arrays) p_multi_draw_arrays(GL_QUADS, g_first, g_count, g_runs);
     else for (int i = 0; i < g_runs; i++) glDrawArrays(GL_QUADS, g_first[i], g_count[i]);
@@ -2329,29 +4230,335 @@ static void layer_arrays(int on) {
 
 static int g_tsh_layer;   /* the layer being drawn goes through the UltraFPS program (render_terrain_glsl.c) */
 
-/* One matrix, one bind, one set of pointers and one multi-draw for the runs collected in a region's buffer. */
+/* The vertex pointers into the bound buffer, its vertices starting `at` bytes in. */
+#define TP(type, field) ((const void *)(uintptr_t)(at + offsetof(type, field)))
+static void terrain_pointers(size_t at) {
+    if (g_tsh_layer) { tsh_pointers(); return; }   /* UltraFPS: the GLSL program's attributes (from offset 0) */
+    if (g_gv_fmt == GV_28) {
+        glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), TP(GpuVertex, u));
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GpuVertex), TP(GpuVertex, r));
+        glVertexPointer(3, GL_FLOAT, sizeof(GpuVertex), TP(GpuVertex, x));
+        if (g_mt) {
+            p_client_active_texture(SC_TEXTURE1);
+            glTexCoordPointer(2, GL_SHORT, sizeof(GpuVertex), TP(GpuVertex, sky));
+            p_client_active_texture(SC_TEXTURE0);
+        }
+    } else {
+        glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex32), TP(GpuVertex32, u));
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GpuVertex32), TP(GpuVertex32, r));
+        glVertexPointer(3, GL_FLOAT, sizeof(GpuVertex32), TP(GpuVertex32, x));
+        if (g_mt) {
+            p_client_active_texture(SC_TEXTURE1);
+            glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex32), TP(GpuVertex32, sky));
+            p_client_active_texture(SC_TEXTURE0);
+        }
+    }
+}
+#undef TP
+
+/* Whether the ranges collected for a region's draw are numbered from the start of the shared buffer (one set of
+ * pointers for every region: "onebuffer") rather than from the start of the region's own vertices; the UltraFPS
+ * program's pointers always start at the buffer's start. The value to add to a section's arena_off. */
+static int run_base(const Region *r, int layer) {
+    return g_pool_on && (g_pool_draw || g_tsh_layer) ? r->ar[layer].base : 0;
+}
+
+/* One matrix and one multi-draw for the runs collected in a region's vertices - and, unless they are in the shared
+ * buffer and its pointers are set already, one bind and one set of pointers. */
 static void draw_region_runs(const Region *r, int layer, const GLfloat cam_m[16], double cam_x, double cam_y, double cam_z) {
     GLfloat m16[16];
     translated(cam_m, m16, (float)((r->rx << REGION_SHIFT) * 16 - cam_x), (float)-cam_y,
                (float)((r->rz << REGION_SHIFT) * 16 - cam_z));
     glLoadMatrixf(m16);
-    p_bind_buffer(SC_ARRAY_BUFFER, r->ar[layer].buf);
-    if (g_tsh_layer) { tsh_pointers(); draw_runs(); return; }   /* UltraFPS: the GLSL program's attributes */
-    glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, u));
-    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, r));
-    glVertexPointer(3, GL_FLOAT, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, x));
-    if (g_mt) {
-        p_client_active_texture(SC_TEXTURE1);
-        glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, sky));
-        p_client_active_texture(SC_TEXTURE0);
+    const Arena *a = &r->ar[layer];
+    if (g_pool_on && (g_pool_draw || g_tsh_layer)) {
+        if (g_ptr_buf != g_pool_buf) {
+            p_bind_buffer(SC_ARRAY_BUFFER, g_pool_buf);
+            terrain_pointers(0);
+            g_ptr_buf = g_pool_buf;
+        }
+    } else {
+        p_bind_buffer(SC_ARRAY_BUFFER, arena_buf(a));
+        terrain_pointers(gv_size() * (size_t)arena_base(a));
+        g_ptr_buf = 0;
     }
     draw_runs();
+}
+
+/* ---- the translucent layer, grouped by region where that cannot change a pixel ----------------------------------
+ * The translucent sections are drawn back to front, as vanilla draws them, and a section's ranges live in its
+ * region's buffer, so every change of region between two consecutive sections is a matrix, a buffer, its pointers and
+ * one more multi-draw - some 10 000 cycles of this kind of driver's validation each (the performance chapter), and with
+ * water in view most consecutive sections are in different regions. But the order of two draws only shows where they
+ * both touch a pixel: the layer is drawn with depth writes off (each fragment is tested against the opaque depth and
+ * blended, nothing it does changes what another fragment of the layer sees except the colour it blends over), so two
+ * sections whose pixels cannot meet may be drawn in either order and every pixel comes out the same. So each
+ * section's screen rectangle is taken - its box grown by a block on every side (a model may reach a block past its
+ * own), all eight corners through this frame's modelview and projection in double, grown by two pixels (more than
+ * any difference between this arithmetic and the GPU's), and the whole screen for a box reaching behind the eye -
+ * and, going through the sections back to front, a later section of the region being drawn is pulled forward to join
+ * it when its rectangle meets none of the sections it would be moved ahead of. Every pair of sections whose rectangles
+ * meet keeps its order, so every pixel sees the same fragments in the same order. Only while depth writes are off
+ * ("tlgroup", SC_GLOFF=tlgroup draws them as before). */
+typedef struct TlEntry { const Region *rgn; float x0, y0, x1, y1; int r0, r1; uint8_t done; } TlEntry;
+static TlEntry *g_tl;
+static int g_tl_cap;
+static GLint *g_tl_first;
+static GLsizei *g_tl_count;
+static int g_tl_runs_cap;
+static int g_tl_on = -1;
+static int tl_reorder_on(void) {
+    if (g_tl_on < 0) glx_register("tlgroup", &g_tl_on);
+    if (!g_tl_on) return 0;
+    GLboolean mask = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &mask);
+    return mask == GL_FALSE;
+}
+#define TL_LOOKAHEAD 48
+
+static int draw_translucent_grouped(const int *list, int nv, int layer, const GLfloat cam_m[16], double cam_x,
+                                    double cam_y, double cam_z, float eye) {
+    GLfloat pm[16];
+    GLint vp[4];
+    glGetFloatv(GL_PROJECTION_MATRIX, pm);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    double mvp[16];   /* projection x modelview, column-major as GL keeps both */
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++) {
+            double acc = 0.0;
+            for (int k = 0; k < 4; k++) acc += (double)pm[k * 4 + r] * (double)cam_m[c * 4 + k];
+            mvp[c * 4 + r] = acc;
+        }
+    int ne = 0, nr = 0, quads = 0;
+    if (nv > g_tl_cap) { g_tl_cap = nv + 64; g_tl = xrealloc(g_tl, sizeof *g_tl * (size_t)g_tl_cap); }
+    for (int k = nv - 1; k >= 0; k--) {
+        const Walk *w = &g_walk[list[k]];
+        Section *s = w->s;
+        if (!s->vbo_ok[layer]) continue;
+        float rx = (float)(cam_x - w->cx * 16), ry = (float)(cam_y - w->sy * 16), rz = (float)(cam_z - w->cz * 16);
+        g_runs = 0;
+        quads += push_visible_groups(s, layer, rx, ry + eye, rz, s->arena_off[layer] + run_base(w->col->rgn, layer), 0);
+        if (g_cullcheck > 0) cullcheck_section(s, layer, rx, ry + eye, rz);
+        if (!g_runs) continue;
+        if (nr + g_runs > g_tl_runs_cap) {
+            g_tl_runs_cap = (nr + g_runs) * 2 + 256;
+            g_tl_first = xrealloc(g_tl_first, sizeof(GLint) * (size_t)g_tl_runs_cap);
+            g_tl_count = xrealloc(g_tl_count, sizeof(GLsizei) * (size_t)g_tl_runs_cap);
+        }
+        TlEntry *e = &g_tl[ne++];
+        e->rgn = w->col->rgn;
+        e->r0 = nr;
+        memcpy(g_tl_first + nr, g_first, sizeof(GLint) * (size_t)g_runs);
+        memcpy(g_tl_count + nr, g_count, sizeof(GLsizei) * (size_t)g_runs);
+        nr += g_runs;
+        e->r1 = nr;
+        e->done = 0;
+        /* the screen rectangle (window pixels) of the section's box grown by a block */
+        double bx = w->cx * 16 - 1.0 - cam_x, by = w->sy * 16 - 1.0 - cam_y, bz = w->cz * 16 - 1.0 - cam_z;
+        double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+        int behind = 0;
+        for (int c = 0; c < 8 && !behind; c++) {
+            double px = bx + (c & 1 ? 18.0 : 0.0), py = by + (c & 2 ? 18.0 : 0.0), pz = bz + (c & 4 ? 18.0 : 0.0);
+            double cw = mvp[3] * px + mvp[7] * py + mvp[11] * pz + mvp[15];
+            if (!(cw > 1e-3)) { behind = 1; break; }
+            double sx = (mvp[0] * px + mvp[4] * py + mvp[8] * pz + mvp[12]) / cw;
+            double sy = (mvp[1] * px + mvp[5] * py + mvp[9] * pz + mvp[13]) / cw;
+            sx = vp[0] + (sx * 0.5 + 0.5) * vp[2];
+            sy = vp[1] + (sy * 0.5 + 0.5) * vp[3];
+            if (sx < x0) x0 = sx;
+            if (sx > x1) x1 = sx;
+            if (sy < y0) y0 = sy;
+            if (sy > y1) y1 = sy;
+        }
+        if (behind || !(x1 - x0 < 1e7) || !(y1 - y0 < 1e7)) { x0 = y0 = -1e30; x1 = y1 = 1e30; }
+        else { x0 -= 2.0; y0 -= 2.0; x1 += 2.0; y1 += 2.0; }
+        e->x0 = (float)x0; e->y0 = (float)y0; e->x1 = (float)x1; e->y1 = (float)y1;
+    }
+    /* back to front, each region's sections pulled forward while nothing they would pass can share a pixel */
+    for (int h = 0; h < ne; h++) {
+        TlEntry *head = &g_tl[h];
+        if (head->done) continue;
+        head->done = 1;
+        const Region *cur = head->rgn;
+        g_runs = 0;
+        for (int i = head->r0; i < head->r1; i++) {
+            int st = g_tl_first[i], cn = g_tl_count[i];
+            if (g_runs && g_first[g_runs - 1] + g_count[g_runs - 1] == st) g_count[g_runs - 1] += cn;
+            else push_new_run(st, cn);
+        }
+        /* the sections passed over so far, which a pulled section must not meet: their bounding box first, then
+         * each of them */
+        int pass0 = h + 1, np = 0;
+        float ux0 = 1e30f, uy0 = 1e30f, ux1 = -1e30f, uy1 = -1e30f;
+        for (int j = h + 1; j < ne && np < TL_LOOKAHEAD; j++) {
+            TlEntry *e = &g_tl[j];
+            if (e->done) continue;
+            int ok = 0;
+            if (e->rgn == cur) {
+                ok = e->x1 < ux0 || e->x0 > ux1 || e->y1 < uy0 || e->y0 > uy1;
+                if (!ok) {
+                    ok = 1;
+                    for (int q = pass0; q < j && ok; q++) {
+                        const TlEntry *b = &g_tl[q];
+                        if (b->done) continue;
+                        if (!(e->x1 < b->x0 || e->x0 > b->x1 || e->y1 < b->y0 || e->y0 > b->y1)) ok = 0;
+                    }
+                }
+            }
+            if (ok) {
+                e->done = 1;
+                for (int i = e->r0; i < e->r1; i++) {
+                    int st = g_tl_first[i], cn = g_tl_count[i];
+                    if (g_runs && g_first[g_runs - 1] + g_count[g_runs - 1] == st) g_count[g_runs - 1] += cn;
+                    else push_new_run(st, cn);
+                }
+                continue;
+            }
+            np++;   /* passed over: later ones must not meet it */
+            if (e->x0 < ux0) ux0 = e->x0;
+            if (e->y0 < uy0) uy0 = e->y0;
+            if (e->x1 > ux1) ux1 = e->x1;
+            if (e->y1 > uy1) uy1 = e->y1;
+            if (ux0 <= -1e29f && uy0 <= -1e29f && ux1 >= 1e29f && uy1 >= 1e29f) break;   /* a whole-screen section */
+        }
+        if (g_runs) draw_region_runs(cur, layer, cam_m, cam_x, cam_y, cam_z);
+    }
+    g_runs = 0;
+    return quads;
+}
+
+/* ======================================================================== the far pass (render distance past FAR_NEAR)
+ * The far walk's sections outside the per-frame walk's square, through the state chunks_draw_layer has set up for the
+ * layer: region by region - each region's box against the frustum, then each section's - and in a region every visible
+ * section's face groups into one multi-draw, as the opaque layers' near path does. The translucent layer goes region by
+ * region from the farthest region in; inside a region its sections are in no particular order (water at that distance
+ * is one surface, and depth writes are off). Drawn in a pass of its own before the near terrain (render_far_pass in
+ * game.c), with a projection whose near plane is far enough out to give the depth buffer the precision a horizon two
+ * thousand blocks away needs; the near terrain is then drawn over it after a depth clear, and since every far section
+ * is outside the square the near walk covers, which holds the camera, nothing near can be behind anything far. */
+typedef struct FarVis { int slot; float d2; } FarVis;
+static FarVis *g_fv;
+static int g_fv_cap;
+static int cmp_farvis_desc(const void *a, const void *b) {
+    float x = ((const FarVis *)a)->d2, y = ((const FarVis *)b)->d2;
+    return x > y ? -1 : x < y;
+}
+
+static int far_draw(RenderLayer layer, const GLfloat cam_m[16], double cam_x, double cam_y, double cam_z,
+                    const Frustum *f, int batched) {
+    int ccx = floor_i(cam_x) >> 4, ccz = floor_i(cam_z) >> 4, nr = FAR_NEAR;
+    float eye = g_eye_height;
+    int nv = 0, quads = 0, drawn = 0;
+    if (g_fv_cap < g_frg_n) { g_fv_cap = g_frg_n + 256; g_fv = xrealloc(g_fv, sizeof *g_fv * (size_t)g_fv_cap); }
+    for (int i = 0; i < g_frg_n; i++) {
+        const FarRgn *fr = &g_frg[i];
+        if (!fr->r) continue;
+        int x0 = fr->r->rx << REGION_SHIFT, z0 = fr->r->rz << REGION_SHIFT;
+        if (x0 >= ccx - nr && x0 + REGION_COLS - 1 <= ccx + nr && z0 >= ccz - nr && z0 + REGION_COLS - 1 <= ccz + nr)
+            continue;                   /* wholly inside the near walk's square */
+        float bx = (float)(x0 * 16 - cam_x), bz = (float)(z0 * 16 - cam_z);
+        float by0 = (float)(fr->sy0 * 16 - cam_y), by1 = (float)((fr->sy1 + 1) * 16 - cam_y);
+        if (f && !section_box_visible(f, bx, by0, bz, bx + REGION_COLS * 16.0f, by1, bz + REGION_COLS * 16.0f)) continue;
+        double dx = x0 * 16 + REGION_COLS * 8 - cam_x, dz = z0 * 16 + REGION_COLS * 8 - cam_z;
+        g_fv[nv].slot = i;
+        g_fv[nv].d2 = (float)(dx * dx + dz * dz);
+        nv++;
+    }
+    if (layer == LAYER_TRANSLUCENT && nv > 1) qsort(g_fv, (size_t)nv, sizeof *g_fv, cmp_farvis_desc);
+    int vbo = g_vbo_ok && (layer != LAYER_TRANSLUCENT || translucent_vbo());
+    GLfloat m16[16];
+    for (int v = 0; v < nv; v++) {
+        const FarRgn *fr = &g_frg[g_fv[v].slot];
+        Region *r = fr->r;
+        g_runs = 0;
+        int rbase = vbo ? run_base(r, layer) : 0, rquads = 0, rdrawn = 0;
+        for (int k = fr->start; k < fr->start + fr->count; k++) {
+            Column *c = g_fwc_cols[g_frg_idx[k]];
+            if (!c || c->rgn != r) continue;
+            if (abs(c->cx - ccx) <= nr && abs(c->cz - ccz) <= nr) continue;   /* the near walk draws it */
+            for (unsigned m = c->fw_mask; m; m &= m - 1) {
+                int sy = sc_ctz(m);
+                Section *s = &c->sec[sy];
+                if (!s->layer[layer].count) continue;
+                if (f && !section_in_frustum(f, c->cx, sy, c->cz, cam_x, cam_y, cam_z)) continue;
+                rdrawn++;
+                float rx = (float)(cam_x - c->cx * 16), ry = (float)(cam_y - sy * 16), rz = (float)(cam_z - c->cz * 16);
+                if (!g_mt && s->lm_rev[layer] != g_lm_rev && s->layer[layer].v) {
+                    recolour(&s->layer[layer]);
+                    s->lm_rev[layer] = g_lm_rev;
+                    s->vbo_ok[layer] = 0;    /* the uploaded copy holds the old colours */
+                }
+                if (vbo) {
+                    if (!s->vbo_ok[layer]) {
+                        int repacks = g_timing.repacks;
+                        section_upload(c, sy, layer, NULL);
+                        if (g_timing.repacks != repacks) {
+                            /* the region moved in its buffer: what was collected is stale, the region starts over */
+                            g_runs = 0;
+                            quads -= rquads;
+                            rquads = 0;
+                            rdrawn = 0;
+                            rbase = run_base(r, layer);
+                            k = fr->start - 1;
+                            break;
+                        }
+                    }
+                    if (!s->vbo_ok[layer]) continue;
+                    int q = push_visible_groups(s, layer, rx, ry + eye, rz, s->arena_off[layer] + rbase, batched);
+                    quads += q;
+                    rquads += q;
+                } else {
+                    RMesh *mesh = &s->layer[layer];
+                    if (!mesh->v) continue;
+                    g_runs = 0;
+                    int q = push_visible_groups(s, layer, rx, ry + eye, rz, 0, 0);
+                    if (!g_runs) continue;
+                    quads += q;
+                    translated(cam_m, m16, -rx, -ry, -rz);
+                    glLoadMatrixf(m16);
+                    if (g_mt) {
+                        glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), &mesh->v->u);
+                        glVertexPointer(3, GL_FLOAT, sizeof(Vertex), &mesh->v->x);
+                        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(RVAttr), &mesh->a->r);
+                        p_client_active_texture(SC_TEXTURE1);
+                        glTexCoordPointer(2, GL_FLOAT, sizeof(RVAttr), &mesh->a->sky);
+                        p_client_active_texture(SC_TEXTURE0);
+                    } else {
+                        glInterleavedArrays(GL_T2F_C4UB_V3F, 0, mesh->v);
+                    }
+                    draw_runs();
+                    g_runs = 0;
+                }
+            }
+        }
+        drawn += rdrawn;
+        if (vbo && g_runs) draw_region_runs(r, layer, cam_m, cam_x, cam_y, cam_z);
+    }
+    if (layer == LAYER_SOLID) { g_far_drawn = drawn; g_far_quads = 0; }
+    g_far_quads += quads;
+    return quads;
+}
+
+/* render_lod.h: the far pass's layer */
+int chunks_draw_far(RenderLayer layer, double cam_x, double cam_y, double cam_z, const Frustum *f) {
+    if (!g_far_on || !g_frg_n || (int)layer < 0 || layer >= LAYER_COUNT) return 0;
+    g_draw_far = 1;
+    int q = chunks_draw_layer(layer, cam_x, cam_y, cam_z, f);
+    g_draw_far = 0;
+    return q;
 }
 
 int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_z, const Frustum *f) {
     if ((int)layer < 0 || layer >= LAYER_COUNT) return 0;
     vbo_init();
     cullcheck_on();                 /* resolve SC_CULLCHECK before the first group is skipped */
+    static int probed;
+    if (!probed) {
+        probed = 1;
+        qt_probe();                 /* which triangles this driver's GL_QUADS are (see draw_runs_tri) */
+        persist_init();             /* and the staging ring, where the GL has buffer storage */
+        ring_init();
+    }
     double tm0 = render_now_seconds();
     /* setupTerrain runs once a frame, before the solid layer; its walk only when displayListEntitiesDirty - the
      * view moved or turned, or sections were uploaded, dropped or are waiting to be built */
@@ -2359,7 +4566,9 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
     static Frustum last_fr;
     static float last_look[3], last_eye;
     static int last_spec = -1;
-    if (layer == LAYER_SOLID || g_frame_no == 0) {
+    if (g_pv_depth > 0 && !g_draw_far) {
+        if (layer == LAYER_SOLID) setup_terrain(cam_x, cam_y, cam_z, f);
+    } else if (!g_draw_far && (layer == LAYER_SOLID || g_frame_no == 0)) {
         Frustum none;
         memset(&none, 0, sizeof none);
         const Frustum *fk = f ? f : &none;
@@ -2381,7 +4590,7 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
     int nv = g_list_n[layer];
     int back_to_front = layer == LAYER_TRANSLUCENT;
 
-    if (back_to_front) resort_translucent(cam_x, cam_y, cam_z);
+    if (back_to_front && !g_draw_far && !g_pv_depth) resort_translucent(cam_x, cam_y, cam_z);   /* a portal view keeps the main order */
     double tm2 = render_now_seconds();
     g_timing.list += tm2 - tm1;
 
@@ -2402,7 +4611,13 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
     int batched = back_to_front ? 0 : draw_batching();
     GLfloat cam_m[16], m16[16];
     glGetFloatv(GL_MODELVIEW_MATRIX, cam_m);
-    if (g_vbo_ok && back_to_front && translucent_vbo()) {
+    /* the region buffers' ranges as indexed triangles (draw_runs_tri); the client-array path stays GL_QUADS */
+    g_qt_layer = g_vbo_ok && g_qt_pattern >= 0 && g_qt_on && (!back_to_front || translucent_vbo());
+    if (g_qt_layer) p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, g_qt_ibo);
+    if (g_draw_far) {
+        quads += far_draw(layer, cam_m, cam_x, cam_y, cam_z, f, batched);   /* the far pass (render_lod.h) */
+        if (g_vbo_ok) p_bind_buffer(SC_ARRAY_BUFFER, 0);
+    } else if (g_vbo_ok && back_to_front && translucent_vbo()) {
         /* The translucent layer out of the region buffers. Its order is visible, so it cannot be grouped by
          * region the way the opaque layers are: the sections have to be submitted in the walk's reverse order,
          * farthest first. What can still be saved is the state change - a run of consecutive sections that
@@ -2420,42 +4635,71 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
                 s->lm_rev[layer] = g_lm_rev;
                 s->vbo_ok[layer] = 0;        /* the uploaded copy holds the old colours */
             }
-            if (!s->vbo_ok[layer]) section_upload(w->col, w->sy, layer);
+            if (!s->vbo_ok[layer]) section_upload(w->col, w->sy, layer, NULL);
         }
-        const Region *cur = NULL;
-        g_runs = 0;
-        for (int k = nv - 1; k >= 0; k--) {
-            const Walk *w = &g_walk[list[k]];
-            Section *s = w->s;
-            if (!s->vbo_ok[layer]) continue;
-            if (w->col->rgn != cur) {
-                if (cur && g_runs) draw_region_runs(cur, layer, cam_m, cam_x, cam_y, cam_z);
-                cur = w->col->rgn;
-                g_runs = 0;
+        if (tl_reorder_on()) {
+            quads += draw_translucent_grouped(list, nv, layer, cam_m, cam_x, cam_y, cam_z, eye);
+        } else {
+            const Region *cur = NULL;
+            g_runs = 0;
+            for (int k = nv - 1; k >= 0; k--) {
+                const Walk *w = &g_walk[list[k]];
+                Section *s = w->s;
+                if (!s->vbo_ok[layer]) continue;
+                if (w->col->rgn != cur) {
+                    if (cur && g_runs) draw_region_runs(cur, layer, cam_m, cam_x, cam_y, cam_z);
+                    cur = w->col->rgn;
+                    g_runs = 0;
+                }
+                float rx = (float)(cam_x - w->cx * 16), ry = (float)(cam_y - w->sy * 16), rz = (float)(cam_z - w->cz * 16);
+                quads += push_visible_groups(s, layer, rx, ry + eye, rz, s->arena_off[layer] + run_base(cur, layer), 0);
+                if (g_cullcheck > 0) cullcheck_section(s, layer, rx, ry + eye, rz);
             }
-            float rx = (float)(cam_x - w->cx * 16), ry = (float)(cam_y - w->sy * 16), rz = (float)(cam_z - w->cz * 16);
-            quads += push_visible_groups(s, layer, rx, ry + eye, rz, s->arena_off[layer], 0);
-            if (g_cullcheck > 0) cullcheck_section(s, layer, rx, ry + eye, rz);
+            if (cur && g_runs) draw_region_runs(cur, layer, cam_m, cam_x, cam_y, cam_z);
         }
-        if (cur && g_runs) draw_region_runs(cur, layer, cam_m, cam_x, cam_y, cam_z);
         p_bind_buffer(SC_ARRAY_BUFFER, 0);   /* leave client-array state as the rest of the renderer expects */
     } else if (g_vbo_ok && !back_to_front) {
         /* one matrix, one buffer, one set of pointers and one multi-draw per region (see the arena section) */
+        int kend = g_rg_n[layer] ? g_rg_start[layer][g_rg_n[layer]] : 0;
         for (int ri = 0; ri < g_rg_n[layer]; ri++) {
             Region *r = g_rg[layer][ri];
             g_runs = 0;
+            int rbase = run_base(r, layer), rquads = 0;
             for (int k = g_rg_start[layer][ri]; k < g_rg_start[layer][ri + 1]; k++) {
-                const Walk *w = &g_walk[g_rg_idx[layer][k]];
+                /* The sections come in buffer order, which is no order in memory: ask for the ones a few places
+                 * ahead (flags and face groups) while this one is submitted. Only a hint; it changes nothing. */
+                if (k + 6 < kend) {
+                    const Section *ps = g_rg_ent[layer][k + 6].s;
+                    sc_prefetch(ps);
+                    sc_prefetch(&ps->group[layer][0]);
+                    sc_prefetch(&ps->group[layer][4]);
+                }
+                const DrawEnt *w = &g_rg_ent[layer][k];
                 Section *s = w->s;
                 if (!g_mt && s->lm_rev[layer] != g_lm_rev) {
                     recolour(&s->layer[layer]);
                     s->lm_rev[layer] = g_lm_rev;
                     s->vbo_ok[layer] = 0;    /* the uploaded copy holds the old colours */
                 }
-                if (!s->vbo_ok[layer]) section_upload(w->col, w->sy, layer);
+                if (!s->vbo_ok[layer]) {
+                    int repacks = g_timing.repacks;
+                    section_upload(w->col, w->sy, layer, NULL);
+                    if (g_timing.repacks != repacks) {
+                        /* the upload repacked the region (arena_repack), which can move its range and every section
+                         * in it: the ranges collected so far are stale, so the region is collected again */
+                        g_runs = 0;
+                        quads -= rquads;
+                        rquads = 0;
+                        rbase = run_base(r, layer);
+                        k = g_rg_start[layer][ri] - 1;
+                        continue;
+                    }
+                }
                 if (!s->vbo_ok[layer]) continue;
                 float rx = (float)(cam_x - w->cx * 16), ry = (float)(cam_y - w->sy * 16), rz = (float)(cam_z - w->cz * 16);
-                quads += push_visible_groups(s, layer, rx, ry + eye, rz, s->arena_off[layer], batched);
+                int q = push_visible_groups(s, layer, rx, ry + eye, rz, s->arena_off[layer] + rbase, batched);
+                quads += q;
+                rquads += q;
                 if (g_cullcheck > 0) cullcheck_section(s, layer, rx, ry + eye, rz);
             }
             if (!g_runs) continue;
@@ -2494,6 +4738,8 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
             draw_runs();
         }
     }
+    if (g_qt_layer) { p_bind_buffer(SC_ELEMENT_ARRAY_BUFFER, 0); g_qt_layer = 0; }
+    g_ptr_buf = 0;                  /* the rest of the renderer sets pointers of its own */
     glLoadMatrixf(cam_m);
     if (g_tsh_layer) {
         tsh_end();
@@ -2505,6 +4751,7 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
     g_timing.draw += render_now_seconds() - tm2;
     g_timing.uploads = g_uploads_frame;
 
+    if (g_draw_far) return quads;           /* the far pass counts its own (far_draw) */
     if (layer == LAYER_SOLID) {
         g_stats.quads = 0;                   /* sections_visible is the walk's, set in build_draw_lists */
         if (cullcheck_on()) {
@@ -2518,7 +4765,11 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
     return quads;
 }
 
-void chunks_stats(ChunkStats *out) { if (out) *out = g_stats; }
+void chunks_stats(ChunkStats *out) {
+    if (!out) return;
+    *out = g_stats;
+    if (g_far_on) { out->sections_visible += g_far_drawn; out->quads += g_far_quads; }   /* the far pass's */
+}
 
 /* The "mem" script op's breakdown (UltraFPS measurements): bytes the section meshes hold on the CPU per layer, the
  * bytes of vertices in the region buffers (all layers) and the bytes those buffers were allocated with. Walks every
@@ -2529,29 +4780,39 @@ void chunks_mesh_bytes(long long cpu[LAYER_COUNT], long long *gpu_vertices, long
     for (int h = 0; h < RGN_BUCKETS; h++)
         for (Region *r = g_rgns[h]; r; r = r->next)
             for (int l = 0; l < LAYER_COUNT; l++)
-                if (r->ar[l].buf) *gpu_allocated += (long long)r->ar[l].cap * (long long)sizeof(GpuVertex);
-    for (int h = 0; h < COL_BUCKETS; h++)
-        for (Column *c = g_cols[h]; c; c = c->next)
+                *gpu_allocated += (long long)r->ar[l].cap * (long long)gv_size();
+    for (int h = 0; h < 2 * COL_BUCKETS; h++)   /* the live columns, then the parked ones */
+        for (Column *c = h < COL_BUCKETS ? g_cols[h] : g_parked[h - COL_BUCKETS]; c; c = c->next)
             for (int sy = 0; sy < CHUNK_SECTIONS; sy++)
                 for (int l = 0; l < LAYER_COUNT; l++) {
                     const RMesh *m = &c->sec[sy].layer[l];
                     if (m->v) cpu[l] += (long long)m->cap * (long long)(sizeof(Vertex) + sizeof(RVAttr));
-                    *gpu_vertices += (long long)c->sec[sy].arena_cnt[l] * (long long)sizeof(GpuVertex);
+                    *gpu_vertices += (long long)c->sec[sy].arena_cnt[l] * (long long)gv_size();
                 }
 }
 
 int chunks_take_updated_count(void) { int n = g_chunks_updated; g_chunks_updated = 0; return n; }
+
+int chunks_builds_pending(void) {
+    if (!g_pool_ready) return 0;
+    sc_mutex_lock(&g_q_lock);
+    int n = g_todo_count + g_running;
+    sc_mutex_unlock(&g_q_lock);
+    /* and the high profile's prefetch walk, until it has nothing left to queue (or no memory to queue it with) */
+    if (memp_mesh_prefetch() && g_pf_on && !g_pf_starved && (g_pf_head < g_pf_n || g_pf_cand_pos < g_pf_cand_n)) n++;
+    return n;
+}
 
 /* [gui] ChunkRenderDispatcher.getDebugInfo for the F3 screen: the builds waiting (queueChunkUpdates), the finished
  * ones waiting to be uploaded (queueChunkUploads) and the idle builders (queueFreeRenderBuilders); threads 0 means
  * the single-threaded form */
 void chunks_dispatch_info(int *pending, int *uploads, int *free_builders, int *threads) {
     int up = 0;
-    mutex_lock(&g_q_lock);
+    sc_mutex_lock(&g_q_lock);
     for (BuildJob *j = g_done_head; j; j = j->next) up++;
     *pending = g_todo_count;
     *uploads = up;
     *free_builders = g_workers - g_running;
     *threads = g_workers;
-    mutex_unlock(&g_q_lock);
+    sc_mutex_unlock(&g_q_lock);
 }

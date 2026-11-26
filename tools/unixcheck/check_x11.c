@@ -14,5 +14,9 @@
 #include <X11/keysym.h>
 #include <X11/XKBlib.h>
 #include <GL/glx.h>
+long sysconf(int name);     /* sc_thread.h's sc_cpu_count; mingw has neither */
+#ifndef _SC_NPROCESSORS_ONLN
+#define _SC_NPROCESSORS_ONLN 503
+#endif
 #undef _WIN32
 #include "../../src/platform_x11.c"

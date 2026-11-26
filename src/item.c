@@ -6,46 +6,20 @@
 #include "entity_internal.h"
 #include "tile_tick.h"
 #include "crafting.h"
-const char *attribute_name(int attr);   /* entity_living.c */
 #include "stats.h"
 #include "world.h"
 #include "entity.h"
 #include "player.h"
 #include "util.h"
+#include "advancements.h"
+#include "lang.h"
+#include "maps.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-/* ------------------------------------------------------------------ external hooks (implemented elsewhere) */
-int    block_portal_try_create(World *w, int x, int y, int z);
-/* must return 1 if the block is IGrowable and canGrow (and grow it when canUseBonemeal), else 0 */
-int    block_try_bonemeal(World *w, int x, int y, int z, JRandom *rand);
-/* maps.c: ItemEmptyMap / ItemWritableBook / ItemWrittenBook.onItemRightClick (1 SUCCESS, 0 PASS) */
-int    item_extra_right_click(const Item *it, World *w, Entity *player, int hand);
-
-/* public extras (lead: please declare in item.h) */
-const char *item_translation_key(const ItemStack *s);
-int   stack_use_right_click(ItemStack *s, World *w, Entity *player, int hand);
-int   stack_can_place_block_on_side(const ItemStack *s, World *w, int x, int y, int z, Facing side, Entity *player);
-void  stack_damage_item(ItemStack *s, int amount, Entity *entity);
-void  stack_on_block_destroyed(ItemStack *s, World *w, BState state, int x, int y, int z, Entity *entity);
-void  stack_hit_entity(ItemStack *s, Entity *attacker);
-int   stack_is_damageable(const ItemStack *s);
-int   stack_is_stackable(const ItemStack *s);
-int   stack_tags_equal(const ItemStack *a, const ItemStack *b);
-int   stack_food_heal(const ItemStack *s);
-float stack_food_saturation(const ItemStack *s);
-int   item_use_action(const ItemStack *s);
-int   item_use_duration(const ItemStack *s);
-int   item_enchantability(const Item *it);
-float item_attack_speed(const Item *it);
-float item_armor_toughness(const Item *it);
-int   item_is_block_item(const Item *it);
-Nbt  *nbt_clone(const Nbt *t);
-int   nbt_equal(const Nbt *a, const Nbt *b);
 
 /* ------------------------------------------------------------------ internal item types */
 enum {
@@ -806,8 +780,8 @@ uint64_t nbt_content_hash(const Nbt *t) { return nbt_hash(t, 1469598103934665603
  * attribute modifiers' is (below): per thread, by the stack's item, damage and tag */
 #define MOD_SLOT_CACHE 16
 typedef struct { int id, damage, slot, flags; uint64_t tag; } ModSlotEntry;
-static __thread ModSlotEntry t_mod_slot[MOD_SLOT_CACHE];
-static __thread int t_mod_slot_next;
+static SC_THREAD_LOCAL ModSlotEntry t_mod_slot[MOD_SLOT_CACHE];
+static SC_THREAD_LOCAL int t_mod_slot_next;
 
 int stack_mod_equip_slot(const ItemStack *s, int *flags) {
     const ItemModHooks *h = mod_hooks(s);
@@ -855,8 +829,8 @@ int stack_mod_valid_armor(const ItemStack *s, int slot, Entity *e) {
 #define MOD_ATTR_CACHE 32
 #define MOD_ATTR_MAX 8
 typedef struct { int id, damage, slot, n; uint64_t tag; ItemAttrMod mods[MOD_ATTR_MAX]; } ModAttrEntry;
-static __thread ModAttrEntry t_mod_attr[MOD_ATTR_CACHE];
-static __thread int t_mod_attr_next;
+static SC_THREAD_LOCAL ModAttrEntry t_mod_attr[MOD_ATTR_CACHE];
+static SC_THREAD_LOCAL int t_mod_attr_next;
 
 static int mod_attribute_modifiers(const ItemModHooks *h, const ItemStack *s, int slot, ItemAttrMod *out, int max) {
     uint64_t tag = s->tag ? nbt_content_hash(s->tag) : 0;
@@ -966,10 +940,6 @@ const Block *block_from_item(const Item *it) {
 
 int   item_is_block_item(const Item *it) { return it && IS_ITEMBLOCK(XI(it)->type); }
 int   item_enchantability(const Item *it) { return it ? XI(it)->enchantability : 0; }
-float item_attack_speed(const Item *it) { return it ? XI(it)->attack_speed : 0.0f; }
-float item_armor_toughness(const Item *it) { return it ? XI(it)->toughness : 0.0f; }
-
-int uuid_from_string(const char *s, int64_t *most, int64_t *least);   /* entity.c: UUID.fromString */
 
 /* EntityEquipmentSlot.getName by EQ_* index */
 const char *equipment_slot_name(int slot) {
@@ -981,7 +951,7 @@ static void attr_mod_put(ItemAttrMod *out, int *n, int max, const char *attr, co
     if (*n >= max) return;
     ItemAttrMod *m = &out[(*n)++];
     snprintf(m->attr, sizeof m->attr, "%s", attr);
-    uuid_from_string(uuid, &m->most, &m->least);
+    uuid_parse_java(uuid, &m->most, &m->least);
     m->amount = amount;
     m->op = op;
     m->is_default = 1;
@@ -1106,52 +1076,6 @@ static const Item *stack_item(const ItemStack *s) {
     return item_by_id(s->id);
 }
 
-/* ------------------------------------------------------------------ NBT helpers */
-Nbt *nbt_clone(const Nbt *t) {
-    if (!t) return NULL;
-    Nbt *c = xcalloc(1, sizeof *c);
-    c->type = t->type;
-    c->name = t->name ? xstrdup(t->name) : NULL;
-    c->v = t->v;
-    c->str = t->str ? xstrdup(t->str) : NULL;
-    c->count = t->count;
-    c->list_type = t->list_type;
-    if (t->bytes) { c->bytes = xmalloc((size_t)t->count + 1); memcpy(c->bytes, t->bytes, (size_t)t->count); }
-    if (t->ints) { c->ints = xmalloc(sizeof(int32_t) * ((size_t)t->count + 1)); memcpy(c->ints, t->ints, sizeof(int32_t) * (size_t)t->count); }
-    if (t->longs) { c->longs = xmalloc(sizeof(int64_t) * ((size_t)t->count + 1)); memcpy(c->longs, t->longs, sizeof(int64_t) * (size_t)t->count); }
-    if (t->children && t->count > 0) {
-        c->children = xmalloc(sizeof(Nbt *) * (size_t)t->count);
-        for (int i = 0; i < t->count; i++) c->children[i] = nbt_clone(t->children[i]);
-    }
-    return c;
-}
-
-int nbt_equal(const Nbt *a, const Nbt *b) {
-    if (a == b) return 1;
-    if (!a || !b || a->type != b->type) return 0;
-    switch (a->type) {
-    case TAG_END: return 1;
-    case TAG_BYTE: case TAG_SHORT: case TAG_INT: case TAG_LONG: return a->v.i == b->v.i;
-    case TAG_FLOAT: case TAG_DOUBLE: return a->v.d == b->v.d;
-    case TAG_STRING: return !strcmp(a->str ? a->str : "", b->str ? b->str : "");
-    case TAG_BYTE_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->bytes, b->bytes, (size_t)a->count));
-    case TAG_INT_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->ints, b->ints, sizeof(int32_t) * (size_t)a->count));
-    case TAG_LONG_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->longs, b->longs, sizeof(int64_t) * (size_t)a->count));
-    case TAG_LIST:
-        if (a->count != b->count || (a->count && a->list_type != b->list_type)) return 0;
-        for (int i = 0; i < a->count; i++) if (!nbt_equal(a->children[i], b->children[i])) return 0;
-        return 1;
-    case TAG_COMPOUND:
-        if (a->count != b->count) return 0;
-        for (int i = 0; i < a->count; i++) {
-            const Nbt *ca = a->children[i];
-            if (!ca->name || !nbt_equal(ca, nbt_get(b, ca->name))) return 0;
-        }
-        return 1;
-    }
-    return 0;
-}
-
 /* ------------------------------------------------------------------ stacks */
 ItemStack stack_make(int id, int count, int damage) {
     ItemStack s;
@@ -1161,7 +1085,7 @@ ItemStack stack_make(int id, int count, int damage) {
     s.tag = NULL;
     s.animations_to_go = 0;
     static unsigned next_uid;   /* stacks are made on the client and the server threads */
-    s.uid = (unsigned)__sync_add_and_fetch(&next_uid, 1);
+    s.uid = (unsigned)sc_sync_add_and_fetch(&next_uid, 1);
     return s;
 }
 
@@ -1280,8 +1204,8 @@ ItemStack stack_from_nbt(const Nbt *c) {
 
 /* ------------------------------------------------------------------ translation keys */
 const char *item_translation_key(const ItemStack *s) {
-    static __thread char bufs[8][160];   /* per thread: tooltips and the server's messages */
-    static __thread int slot;
+    static SC_THREAD_LOCAL char bufs[8][160];   /* per thread: tooltips and the server's messages */
+    static SC_THREAD_LOCAL int slot;
     const Item *it = stack_item(s);
     if (!it) return "item.null";
     int d = stack_empty(s) ? 0 : s->damage;
@@ -1317,9 +1241,6 @@ const char *item_translation_key(const ItemStack *s) {
 }
 
 /* ------------------------------------------------------------------ Item.getItemStackDisplayName */
-const char *i18n(const char *key);                 /* gui.c: returns key itself when missing */
-const char *i18n_fmt(const char *key, ...);
-const char *book_display_name(const ItemStack *st); /* maps.c: ItemWrittenBook title or NULL */
 
 /* PotionType.REGISTRY names; PotionUtils.getPotionFromItem falls back to "empty" for anything else */
 static const char *const POTION_TYPES[] = {
@@ -1758,8 +1679,7 @@ int stack_can_harvest(const ItemStack *s, BState state) {
 }
 
 /* ------------------------------------------------------------------ damage */
-static __thread JRandom g_item_rand;  /* attemptDamageItem's Random when no entity is given */
-double java_math_random(void);   /* entity.c: Math.random */
+static SC_THREAD_LOCAL JRandom g_item_rand;  /* attemptDamageItem's Random when no entity is given */
 
 static int enchant_level(const ItemStack *s, int ench_id) {
     const Nbt *l = s->tag ? nbt_get(s->tag, "ench") : NULL;
@@ -1771,7 +1691,6 @@ static int enchant_level(const ItemStack *s, int ench_id) {
 }
 
 struct Player;
-void adv_trigger_item_durability_changed(struct Player *p, const ItemStack *item, int new_damage);   /* advancements.c */
 
 /* ItemStack.damageItem -> attemptDamageItem(amount, entityIn.getRNG(), player): the Unbreaking rolls come from the
  * holder's own Random; a broken stack plays renderBrokenItemStack, shrinks by one and counts stat.breakItem */
@@ -1789,8 +1708,10 @@ void stack_damage_item(ItemStack *s, int n, Entity *e) {
         n -= neg;
         if (n <= 0) return;
     }
+    /* ITEM_DURABILITY_CHANGED.trigger(player, this, itemDamage + n) before the damage lands, and only for n != 0:
+     * the predicate sees the stack as it was, and delta (getItemDamage() - newDamage) is -n */
+    if (e && e->player && n != 0) adv_trigger_item_durability_changed(e->player, s, s->damage + n);
     s->damage += n;
-    if (e && e->player) adv_trigger_item_durability_changed(e->player, s, s->damage);   /* advancements */
     if (s->damage > item_by_id(s->id)->max_damage) {
         if (e) living_render_broken_item(e, s);          /* EntityLivingBase.renderBrokenItemStack: sound + particles */
         s->count--;
@@ -1840,9 +1761,9 @@ void stack_hit_entity(ItemStack *s, Entity *attacker) {
 
 /* ------------------------------------------------------------------ use helpers */
 /* Per thread: the client's use prediction (game.c) and the integrated server (server_play.c) run item uses at once. */
-static __thread ItemStack *g_use;  /* EntityPlayer.getHeldItem(hand) for the active use call */
-static __thread Entity *g_user;    /* the player of that call: the sounds below leave them out, as vanilla's do */
-static __thread ItemStack g_empty_stack;
+static SC_THREAD_LOCAL ItemStack *g_use;  /* EntityPlayer.getHeldItem(hand) for the active use call */
+static SC_THREAD_LOCAL Entity *g_user;    /* the player of that call: the sounds below leave them out, as vanilla's do */
+static SC_THREAD_LOCAL ItemStack g_empty_stack;
 
 static ItemStack *held(void) { return g_use ? g_use : &g_empty_stack; }
 static void shrink(ItemStack *s, int n) { if (s != &g_empty_stack) s->count -= n; }
@@ -1878,10 +1799,8 @@ static int replaceable_at(World *w, int x, int y, int z) {
 }
 static int meta_of(BState s) { int id; return block_state_to_legacy(s, &id); }
 
-/* EntityPlayer.canPlayerEdit: capabilities.allowEdit (false in adventure/spectator). CanPlaceOn tags are ignored. */
 /* EntityPlayer.canPlayerEdit(pos, facing, stack) (combat.c): allowEdit, else the stack's CanPlaceOn must list the block
  * at pos.offset(facing.getOpposite()); each item passes the pos vanilla passes */
-int player_can_edit(Entity *player, int x, int y, int z, int face, const ItemStack *st);
 static int can_edit_at(Entity *p, int x, int y, int z, Facing face) { return player_can_edit(p, x, y, z, (int)face, held()); }
 
 static int no_entity_collision(World *w, const Block *b, BState s, int x, int y, int z, int *has_box) {
@@ -1905,7 +1824,6 @@ static const Block *block_or_null(int id) { return (id >= 0 && id < 4096) ? BLOC
 
 /* ------------------------------------------------------------------ ItemBlock family */
 struct Player;
-void adv_trigger_placed_block(struct Player *p, int x, int y, int z, const ItemStack *item);   /* advancements.c */
 /* CriteriaTriggers.PLACED_BLOCK.trigger for an EntityPlayerMP, where each item class fires it (ItemBlock,
  * ItemBlockSpecial, ItemSlab, ItemSnow, ItemBed, ItemSign, ItemBanner, ItemSkull, ItemSeeds, ItemRedstone,
  * ItemFlintAndSteel, ItemBucket, ItemLilyPad - not doors, cocoa beans, eyes of ender or carrots) */
@@ -2003,26 +1921,6 @@ static int use_snow(const Item *it, Entity *p, World *w, int x, int y, int z, in
         }
     }
     return use_itemblock(it, p, w, x, y, z, hand, face, hx, hy, hz);
-}
-
-/* ItemBlock.canPlaceBlockOnSide (+ ItemSlab override); 1 for non-ItemBlock items */
-int stack_can_place_block_on_side(const ItemStack *s, World *w, int x, int y, int z, Facing side, Entity *player) {
-    const Item *it = stack_item(s);
-    if (!it || !IS_ITEMBLOCK(XI(it)->type) || !it->block) return 1;
-    if (XI(it)->type == T_SLAB) {
-        int single = it->block->id, variant = slab_item_variant(single, s->damage);
-        BState here = world_get_state(w, x, y, z);
-        if (BS_ID(here) == single) {
-            int top = (meta_of(here) & 8) != 0;
-            if (((side == FACE_UP && !top) || (side == FACE_DOWN && top)) && variant == slab_state_variant(single, here)) return 1;
-        }
-        BState o = world_get_state(w, x + FACE_DX[side], y + FACE_DY[side], z + FACE_DZ[side]);
-        if (BS_ID(o) == single && variant == slab_state_variant(single, o)) return 1;
-    }
-    const Block *here = blk_at(w, x, y, z);
-    if (here->id == 78) side = FACE_UP;
-    else if (!here->cls->is_replaceable(here, w, x, y, z)) { x += FACE_DX[side]; y += FACE_DY[side]; z += FACE_DZ[side]; }
-    return may_place(w, it->block, x, y, z, 0, side);
 }
 
 /* ------------------------------------------------------------------ ItemBlockSpecial / doors / beds / signs / skulls */
@@ -2228,7 +2126,7 @@ static int use_flint(Entity *p, World *w, int x, int y, int z, Facing face) {
     x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
     if (!can_edit_at(p, x, y, z, face)) return -1;
     if (blk_material(world_get_state(w, x, y, z)) == &MAT_AIR) {
-        float pitch = jr_next_float(&w->rand) * 0.4f + 0.8f;
+        float pitch = jr_next_float(item_rand()) * 0.4f + 0.8f;   /* itemRand */
         sound_at(w, x, y, z, "item.flintandsteel.use", CAT_BLOCKS, 1.0f, pitch);
         ignite(w, x, y, z, 11);
     }
@@ -2242,7 +2140,7 @@ static int use_fireball(Entity *p, World *w, int x, int y, int z, Facing face) {
     x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
     if (!can_edit_at(p, x, y, z, face)) return -1;
     if (blk_material(world_get_state(w, x, y, z)) == &MAT_AIR) {
-        float a = jr_next_float(&w->rand), b = jr_next_float(&w->rand);
+        float a = jr_next_float(item_rand()), b = jr_next_float(item_rand());   /* itemRand */
         sound_at_all(w, x, y, z, "item.firecharge.use", CAT_BLOCKS, 1.0f, (a - b) * 0.2f + 1.0f);
         ignite(w, x, y, z, 3);
     }
@@ -2305,13 +2203,12 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
 }
 
 /* Item.itemRand: the static Random the items share (new Random(), seeded once) - never a World's */
-static JRandom *item_rand(void) {
-    static __thread JRandom r;   /* one per thread: Java's is safe to share, a JRandom is not */
-    static __thread int seeded;
+JRandom *item_rand(void) {
+    static SC_THREAD_LOCAL JRandom r;   /* one per thread: Java's is safe to share, a JRandom is not */
+    static SC_THREAD_LOCAL int seeded;
     if (!seeded) { jr_seed(&r, (int64_t)time(NULL) * 0x5DEECE66DLL + 11); seeded = 1; }
     return &r;
 }
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* blocks_redstone.c */
 
 static int use_ender_eye(Entity *p, World *w, int x, int y, int z, Facing face) {
     BState s = world_get_state(w, x, y, z);
@@ -2336,7 +2233,6 @@ static int use_ender_eye(Entity *p, World *w, int x, int y, int z, Facing face) 
 
 /* ItemRecord.onItemUse: an empty jukebox takes the record (a copy of the stack), starts playing it (event 1010 with
  * the item id) and counts stat.recordPlayed; anything else passes. */
-void jukebox_insert_record(World *w, int x, int y, int z, BState s, const ItemStack *record);   /* blocks_containers.c */
 static int use_record(Entity *p, World *w, int x, int y, int z) {
     BState s = world_get_state(w, x, y, z);
     ItemStack *st = held();
@@ -2384,7 +2280,8 @@ static int ic_on_item_use(const Item *it, Entity *p, World *w, int x, int y, int
     case T_ENDEREYE: return use_ender_eye(p, w, x, y, z, face);
     case T_RECORD: return use_record(p, w, x, y, z);
     case T_MOD: return mods_item_use_on_block(it, p, w, x, y, z, hand, (int)face, hx, hy, hz);
-    default: return 0;  /* PASS (minecart, painting, item frame, armor stand, end crystal, spawn egg, lead: stubbed) */
+    default: return 0;  /* PASS (minecart, painting, item frame, armor stand, end crystal, spawn egg, lead: the
+                         * caller ran entity_item_use_on_block for those first, mobs_misc.c) */
     }
 }
 
@@ -2597,9 +2494,6 @@ static int rc_carrot_on_a_stick(Entity *p) {
     return 0;
 }
 
-int crafting_recipe_exists(const char *name);          /* crafting.c: CraftingManager.getRecipe != null */
-void adv_trigger_recipe_unlocked(struct Player *p, const char *recipe);   /* advancements.c */
-
 /* ItemKnowledgeBook.onItemRightClick */
 static int rc_knowledge_book(Entity *p) {
     ItemStack *st = held();
@@ -2681,20 +2575,5 @@ static int ic_right_click(const Item *it, World *w, Entity *p, int hand) {
     int r = ic_right_click_impl(it, w, p, hand);
     g_use = prev;
     g_user = prev_user;
-    return r;
-}
-
-int stack_use_right_click(ItemStack *s, World *w, Entity *player, int hand) {
-    if (stack_empty(s)) return 0;
-    const Item *it = item_by_id(s->id);
-    if (!it) return 0;
-    ItemStack *prev = g_use;
-    Entity *prev_user = g_user;
-    g_use = s;
-    g_user = player;
-    int r = it->cls->on_item_right_click(it, w, player, hand);
-    g_use = prev;
-    g_user = prev_user;
-    if (s->count <= 0) stack_free(s);
     return r;
 }

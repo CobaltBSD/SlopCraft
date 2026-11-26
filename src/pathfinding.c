@@ -179,8 +179,7 @@ static void heap_change(Finder *f, PPoint *p, float d) {
 }
 
 /* ------------------------------------------------------------------ block classification */
-static int java_is(const Block *b, const char *name) { return b->cls->java_name && !strcmp(b->cls->java_name, name); }
-static int is_rail(const Block *b) { return b->cls->java_name && !strncmp(b->cls->java_name, "BlockRail", 9); }
+static int is_rail(const Block *b) { return (block_java_kind(b) & BJK_RAIL) != 0; }
 
 static PathNodeType node_type_raw(World *w, int x, int y, int z) {
     BState s = world_get_state(w, x, y, z);
@@ -190,7 +189,8 @@ static PathNodeType node_type_raw(World *w, int x, int y, int z) {
     if (b->id == ID_TRAPDOOR || b->id == ID_IRON_TRAPDOOR || b->id == ID_WATERLILY) return PNT_TRAPDOOR;
     if (b->id == ID_FIRE) return PNT_DAMAGE_FIRE;
     if (b->id == ID_CACTUS) return PNT_DAMAGE_CACTUS;
-    if (java_is(b, "BlockDoor")) {
+    unsigned kind = block_java_kind(b);
+    if (kind & BJK_DOOR) {
         /* audit: the raw (not actual) state is read. Only the lower half's OPEN changes after placement
          * (BlockDoor.onBlockActivated / neighborChanged) and Block.BLOCK_STATE_IDS loads upper-half metas 8..11 with
          * OPEN=false (block.c legacy table), so the upper half of an open door still reads DOOR_*_CLOSED here. */
@@ -200,7 +200,7 @@ static PathNodeType node_type_raw(World *w, int x, int y, int z) {
         if (open) return PNT_DOOR_OPEN;
     }
     if (is_rail(b)) return PNT_RAIL;
-    if (java_is(b, "BlockFence") || java_is(b, "BlockWall") || (java_is(b, "BlockFenceGate") && bs_get(s, &PROP_OPEN) != 1)) return PNT_FENCE;
+    if ((kind & (BJK_FENCE | BJK_WALL)) || ((kind & BJK_FENCE_GATE) && bs_get(s, &PROP_OPEN) != 1)) return PNT_FENCE;
     if (m == &MAT_WATER) return PNT_WATER;
     if (m == &MAT_LAVA) return PNT_LAVA;
     if (b->cls->is_passable(b, w, x, y, z)) return PNT_OPEN;
@@ -302,9 +302,9 @@ static double block_max_y(World *w, int x, int y, int z) {
 /* World.collidesWithAnyBlock(box) = getCollisionBoxes(null, box, true, list): block boxes only (audit: the old version
  * went through world_get_collision_boxes, which also adds solid entity boxes such as boats and shulkers). */
 static int collides_with_any_block(World *w, AABB area) {
-    int x0 = floor_i(area.minX) - 1, x1 = (int)ceil(area.maxX) + 1;
-    int y0 = floor_i(area.minY) - 1, y1 = (int)ceil(area.maxY) + 1;
-    int z0 = floor_i(area.minZ) - 1, z1 = (int)ceil(area.maxZ) + 1;
+    int x0 = floor_i(area.minX) - 1, x1 = ceil_i(area.maxX) + 1;
+    int y0 = floor_i(area.minY) - 1, y1 = ceil_i(area.maxY) + 1;
+    int z0 = floor_i(area.minZ) - 1, z1 = ceil_i(area.maxZ) + 1;
     BoxList l = {0};
     Entity *saved = g_block_collision_entity;
     g_block_collision_entity = NULL;
@@ -709,13 +709,18 @@ static void remove_sunny_path(Entity *e) {
     }
 }
 
+/* render_world.c's DebugRendererPathfinding feed (--debug-render pathfinding only): each path a navigator takes, with
+ * the half-size of its boxes, PathNavigate.maxDistanceToWaypoint for the entity's width */
+void (*g_debug_path_hook)(Entity *e, const Path *path, float max_distance);
+
 int nav_set_path(Entity *e, Path *p, double speed) {
     Navigator *n = &entity_living(e)->nav;
     if (!p) { path_free(n->path); n->path = NULL; return 0; }
-    if (!path_same(p, n->path)) { path_free(n->path); n->path = p; }
+    if (!path_same(p, n->path)) { path_free(n->path); n->path = p; if (e->world) e->world->nav_path_gen++; }
     else path_free(p);
     remove_sunny_path(e);
     if (n->path->length <= 0) return 0;
+    if (g_debug_path_hook) g_debug_path_hook(e, n->path, e->width > 0.75f ? e->width / 2.0f : 0.75f - e->width / 2.0f);
     n->speed = speed;
     n->ticks_at_last_pos = n->total_ticks;
     n->last_pos_check = nav_entity_pos(e);
@@ -897,6 +902,7 @@ static void nav_update_path(Entity *e) {
         if (n->has_target) {
             nav_clear(e);
             n->path = nav_path_to_pos(e, n->tx, n->ty, n->tz);
+            e->world->nav_path_gen++;
             n->last_time_updated = e->world->info.total_time;
             n->try_update_path = 0;
         }
@@ -904,6 +910,27 @@ static void nav_update_path(Entity *e) {
         n->try_update_path = 1;
     }
 }
+
+/* one navigator's half of PathWorldListener.notifyBlockUpdate, once the block's collision box is known to change */
+static void nav_check_one(Entity *e, int x, int y, int z) {
+    if (!e || !e->lv || !e->lv->is_mob) return;
+    Navigator *n = &e->lv->nav;
+    Path *p = n->path;
+    if (n->try_update_path || !p || path_is_finished(p) || p->length == 0) return;
+    const PathPt *fp = &p->pts[p->length - 1];
+    double dx = (double)x - ((double)fp->x + e->posX) / 2.0, dy = (double)y - ((double)fp->y + e->posY) / 2.0,
+           dz = (double)z - ((double)fp->z + e->posZ) / 2.0;
+    int left = p->length - p->index;
+    if (!(dx * dx + dy * dy + dz * dz < (double)(left * left))) return;
+    nav_update_path(e);
+}
+
+static void nav_scan_all(World *w, int x, int y, int z) {
+    int count = world_entity_count(w);
+    for (int i = 0; i < count; i++) nav_check_one(world_entity_at(w, i), x, y, z);
+}
+
+typedef struct NavCache NavCache;   /* world.h: World.nav_cache */
 
 /* PathWorldListener.notifyBlockUpdate: called by World.setBlockState (flag 2) for every navigator in the world. */
 void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s) {
@@ -914,20 +941,35 @@ void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s) {
     if (ha == hb && (!ha || (a.minX == b.minX && a.minY == b.minY && a.minZ == b.minZ && a.maxX == b.maxX && a.maxY == b.maxY &&
                              a.maxZ == b.maxZ)))
         return;
-    int count = world_entity_count(w);
-    for (int i = 0; i < count; i++) {
-        Entity *e = world_entity_at(w, i);
-        if (!e || !e->lv || !e->lv->is_mob) continue;
-        Navigator *n = &e->lv->nav;
-        Path *p = n->path;
-        if (n->try_update_path || !p || path_is_finished(p) || p->length == 0) continue;
-        const PathPt *fp = &p->pts[p->length - 1];
-        double dx = (double)x - ((double)fp->x + e->posX) / 2.0, dy = (double)y - ((double)fp->y + e->posY) / 2.0,
-               dz = (double)z - ((double)fp->z + e->posZ) / 2.0;
-        int left = p->length - p->index;
-        if (!(dx * dx + dy * dy + dz * dz < (double)(left * left))) continue;
-        nav_update_path(e);
+    /* The navigators, in the order of the world's entity list as vanilla's navigations list is in the order they
+     * joined, only the mobs among them that have a path at all can pass the test below: a block change is checked
+     * against the mobs that had a path when the entity list and the set of paths handed out were last unchanged
+     * (NavCache), and the test itself still reads each one's navigator as it is now. Population sets thousands of
+     * blocks a chunk with no entity moving and no path handed out in between, and the scan of every entity in the
+     * world for each of them was 5 % of the server's thread while travelling; mobs with a path are a few of the
+     * entities there are. The candidates are a superset of the entities the scan would have passed, in the same
+     * order, so the same navigators update: a path is only ever handed out where nav_path_gen moves, and an entity
+     * only joins or leaves the list where entity_gen does. nav_update_path re-paths that one mob and nothing else, so
+     * the candidates after it stay what they were; a nested call (none is known) scans as before. */
+    NavCache *nc = w->nav_cache;
+    if (!nc) nc = w->nav_cache = xcalloc(1, sizeof *nc);
+    if (nc->busy) { nav_scan_all(w, x, y, z); return; }
+    if (!nc->valid || nc->list_gen != w->entity_gen || nc->path_gen != w->nav_path_gen) {
+        int count = world_entity_count(w);
+        nc->n = 0;
+        for (int i = 0; i < count; i++) {
+            Entity *e = world_entity_at(w, i);
+            if (!e || !e->lv || !e->lv->is_mob || !e->lv->nav.path) continue;
+            if (nc->n == nc->cap) { nc->cap = nc->cap ? nc->cap * 2 : 64; nc->v = xrealloc(nc->v, sizeof *nc->v * (size_t)nc->cap); }
+            nc->v[nc->n++] = e;
+        }
+        nc->valid = 1;
+        nc->list_gen = w->entity_gen;
+        nc->path_gen = w->nav_path_gen;
     }
+    nc->busy = 1;
+    for (int i = 0; i < nc->n; i++) nav_check_one(nc->v[i], x, y, z);
+    nc->busy = 0;
 }
 
 void nav_update(Entity *e) {

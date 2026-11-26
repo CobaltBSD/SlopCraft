@@ -2,8 +2,9 @@
  * patch is applied: what runs is Mojang's own bytecode. Member names are looked up the way java/tools/ShimGen.java
  * does (joined.srg up the notch hierarchy, then fields.csv / methods.csv); lambdas' interface methods through the
  * functional interface. The signature files of the client jar are dropped (the classes no longer match them).
- *   java --add-exports java.base/jdk.internal.org.objectweb.asm{,.commons,.tree}=ALL-UNNAMED Remap CLIENT_JAR MCP_DIR OUT
- * (tests/oracle/run.sh build does it) */
+ *   javac -XDignore.symbol.file -d CLS tests/oracle/Remap.java java/tools/jdk8/*.java; java -cp CLS Remap CLIENT_JAR MCP_DIR OUT
+ * on the Java 8 JDK, whose ASM (in rt.jar, which -XDignore.symbol.file lets javac see) is 5.0 and lacks ClassRemapper:
+ * java/tools/jdk8 has it (tests/oracle/run.sh build does all this) */
 import jdk.internal.org.objectweb.asm.ClassReader;
 import jdk.internal.org.objectweb.asm.ClassWriter;
 import jdk.internal.org.objectweb.asm.Type;
@@ -48,7 +49,10 @@ public class Remap {
         try (ZipInputStream z = new ZipInputStream(new FileInputStream(client))) {
             for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
                 if (e.isDirectory()) continue;
-                byte[] b = z.readAllBytes();
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                for (int n; (n = z.read(buf)) > 0; ) bo.write(buf, 0, n);
+                byte[] b = bo.toByteArray();
                 if (e.getName().endsWith(".class")) classes.put(e.getName(), b);
                 else if (!e.getName().startsWith("META-INF/")) res.put(e.getName(), b);
             }

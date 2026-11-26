@@ -30,10 +30,7 @@
 #ifndef SC_RENDER_GL_H
 #define SC_RENDER_GL_H
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 #include <stdint.h>
 
 typedef struct RbVertex { float x, y, z, u, v, r, g, b, a, nx, ny, nz; } RbVertex;
@@ -98,13 +95,49 @@ int rb_enabled(void);
 void glx_register(const char *name, int *flag);
 int  glx_switch(const char *name, int on);   /* 0 when no path of that name has registered */
 
+/* glClear(mask), its depth part as a quad. This driver spends some 30 microseconds of the calling thread in every
+ * glClear that clears depth, whatever else it clears (half that for colour alone); a quad that covers the window and
+ * writes depth 1.0 everywhere costs a quarter of it. The quad is drawn with the colour writes masked, the depth test
+ * passing always and the depth range [1, 1], so that every pixel's depth becomes exactly the far value whatever the
+ * quad's coordinates - which is what the clear writes (glClearDepth is 1.0 throughout); the rest of the mask is
+ * glClear's. Only where the two are the same operation: depth writes on, the viewport the whole window, the window's
+ * own framebuffer, no program, filled polygons, no stencil or alpha-to-coverage, polygon offset or stipple, no clip
+ * plane, a face that is not culled; the alpha test, if on, is made to pass for the quad. Everything it changes is
+ * put back. Otherwise, and with the "depthquad" switch off (SC_GLOFF=depthquad), it is glClear(mask). Windows only,
+ * where it was measured. */
+void glx_clear(GLbitfield mask);
+
 /* SC_GPUTIME=1: GPU time stamps (ARB_timer_query, OpenGL 3.3) between the marks the frame passes, read back three
  * frames later so nothing waits on the GPU, and logged once a second as milliseconds of GPU time per frame for each
  * stretch ("gputime: total 4.10 | sky 0.21 terrain 2.80 ..."). The stretch ending at a mark carries that mark's
  * label. A machine whose CPU is shared makes frame rates noisy; GPU time is the part of the frame a pixel-path
- * change can move, and this measures it without a glFinish in the frame. A no-op without the variable. */
+ * change can move, and this measures it without a glFinish in the frame. A no-op without the variable.
+ * Beside it, "cputime:" is the drawing thread's own CPU time over the same stretches, plus "pre" (the last swap to
+ * the first mark: input, ticks, the lightmap) and "swap" (the buffer swap), so that its stretches add up to the
+ * thread's whole frame. The GPU's line has a "swap" stretch too (a time stamp right after the swap) and, after the
+ * bar, "between": from that stamp to the next frame's first mark. SC_GPUTIME=cpu logs the "cputime:" line alone and
+ * makes no time stamps (no timer queries needed): on the test GPU's Windows driver the stamps themselves cost the
+ * drawing thread some 0.2 ms a frame, which SC_GPUTIME=1's CPU stretches include. */
 void gpt_mark(const char *label);   /* label: a string literal */
 void gpt_frame_end(void);           /* once a frame, after the buffer swap */
+
+/* SC_GLDEBUG=1 (development): which GL call the driver rejected, and in which stage of the start-up or the frame.
+ * Vanilla's checkGLError ("@ Pre render", game.c) only says that some call since the last check raised an error.
+ * With the variable set, gl_debug_init installs a debug message callback on the window's context (KHR_debug or
+ * OpenGL 4.3, else ARB_debug_output, found by the version and the extension string; synchronous, so it runs inside
+ * the offending call) that logs each error and warning the driver reports, with its own text - Mesa's names the
+ * function and the argument it rejected - as "gldebug: error ID (since STAGE): MESSAGE", each message at most five
+ * times. The stages are the start-up's (game.c, startup_mark), the frame's stretches (gpt_mark), a loading screen
+ * frame and the Forge layer's raw GL. SC_GLDEBUG=2 also drains glGetError at the end of every stage
+ * (gl_debug_check), logging each pending error against the stage it was raised in, and logs the driver's
+ * notifications; a driver with neither extension gets those checks at SC_GLDEBUG=1 too. Vanilla's check itself
+ * still logs as vanilla does, and then (gl_debug_report) the stage and the errors behind the one it read. Without
+ * the variable all of it is a no-op and the GL sees no call more.
+ * stage: a string literal (it is kept and named by later messages). gl_debug_check returns the errors it found. */
+int  gl_debug_on(void);             /* 0, 1 or 2 */
+void gl_debug_init(void);           /* once, right after the window's context is made current */
+int  gl_debug_check(const char *stage);
+void gl_debug_report(const char *where, unsigned first);   /* after vanilla's checkGLError read `first` (0: none) */
 
 /* ---- UltraFPS: terrain through a GLSL program and a 16-byte vertex (render_terrain_glsl.c) */
 typedef struct TerrainVertex16 {

@@ -22,6 +22,7 @@ typedef struct ChunkSection {
     int block_ref_count;        /* non-air blocks */
     int tick_ref_count;         /* random-ticking blocks */
     int y_base;
+    int observer_count;         /* stored observers (id 218), kept with the two counts above: observers_at's skip */
 } ChunkSection;
 
 typedef struct TileEntity TileEntity;
@@ -132,6 +133,18 @@ struct World {
     struct TileRtTable *tile_rt;            /* tile_tick.c: the tile entities' runtime fields, this World's own */
     struct VillageCollection *villages;     /* village.c: World.villageCollection, made when first asked for */
     struct Chunk *chunk_last;               /* the last chunk world_get_chunk_if_loaded found (game thread only) */
+    /* chunk_find's lookup cache (game thread only): the chunks found last, direct-mapped by the low 3 bits of each
+     * coordinate; an entry holds a loaded chunk only, world_unload_chunk clears its own */
+    struct WorldChunkSlot { int cx, cz; struct Chunk *c; } chunk_slots[64];
+    /* changes whenever a chunk goes into or out of chunk_hash, to a value no World has had (world.c, the light
+     * flood's window: what it found loaded around a position holds while this is unchanged) */
+    uint64_t chunk_set_epoch;
+    /* chunk_set_epoch as it was when a chunk last went out of chunk_hash (0: none has): what a cached look-up of a
+     * chunk that was loaded then still finds while it is unchanged (render_chunks.c's far ring) */
+    uint64_t chunk_unload_epoch;
+    /* bumped whenever a chunk's dirty_sections gains a mark (render_chunks.c: the rebuild scan finds nothing new while
+     * it and the chunk set are unchanged) */
+    uint32_t render_dirty_gen;
     int save_cursor;                        /* hash bucket the incremental autosave stopped at */
     uint32_t chunk_loads;                   /* chunks inserted so far */
     int *forced, forced_count, forced_cap;  /* ForgeChunkManager's forced chunks (cx, cz pairs): kept loaded, ticking */
@@ -140,6 +153,12 @@ struct World {
     struct JLongSet *dropped;
     struct FuLongMap *loaded_order;
     ScheduledTick *ticks; int tick_count, tick_cap; int64_t tick_order;
+    /* WorldServer.pendingTickListEntriesHashSet: the (position, block) keys of ticks[], open addressing (world.c) */
+    struct TickKey *tick_set; int tick_set_count, tick_set_cap;
+    /* PathWorldListener's candidates (pathfinding.c): entity_gen counts the changes to the entity list (entity.c),
+     * nav_path_gen the navigators handed a path, and nav_cache is the mobs that had one when both were last read */
+    uint32_t entity_gen, nav_path_gen;
+    struct NavCache { struct Entity **v; int n, cap, valid, busy; uint32_t list_gen, path_gen; } *nav_cache;
     uint32_t tile_order_seq;   /* [blocks] World.tickableTileEntities: the last order key handed out (tileentity.c) */
     int skylight_subtracted; /* World.skylightSubtracted */
     float rain_strength, prev_rain_strength, thunder_strength, prev_thunder_strength;
@@ -153,6 +172,9 @@ struct World {
      * reads (world_time, total_time, raining, thundering, the strengths) are copied across by the server's tick,
      * so only the game rules and the "do not advance time yourself" rule go through this pointer. */
     struct World *derived_from;
+    /* WorldEntitySpawner.eligibleChunksForSpawning is a HashSet that clear() never shrinks: its table size, which
+     * the order the chunks are walked in (and so every spawner draw) depends on (spawner.c) */
+    int spawner_set_cap;
     /* the numbers this world's chunks store blocks by, against the engine's (world.c, FML's id map in level.dat);
      * NULL for a world with no directory */
     struct BlockIdMap *block_ids;
@@ -176,6 +198,18 @@ struct World {
     WorldBorder border;     /* World.worldBorder: read it through world_border() */
     int update_entity_tick; /* WorldServer.updateEntityTick: ticks since the last player left (server_net.c) */
     struct GameRuleCache *rule_cache;   /* world.c: a root World's game rules, parsed (gamerule_bool/_int) */
+    /* WorldServer.worldTeleporter (dimension.c): Teleporter.random, new Random(world seed) when the WorldServer is
+     * made (here on first use, which draws the same numbers), and destinationCoordinateCache, whose entries
+     * (struct TeleporterPortalPos, dimension.c's) world_close frees */
+    struct {
+        int seeded;
+        JRandom rand;
+        struct TeleporterPortalPos *cache;
+        int cache_count, cache_cap;
+    } teleporter;
+    /* portal.h: the seamless portals and gravity regions in this world (NULL until a mod makes one or a save has
+     * them: then every check that reads it is a NULL test) */
+    struct PortalSet *portals;
 };
 
 /* ------------------------------------------------------------------ the world border (WorldBorder, world.c) */
@@ -348,6 +382,11 @@ World *world_create_with(const char *dir, const char *name, const WorldSettings 
  * ask about the world then (its seed, biomes, blocks: a Forge carver's World.getSeed) is this world's, as it is
  * under vanilla, where the WorldServer exists before initialize runs. */
 extern World *g_world_creating;
+/* portal.h: a world's seamless portals - loaded as a server world opens, saved with it, freed as it closes (NULL
+ * until portal_init / the first portal set; world.c calls them) */
+extern void (*g_world_portal_load_hook)(World *w);
+extern void (*g_world_portal_save_hook)(World *w);
+extern void (*g_world_portals_free_hook)(World *w);
 void   world_request_chunks(World *w, int cx, int cz, int radius, int max_per_call);
 int    gamerule_int(World *w, const char *name, int def);   /* "true"/"false" -> 1/0, numbers as is */
 /* GameRules (world.c): the root World's rules (DerivedWorldInfo); gamerule_bool / gamerule_int are getBoolean /
@@ -379,14 +418,19 @@ void   region_submit_job(void (*fn)(void *arg), void *arg);   /* runs on the chu
 Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz);
 Nbt   *chunk_to_nbt(World *w, const Chunk *c);
 /* a saved section's Blocks / Add / Data (add, data NULL when absent) to its stored legacy values, and back (data and
- * add zeroed by the caller; returns whether any id needs Add): chunk_from_nbt's and chunk_to_nbt's, which take a
- * SIMD path where the CPU has one (cpu.h) */
+ * add written whole; returns whether any id needs Add): chunk_from_nbt's and chunk_to_nbt's, on the vector kernels
+ * of src/simd.c where the CPU has them */
 void   section_from_arrays(const uint8_t *blocks, const uint8_t *add, const uint8_t *data, uint16_t out[4096]);
 int    section_to_arrays(const uint16_t in[4096], uint8_t blocks[4096], uint8_t data[2048], uint8_t add[2048]);
 void   section_recalc_refs(ChunkSection *s);   /* blockRefCount and tickRefCount from the blocks */
 
 /* block access */
 BState world_get_state(World *w, int x, int y, int z);            /* stored state (no actual-state) */
+/* WorldServer.getBlockState's provideChunk: while w is named here (on this thread), world_get_state and what reads
+ * through it (world_is_air) load or generate a chunk of w that is not loaded instead of answering air, as vanilla's
+ * server does for every read. Only for code whose vanilla original reads across unloaded chunks (dimension.c's
+ * Teleporter); the chunk's own loading and populating run with it off. NULL turns it off; returns what was set. */
+World *world_load_on_read(World *w);
 BState world_get_actual_state(World *w, int x, int y, int z);
 int    world_set_state(World *w, int x, int y, int z, BState s, int flags);
 int    world_set_state_raw(World *w, int x, int y, int z, BState s);   /* ExtendedBlockStorage.set: the block alone */
@@ -397,7 +441,6 @@ int    world_get_height(World *w, int x, int z);                  /* heightmap *
 int    world_get_top_solid_or_liquid(World *w, int x, int z);
 int    world_get_precipitation_height(World *w, int x, int z);  /* Chunk.getPrecipitationHeight */
 int    world_get_biome(World *w, int x, int z);
-int    world_is_valid(int y);
 
 /* lighting */
 int    world_get_light_for(World *w, LightType t, int x, int y, int z);  /* raw stored value */
@@ -407,6 +450,13 @@ int    world_get_combined_light(World *w, int x, int y, int z, int min_block_lig
 int    world_get_light(World *w, int x, int y, int z, int check_neighbors);         /* with skylight subtracted */
 int    world_can_see_sky(World *w, int x, int y, int z);
 void   world_check_light(World *w, int x, int y, int z);
+/* A thread that has ticked a world is ending (the integrated server's, at every Save and Quit): the scratch arrays it
+ * kept for itself go with it - the light flood's queue (world.c), the entity queries' and the drop capture's
+ * (entity.c), the piston's push list (blocks_redstone.c). They are thread-local, so nothing else frees them, and a
+ * new server thread makes its own. */
+void   world_thread_exit(void);
+void   entity_thread_exit(void);
+void   blocks_redstone_thread_exit(void);
 /* Chunk.setSkylightUpdated: flags every column for the gap recheck and runs it (Chunk.checkLight's last step) */
 void   world_chunk_set_skylight_updated(World *w, Chunk *c);
 /* Chunk.enqueueRelightChecks: one step (8 columns) of the relight sweep queued by queued_light_checks */
@@ -444,6 +494,16 @@ typedef struct WorldSectionCache {
 } WorldSectionCache;
 void   world_section_cache_begin(World *w, WorldSectionCache *c, int x0, int y0, int z0);
 void   world_section_cache_end(void);
+/* The cache world_get_state and world_get_light_for would answer w's positions from on this thread, or NULL: for the
+ * block renderer's ambient occlusion and light reads, which take it once and index it themselves
+ * (world_scache_index), falling back on those two calls outside the window - and, for light, where a slot has not
+ * been read yet (0xFF: SC_LIGHTPREFILL=0). The same values, without a call and a thread-local read per position. */
+WorldSectionCache *world_section_cache_for(const World *w);
+static inline int world_scache_index(const WorldSectionCache *sc, int x, int y, int z) {
+    unsigned dx = (unsigned)x - (unsigned)sc->x0, dy = (unsigned)y - (unsigned)sc->y0, dz = (unsigned)z - (unsigned)sc->z0;
+    if (dx >= WORLD_SCACHE_N || dy >= WORLD_SCACHE_N || dz >= WORLD_SCACHE_N) return -1;
+    return (int)((dy * WORLD_SCACHE_N + dz) * WORLD_SCACHE_N + dx);
+}
 int    world_pending_free_count(void);           /* unloaded chunks still waiting for a quiet moment to be freed */
 /* Frees p with free_fn once no chunk mesh build can be reading it (with the unloaded chunks, world_free_unreferenced_
  * chunks); at once for a World the batcher is not meshing. For a chunk part the game thread replaces in place. */
@@ -471,13 +531,21 @@ int    world_get_moon_phase(World *w);
 /* updates */
 void   world_notify_neighbors(World *w, int x, int y, int z, const Block *changed, int update_observers);
 void   world_neighbor_changed(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
+/* World.updateComparatorOutputLevel: the comparators (and the blocks behind them) beside x y z, whose block b changed */
+void   world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
 void   world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority);
 /* World.immediateBlockTick: s's updateTick now, with rand, and every tick scheduled meanwhile run at once too */
 void   world_immediate_block_tick(World *w, int x, int y, int z, BState s, JRandom *rand);
 int    world_is_update_scheduled(World *w, int x, int y, int z, const Block *b);   /* WorldServer.isUpdateScheduled */
+/* drops the pending ticks from index n of w->ticks on (the tests' way of forgetting what setting up a scene scheduled):
+ * the list and its key set together, which assigning tick_count would not do */
+void   world_truncate_scheduled_ticks(World *w, int n);
 int    world_is_block_tick_pending(World *w, int x, int y, int z, const Block *b); /* WorldServer.isBlockTickPending */
 void   world_schedule_block_update(World *w, int x, int y, int z, const Block *b, int delay, int priority); /* chunk load */
 void   world_tick(World *w);        /* scheduled ticks, random ticks, time, weather */
+void   world_update_weather(World *w);      /* World.updateWeather: WorldServer.tick's first step */
+void   world_initial_weather(World *w);     /* World.calculateInitialWeather, when a world is opened */
+void   world_tick_after_weather(World *w);  /* the skylight, the clock and tickUpdates, after the spawner */
 void   world_mark_render_dirty(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 void   world_add_block_event(World *w, int x, int y, int z, const Block *b, int id, int param);
 void   world_send_queued_block_events(World *w);   /* WorldServer.sendQueuedBlockEvents, end of the world tick */
@@ -493,14 +561,12 @@ int    world_get_strong_power(World *w, int x, int y, int z, Facing f);
 int    world_get_redstone_power(World *w, int x, int y, int z, Facing f);
 int    world_is_side_powered(World *w, int x, int y, int z, Facing f);
 int    world_is_block_powered(World *w, int x, int y, int z);
-int    world_is_block_indirectly_powered(World *w, int x, int y, int z);
 int    world_get_indirect_power(World *w, int x, int y, int z);
 
 /* collision / ray tracing */
 void   world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out);
 int    world_collides_with_any(World *w, Entity *e, AABB area);
 int    world_check_block_collision(World *w, AABB bb);   /* World.checkBlockCollision: anything not air */
-int    world_contains_material(World *w, AABB area, const Material *m);
 int    world_is_material_in_bb(World *w, AABB area, const Material *m);
 int    world_is_flammable_within(World *w, AABB area);
 
@@ -528,6 +594,7 @@ void world_send_block_break_progress(World *w, int breaker, int x, int y, int z,
 
 /* world.c */
 int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list);
+int    world_pending_ticks_in(World *w, int x0, int z0, int x1, int z1, ScheduledTick **out);   /* WorldServer.getPendingBlockUpdates(box) */
 void world_random_ticks(World *w, int pcx, int pcz, int radius);
 
 #endif

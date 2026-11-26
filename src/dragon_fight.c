@@ -26,8 +26,6 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 
-int nbt_has(const Nbt *c, const char *name);
-
 #define DRD(e) DATA(e, DragonData)
 static JRandom *R(Entity *e) { return &e->rand; }
 
@@ -42,7 +40,15 @@ static void set_block(World *w, int x, int y, int z, int id, int meta) {
 }
 static int block_id_at(World *w, int x, int y, int z) { return BS_ID(world_get_state(w, x, y, z)); }
 
-/* World.getNearestAttackablePlayer (the armour-visibility part of the invisibility check is left out) */
+/* EntityPlayer.getArmorVisibility: the worn armour pieces over the four slots */
+static float player_armor_visibility(Entity *p) {
+    int n = 0;
+    for (int s = EQ_FEET; s <= EQ_HEAD; s++) if (!stack_empty(entity_equipment(p, s))) n++;
+    return (float)n / 4.0f;
+}
+
+/* World.getNearestAttackablePlayer(x, y, z, maxXZ, maxY, null, null): the vertical test compares with maxY squared,
+ * as vanilla's does (Math.abs(posY - y) < maxY * maxY) */
 static Entity *nearest_attackable_player(World *w, double x, double y, double z, double max_xz, double max_y) {
     Entity *best = NULL;
     double bd = -1.0;
@@ -52,10 +58,14 @@ static Entity *nearest_attackable_player(World *w, double x, double y, double z,
         if (p->player && (p->player->disable_damage || p->player->game_type == 3)) continue;
         double d = entity_dist_sq_xyz(p, x, p->posY, z);
         double r = max_xz;
-        if (entity_is_sneaking(p)) r = max_xz * 0.8;
-        if (p->invisible) r *= 0.7 * 0.1;
+        if (entity_is_sneaking(p)) r *= (double)0.8f;
+        if (p->invisible) {
+            float f = player_armor_visibility(p);
+            if (f < 0.1f) f = 0.1f;
+            r *= (double)(0.7f * f);
+        }
+        if (max_y >= 0.0 && !(fabs(p->posY - y) < max_y * max_y)) continue;
         if (max_xz >= 0.0 && !(d < r * r)) continue;
-        if (max_y >= 0.0 && !(fabs(p->posY - y) < max_y)) continue;
         if (bd < 0.0 || d < bd) { bd = d; best = p; }
     }
     return best;
@@ -1122,7 +1132,7 @@ static void phase_sitting_scanning_update(Entity *e) {
         if (f2 < 0.0f || f2 > 10.0f) {
             double dx = pl->posX - d->parts[DPART_HEAD].x;
             double dz = pl->posZ - d->parts[DPART_HEAD].z;
-            double d3 = clampd(wrapd(180.0 - atan2(dx, dz) * 57.2957763671875 - (double)e->rotationYaw), -100.0, 100.0);
+            double d3 = clampd(wrapd(180.0 - mh_atan2(dx, dz) * 57.2957763671875 - (double)e->rotationYaw), -100.0, 100.0);
             e->randomYawVelocity *= 0.8f;
             float f4 = mhf_sqrt(dx * dx + dz * dz) + 1.0f;
             float f3 = f4 > 40.0f ? 40.0f : f4;
@@ -1530,7 +1540,7 @@ void dragon_fight_living_update(Entity *e) {
         d2 = clampd(horiz > 1.0E-8 ? d2 / horiz : (d2 > 0 ? 1e9 : -1e9), -(double)f2, (double)f2);
         e->motionY += d2 * (double)0.1f;
         e->rotationYaw = wrapf(e->rotationYaw);
-        double d6 = clampd(wrapd(180.0 - atan2(d3, dz) * 57.2957763671875 - (double)e->rotationYaw), -50.0, 50.0);
+        double d6 = clampd(wrapd(180.0 - mh_atan2(d3, dz) * 57.2957763671875 - (double)e->rotationYaw), -50.0, 50.0);
         double vx = d->tx - e->posX, vy = d->ty - e->posY, vz = d->tz - e->posZ;
         double vlen = sqrt(vx * vx + vy * vy + vz * vz);
         if (vlen < 1.0E-4) { vx = vy = vz = 0.0; } else { vx /= vlen; vy /= vlen; vz /= vlen; }
@@ -1767,7 +1777,8 @@ void dragon_fight_client_living_update(Entity *e) {
 
 /* EntityDragon.getMovementOffsets for the renderer: 0 until the ring buffer has its first entry */
 int dragon_fight_movement_offsets(const Entity *e, int n, float partial, double out[3]) {
-    if (!e || !e->data || !entity_is_type(e, "ender_dragon") || DRD(e)->ring_index < 0) return 0;
+    /* ringBufferIndex -1 before the first onLivingUpdate: vanilla reads entries 63 - n and 62 - n of the zeroed buffer */
+    if (!e || !e->data || !entity_is_type(e, "ender_dragon")) return 0;
     movement_offsets((Entity *)e, n, partial, out);
     return 1;
 }

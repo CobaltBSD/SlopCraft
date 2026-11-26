@@ -1,5 +1,6 @@
 /* game.c - Minecraft.java: startup, runGameLoop/runTick, input dispatch, click handling, world session management,
  * and EntityRenderer.updateCameraAndRender / renderWorldPass orchestration. */
+#include "portal.h"
 #include "game.h"
 #include "mods.h"
 #include "gui.h"
@@ -27,12 +28,18 @@
 #include "dragon_fight.h"
 #include "profiler.h"   /* Minecraft.profiler: the Shift+F3 pie chart sections */
 #include "sandbox.h"    /* OpenBSD unveil + pledge; a no-op everywhere else */
+#include "fetch.h"      /* --fetch-assets: the game files from Mojang's servers */
 #include "forge.h"      /* the optional Forge compatibility layer; empty inline functions unless FORGE is defined */
 #include "ultrafps.h"   /* --ultrafps: the UltraFPS mode and its settings (ultrafps.h) */
+#include "memprofile.h" /* --memory-profile: the memory profile (memprofile.h) */
+#include "render_lod.h" /* the far ring and the horizon (a mod's sc.view / sc.lod) */
 #include "cpu.h"        /* run-time CPU feature detection for the SIMD paths */
 #include "render_mobs.h"
 #include "entity_internal.h"
 #include "gui_container.h"
+#include "tile_tick.h"   /* tile_entities_tick / tile_entities_tick_client */
+#include "item.h"        /* item_use_action */
+#include "server_internal.h"   /* sv_change_dimension (server_players.c) */
 #include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -50,17 +57,10 @@ static double g_prof_frame;      /* SC_PROFILE: wall time of render_frame + buff
 static double g_render_start;    /* plat_time() when render_frame began: the chunk upload budget counts from here */
 static double g_prof_ticks;      /* SC_PROFILE: wall time spent in run_tick (world ticks, chunk loading, saving) */
 
-void world_tick_entities(World *w);
-void world_free_entities(World *w);
-void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
 /* mods.h (mods_draw.c): the mods' drawing passes; NULL without the mod layer */
 void (*g_mods_draw_pass_hook)(int pass, float partial, int width, int height);
 void (*g_mods_draw_frame_hook)(int passes, float partial, int width, int height);
-int  rm_toggle_debug_bounding_box(void);   /* render_mobs.c: RenderManager.setDebugBoundingBox (F3+B) */
-void tile_entities_tick(World *w);
-void tile_entities_tick_client(World *w);
 static void run_command_as_operator(Game *g, const char *line);
-int  item_use_action(const ItemStack *s);
 
 /* ------------------------------------------------------------------ screens */
 Screen *screen_new(const ScreenClass *cls, void *data) {
@@ -580,7 +580,7 @@ static void display_in_game_menu(Game *g) {
     game_display_screen(g, screen_pause());
     /* isSingleplayer() && !integratedServer.getPublic(): single player is a loopback connection here, so testing
      * for no connection at all never paused anything */
-    if (!net_active() || (net_is_local() && !server_lan_public())) sound_pause_all();
+    if (net_is_local() && !server_lan_public()) sound_pause_all();
 }
 
 /* GuiNewChat.printChatMessageWithOptionalDeletion: the message and its drawn lines (gui.c), then the log line */
@@ -960,7 +960,6 @@ static int g_window_up;
 /* the window was closed while the client waited for the integrated server (start_split_session): the game ends, as
  * it does when the window is closed on the loading screen */
 static int g_closed_at_login;
-Screen *screen_customize_presets(void);   /* gui_customize.c ([gui] the script's "open custompresets") */
 
 /* a LoadingScreenRenderer frame drawn outside the frame loop goes on screen now; SC_SPLASH_SHOTS (gui_splash.c's
  * developer aid) saves it as well, since no script frame runs meanwhile */
@@ -1219,8 +1218,6 @@ int game_create_world(Game *g, const char *folder, const char *name, int64_t see
     return game_create_world_with(g, folder, name, &ws);
 }
 
-void uuid_to_string(int64_t most, int64_t least, char *out);   /* entity.c: UUID.toString */
-
 static void world_client_reset(void);
 
 /* Minecraft.loadWorld(null): the world belongs to the integrated server (single player and multiplayer alike), so
@@ -1243,33 +1240,23 @@ static void run_command_as_operator(Game *g, const char *line) {
         server_exec_as_owner(line);     /* the integrated server decides the permission (server_players.c) */
         return;
     }
-    World *w = g->world;
-    int saved = w->info.allow_commands;
-    w->info.allow_commands = 1;
-    game_run_command(g, line);
-    /* the command may have changed dimension, which frees this world and puts another in g->world; restore the
-     * flag only if the world we raised it on is still the one there, rather than writing into a different one */
-    if (g->world == w) w->info.allow_commands = saved;
+    game_run_command(g, line);          /* another server's: its own permission rules */
 }
 
+/* Every command goes to the server, single player's included (it runs over the loopback to the integrated one),
+ * whose CommandHandler.executeCommand applies the vanilla permission rules (server_play.c, commands.c). */
 void game_run_command(Game *g, const char *line) {
-    Player *p = g->player;
-    if (!p) return;
-    if (net_active()) {
-        /* The server tells a command from a chat message by the leading '/', so it has to survive the trip. Callers
-         * are allowed to leave it off (the --exec and script "cmd" documentation says so, and the chat screen
-         * strips nothing), and once single player runs through the server every one of those became a chat message
-         * saying "gamemode 3" instead of the command. */
-        if (line[0] == '/') net_send_chat(line);
-        else {
-            char slashed[512];
-            snprintf(slashed, sizeof slashed, "/%s", line);
-            net_send_chat(slashed);
-        }
-        return;
+    if (!g->player) return;
+    /* The server tells a command from a chat message by the leading '/', so it has to survive the trip. Callers
+     * are allowed to leave it off (the --exec and script "cmd" documentation says so, and the chat screen strips
+     * nothing), and once single player runs through the server every one of those became a chat message saying
+     * "gamemode 3" instead of the command. */
+    if (line[0] == '/') net_send_chat(line);
+    else {
+        char slashed[512];
+        snprintf(slashed, sizeof slashed, "/%s", line);
+        net_send_chat(slashed);
     }
-    /* CommandHandler.executeCommand with the vanilla permission rules (src/commands.c) */
-    commands_execute(g, line[0] == '/' ? line + 1 : line);
 }
 
 /* ------------------------------------------------------------------ clicking (Minecraft.clickMouse etc.) */
@@ -1501,7 +1488,7 @@ static int handle_key_in_game(Game *g, int key) {
             action_key_f3 = 1; return 1;
         case KEY_F: {   /* setOptionValue(RENDER_DISTANCE, shift ? -1 : 1), which also saves the options */
             int old = g_options.render_distance, rd = old + (shift_key_down() ? -1 : 1);
-            g_options.render_distance = rd < 2 ? 2 : rd > 32 ? 32 : rd;   /* valueMax is 32 on a 64-bit JVM */
+            g_options.render_distance = rd < 2 ? 2 : rd > g_view_max ? g_view_max : rd;   /* valueMax: 32 on a 64-bit JVM, or a mod's */
             if (g->world && g_options.render_distance != old) { RenderSettings rs = render_settings(); chunks_settings_changed(&rs); }
             gui_save_options(g);
             char num[16];
@@ -1592,14 +1579,12 @@ static void process_key_binds(Game *g) {
     }
     while (key_is_pressed(&g_options, KB_DROP)) {
         if (p->game_type == 3) continue;
+        /* EntityPlayerSP.dropItem: CPacketPlayerDigging DROP_ITEM / DROP_ALL_ITEMS, and the client's own stack shrinks
+         * at once (the server drops the item) */
         int all = plat_key_down(KEY_LCONTROL);
-        if (net_active()) {
-            ItemStack *held = player_held(p);
-            net_send_dig(all ? DIG_DROP_ALL : DIG_DROP_ITEM, 0, 0, 0, 0);
-            if (!stack_empty(held)) { held->count -= all ? held->count : 1; if (held->count <= 0) { stack_free(held); memset(held, 0, sizeof *held); } }
-        } else {
-            player_drop_item(p, all);
-        }
+        ItemStack *held = player_held(p);
+        net_send_dig(all ? DIG_DROP_ALL : DIG_DROP_ITEM, 0, 0, 0, 0);
+        if (!stack_empty(held)) { held->count -= all ? held->count : 1; if (held->count <= 0) { stack_free(held); memset(held, 0, sizeof *held); } }
     }
     if (g_options.chat_visibility != 2) {   /* [gui] Minecraft.processKeyBinds: not while the chat is Hidden */
         while (key_is_pressed(&g_options, KB_CHAT)) game_display_screen(g, screen_chat(""));
@@ -1905,18 +1890,26 @@ void world_client_update_blocks(Game *g) {
     if (n > 32) n = 32;
     if (n < 0) n = 0;
     int pcx = floor_i(p->e.posX / 16.0), pcz = floor_i(p->e.posZ / 16.0);
-    int count = 0;
-    for (int i = -n; i <= n; i++)
-        for (int j = -n; j <= n; j++) {
-            MoodChunk *m = &g_mood.vis[count];
-            m->cx = i + pcx; m->cz = j + pcz;
-            uint32_t h = (1664525u * (uint32_t)m->cx + 1013904223u) ^ (1664525u * ((uint32_t)m->cz ^ 0xDEADBEEFu) + 1013904223u);
-            m->order = count++;
-            m->bucket = h ^ (h >> 16);   /* HashMap.hash; masked below */
-        }
+    int count = (2 * n + 1) * (2 * n + 1);
+    /* the set and its iteration order depend on the player's chunk, the distance and the table size only: built
+     * again when one of them has changed since the last tick, otherwise the sorted array is the one it would build */
+    uint32_t cap0 = g_mood.cap;
     while ((uint32_t)count > g_mood.cap / 4 * 3) g_mood.cap *= 2;   /* HashMap.resize at 0.75 load */
-    for (int i = 0; i < count; i++) g_mood.vis[i].bucket &= g_mood.cap - 1;
-    qsort(g_mood.vis, (size_t)count, sizeof g_mood.vis[0], mood_cmp);
+    static int vis_cx, vis_cz, vis_n = -1;
+    static uint32_t vis_cap;
+    if (n != vis_n || pcx != vis_cx || pcz != vis_cz || g_mood.cap != vis_cap || cap0 != g_mood.cap) {
+        count = 0;
+        for (int i = -n; i <= n; i++)
+            for (int j = -n; j <= n; j++) {
+                MoodChunk *m = &g_mood.vis[count];
+                m->cx = i + pcx; m->cz = j + pcz;
+                uint32_t h = (1664525u * (uint32_t)m->cx + 1013904223u) ^ (1664525u * ((uint32_t)m->cz ^ 0xDEADBEEFu) + 1013904223u);
+                m->order = count++;
+                m->bucket = (h ^ (h >> 16)) & (g_mood.cap - 1);   /* HashMap.hash, masked to the table */
+            }
+        qsort(g_mood.vis, (size_t)count, sizeof g_mood.vis[0], mood_cmp);
+        vis_n = n; vis_cx = pcx; vis_cz = pcz; vis_cap = g_mood.cap;
+    }
     if (g_mood.ambience_ticks > 0) g_mood.ambience_ticks--;
     /* previousActiveChunkSet.retainAll(visibleChunks); cleared once it holds all of them */
     int64_t keep[MOOD_MAX_CHUNKS];
@@ -1941,17 +1934,20 @@ void world_client_update_blocks(Game *g) {
 }
 
 /* WorldClient.showBarrierParticles: one position in a (2*range)^3 cube around the player gets its block's
- * randomDisplayTick. The positions come from the WorldClient's own World.rand - g_mood.rand here, because this
- * client has a single World where vanilla has a WorldClient beside the server's WorldServer, and drawing 4002
- * values a tick from w->rand would walk the server's random-tick stream away from vanilla's.
- * (The creative barrier-in-hand BARRIER particle is the other half of vanilla's method and is left out.) */
-static void show_block_particles(World *w, int px, int py, int pz, int range, JRandom *r) {
+ * randomDisplayTick, and a barrier there a BARRIER particle at its centre while the player holds a barrier in
+ * creative. The positions come from the WorldClient's own World.rand - g_mood.rand here, because this client has a
+ * single World where vanilla has a WorldClient beside the server's WorldServer, and drawing 4002 values a tick from
+ * w->rand would walk the server's random-tick stream away from vanilla's. */
+static void show_block_particles(World *w, int px, int py, int pz, int range, JRandom *r, int barrier) {
     int x = px + jr_int_diff(&g_mood.rand, range);
     int y = py + jr_int_diff(&g_mood.rand, range);
     int z = pz + jr_int_diff(&g_mood.rand, range);
     BState s = world_get_state(w, x, y, z);
     const Block *b = bs_block(s);
     b->cls->random_display_tick(b, s, w, x, y, z, r);
+    if (barrier && BS_ID(s) == 166)   /* Blocks.BARRIER */
+        world_spawn_particle(w, PT_BARRIER, (double)((float)x + 0.5f), (double)((float)y + 0.5f), (double)((float)z + 0.5f),
+                             0.0, 0.0, 0.0, 0);
 }
 
 /* WorldClient.doVoidFogParticles, the "animateTick" section of Minecraft.runTick. Without it Block.randomDisplayTick
@@ -1965,9 +1961,12 @@ static void world_client_animate_tick(Game *g) {
     JRandom r;                        /* the fresh "new Random()" doVoidFogParticles hands to each block */
     jr_seed(&r, (int64_t)(plat_time() * 1e9));
     int px = floor_i(p->e.posX), py = floor_i(p->e.posY), pz = floor_i(p->e.posZ);
+    /* playerController.getCurrentGameType() == CREATIVE and the main hand holds Item.getItemFromBlock(BARRIER) */
+    const ItemStack *held = player_held(p);
+    int barrier = p->game_type == 1 && held && !stack_empty(held) && held->id == 166;
     for (int i = 0; i < 667; i++) {
-        show_block_particles(w, px, py, pz, 16, &r);
-        show_block_particles(w, px, py, pz, 32, &r);
+        show_block_particles(w, px, py, pz, 16, &r, barrier);
+        show_block_particles(w, px, py, pz, 32, &r, barrier);
     }
 }
 
@@ -2031,13 +2030,16 @@ static void run_tick_body(Game *g);
 /* Minecraft.checkGLError (enableGLErrorChecking is on): the pending GL error, if any, logged with GLU's name for it */
 static void check_gl_error(const char *where) {
     GLenum e = glGetError();
-    if (e == GL_NO_ERROR) return;
-    const char *name = e == GL_INVALID_ENUM ? "invalid enumerant" : e == GL_INVALID_VALUE ? "invalid value"
-                     : e == GL_INVALID_OPERATION ? "invalid operation" : e == GL_STACK_OVERFLOW ? "stack overflow"
-                     : e == GL_STACK_UNDERFLOW ? "stack underflow" : e == GL_OUT_OF_MEMORY ? "out of memory" : "unknown error";
-    log_warn("########## GL ERROR ##########");
-    log_warn("@ %s", where);
-    log_warn("%u: %s", (unsigned)e, name);
+    if (e != GL_NO_ERROR) {
+        const char *name = e == GL_INVALID_ENUM ? "invalid enumerant" : e == GL_INVALID_VALUE ? "invalid value"
+                         : e == GL_INVALID_OPERATION ? "invalid operation" : e == GL_STACK_OVERFLOW ? "stack overflow"
+                         : e == GL_STACK_UNDERFLOW ? "stack underflow" : e == GL_OUT_OF_MEMORY ? "out of memory" : "unknown error";
+        log_warn("########## GL ERROR ##########");
+        log_warn("@ %s", where);
+        log_warn("%u: %s", (unsigned)e, name);
+    }
+    /* SC_GLDEBUG (render_gl.h): the stage the error was raised in, and every error behind it (this reads one) */
+    if (gl_debug_on()) gl_debug_report(where, (unsigned)e);
 }
 
 /* The animated sprites' frames (TextureManager.tick, one step a tick) are advanced after the frame's ticks rather than
@@ -2046,6 +2048,42 @@ static void check_gl_error(const char *where) {
  * (mods.h, THREADING) - with the Twilight Forest's sprites they are ten milliseconds a tick of driver calls. */
 static int g_anim_ticks_owed;
 static double g_anim_seconds;   /* wall time in models_tick_animations_n, for SC_FRAMELOG */
+/* SC_FRAMEPHASE=1 (development): each stretch of run_frame's wall time and of the main thread's own CPU time, summed
+ * over a second and logged per frame ("framephase: ..."). Wall minus CPU is what the stretch waited (a lock, the
+ * driver, the swap) or lost to other processes. */
+enum { FPH_EVENTS, FPH_PACKETS, FPH_TICKS, FPH_PRE, FPH_WORLD, FPH_GUI, FPH_SWAP, FPH_TAIL, FPH_N };
+static int g_fph_on = -1;
+static double g_fph_wall[FPH_N], g_fph_cpu[FPH_N], g_fph_t, g_fph_c;
+/* The world pass's glFlush (GL path "flush", render_gl.h). A driver may keep everything the frame submits in its
+ * command buffer until the buffer swap and then make the swap wait until the GPU has drawn all of it: the frame is
+ * then the CPU's time plus the GPU's, one after the other. The test GPU's Windows driver does exactly that - the swap
+ * took 1.8 ms of a 3.4-3.9 ms frame, 1.5 of them waiting, for 0.9 ms of GPU work. A glFlush once the opaque terrain is
+ * submitted, the bulk of the frame's GPU work, starts the GPU on it while the CPU goes on with the entities, the
+ * translucent layer, the hand and the GUI; at the swap only the last of it is left to wait for. A flush changes no
+ * pixel (it only hands the commands over sooner); more of them cost more submission than they saved (Chapter 16,
+ * "The frame around the world"). Windows only by default: elsewhere it is unmeasured, and where the swap does not wait
+ * for the GPU a flush is only a submission more. SC_FLUSHAT=MASK (development) picks the points, on any platform:
+ * 1 sky, 2 terrain, 4 entities, 8 particles, 16 translucent, 32 hand; 0 none. */
+static int g_flush_on = -1, g_flush_at = -1;
+static void frame_flush(int point) {
+    if (g_flush_on < 0) {
+        glx_register("flush", &g_flush_on);
+        const char *e = getenv("SC_FLUSHAT");
+#ifdef _WIN32
+        g_flush_at = e ? atoi(e) : 2;
+#else
+        g_flush_at = e ? atoi(e) : 0;   /* unmeasured outside Windows (see above) */
+#endif
+    }
+    if (g_flush_on && (g_flush_at & point)) glFlush();
+}
+static void fph_mark(int phase) {
+    if (g_fph_on <= 0) return;
+    double t = plat_time(), c = net_thread_cpu_seconds();
+    if (phase >= 0) { g_fph_wall[phase] += t - g_fph_t; g_fph_cpu[phase] += c - g_fph_c; }
+    g_fph_t = t;
+    g_fph_c = c;
+}
 /* Minecraft.isGamePaused: a screen that pauses is open, the session is not a real remote server, and the world is
  * not shared to LAN. For a split single player the integrated server is paused with it (IntegratedServer.tick),
  * which is why this is decided before the server's half of the tick rather than inside run_tick_body. */
@@ -2054,15 +2092,28 @@ static int game_pauses(Game *g) {
     if (!g->world || !g->player) return 0;
     if (g_script_freeze) return 1;
     if (!g->screen || !g->screen->cls->pauses_game) return 0;
-    if (net_active() && !net_is_local()) return 0;
-    return !server_lan_public();
+    return net_is_local() && !server_lan_public();   /* isSingleplayer() && !getIntegratedServer().getPublic() */
+}
+
+/* IntegratedServer.tick reads mc.world.getWorldInfo()'s difficulty and lock every tick, live. The server sees them
+ * through server_set_client_difficulty, called on every frame (after the packets) and tick, but only when they
+ * changed: IntegratedServer.setDifficultyForAllWorlds (a /difficulty) writes the client's WorldInfo and the server's
+ * copy of it itself, and a value read here just before that must not be stored over it afterwards. */
+static void sync_client_difficulty(Game *g) {
+    static const World *last_w;
+    static int last_d = -1, last_l = -1;
+    if (!net_is_local() || !g->world) { last_w = NULL; return; }
+    int d = g->world->info.difficulty, l = g->world->info.difficulty_locked;
+    /* (a server that started since - a LAN share starts its state afresh - has not been told yet) */
+    if (g->world == last_w && d == last_d && l == last_l && server_client_difficulty_known()) return;
+    last_w = g->world; last_d = d; last_l = l;
+    server_set_client_difficulty(d, l);
 }
 
 static void run_tick(Game *g) {
     tp_begin();
     server_set_paused(game_pauses(g));
-    /* IntegratedServer.tick reads mc.world.getWorldInfo()'s difficulty and lock every tick */
-    if (net_is_local() && g->world) server_set_client_difficulty(g->world->info.difficulty, g->world->info.difficulty_locked);
+    sync_client_difficulty(g);
     /* the integrated server (server.h): incoming packets and NetHandlerPlayServer.update before the world tick,
      * PlayerChunkMap.tick and the flush after it. Both are no-ops while no world is shared to LAN. */
     server_tick_pre(g);
@@ -2123,7 +2174,7 @@ static void run_tick_body(Game *g) {
     g->is_game_paused = pauses;
     if (g->is_game_paused) return;
     {   /* rendering (rnd): GuiBossOverlay flags drive the music, the sky darkening and the boss fog */
-        int boss_flags = net_active() ? net_boss_overlay_flags() : entity_boss_bar(w, &p->e).all_flags;
+        int boss_flags = net_boss_overlay_flags();   /* the bars SPacketUpdateBossInfo announced */
         sound_set_end_boss_music(boss_flags & 2);
         rw_set_boss_flags(boss_flags);
     }
@@ -2151,6 +2202,7 @@ static void run_tick_body(Game *g) {
     }
     /* MusicTicker.update + SoundHandler.update, after World.updateEntities (the moving sounds' update() reads the
      * entities as this tick left them); getAmbientMusicType asks GuiBossOverlay.shouldPlayEndBossMusic, set above */
+    sound_decode_ahead_allow(!chunks_builds_pending());   /* the high memory profile: sounds after meshes */
     sound_tick(&p->e);
     tutorial_update(g);              /* [gui] Minecraft.runTick: after updateEntities, before world.tick */
     tp_mark(TP_PLAYER);
@@ -2215,15 +2267,86 @@ static void smooth_camera_tick(void) {
 }
 
 /* ------------------------------------------------------------------ rendering */
+/* The far pass (render_lod.h): what a mod asked to see past vanilla's - the far ring's sections past 32 chunks and the
+ * horizon past the loaded chunks - after the sky and before the clouds and the near terrain. It has a projection of its
+ * own, the same field of view but a near plane far enough out (a quarter of the near terrain's square, at most 64
+ * blocks) that the depth buffer keeps its precision two thousand blocks and more away, where the near terrain's 0.05
+ * would leave it several blocks deep there; the depth is cleared after it. Nothing it draws can be in front of the near
+ * terrain - it is all outside the square around the camera the near terrain covers - so drawing the near terrain over
+ * it with the depth cleared is the right order for every pixel. The terrain's fog, which the horizon moves out to its
+ * own distance (g_lod_fog_far), is the same in both passes. Without a mod neither is active and this never runs. */
+static void render_far_pass(Game *g, World *w, Player *p, float partial, double cx, double cy, double cz) {
+    prof_end_start("farterrain");
+    int lod = lod_active();
+    if (lod) lod_frame(w, cx, cy, cz);
+    int rd = g_options.render_distance, nr = rd < 32 ? rd : 32;
+    double zn = nr * 16 * 0.25;
+    if (zn > 64.0) zn = 64.0;
+    if (zn < 2.0) zn = 2.0;
+    double zf = rd * 16 * 2.0;
+    if (lod && lod_far_plane() > zf) zf = lod_far_plane();
+    float fov = rw_fov(w, p, partial, 1);
+    double aspect = (double)g->display_width / (double)(g->display_height ? g->display_height : 1);
+    double top = zn * tan(fov * M_PI / 360.0);
+    {   /* the far walk keeps to the view's cone (render_chunks.c): the half diagonal of this field of view */
+        double tv = tan(fov * M_PI / 360.0), th = tv * aspect;
+        chunks_set_far_cone((float)(atan(sqrt(tv * tv + th * th)) * 180.0 / M_PI));
+    }
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    if (g_options.anaglyph) glTranslatef((float)(-(rw_anaglyph_pass() * 2 - 1)) * 0.07f, 0.0f, 0.0f);
+    glFrustum(-top * aspect, top * aspect, -top, top, zn, zf);
+    glMatrixMode(GL_MODELVIEW);
+    Frustum ff;
+    frustum_from_gl(&ff);
+    rw_setup_fog(w, p, 0, partial);
+    glShadeModel(GL_SMOOTH);
+    glColor4f(1, 1, 1, 1);
+    if (lod) lod_draw(cx, cy, cz, &ff);
+    if (chunks_far_active()) {
+        glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+        glDisable(GL_ALPHA_TEST);
+        chunks_draw_far(LAYER_SOLID, cx, cy, cz, &ff);
+        glEnable(GL_ALPHA_TEST);
+        glAlphaFunc(GL_GREATER, 0.5f);
+        chunks_draw_far(LAYER_CUTOUT_MIPPED, cx, cy, cz, &ff);
+        models_atlas_no_mipmap();
+        chunks_draw_far(LAYER_CUTOUT, cx, cy, cz, &ff);
+        models_restore_atlas_filter();
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glAlphaFunc(GL_GREATER, 0.1f);
+        glDepthMask(GL_FALSE);
+        glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+        chunks_draw_far(LAYER_TRANSLUCENT, cx, cy, cz, &ff);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glDisable(GL_ALPHA_TEST);
+    }
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glx_clear(GL_DEPTH_BUFFER_BIT);   /* render_gl.h: the depth as a quad */
+    gpt_mark("farterrain");
+}
+
 /* EntityRenderer.renderWorldPass(pass): 2 normally, 0 and 1 the two eyes of "3D Anaglyph" */
 static void render_world_pass(Game *g, float partial, int pass) {
     World *w = g->world;
     Player *p = g->player;
+    /* portal.h: the views through the portals in sight, each a pass like this one from another camera, drawn first
+     * and kept for the composite below (render_portal.c; NULL until a world has portals). In such a pass the view
+     * entity is that camera (g_rw_view_proxy), and what only the player's own view has is left out. */
+    if (g_portal_views_hook) g_portal_views_hook(g, partial, pass, render_world_pass);
+    int remote = g_rw_view_proxy != NULL;
     Entity *e = rw_view_entity(p);   /* rendering (rnd): Minecraft.renderViewEntity (spectator camera) */
     prof_end_start("clear");   /* "center", then each pass's sections, closed by render_world */
     glViewport(0, 0, g->display_width, g->display_height);
     glEnable(GL_CULL_FACE);
     rw_update_fog_color(w, p, partial);
+    /* not glx_clear: as the frame's first draw the quad takes on the validation the sky's first draw would have
+     * made, and the colour clear costs half of what this one does - measured, it gains nothing here */
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     gpt_mark("clear");   /* SC_GPUTIME (render_gl.h): the GPU time of each stretch of the frame */
     prof_end_start("camera");
@@ -2242,6 +2365,7 @@ static void render_world_pass(Game *g, float partial, int pass) {
     Frustum fr;
     prof_end_start("frustum");
     frustum_from_gl(&fr);
+    if (remote && g_portal_frustum_hook) g_portal_frustum_hook(&fr);
     double t_sky0 = plat_time();
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -2267,6 +2391,7 @@ static void render_world_pass(Game *g, float partial, int pass) {
     static double prof_sky, prof_cloud; static int prof_split = -1;
     if (prof_split < 0) prof_split = getenv("SC_PROFILE_SKY") != NULL;
     if (prof_split) { glFinish(); prof_sky += plat_time() - t_sky0; }
+    if (chunks_far_active() || lod_active()) render_far_pass(g, w, p, partial, cx, cy, cz);   /* a mod's (render_lod.h) */
     double t_cl = plat_time();
     rw_setup_fog(w, p, 0, partial);
     glShadeModel(GL_SMOOTH);
@@ -2291,7 +2416,8 @@ static void render_world_pass(Game *g, float partial, int pass) {
     static int prof_frames;
     double t0 = plat_time();
     gpt_mark("sky");
-    if (pass != 1) {   /* renderWorldPass: updateChunks in pass 0 or 2 only */
+    frame_flush(1);
+    if (pass != 1 && !remote) {   /* renderWorldPass: updateChunks in pass 0 or 2 only (the main view's) */
         prof_end_start("updatechunks");
         /* EntityRenderer.updateCameraAndRender: updateChunks gets 1/max(min(debugFPS, limitFramerate), 60)/4 of a
          * second less what the frame has spent already, and runChunkUploads always does at least one upload.
@@ -2342,6 +2468,7 @@ static void render_world_pass(Game *g, float partial, int pass) {
     prof_quads[0] += quads - qm - qc; prof_quads[1] += qm; prof_quads[2] += qc;
     prof[0] += t1 - t0; prof[1] += t2 - t1; prof[2] += t2b - t2; prof[3] += t3 - t2b;
     gpt_mark("terrain");
+    frame_flush(2);
     glShadeModel(GL_FLAT);
     glAlphaFunc(GL_GREATER, 0.1f);
     double t4 = plat_time();
@@ -2349,8 +2476,10 @@ static void render_world_pass(Game *g, float partial, int pass) {
      * the tile entities */
     prof_end_start("entities");
     render_world_entities(w, p, partial, &fr);
+    if (g_portal_ghosts_hook) g_portal_ghosts_hook(partial);   /* what is half through a portal, on its other side */
     render_tile_entities(w, p, partial, &fr);
     if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_TILES, partial, 0, 0);   /* the mods' tile renderers */
+    if (g_portal_composite_hook) g_portal_composite_hook(partial);   /* the portals' views, in their outlines */
     if (profiling) {
         if (prof_sync) glFinish();
         prof[4] += plat_time() - t4;
@@ -2368,12 +2497,13 @@ static void render_world_pass(Game *g, float partial, int pass) {
         }
     }
     gpt_mark("entities");
-    if (g->hit.type == HIT_BLOCK && !g_options.hide_gui) {
+    frame_flush(4);
+    if (g->hit.type == HIT_BLOCK && !g_options.hide_gui && !remote) {
         glDisable(GL_ALPHA_TEST);
         rw_draw_selection(w, p, &g->hit, partial);
         glEnable(GL_ALPHA_TEST);
     }
-    rw_render_debug(w, p, partial);   /* rendering (rnd): DebugRenderer.renderDebug (F3+G chunk borders) */
+    if (!remote) rw_render_debug(w, p, partial);   /* rendering (rnd): DebugRenderer.renderDebug (F3+G chunk borders) */
     prof_end_start("destroyProgress");
     render_block_damage(g, partial);
     rw_setup_fog(w, p, 0, partial);
@@ -2389,9 +2519,11 @@ static void render_world_pass(Game *g, float partial, int pass) {
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
     glShadeModel(GL_SMOOTH);
     gpt_mark("particles");
+    frame_flush(8);
     prof_end_start("translucent");
     quads += chunks_draw_layer(LAYER_TRANSLUCENT, cx, cy, cz, &fr);
     gpt_mark("translucent");
+    frame_flush(16);
     glShadeModel(GL_FLAT);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
@@ -2400,11 +2532,13 @@ static void render_world_pass(Game *g, float partial, int pass) {
     rw_render_clouds_check(w, p, partial, g->display_width, g->display_height, 1);
     /* ForgeHooksClient.dispatchRenderLast: RenderWorldLastEvent, sc.render.world */
     if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_WORLD, partial, 0, 0);
+    if (remote) return;               /* a portal's view: no hand, and the frame's counts are the main view's */
     g->debug_fps_quads = quads;
-    glClear(GL_DEPTH_BUFFER_BIT);
+    glx_clear(GL_DEPTH_BUFFER_BIT);   /* render_gl.h: the depth as a quad */
     prof_end_start("hand");
     render_hand(g, partial);
     gpt_mark("hand");
+    frame_flush(32);
 }
 
 /* EntityRenderer.renderWorld: the lightmap, then one pass, or with "3D Anaglyph" a cyan pass (green and blue written)
@@ -2561,6 +2695,7 @@ static void render_frame_inner(Game *g, float partial) {
          * the view entity's ShaderGroup, before the GUI */
         render_entity_outline_overlay(g->display_width, g->display_height);
         post_apply(g->display_width, g->display_height, partial);
+        fph_mark(FPH_WORLD);
         prof_end_start("gui");
         gui_begin_2d(g);
         /* rendering (rnd): EntityRenderer.renderItemActivation comes before GuiIngame.renderGameOverlay, and
@@ -2592,10 +2727,10 @@ static void render_frame_inner(Game *g, float partial) {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
     if (g->screen) {
-        gui_begin_2d(g);
+        gui_begin_2d_keep_depth(g);   /* the clear is the one below, vanilla's (gui.c: a second would change nothing) */
         int mx, my;
         if (!game_script_mouse(&mx, &my)) plat_get_mouse(&mx, &my);
-        glClear(GL_DEPTH_BUFFER_BIT);
+        glx_clear(GL_DEPTH_BUFFER_BIT);   /* render_gl.h: the depth as a quad */
         /* EntityRenderer.updateCameraAndRender: currentScreen.drawScreen(x, y, Minecraft.getTickLength()) - the frame's
          * length in ticks, not the interpolation fraction the world is drawn at */
         /* [luaevents] ForgeHooksClient.drawScreen: DrawScreenEvent.Pre, which a Lua handler may cancel */
@@ -2605,7 +2740,12 @@ static void render_frame_inner(Game *g, float partial) {
     }
     prof_end_start("toasts");   /* root.toasts, after root.gameRenderer (the game loop ends it) */
     if (g->world && g->player) {
-        gui_begin_2d(g);
+        /* GuiToast.drawToast sets up and clears nothing. The depth clear is left out here too (gui.c, "guiclear"):
+         * every toast is drawn translated to z 500 and over, nearer than anything the HUD or a vanilla screen writes
+         * depth for (items at 150, the one on the cursor at 200), so no depth test of a toast's can fail on what
+         * is there instead of on the cleared buffer. A mod's screen may draw anywhere: with mods it clears. */
+        if (g_hud_overlay_hook) gui_begin_2d(g);
+        else gui_begin_2d_keep_depth(g);
         toasts_draw(g, partial);
     }
 }
@@ -2793,6 +2933,7 @@ static int script_settle_deadline;        /* frame at which to give up */
 static int script_settle_stable;          /* consecutive checks with the visible count unchanged */
 static int script_settle_last = -1;       /* the previous check's visible-section count */
 static int script_settle_started;         /* the frame the wait began on */
+static double script_settle_t0;           /* and the wall-clock time, for the log line: a turn's pop-in is timed so */
 static int script_frame_shift;            /* how far the waits have pushed the rest of the script */
 
 /* The script op "wait <seconds>": hold the script for that much wall-clock time. A script's own unit is frames,
@@ -2820,7 +2961,8 @@ static int script_settling(int frame) {
     else script_settle_stable = 0;
     script_settle_last = cs.sections_visible;
     if (script_settle_stable >= 3) {
-        log_info("script: world settled at frame %d (%d sections visible)", frame, cs.sections_visible);
+        log_info("script: world settled at frame %d (%d sections visible) after %.3f s", frame, cs.sections_visible,
+                 plat_time() - script_settle_t0);
         script_settle_sections = -1;
         script_frame_shift += frame - script_settle_started;   /* the rest of the script keeps its own spacing */
         return 0;
@@ -2896,6 +3038,7 @@ static void script_run(Game *g, int frame) {
             script_settle_stable = 0;
             script_settle_last = -1;
             script_settle_started = frame;
+            script_settle_t0 = plat_time();
             if (script_settling(frame)) return;
         }
         else if (!strcmp(l->op, "key")) {
@@ -2927,6 +3070,15 @@ static void script_run(Game *g, int frame) {
         else if (!strcmp(l->op, "cmd")) run_command_as_operator(g, l->arg);
         else if (!strcmp(l->op, "shot")) take_screenshot_to(g, l->arg);
         else if (!strcmp(l->op, "quit")) g->running = 0;
+        /* "leave": Save and Quit to Title; "join NAME": open the save NAME as the world list's Play button does -
+         * together they repeat a session from the main menu, for the leak checks of the manual's ch. 16 */
+        else if (!strcmp(l->op, "leave")) { if (g->world) game_leave_world(g); }
+        else if (!strcmp(l->op, "join")) game_request_launch(l->arg, NULL, NULL);
+        else if (!strcmp(l->op, "vis")) {     /* vis [label]: the visible-section count now (a turn's pop-in) */
+            ChunkStats cs;
+            chunks_stats(&cs);
+            log_info("vis %s: %d sections visible of %d", l->arg, cs.sections_visible, cs.sections_total);
+        }
         else if (!strcmp(l->op, "mem")) {     /* mem [label]: the process's memory now, for before/after comparisons */
             int64_t ws, peak, priv;
             util_process_memory(&ws, &peak, &priv);
@@ -2937,6 +3089,27 @@ static void script_run(Game *g, int frame) {
             log_info("mem %s: section meshes on the CPU %.1f / %.1f / %.1f / %.1f MB (solid, mipped, cutout, translucent), "
                      "%.1f MB of vertices in %.1f MB of region buffers", l->arg, cpu[0] / 1048576.0, cpu[1] / 1048576.0,
                      cpu[2] / 1048576.0, cpu[3] / 1048576.0, gpu / 1048576.0, gpu_alloc / 1048576.0);
+            int parked;
+            long long parked_bytes;
+            chunks_parked(&parked, &parked_bytes);
+            if (parked || memp_get() != MEMP_BALANCED)   /* memprofile.h */
+                log_info("mem %s: memory profile %s, %d parked columns (%.1f MB of meshes, counted in the above); the "
+                         "machine has %.0f MB available, the margin is %.0f MB; the GPU has %.0f MB free (-1: not said)", l->arg,
+                         memp_name(memp_get()), parked, parked_bytes / 1048576.0, memp_avail_bytes() / 1048576.0,
+                         memp_margin_bytes() / 1048576.0, chunks_gpu_free() < 0 ? -1.0 : chunks_gpu_free() / 1048576.0);
+            long long snd_bytes;
+            int plays, cold, decodes;
+            double decode_s;
+            sound_cache_stats(&snd_bytes, &plays, &cold, &decodes, &decode_s);
+            log_info("mem %s: decoded sounds %.1f MB; %d plays, %d of them waiting for the decode; %d decodes, %.1f ms "
+                     "each", l->arg, snd_bytes / 1048576.0, plays, cold, decodes, decodes ? decode_s / decodes * 1e3 : 0.0);
+            if (memp_trim_heap()) {   /* what the low profile's heap trim gives back, measured here and now */
+                memp_heap_trim_now();
+                int64_t ws2, peak2, priv2;
+                util_process_memory(&ws2, &peak2, &priv2);
+                log_info("mem %s: after trimming the heap: resident %.1f MB, committed %.1f MB", l->arg, ws2 / 1048576.0,
+                         priv2 / 1048576.0);
+            }
             if (g->world) {   /* the client's chunk store (the integrated server holds its own copy as well) */
                 int chunks = 0, sections = 0;
                 for (int h = 0; h < g->world->chunk_hash_cap; h++)
@@ -2945,6 +3118,33 @@ static void script_run(Game *g, int frame) {
                 log_info("mem %s: client world %d chunks, %d sections (%.1f MB of block and light arrays)", l->arg,
                          chunks, sections, sections * (double)sizeof(ChunkSection) / 1048576.0);
             }
+            if (mods_count() > 0) log_info("mem %s: Lua heap %.1f MB", l->arg, modlua_memory_kb() / 1024.0);
+            {   /* a mod's horizon (render_lod.h) */
+                LodStats ls;
+                lod_stats(&ls);
+                if (ls.tiles)
+                    log_info("mem %s: horizon: %d tiles, %d meshed, %d pending, %d cells drawn, %.1f MB GPU, %.1f MB CPU, "
+                             "mesh %.2f ms a tile; samples: %d client chunks, %d saved chunks, %d generator points, "
+                             "%d sampler points; %.2f ms a frame taking tiles in, %.2f ms drawing", l->arg, ls.tiles,
+                             ls.tiles_meshed, ls.tiles_pending, ls.cells_drawn, ls.gpu_bytes / 1048576.0,
+                             ls.cpu_bytes / 1048576.0, ls.mesh_ms, ls.samples_client, ls.samples_region,
+                             ls.samples_generator, ls.samples_lua, ls.frame_ms, ls.draw_ms);
+            }
+            if (chunks_far_active()) {   /* a mod's render distance past 32 (render_lod.h) */
+                ChunksFarStats fs;
+                chunks_far_stats(&fs);
+                World *sw = server_overworld();
+                log_info("mem %s: far ring: render columns %d near / %d far, built sections %d / %d (%d reduced), "
+                         "vertices %.1f / %.1f MB; last far walk %d sections, %.1f ms; %d columns freed; integrated "
+                         "server %d chunks", l->arg, fs.columns[0], fs.columns[1], fs.built[0], fs.built[1], fs.lite,
+                         fs.vertex_bytes[0] / 1048576.0, fs.vertex_bytes[1] / 1048576.0, fs.walk_entries, fs.walk_ms,
+                         fs.freed, sw ? sw->chunk_count : -1);
+                log_info("mem %s: far ring: %d built sections wholly below the surface, %.1f MB", l->arg, fs.buried,
+                         fs.buried_bytes / 1048576.0);
+            }
+#ifdef SC_MEMTRACK
+            memtrack_report(l->arg);
+#endif
         }
         /* "freeze 1|0": hold the world still (ticks and the partial tick, as the pause menu does) without a screen
          * over it; "glpath NAME 1|0": switch one of the GL fast paths (render_gl.h) - together they draw one frame
@@ -3060,7 +3260,10 @@ static void frame_log(double frame_start, double render, double swap) {
     if (enabled < 0) { const char *e = getenv("SC_FRAMELOG"); enabled = e ? atoi(e) ? atoi(e) : 1 : 0; }
     if (!enabled) return;
     static double prev = -1, t_window, dts[4096], rts[4096], worst_render, swap_sum;
-    static int n;
+    /* the chunk renderer's uploads (u_upload), translucent re-sort (list) and column drop summed over the window,
+     * and the longest drop of any frame in it */
+    static double upload_sum, list_sum, drop_sum, drop_max;
+    static int n, uploads_sum;
     static ChunkTiming worst;
     ChunkTiming ct;
     chunks_timing(&ct);
@@ -3068,6 +3271,11 @@ static void frame_log(double frame_start, double render, double swap) {
         double dt = frame_start - prev;
         rts[n] = render;
         swap_sum += swap;
+        upload_sum += ct.u_upload;
+        list_sum += ct.list;
+        drop_sum += ct.u_drop;
+        uploads_sum += ct.uploads;
+        if (ct.u_drop > drop_max) drop_max = ct.u_drop;
         dts[n++] = dt;
         if (render > worst_render) { worst_render = render; worst = ct; }
         if (enabled >= 2 && n > 8) {
@@ -3097,9 +3305,13 @@ static void frame_log(double frame_start, double render, double swap) {
         static double cpu_prev = -1.0;
         double cpu_now = net_thread_cpu_seconds();
         if (cpu_prev >= 0.0)
-            log_info("framecpu: main thread %.3f ms/frame over %d frames, animated sprites %.3f ms/frame",
-                     (cpu_now - cpu_prev) / n * 1e3, n, g_anim_seconds / n * 1e3);
+            log_info("framecpu: main thread %.3f ms/frame over %d frames, animated sprites %.3f ms/frame, chunk "
+                     "uploads %.3f ms/frame (%d sections), translucent re-sort %.3f ms/frame, column drop %.3f "
+                     "ms/frame (longest %.2f)", (cpu_now - cpu_prev) / n * 1e3, n, g_anim_seconds / n * 1e3,
+                     upload_sum / n * 1e3, uploads_sum, list_sum / n * 1e3, drop_sum / n * 1e3, drop_max * 1e3);
         g_anim_seconds = 0.0;
+        upload_sum = list_sum = drop_sum = drop_max = 0.0;
+        uploads_sum = 0;
         cpu_prev = cpu_now;
         log_info("frametime: %d frames avg %.2f p50 %.2f p99 %.2f max %.2f ms, %d over 2x median | render avg %.2f "
                  "p50 %.2f p99 %.2f max %.2f, swap avg %.2f | worst render: update %.2f walk %.2f list %.2f draw %.2f "
@@ -3109,31 +3321,93 @@ static void frame_log(double frame_start, double render, double swap) {
                  rts[i99] * 1e3, rts[n - 1] * 1e3, swap_sum / n * 1e3,
                  worst.update * 1e3, worst.walk * 1e3, worst.list * 1e3, worst.draw * 1e3, worst.u_collect * 1e3, worst.u_free * 1e3,
                  worst.u_cols * 1e3, worst.u_drop * 1e3, worst.dropped, worst.u_scan * 1e3, worst.u_queue * 1e3, worst.uploads, worst.repacks_cpu, worst.repacks, ct.walks, ct.runs, ct.regions);
+        int n_frames = n;
         n = 0;
         worst_render = 0;
         swap_sum = 0;
         t_window = frame_start;
+        if (g_fph_on > 0) {
+            static const char *const names[FPH_N] = { "events", "packets", "ticks", "pre", "world", "gui", "swap", "tail" };
+            char buf[512];
+            int o = 0;
+            double tw = 0.0, tc = 0.0;
+            for (int i = 0; i < FPH_N; i++) {
+                o += snprintf(buf + o, sizeof buf - (size_t)o, " %s %.3f/%.3f", names[i], g_fph_wall[i] / n_frames * 1e3,
+                              g_fph_cpu[i] / n_frames * 1e3);
+                tw += g_fph_wall[i];
+                tc += g_fph_cpu[i];
+                g_fph_wall[i] = g_fph_cpu[i] = 0.0;
+            }
+            log_info("framephase: wall/cpu ms per frame: total %.3f/%.3f |%s", tw / n_frames * 1e3, tc / n_frames * 1e3, buf);
+        }
     }
 }
 
 /* ------------------------------------------------------------------ main */
-/* The root holds resources/ (default resources imported from the client jar) and assets/ (the asset index). */
-/* Where resources/ and assets/ live. Not static: the dedicated server build (server_main.c) has its own main()
- * and needs the same search. */
+/* A root is a directory holding resources/index.txt (the default resources imported from the client jar) or
+ * assets/indexes/1.12.json (the asset index). */
+static int is_root(const char *dir) {
+    char probe[1200];
+    snprintf(probe, sizeof probe, "%s/resources/index.txt", dir);
+    if (file_exists(probe)) return 1;
+    snprintf(probe, sizeof probe, "%s/assets/indexes/1.12.json", dir);
+    return file_exists(probe);
+}
+
+/* The directory holding the executable, from argv[0]: its directory part, or - for a bare name, which the shell
+ * looked up - the directory it was found in (on Windows the current directory comes first, as cmd.exe searches
+ * it first). 0 when it cannot be told. */
+static int exe_dir(char *out, size_t n, const char *argv0) {
+    if (!argv0 || !argv0[0]) return 0;
+    const char *slash = NULL;
+    for (const char *p = argv0; *p; p++) if (*p == '/' || *p == '\\') slash = p;
+    if (slash) {
+        snprintf(out, n, "%.*s", slash == argv0 ? 1 : (int)(slash - argv0), argv0);
+        return 1;
+    }
+#ifdef _WIN32
+    const char sep = ';';
+    const char *path = getenv("PATH");
+    char list[8192];
+    snprintf(list, sizeof list, ".;%s", path ? path : "");
+    path = list;
+#else
+    const char sep = ':';
+    const char *path = getenv("PATH");
+#endif
+    for (const char *p = path; p && *p; ) {
+        const char *e = strchr(p, sep);
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        char dir[1024], probe[1300];
+        snprintf(dir, sizeof dir, "%.*s", len ? (int)len : 1, len ? p : ".");   /* an empty entry is "." */
+        snprintf(probe, sizeof probe, "%s/%s", dir, argv0);
+        int found = file_exists(probe);
+#ifdef _WIN32
+        if (!found) { snprintf(probe, sizeof probe, "%s/%s.exe", dir, argv0); found = file_exists(probe); }
+#endif
+        if (found) { snprintf(out, n, "%s", dir); return 1; }
+        p = e ? e + 1 : p + len;
+    }
+    return 0;
+}
+
+/* Where resources/ and assets/ live; --root overrides the search. Not static: the dedicated server build
+ * (server_main.c) has its own main() and needs the same search. First match wins:
+ *   1. the current directory, its parent, its grandparent: the repository root itself, or a game directory one
+ *      or two levels below a root;
+ *   2. the directory holding the executable, then its parent: build/slopcraft finds the repository root from
+ *      wherever it is started, so a player can run it from a game folder of their own anywhere;
+ *   3. otherwise the executable's parent, unchecked, so the warning about missing resources names a path.
+ * The game directory (saves/, options.txt, ...) is not derived from the root: it is the current directory, or
+ * --gamedir. */
 void game_find_root(char *out, size_t n, const char *argv0) {
     const char *candidates[] = {".", "..", "../..", NULL};
-    for (int i = 0; candidates[i]; i++) {
-        char probe[1200];
-        snprintf(probe, sizeof probe, "%s/resources/index.txt", candidates[i]);
-        if (file_exists(probe)) { snprintf(out, n, "%s", candidates[i]); return; }
-        snprintf(probe, sizeof probe, "%s/assets/indexes/1.12.json", candidates[i]);
-        if (file_exists(probe)) { snprintf(out, n, "%s", candidates[i]); return; }
-    }
-    /* relative to the executable */
+    for (int i = 0; candidates[i]; i++)
+        if (is_root(candidates[i])) { snprintf(out, n, "%s", candidates[i]); return; }
     char exe[1024];
-    snprintf(exe, sizeof exe, "%s", argv0);
-    for (char *p = exe + strlen(exe); p > exe; p--) if (*p == '/' || *p == '\\') { *p = 0; break; }
-    snprintf(out, n, "%s/..", exe);
+    if (!exe_dir(exe, sizeof exe, argv0)) { snprintf(out, n, "."); return; }
+    if (is_root(exe)) snprintf(out, n, "%s", exe);
+    else snprintf(out, n, "%s/..", exe);
 }
 
 /* OpenBSD: restrict the process once the window, the GL context and the audio device are up and every run-time
@@ -3146,7 +3420,8 @@ void game_find_root(char *out, size_t n, const char *argv0) {
  *   shot_arg   --screenshot names a file that is written at the end of the run; its directory has to be in.
  *
  * --script is not unveiled: script_load has already read the whole file by the time this runs. --import-jar
- * never reaches here, it exits from main long before. */
+ * never reaches here, it exits from main long before; so does --fetch-assets, under a sandbox of its own (the root
+ * writable, the network and the trust store: sandbox_lock_fetch). */
 static void drop_privileges(const Game *g, const char *shot_arg) {
     sandbox_unveil(g->root, "r");
     sandbox_unveil_dir(g->game_dir);
@@ -3161,22 +3436,34 @@ static void drop_privileges(const Game *g, const char *shot_arg) {
  *   name  the long option, or NULL for a group heading (the heading is in help)
  *   alt   a short alias, or NULL
  *   args  the argument placeholders, "" when the option takes none
- * The environment variables are deliberately not here: there are a dozen and a half of them, all for development,
- * and slopcraft(6) has the room to say what each one does. */
+ * The environment variables are deliberately not here: there are some ninety of them, nearly all for development,
+ * and slopcraft(6) has the room to say what each one does (tools/gen/envcheck.py, "make envcheck", fails when one
+ * of them, or an option here, is missing from it). */
 static const struct cli_option {
     const char *name, *alt, *args, *help;
 } CLI_OPTIONS[] = {
     { NULL, NULL, NULL, "Directories" },
-    { "--root",       NULL, "DIR",       "directory holding resources/ and assets/ (default: found beside the executable)" },
-    { "--gamedir",    NULL, "DIR",       "game directory: saves/, resourcepacks/, options.txt (default: <root>/1.12.2)" },
+    { "--root",       NULL, "DIR",       "directory holding resources/ and assets/ (default: the first of ., ..," },
+    { NULL,           NULL, NULL,        "  ../.., the executable's directory and its parent that has them)" },
+    { "--gamedir",    NULL, "DIR",       "game directory: saves/, resourcepacks/, options.txt and the rest" },
+    { NULL,           NULL, NULL,        "  (default: the current directory)" },
     { "--import-jar", NULL, "JAR",       "copy the default resources out of a vanilla 1.12.2 client jar into" },
     { NULL,           NULL, NULL,        "  <root>/resources, then exit; needed once before the first run" },
+    { "--fetch-assets", NULL, "",        "download the 1.12.2 client jar, import its default resources, and" },
+    { NULL,           NULL, NULL,        "  download the asset index and objects from Mojang's servers into" },
+    { NULL,           NULL, NULL,        "  <root>, checking every SHA-1, then exit; a second run resumes" },
+    { "--fetch-libraries", NULL, "",     "--fetch-assets, plus the client's libraries into <root>/libraries" },
+    { NULL,           NULL, NULL,        "  (what the Forge layer's full build and skin signatures read)" },
     { NULL, NULL, NULL, "Startup" },
     { "--no-mods",    NULL, "",          "do not load <gamedir>/mods; the client is then exactly vanilla" },
     { "--ultrafps",   NULL, "",          "UltraFPS mode: trade fidelity for speed and memory, with the settings" },
     { NULL,           NULL, NULL,        "  in Video Settings > UltraFPS Settings (<gamedir>/ultrafps.txt);" },
-    { NULL,           NULL, NULL,        "  worlds, servers and the simulation stay vanilla; no Forge layer" },
-    { "--demo",       NULL, "",          "demo mode, as the launcher's --demo: the title screen offers only the" },
+    { NULL,           NULL, NULL,        "  worlds and servers stay vanilla, the simulation too unless one of" },
+    { NULL,           NULL, NULL,        "  its settings is turned on (integrated server only); no Forge layer" },
+    { "--memory-profile", NULL, "P",     "low, balanced (the default) or high: spend less memory, or more of it" },
+    { NULL,           NULL, NULL,        "  to go faster, for this run (the saved choice is Mods > SlopCraft >" },
+    { NULL,           NULL, NULL,        "  Config > Memory, slopcraftMemoryProfile in options.txt)" },
+    { "--demo",      NULL, "",          "demo mode, as the launcher's --demo: the title screen offers only the" },
     { NULL,           NULL, NULL,        "  demo world, which can be played for five in-game days" },
     { "--world",      NULL, "NAME",      "open the save <gamedir>/saves/NAME instead of the main menu" },
     { "--new-world",  NULL, "NAME SEED", "create a world with that folder name and numeric seed, and open it" },
@@ -3190,7 +3477,7 @@ static const struct cli_option {
     { "--width",      NULL, "N",         "window width in pixels (default: 854)" },
     { "--height",     NULL, "N",         "window height in pixels (default: 480)" },
 #ifdef SC_TTY
-    { "--tty-mode",   NULL, "MODE",      "terminal colour: auto, truecolor, 256 or ascii (default: auto)" },
+    { "--tty-mode",   NULL, "MODE",      "terminal colour: auto, truecolor, 256, 16, 8 or ascii (default: auto)" },
     { "--tty-size",   NULL, "COLSxROWS", "draw on that many terminal cells instead of asking the terminal" },
     { "--tty-render", NULL, "WxH",       "render at that resolution and box-filter it down to the cells" },
     { NULL,           NULL, NULL,        "  (default: 320x240 widened to the terminal's shape; 854x480 is" },
@@ -3213,6 +3500,9 @@ static const struct cli_option {
     { "--no-show",    NULL, "",          "render into a window that is never shown, fronted, focused or given" },
     { NULL,           NULL, NULL,        "  the mouse: a benchmark run on the real driver that takes nothing" },
     { NULL,           NULL, NULL,        "  from the screen (Windows only; use --script, there is no input)" },
+    { "--debug-render", NULL, "VIEWS",   "developer views of vanilla's DebugRenderer that no key reaches: a comma" },
+    { NULL,           NULL, NULL,        "  list of pathfinding, water, heightmap, collision, neighbors, solidface" },
+    { NULL,           NULL, NULL,        "  or all (also SC_DEBUG_RENDER)" },
     { NULL, NULL, NULL, "Information" },
     { "--help",       "-h", "",          "print this help and exit" },
     { "--version",    "-V", "",          "print the build identifier and exit" },
@@ -3220,6 +3510,8 @@ static const struct cli_option {
 enum { CLI_OPTION_COUNT = (int)(sizeof CLI_OPTIONS / sizeof CLI_OPTIONS[0]) };
 
 /* argv[0] without its directory or .exe suffix, for the usage lines */
+static char g_debug_render_spec[256];   /* --debug-render VIEWS */
+
 static const char *prog_name(const char *argv0) {
     static char buf[128];
     const char *base = argv0 && argv0[0] ? argv0 : "slopcraft";
@@ -3242,8 +3534,9 @@ static const struct cli_option *cli_find(const char *arg) {
 static void print_usage(const char *prog) {
     printf("Usage: %s [option ...]\n", prog);
     printf("       %s --import-jar minecraft-1.12.2-client.jar\n", prog);
+    printf("       %s --fetch-assets\n", prog);
     printf("\nA reimplementation of the Minecraft 1.12.2 client in C99. With no options it opens the\n");
-    printf("main menu on the saves and settings in <root>/1.12.2.\n");
+    printf("main menu on the saves and settings in the current directory.\n");
     for (int i = 0; i < CLI_OPTION_COUNT; i++) {
         const struct cli_option *o = &CLI_OPTIONS[i];
         if (!o->name) {                      /* a heading, or a continuation line for the row above */
@@ -3265,9 +3558,7 @@ static void print_usage(const char *prog) {
 }
 
 /* mods.h: the client half of sc.gui.open and sc.player.change_dimension. Kept here rather than in mods.c so that
- * the mod loader does not link against the GUI and the dimension code, which test_mods does not have. */
-void game_change_dimension(Game *g, int dim);      /* dimension.c */
-void sv_change_dimension(ServerPlayer *sp, int dim);  /* server_players.c (server_internal.h) */
+ * the mod loader does not link against the GUI and the server's player list, which test_mods does not have. */
 
 static int game_open_mod_gui(int index) {
     Screen *s = screen_mod_container(&g_game, index);
@@ -3276,34 +3567,21 @@ static int game_open_mod_gui(int index) {
     return 1;
 }
 
-/* The travel belongs to the server: with the client/server split mandatory, the client's World is a
- * WorldClient with no save directory of its own, so game_change_dimension - the old single-player path -
- * cannot open the new dimension and says so ("Could not open dimension N"). EntityPlayerMP.changeDimension is
- * the one that works, and the host has an ordinary loopback connection now, so it applies to him too. */
+/* The travel belongs to the server: the client's World is a WorldClient, single player's included, and
+ * EntityPlayerMP.changeDimension is what moves the player - the host has an ordinary loopback connection, so it
+ * applies to him too. A client of another server has no ServerPlayer here, and no dimension it could open. */
 static int game_mod_change_dimension(int dim) {
-    ServerPlayer *sp;
     if (!g_game.world) return 0;
-    sp = sv_player_by_name(g_net.username[0] ? g_net.username : "Player");
-    if (sp) {
-        if (sp->p && sp->p->e.world && sp->p->e.world->dimension == dim) return 0;
-        sv_change_dimension(sp, dim);
-        return 1;
-    }
-    if (g_game.world->dimension == dim) return 0;
-    game_change_dimension(&g_game, dim);
+    ServerPlayer *sp = sv_player_by_name(g_net.username[0] ? g_net.username : "Player");
+    if (!sp || (sp->p && sp->p->e.world && sp->p->e.world->dimension == dim)) return 0;
+    sv_change_dimension(sp, dim);
     return 1;
 }
 
-/* The dedicated server build (-DSC_SERVER) has its own main(), in server_main.c. game.c is still linked there -
- * the server uses g_game, game_chat, the world session helpers and the hooks above - so the client's main is
- * renamed out of the way rather than dropped, and nothing in that build calls it. */
-#ifdef SC_SERVER
-#define main slopcraft_client_main
-int main(int argc, char **argv);   /* its prototype, for -Wmissing-prototypes */
-#endif
 /* SC_TIMELOG=1: the wall-clock seconds since main() at each step of the start-up, and at the first frames */
 static double g_startup_t0;
 static void startup_mark(const char *what) {
+    if (g_window_up) gl_debug_check(what);   /* SC_GLDEBUG=2 (render_gl.h): the GL errors of the stage just ended */
     static int enabled = -1;
     if (enabled < 0) enabled = getenv("SC_TIMELOG") != NULL;
     if (!enabled) return;
@@ -3316,13 +3594,26 @@ static void startup_mark(const char *what) {
 /* the loading screen's window events (gui_splash.c): a resize and a focus change are the game's as always */
 static void splash_event(Game *g, const Event *ev) { handle_event(g, ev); }
 
-int main(int argc, char **argv) {
-    Game *g = &g_game;
-    g_startup_t0 = plat_time();
-    thread_guard_set_client();     /* util.h: everything client-side belongs to this thread (SC_THREADGUARD=1) */
-    g_memory_reserve = calloc(10485760, 1);   /* Minecraft.memoryReserve = new byte[10485760] */
-    g_util_oom_hook = game_oom_hook;
-    memset(g, 0, sizeof *g);
+/* ------------------------------------------------------------------ main, in its phases
+ * parse_command_line, early_setup (the root, and the one-time runs that exit there), open_game_dir, start_engine (the
+ * window, the mods, the resources, the loading screen), open_first_world, then run_frame until the game stops. */
+
+/* the command line, as parse_command_line leaves it */
+typedef struct {
+    const char *world_arg, *root_arg, *shot_arg;
+    const char *gamedir_arg, *new_world_arg, *new_seed_arg, *import_arg;
+    const char *connect_arg;
+    const char *exec_args[16];
+    int exec_count;
+    float look_yaw, look_pitch;
+    int have_look;
+    int frames_arg, width, height;
+    int fetch_arg;                 /* 1 --fetch-assets, 2 --fetch-libraries */
+    const char *script_arg;
+} CommandLine;
+
+/* -1 to go on, or the status main exits with: 0 after --help or --version, 2 for a usage error */
+static int parse_command_line(int argc, char **argv, const char *prog, CommandLine *a) {
     const char *world_arg = NULL, *root_arg = NULL, *shot_arg = NULL;
     const char *gamedir_arg = NULL, *new_world_arg = NULL, *new_seed_arg = NULL, *import_arg = NULL;
     const char *connect_arg = NULL;
@@ -3331,8 +3622,8 @@ int main(int argc, char **argv) {
     float look_yaw = 0, look_pitch = 0;
     int have_look = 0;
     int frames_arg = 0, width = 854, height = 480;
+    int fetch_arg = 0;                 /* 1 --fetch-assets, 2 --fetch-libraries */
     const char *script_arg = NULL;
-    const char *prog = prog_name(argv[0]);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--world") && i + 1 < argc) world_arg = argv[++i];
         else if (!strcmp(argv[i], "--root") && i + 1 < argc) root_arg = argv[++i];
@@ -3364,6 +3655,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--script") && i + 1 < argc) script_arg = argv[++i];
         else if (!strcmp(argv[i], "--gamedir") && i + 1 < argc) gamedir_arg = argv[++i];
         else if (!strcmp(argv[i], "--import-jar") && i + 1 < argc) import_arg = argv[++i];
+        else if (!strcmp(argv[i], "--fetch-assets")) { if (fetch_arg < 1) fetch_arg = 1; }
+        else if (!strcmp(argv[i], "--fetch-libraries")) fetch_arg = 2;
         else if (!strcmp(argv[i], "--new-world") && i + 2 < argc) { new_world_arg = argv[++i]; new_seed_arg = argv[++i]; }
         else if (!strcmp(argv[i], "--connect") && i + 1 < argc) connect_arg = argv[++i];
         else if (!strcmp(argv[i], "--look") && i + 2 < argc) { look_yaw = (float)atof(argv[++i]); look_pitch = (float)atof(argv[++i]); have_look = 1; }
@@ -3373,10 +3666,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--username") && i + 1 < argc) net_set_username(argv[++i]);
         else if (!strcmp(argv[i], "--no-mods")) mods_disable();
         else if (!strcmp(argv[i], "--ultrafps")) g_ultrafps = 1;
+        else if (!strcmp(argv[i], "--memory-profile") && i + 1 < argc && memp_parse(argv[i + 1]) >= 0)
+            memp_set_override(memp_parse(argv[++i]));   /* memprofile.h: this run only; a bad name falls to the usage error */
         else if (!strcmp(argv[i], "--demo")) game_set_demo(1);
         else if (!strcmp(argv[i], "--server-thread")) game_set_server_thread(1);       /* the default; kept so
                                                                                           * old command lines work */
         else if (!strcmp(argv[i], "--no-server-thread")) game_set_server_thread(0);
+        else if (!strcmp(argv[i], "--debug-render") && i + 1 < argc)
+            snprintf(g_debug_render_spec, sizeof g_debug_render_spec, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { print_usage(prog); return 0; }
         else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V")) {
             printf("SlopCraft %s %dbit\n", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
@@ -3395,6 +3692,22 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    a->world_arg = world_arg; a->root_arg = root_arg; a->shot_arg = shot_arg;
+    a->gamedir_arg = gamedir_arg; a->new_world_arg = new_world_arg; a->new_seed_arg = new_seed_arg; a->import_arg = import_arg;
+    a->connect_arg = connect_arg;
+    for (int i = 0; i < exec_count; i++) a->exec_args[i] = exec_args[i];
+    a->exec_count = exec_count;
+    a->look_yaw = look_yaw; a->look_pitch = look_pitch; a->have_look = have_look;
+    a->frames_arg = frames_arg; a->width = width; a->height = height;
+    a->fetch_arg = fetch_arg;
+    a->script_arg = script_arg;
+    return -1;
+}
+
+/* the script, the user name and the root; then the one-time setup runs, which exit: -1 to go on, or main's status */
+static int early_setup(Game *g, const CommandLine *a, char **argv) {
+    const char *script_arg = a->script_arg, *root_arg = a->root_arg, *import_arg = a->import_arg;
+    int fetch_arg = a->fetch_arg;
     if (script_arg) script_load(script_arg);
     if (!g_net.username[0]) {
         const char *env = getenv("SLOPCRAFT_USERNAME");
@@ -3405,8 +3718,21 @@ int main(int argc, char **argv) {
     snprintf(g_http_java_root, sizeof g_http_java_root, "%s", g->root);   /* https: the JRE's cacerts (net_http.c) */
     /* one-time setup: copy the default resources out of the vanilla client jar, then exit */
     if (import_arg) return assets_import_jar(import_arg, g->root) ? 0 : 1;
+    /* one-time setup, the other way: the client jar, the resources and the asset objects from Mojang's servers
+     * (fetch.c), under a sandbox that can write only the root, then exit */
+    if (fetch_arg) {
+        sandbox_unveil_dir(g->root);
+        sandbox_lock_fetch();
+        return fetch_game_files(g->root, fetch_arg == 2) ? 0 : 1;
+    }
+    return -1;
+}
+
+/* the game directory, made the current one, and options.txt in it; returns options.txt's path */
+static const char *open_game_dir(Game *g, CommandLine *a) {
+    const char *gamedir_arg = a->gamedir_arg, *shot_arg = a->shot_arg;
     if (gamedir_arg) snprintf(g->game_dir, sizeof g->game_dir, "%s", gamedir_arg);
-    else snprintf(g->game_dir, sizeof g->game_dir, "%s/1.12.2", g->root);
+    else snprintf(g->game_dir, sizeof g->game_dir, ".");   /* Minecraft.gameDir: where the game was started */
     /* The game runs in its game directory, as the vanilla launcher starts it there: a Forge mod that writes to a
      * relative path (JourneyMap's journeymap/, Mixin's .mixin.out/, a mod's config/) writes into the game
      * directory, not wherever the game was started from. The engine's own paths are all under the root or the
@@ -3425,20 +3751,31 @@ int main(int argc, char **argv) {
     if (chdir(g->game_dir) != 0)
 #endif
         log_warn("could not change to the game directory %s", g->game_dir);
-    char opt_path[1300];
+    static char opt_path[1300];
     snprintf(opt_path, sizeof opt_path, "%s/options.txt", g->game_dir);
     options_load(&g_options, opt_path);
     log_info("SlopCraft starting, game directory %s", g->game_dir);
+    memp_set(g_options.memory_profile);   /* memprofile.h: --memory-profile and SC_MEMORY_PROFILE come first */
+    if (memp_get() != MEMP_BALANCED) log_info("memory profile: %s", memp_name(memp_get()));
     if (g_ultrafps) {
         /* the UltraFPS settings have a file of their own: options.txt stays exactly what vanilla reads and writes */
         char ultra_path[1300];
         snprintf(ultra_path, sizeof ultra_path, "%s/ultrafps.txt", g->game_dir);
         ultra_set_path(ultra_path);
         ultra_load(&g_ultra, ultra_path);
-        log_info("UltraFPS mode: settings from %s (worlds, servers and the simulation stay vanilla)", ultra_path);
+        log_info("UltraFPS mode: settings from %s (worlds and servers stay vanilla; so does the simulation unless one of "
+                 "its settings is on, and then only in this client's integrated server)", ultra_path);
     }
     cpu_log();   /* the CPU's instruction sets and the SIMD level the hot paths take (cpu.h) */
+    a->shot_arg = shot_arg;
+    return opt_path;
+}
 
+/* Minecraft.init: the mods, the registries, the resources, the window and the loading screen, the sounds, the
+ * models; then the sandbox. Returns 1 when the window was closed while it loaded. */
+static int start_engine(Game *g, const CommandLine *a) {
+    int width = a->width, height = a->height;
+    const char *shot_arg = a->shot_arg;
     /* The mods load first: they register blocks and items, and blocks_init / item_init are where those
      * registrations are turned into real Block and Item objects. Nothing happens here without a mods directory. */
     /* The two client-side entry points the mod loader needs but must not link against directly (mods.h): opening
@@ -3450,6 +3787,7 @@ int main(int argc, char **argv) {
     startup_mark("lua mods loaded");
     blocks_init();
     item_init();
+    portal_init();          /* portal.h: a save's portals are read as its worlds open */
     startup_mark("blocks and items");
     /* [forge] Loader.loadMods, between the registries existing and the resources being read: mod discovery,
      * construction, pre-initialisation and the registry events. Does nothing at all in a build without FORGE, and
@@ -3468,6 +3806,7 @@ int main(int argc, char **argv) {
      * a texture) and expects the context to be there. */
     if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
     g_window_up = 1;
+    gl_debug_init();                  /* SC_GLDEBUG: the driver's debug messages, from here on */
     plat_set_vsync(g_options.vsync);
     plat_get_size(&g->display_width, &g->display_height);
     update_scaled(g);
@@ -3475,12 +3814,14 @@ int main(int argc, char **argv) {
      * and kept on screen (redrawn with the progress bars) until the main menu's first frame (gui_splash.c) */
     /* UltraFPS: the Forge layer does not start (DESIGN.md), so neither does FML's splash; the Mods screen lists the
      * jars with the reason (gui_menus.c) */
-    splash_start(g, g_ultrafps ? 0 : forge_will_boot(g->root, g->game_dir), splash_event);
+    splash_start(g, g_ultrafps || mods_disabled() ? 0 : forge_will_boot(g->root, g->game_dir), splash_event);
     forge_set_splash_hooks(splash_progress, splash_pump);
     startup_mark("window");
     if (g_ultrafps) {
         if (mods_jar_count() > 0) log_warn("forge: %s", ultra_forge_refusal());
         else log_info("forge: the Forge layer is off in UltraFPS mode");
+    } else if (mods_disabled()) {
+        log_info("forge: the Forge layer is off (--no-mods)");   /* neither the Lua mods nor the Forge ones (slopcraft.6) */
     } else {
         forge_bridge_register();
         if (forge_boot(g->root, g->game_dir) > 0) g_keys_forge = 1;   /* KeyBinding.HASH is Forge's KeyBindingMap */
@@ -3531,6 +3872,8 @@ int main(int argc, char **argv) {
     mods_start(g);                    /* the Lua mods' "ready" phase, for the same reason */
     startup_mark("lua mods ready");
     rw_init();
+    /* DebugRenderer's developer views: --debug-render, else SC_DEBUG_RENDER (render_world.c) */
+    rw_debug_render_init(g_debug_render_spec[0] ? g_debug_render_spec : getenv("SC_DEBUG_RENDER"));
     startup_mark("world renderer");
     biome_colors_init();
     font_init(gui_is_unicode());      /* FontRenderer.setUnicodeFlag(Minecraft.isUnicode()) */
@@ -3563,7 +3906,18 @@ int main(int argc, char **argv) {
     /* SplashProgress.finish: the loading screen gives way to the first screen (a window closed meanwhile is a quit) */
     forge_set_splash_hooks(NULL, NULL);
     int closed_while_loading = splash_finish();
+    return closed_while_loading;
+}
 
+/* the first screen: FML's error screen, the world of --new-world or --world, the server of --connect, or the main
+ * menu */
+static void open_first_world(Game *g, const CommandLine *a) {
+    const char *world_arg = a->world_arg, *new_world_arg = a->new_world_arg, *new_seed_arg = a->new_seed_arg;
+    const char *connect_arg = a->connect_arg;
+    const char *const *exec_args = a->exec_args;
+    int exec_count = a->exec_count;
+    float look_yaw = a->look_yaw, look_pitch = a->look_pitch;
+    int have_look = a->have_look;
     /* FMLClientHandler.onInitializationComplete: a Forge mod whose required mods are not installed (FML loaded no mod
      * then), or a registry that overflowed, shows FML's error screen in place of everything else - no world is
      * created or opened, and nothing on it leads on (mods.h mods_registry_full, forge.h forge_halt_report) */
@@ -3613,209 +3967,266 @@ int main(int argc, char **argv) {
         net_connect(g, host, port);
     } else if (!g->world && !screen_is_startup_screen(g->screen)) game_display_screen(g, screen_main_menu());
     startup_mark(g->world ? "world open" : "main menu");
+}
+
+/* one pass of Minecraft.runGameLoop: the events, the packets, the ticks the frame owes, the frame, the frame cap.
+ * last is the time of the previous pass and frame the number of frames drawn, both carried from one to the next. */
+static void run_frame(Game *g, const CommandLine *a, double *last_time, int *frames_drawn) {
+    double last = *last_time;
+    int frame = *frames_drawn;
+    int frames_arg = a->frames_arg;
+    const char *shot_arg = a->shot_arg;
+    if (g_out_of_memory) {   /* the OutOfMemoryError catch: freeMemory, then GuiMemoryErrorScreen */
+        g_out_of_memory = 0;
+        log_warn("Out of memory: the world is left and GuiMemoryErrorScreen shown");
+        if (g->world) game_leave_world(g);   /* freeMemory: loadWorld(null) */
+        game_display_screen(g, screen_memory_error());
+    }
+    if (g_fph_on < 0) {
+        const char *e = getenv("SC_FRAMEPHASE");
+        g_fph_on = e && atoi(e) > 0;
+        fph_mark(-1);   /* the clocks start here */
+    }
+    fph_mark(FPH_TAIL);
+    prof_start("root");         /* the Shift+F3 profiler sections follow Minecraft.runGameLoop's */
+    Event ev;
+    if (!g_forge_input_hook) {
+        while (plat_poll_event(&ev)) handle_event(g, &ev);
+    } else {
+        /* [fgmisc] Display.update fills LWJGL's queues with the frame's events before Minecraft reads any of them:
+         * the Forge layer's Keyboard and Mouse get them all first, and the engine then takes each as it handles it
+         * (a mod's handler that calls Keyboard.next() takes the next one itself, as under LWJGL) */
+        Event batch[64];
+        int n;
+        do {
+            n = 0;
+            while (n < 64 && plat_poll_event(&batch[n])) n++;
+            for (int i = 0; i < n; i++) g_forge_input_hook(g, &batch[i], 0);
+            for (int i = 0; i < n; i++) if (g_forge_input_hook(g, &batch[i], 1)) handle_event(g, &batch[i]);
+        } while (n == 64);
+        g_forge_input_hook(g, NULL, 2);
+    }
+    fph_mark(FPH_EVENTS);
+    prof_start("scheduledExecutables");
+    net_poll(g);                /* Minecraft.runGameLoop: the queued packet tasks, every frame before the ticks */
+    sync_client_difficulty(g);
+    mods_client_frame();        /* and what the mods' server-side handlers queued for this side (mods.h) */
+    run_pending_launch(g);      /* [fgmisc] a world a mod's screen asked for */
+    if (g_view_pending) {       /* sc.view (options.h): a mod moved the render distance or its maximum */
+        g_view_pending = 0;
+        if (g->world) { RenderSettings rs = render_settings(); chunks_settings_changed(&rs); }
+    }
+    prof_end();
+    fph_mark(FPH_PACKETS);
+    double now = plat_time();
+    g->tick_accum += (now - last) * 20.0;
+    /* Timer.elapsedPartialTicks: the frame's time on Minecraft.getSystemTime's millisecond clock, in ticks */
+    g->tick_length = (float)(floor(now * 1000.0) - floor(last * 1000.0)) / 50.0f;
+    last = now;
+    /* Timer.updateTimer: at most 10 ticks of backlog, the rest is dropped. The integrated server is on this
+     * thread (vanilla gives it its own, so a slow server tick never holds up a client frame), which makes the
+     * vanilla "run every elapsed tick before rendering" rule freeze the picture for up to ten slow ticks in a
+     * row. So a frame runs the ticks it owes only while they fit in TICK_FRAME_BUDGET (the first always runs);
+     * the rest stay owed and run in the next frames, with a frame drawn between them. The tick rate is still 20 Hz
+     * whenever the ticks and the frames fit in the time; when they do not, the game falls behind, as an
+     * overloaded vanilla server does ("Can't keep up!"). */
+    if (g->tick_accum > 10.0) {
+        static double last_warn = -1e9;
+        if (g->world && !g->is_game_paused && now - last_warn >= 15.0) {   /* MinecraftServer.run: every 15 s at most */
+            log_warn("Can't keep up! Is the server overloaded? Running %.0fms or %.0f ticks behind",
+                     g->tick_accum * 50.0, g->tick_accum);
+            last_warn = now;
+        }
+        g->tick_accum = 10.0;
+    }
+    double t_ticks = plat_time();
+    prof_start("tick");
+    {
+        enum { TICK_FRAME_BUDGET_MS = 25 };
+        static double tick_cost = 0.0;   /* running estimate of one tick, seconds */
+        int ran = 0;
+        while (g->tick_accum >= 1.0) {
+            double spent = plat_time() - t_ticks;
+            if (ran > 0 && spent + tick_cost > TICK_FRAME_BUDGET_MS / 1000.0) break;
+            double t0 = plat_time();
+            (void)mods_tick_lock_waited();   /* only the tick's own waits count below */
+            run_tick(g);
+            double dt = plat_time() - t0;
+            tick_cost = tick_cost > 0.0 ? tick_cost * 0.8 + dt * 0.2 : dt;
+            g->tick_accum -= 1.0;
+            /* With Lua mods the tick event waits for the server's tick lock (mods.h, THREADING). The two clocks
+             * both run at 20 Hz, so a client tick that fell inside a server tick would fall inside the next one
+             * too, and wait again, every tick: the wait is taken off the client's clock instead (and 2 ms more,
+             * the server's own jitter), which puts the next tick after the server's. The picture is not moved -
+             * the frame was late by the wait anyway. Only a short wait after a tick that did not wait (a server
+             * that is behind runs its ticks back to back, and there is nothing to step past), and at most once a
+             * second: the clocks do not drift apart, so one step holds, and the client's tick rate can lose no
+             * more than the 27 ms a step is even if something keeps undoing it. */
+            static int waited_before, since_step = 20;
+            double waited = mods_tick_lock_waited();
+            if (since_step < 20) since_step++;
+            if (waited > 0.0 && waited < 0.025 && !waited_before && since_step >= 20) {
+                g->tick_accum -= (waited + 0.002) * 20.0;
+                if (g->tick_accum < 0.0) g->tick_accum = 0.0;
+                since_step = 0;
+            }
+            waited_before = waited > 0.0;
+            ran++;
+        }
+    }
+    prof_end_start("preRenderErrors");
+    check_gl_error("Pre render");   /* Minecraft.checkGLError */
+    prof_end();
+    g_prof_ticks += plat_time() - t_ticks;
+    fph_mark(FPH_TICKS);
+    /* ticks still owed: draw the newest tick's state rather than extrapolating past it. Pausing freezes the
+     * fraction the world is drawn at (Minecraft.renderPartialTicksPaused) and unpausing puts it back into the
+     * timer, as runGameLoop does when isGamePaused changes. */
+    {
+        static int was_paused;
+        static float paused_partial;
+        float live = g->tick_accum < 1.0 ? (float)g->tick_accum : 1.0f;
+        if (g->is_game_paused != was_paused) {
+            if (g->is_game_paused) paused_partial = g->partial;
+            else g->tick_accum = floor(g->tick_accum) + (double)paused_partial;
+            was_paused = g->is_game_paused;
+            live = g->tick_accum < 1.0 ? (float)g->tick_accum : 1.0f;
+        }
+        g->partial = g->is_game_paused ? paused_partial : live;
+    }
+    if (script_count) script_run(g, frame);
+    /* the mods' drawing callbacks for the whole frame, recorded before it is drawn (mod_lua_ext.c, THE FRAME'S
+     * RECORDINGS) - the passes render_frame will draw: the world's two when there is a world, the HUD's unless F1
+     * hides the overlay. After that the frame needs nothing of the server's tick lock, so a server that stood
+     * aside for this frame's ticks (mods_lock_yield) may go on now rather than when the frame is on screen. */
+    if (g_mods_draw_frame_hook) {
+        int passes = 0;
+        if (g->world && g->player) {
+            passes = 1 << MOD_PASS_TILES | 1 << MOD_PASS_WORLD;
+            if (!g_options.hide_gui || g->screen) passes |= 1 << MOD_PASS_HUD;
+        }
+        g_mods_draw_frame_hook(passes, g->partial, g->scaled_width, g->scaled_height);
+    }
+    mods_lock_turn_end();
+    if (g_anim_ticks_owed > 0) {
+        double ta = plat_time();
+        models_tick_animations_n(g_anim_ticks_owed);
+        g_anim_ticks_owed = 0;
+        g_anim_seconds += plat_time() - ta;   /* SC_FRAMELOG's "anim" */
+    }
+    g->frame_id++;
+    double t_frame = plat_time();
+    g_render_start = t_frame;
+    prof_start("sound");        /* runGameLoop: SoundHandler.setListener, after preRenderErrors and before render */
+    sound_update(g->player ? &g->player->e : NULL, g->partial);
+    prof_end();
+    prof_start("render");
+    prof_start("display");
+    prof_end();
+    prof_end_start("gameRenderer");   /* render_frame moves on to root.toasts itself */
+    fph_mark(FPH_PRE);
+    render_frame(g, g->partial);
+    fph_mark(FPH_GUI);
+    prof_end();
+    prof_end();                 /* root: the pie chart reads the sections here, then a second root follows */
+    gui_profiler_frame(g);      /* Minecraft.displayDebugInfo (Shift+F3) */
+    prof_start("root");
+    prof_start("display_update");
+    double t_swap = plat_time();
+    gpt_mark("gui");
+    plat_swap_buffers();
+    fph_mark(FPH_SWAP);
+    gpt_frame_end();
+    mods_lock_turn_end();       /* mods.h: the frame is on screen, the server may have the bus lock back */
+    prof_end();
+    check_gl_error("Post render");
+    g_prof_frame += plat_time() - t_frame;
+    frame_log(now, t_swap - t_frame, plat_time() - t_swap);
+    stream_log(g);
+    gui_frame_timer_mark();     /* Minecraft.frameTimer.addFrame, for the Alt+F3 lagometer */
+    frame++;
+    if (frame == 1) startup_mark("first frame");
+    g->frame_counter++;
+    if (plat_time() - g->fps_time >= 1.0) {
+        g->fps = g->frame_counter;
+        g->frame_counter = 0;
+        g->debug_chunk_updates = chunks_take_updated_count();   /* RenderChunk.renderChunksUpdated, reset */
+        if (frames_arg) {
+            ChunkStats cs;
+            chunks_stats(&cs);
+            log_info("fps %d, sections %d/%d visible, built %d, quads %d", g->fps, cs.sections_visible, cs.sections_total, cs.sections_built_last, cs.quads);
+        }
+        g->fps_time = plat_time();
+    }
+    if (frames_arg && frame >= frames_arg) {
+        if (shot_arg) {
+            render_frame(g, g->partial);
+            int w = g->display_width, h = g->display_height;
+            uint8_t *px = xmalloc((size_t)w * h * 4);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            uint8_t *flip = xmalloc((size_t)w * h * 4);
+            for (int y = 0; y < h; y++) {
+                memcpy(flip + (size_t)y * w * 4, px + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
+                for (int x = 0; x < w; x++) flip[((size_t)y * w + x) * 4 + 3] = 255;
+            }
+            png_write(shot_arg, flip, w, h);
+            free(px); free(flip);
+        }
+        g->running = 0;
+    }
+    /* Minecraft.runGameLoop: Display.sync(getLimitFramerate()) whenever that is below the slider's maximum -
+     * with vsync on as well, and 30 on a menu with no world whatever the slider says. The main menu's
+     * panorama turns by partialTicks a frame, so without the 30 it spins at the monitor's rate. */
+    int fps_limit = (!g->world && g->screen) ? 30 : g_options.max_fps;
+    if (g_ultrafps) fps_limit = ultra_frame_cap(fps_limit, !g->world && g->screen, g->focused);   /* ultrafps.h */
+    if (fps_limit < 260) {
+        double target = 1.0 / (double)fps_limit;
+        double spent = plat_time() - now;
+        prof_start("fpslimit_wait");
+        if (spent < target) plat_sleep_ms((int)((target - spent) * 1000.0));
+        prof_end();
+    }
+    prof_end();                 /* root */
+    *last_time = last;
+    *frames_drawn = frame;
+}
+
+/* The dedicated server build (-DSC_SERVER) has its own main(), in server_main.c. game.c is still linked there -
+ * the server uses g_game, game_chat, the world session helpers and the hooks above - so the client's main is
+ * renamed out of the way rather than dropped, and nothing in that build calls it. */
+#ifdef SC_SERVER
+#define main slopcraft_client_main
+int main(int argc, char **argv);   /* its prototype, for -Wmissing-prototypes */
+#endif
+int main(int argc, char **argv) {
+    Game *g = &g_game;
+    g_startup_t0 = plat_time();
+    thread_guard_set_client();     /* util.h: everything client-side belongs to this thread (SC_THREADGUARD=1) */
+    thread_priority_main();        /* util.h: above the workers (Windows) */
+    /* Math.random's new Random(): seedUniquifier ^ System.nanoTime */
+    java_math_random_seed((int64_t)(UINT64_C(8682522807148012) * UINT64_C(1181783497276652981)) ^ (int64_t)(plat_time() * 1e9) ^
+                          (int64_t)time(NULL));
+    g_memory_reserve = calloc(10485760, 1);   /* Minecraft.memoryReserve = new byte[10485760] */
+    g_util_oom_hook = game_oom_hook;
+    memset(g, 0, sizeof *g);
+    CommandLine cl;
+    const char *prog = prog_name(argv[0]);
+    int status = parse_command_line(argc, argv, prog, &cl);
+    if (status >= 0) return status;
+    status = early_setup(g, &cl, argv);
+    if (status >= 0) return status;
+    const char *opt_path = open_game_dir(g, &cl);
+    int closed_while_loading = start_engine(g, &cl);
+    open_first_world(g, &cl);
 
     g->running = !closed_while_loading && !g_closed_at_login;
     double last = plat_time();
     g->fps_time = last;
     int frame = 0;
-    while (g->running) {
-        if (g_out_of_memory) {   /* the OutOfMemoryError catch: freeMemory, then GuiMemoryErrorScreen */
-            g_out_of_memory = 0;
-            log_warn("Out of memory: the world is left and GuiMemoryErrorScreen shown");
-            if (g->world) game_leave_world(g);   /* freeMemory: loadWorld(null) */
-            game_display_screen(g, screen_memory_error());
-        }
-        prof_start("root");         /* the Shift+F3 profiler sections follow Minecraft.runGameLoop's */
-        Event ev;
-        if (!g_forge_input_hook) {
-            while (plat_poll_event(&ev)) handle_event(g, &ev);
-        } else {
-            /* [fgmisc] Display.update fills LWJGL's queues with the frame's events before Minecraft reads any of them:
-             * the Forge layer's Keyboard and Mouse get them all first, and the engine then takes each as it handles it
-             * (a mod's handler that calls Keyboard.next() takes the next one itself, as under LWJGL) */
-            Event batch[64];
-            int n;
-            do {
-                n = 0;
-                while (n < 64 && plat_poll_event(&batch[n])) n++;
-                for (int i = 0; i < n; i++) g_forge_input_hook(g, &batch[i], 0);
-                for (int i = 0; i < n; i++) if (g_forge_input_hook(g, &batch[i], 1)) handle_event(g, &batch[i]);
-            } while (n == 64);
-            g_forge_input_hook(g, NULL, 2);
-        }
-        prof_start("scheduledExecutables");
-        net_poll(g);                /* Minecraft.runGameLoop: the queued packet tasks, every frame before the ticks */
-        mods_client_frame();        /* and what the mods' server-side handlers queued for this side (mods.h) */
-        run_pending_launch(g);      /* [fgmisc] a world a mod's screen asked for */
-        prof_end();
-        double now = plat_time();
-        g->tick_accum += (now - last) * 20.0;
-        /* Timer.elapsedPartialTicks: the frame's time on Minecraft.getSystemTime's millisecond clock, in ticks */
-        g->tick_length = (float)(floor(now * 1000.0) - floor(last * 1000.0)) / 50.0f;
-        last = now;
-        /* Timer.updateTimer: at most 10 ticks of backlog, the rest is dropped. The integrated server is on this
-         * thread (vanilla gives it its own, so a slow server tick never holds up a client frame), which makes the
-         * vanilla "run every elapsed tick before rendering" rule freeze the picture for up to ten slow ticks in a
-         * row. So a frame runs the ticks it owes only while they fit in TICK_FRAME_BUDGET (the first always runs);
-         * the rest stay owed and run in the next frames, with a frame drawn between them. The tick rate is still 20 Hz
-         * whenever the ticks and the frames fit in the time; when they do not, the game falls behind, as an
-         * overloaded vanilla server does ("Can't keep up!"). */
-        if (g->tick_accum > 10.0) {
-            static double last_warn = -1e9;
-            if (g->world && !g->is_game_paused && now - last_warn >= 15.0) {   /* MinecraftServer.run: every 15 s at most */
-                log_warn("Can't keep up! Is the server overloaded? Running %.0fms or %.0f ticks behind",
-                         g->tick_accum * 50.0, g->tick_accum);
-                last_warn = now;
-            }
-            g->tick_accum = 10.0;
-        }
-        double t_ticks = plat_time();
-        prof_start("tick");
-        {
-            enum { TICK_FRAME_BUDGET_MS = 25 };
-            static double tick_cost = 0.0;   /* running estimate of one tick, seconds */
-            int ran = 0;
-            while (g->tick_accum >= 1.0) {
-                double spent = plat_time() - t_ticks;
-                if (ran > 0 && spent + tick_cost > TICK_FRAME_BUDGET_MS / 1000.0) break;
-                double t0 = plat_time();
-                (void)mods_tick_lock_waited();   /* only the tick's own waits count below */
-                run_tick(g);
-                double dt = plat_time() - t0;
-                tick_cost = tick_cost > 0.0 ? tick_cost * 0.8 + dt * 0.2 : dt;
-                g->tick_accum -= 1.0;
-                /* With Lua mods the tick event waits for the server's tick lock (mods.h, THREADING). The two clocks
-                 * both run at 20 Hz, so a client tick that fell inside a server tick would fall inside the next one
-                 * too, and wait again, every tick: the wait is taken off the client's clock instead (and 2 ms more,
-                 * the server's own jitter), which puts the next tick after the server's. The picture is not moved -
-                 * the frame was late by the wait anyway. Only a short wait after a tick that did not wait (a server
-                 * that is behind runs its ticks back to back, and there is nothing to step past), and at most once a
-                 * second: the clocks do not drift apart, so one step holds, and the client's tick rate can lose no
-                 * more than the 27 ms a step is even if something keeps undoing it. */
-                static int waited_before, since_step = 20;
-                double waited = mods_tick_lock_waited();
-                if (since_step < 20) since_step++;
-                if (waited > 0.0 && waited < 0.025 && !waited_before && since_step >= 20) {
-                    g->tick_accum -= (waited + 0.002) * 20.0;
-                    if (g->tick_accum < 0.0) g->tick_accum = 0.0;
-                    since_step = 0;
-                }
-                waited_before = waited > 0.0;
-                ran++;
-            }
-        }
-        prof_end_start("preRenderErrors");
-        check_gl_error("Pre render");   /* Minecraft.checkGLError */
-        prof_end();
-        g_prof_ticks += plat_time() - t_ticks;
-        /* ticks still owed: draw the newest tick's state rather than extrapolating past it. Pausing freezes the
-         * fraction the world is drawn at (Minecraft.renderPartialTicksPaused) and unpausing puts it back into the
-         * timer, as runGameLoop does when isGamePaused changes. */
-        {
-            static int was_paused;
-            static float paused_partial;
-            float live = g->tick_accum < 1.0 ? (float)g->tick_accum : 1.0f;
-            if (g->is_game_paused != was_paused) {
-                if (g->is_game_paused) paused_partial = g->partial;
-                else g->tick_accum = floor(g->tick_accum) + (double)paused_partial;
-                was_paused = g->is_game_paused;
-                live = g->tick_accum < 1.0 ? (float)g->tick_accum : 1.0f;
-            }
-            g->partial = g->is_game_paused ? paused_partial : live;
-        }
-        if (script_count) script_run(g, frame);
-        /* the mods' drawing callbacks for the whole frame, recorded before it is drawn (mod_lua_ext.c, THE FRAME'S
-         * RECORDINGS) - the passes render_frame will draw: the world's two when there is a world, the HUD's unless F1
-         * hides the overlay. After that the frame needs nothing of the server's tick lock, so a server that stood
-         * aside for this frame's ticks (mods_lock_yield) may go on now rather than when the frame is on screen. */
-        if (g_mods_draw_frame_hook) {
-            int passes = 0;
-            if (g->world && g->player) {
-                passes = 1 << MOD_PASS_TILES | 1 << MOD_PASS_WORLD;
-                if (!g_options.hide_gui || g->screen) passes |= 1 << MOD_PASS_HUD;
-            }
-            g_mods_draw_frame_hook(passes, g->partial, g->scaled_width, g->scaled_height);
-        }
-        mods_lock_turn_end();
-        if (g_anim_ticks_owed > 0) {
-            double ta = plat_time();
-            models_tick_animations_n(g_anim_ticks_owed);
-            g_anim_ticks_owed = 0;
-            g_anim_seconds += plat_time() - ta;   /* SC_FRAMELOG's "anim" */
-        }
-        g->frame_id++;
-        double t_frame = plat_time();
-        g_render_start = t_frame;
-        prof_start("sound");        /* runGameLoop: SoundHandler.setListener, after preRenderErrors and before render */
-        sound_update(g->player ? &g->player->e : NULL, g->partial);
-        prof_end();
-        prof_start("render");
-        prof_start("display");
-        prof_end();
-        prof_end_start("gameRenderer");   /* render_frame moves on to root.toasts itself */
-        render_frame(g, g->partial);
-        prof_end();
-        prof_end();                 /* root: the pie chart reads the sections here, then a second root follows */
-        gui_profiler_frame(g);      /* Minecraft.displayDebugInfo (Shift+F3) */
-        prof_start("root");
-        prof_start("display_update");
-        double t_swap = plat_time();
-        gpt_mark("gui");
-        plat_swap_buffers();
-        gpt_frame_end();
-        mods_lock_turn_end();       /* mods.h: the frame is on screen, the server may have the bus lock back */
-        prof_end();
-        check_gl_error("Post render");
-        g_prof_frame += plat_time() - t_frame;
-        frame_log(now, t_swap - t_frame, plat_time() - t_swap);
-        stream_log(g);
-        gui_frame_timer_mark();     /* Minecraft.frameTimer.addFrame, for the Alt+F3 lagometer */
-        frame++;
-        if (frame == 1) startup_mark("first frame");
-        g->frame_counter++;
-        if (plat_time() - g->fps_time >= 1.0) {
-            g->fps = g->frame_counter;
-            g->frame_counter = 0;
-            g->debug_chunk_updates = chunks_take_updated_count();   /* RenderChunk.renderChunksUpdated, reset */
-            if (frames_arg) {
-                ChunkStats cs;
-                chunks_stats(&cs);
-                log_info("fps %d, sections %d/%d visible, built %d, quads %d", g->fps, cs.sections_visible, cs.sections_total, cs.sections_built_last, cs.quads);
-            }
-            g->fps_time = plat_time();
-        }
-        if (frames_arg && frame >= frames_arg) {
-            if (shot_arg) {
-                render_frame(g, g->partial);
-                int w = g->display_width, h = g->display_height;
-                uint8_t *px = xmalloc((size_t)w * h * 4);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-                uint8_t *flip = xmalloc((size_t)w * h * 4);
-                for (int y = 0; y < h; y++) {
-                    memcpy(flip + (size_t)y * w * 4, px + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
-                    for (int x = 0; x < w; x++) flip[((size_t)y * w + x) * 4 + 3] = 255;
-                }
-                png_write(shot_arg, flip, w, h);
-                free(px); free(flip);
-            }
-            g->running = 0;
-        }
-        /* Minecraft.runGameLoop: Display.sync(getLimitFramerate()) whenever that is below the slider's maximum -
-         * with vsync on as well, and 30 on a menu with no world whatever the slider says. The main menu's
-         * panorama turns by partialTicks a frame, so without the 30 it spins at the monitor's rate. */
-        int fps_limit = (!g->world && g->screen) ? 30 : g_options.max_fps;
-        if (g_ultrafps) fps_limit = ultra_frame_cap(fps_limit, !g->world && g->screen, g->focused);   /* ultrafps.h */
-        if (fps_limit < 260) {
-            double target = 1.0 / (double)fps_limit;
-            double spent = plat_time() - now;
-            prof_start("fpslimit_wait");
-            if (spent < target) plat_sleep_ms((int)((target - spent) * 1000.0));
-            prof_end();
-        }
-        prof_end();                 /* root */
-    }
+    while (g->running) run_frame(g, &cl, &last, &frame);
     if (net_active()) net_disconnect(g, NULL);
+    lod_reset();                /* a mod's horizon: its workers read the save and stop before the server does */
     /* Minecraft.shutdownMinecraftApplet -> loadWorld(null): the world belongs to the integrated server, and
      * stopping it is what saves it (the client's world above is a WorldClient). */
     if (server_is_running()) server_stop();

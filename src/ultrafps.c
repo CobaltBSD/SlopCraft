@@ -37,6 +37,17 @@ void ultra_defaults(UltraSettings *u) {
     u->atlas_limit = 0;
     u->mesh_copies = 0;
     u->sound_cache_mb = 32;
+    u->model_batch = 1;
+    /* the software rasteriser's front ends (tty, DRM): the fancy clouds were 18.5 % of its frame */
+#ifdef SC_SOFTGL
+    u->clouds = 2;
+#else
+    u->clouds = 0;
+#endif
+    /* the simulation settings start off: the world does what vanilla's does until one is chosen */
+    u->mob_ai_rate = 1;
+    u->mob_ai_distance = 48;
+    u->turbo_wire = 0;
 }
 
 /* ------------------------------------------------------------------ the table */
@@ -65,6 +76,10 @@ static const char *const LMRATE_N[] = {"Every Tick", "Every 2 Ticks", "Every 3 T
                                        "Every 5 Ticks", "Every 10 Ticks"};
 static const int MESH_V[] = {0, 1};
 static const char *const MESH_N[] = {"Drop", "Keep"};
+static const int CLOUDS_V[] = {0, 1, 2};
+static const char *const CLOUDS_N[] = {"Video Settings", "Fast", "Off"};
+static const int AIRATE_V[] = {1, 2, 3, 4};
+static const char *const AIRATE_N[] = {"Every Tick", "Every 2 Ticks", "Every 3 Ticks", "Every 4 Ticks"};
 
 #define CHOICE(key, label, f, V, N, apply) \
     { key, label, UOPT_CHOICE, OFF(f), 0, 0, 0, (int)(sizeof V / sizeof V[0]), V, N, NULL, 0, NULL, apply }
@@ -100,6 +115,11 @@ static const UltraOpt OPTS[] = {
     RANGE("soundChannels", "Sound Channels", sound_channels, 4, 28, 4, "", NULL, UAPPLY_NOW),
     RANGE("soundCacheMb", "Sound Cache", sound_cache_mb, 0, 256, 8, " MB", "Unlimited", UAPPLY_NOW),
     CHOICE("meshCopies", "Mesh Copies", mesh_copies, MESH_V, MESH_N, UAPPLY_CHUNKS),
+    BOOL("modelBatch", "Batched Models", model_batch, UAPPLY_NOW),
+    CHOICE("clouds", "Clouds", clouds, CLOUDS_V, CLOUDS_N, UAPPLY_NOW),
+    BOOL("turboWire", "Turbo Redstone", turbo_wire, UAPPLY_NOW),
+    CHOICE("mobAiRate", "Far Mob AI", mob_ai_rate, AIRATE_V, AIRATE_N, UAPPLY_NOW),
+    RANGE("mobAiDistance", "Far Mob Range", mob_ai_distance, 16, 128, 16, " blocks", NULL, UAPPLY_NOW),
 };
 enum { NOPTS = (int)(sizeof OPTS / sizeof OPTS[0]) };
 
@@ -231,7 +251,10 @@ int ultra_atlas_limit(int driver_max) {
     return g_ultra.atlas_limit < driver_max ? g_ultra.atlas_limit : driver_max;
 }
 
-int ultra_keep_mesh_copies(void) { return !g_ultrafps || g_ultra.mesh_copies; }
+/* Normal mode drops the copies too (render_chunks.c mesh_drop_cpu): vanilla keeps none, nothing drawn changes, and a
+ * region is then compacted on the GPU, which costs less than re-uploading it from the CPU. Only UltraFPS's "Mesh
+ * Copies: Keep" keeps them. */
+int ultra_keep_mesh_copies(void) { return g_ultrafps && g_ultra.mesh_copies; }
 
 long long ultra_sound_cache_bytes(void) {
     if (!g_ultrafps || g_ultra.sound_cache_mb <= 0) return 0;
@@ -256,6 +279,28 @@ int ultra_render_scale(void) {
     int s = g_ultra.render_scale;
     return s < 25 ? 25 : s > 100 ? 100 : s;
 }
+
+int ultra_model_batch(void) { return g_ultrafps && g_ultra.model_batch; }
+
+int ultra_clouds(int vanilla_clouds) {
+    if (!g_ultrafps || g_ultra.clouds <= 0) return vanilla_clouds;
+    if (g_ultra.clouds >= 2) return 0;
+    return vanilla_clouds < 1 ? vanilla_clouds : 1;
+}
+
+/* ------------------------------------------------------------------ the simulation (integrated server only) */
+int ultra_sim_mob_ai_rate(void) {
+    if (!g_ultrafps) return 1;
+    int r = g_ultra.mob_ai_rate;
+    return r < 1 ? 1 : r > 4 ? 4 : r;
+}
+
+double ultra_sim_mob_ai_distance_sq(void) {
+    double d = (double)(g_ultra.mob_ai_distance > 0 ? g_ultra.mob_ai_distance : 48);
+    return d * d;
+}
+
+int ultra_sim_turbo_wire(void) { return g_ultrafps && g_ultra.turbo_wire; }
 
 const char *ultra_forge_refusal(void) {
     return "UltraFPS mode (--ultrafps) does not run the Forge layer, so .jar mods are not loaded; "

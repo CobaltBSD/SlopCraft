@@ -4,10 +4,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 
 typedef struct { GLuint id; int w, h; } Texture;
 
@@ -23,7 +20,6 @@ void    tex_set_pixels(const char *path, const uint8_t *rgba, int w, int h);
 /* the GL name of the texture under path, an empty one (no image, GL's default parameters) made when there is none
  * yet: a mod's own texture object, which it gives an image and parameters with its own GL calls (mods_draw.c) */
 GLuint  tex_dynamic_name(const char *path);
-int     assets_generation(void);   /* assets.c: changes with the resource pack stack (private caches rebuild) */
 
 /* TextureUtil.anaglyphColor: an ARGB colour as "3D Anaglyph" shows it (alpha kept) */
 static inline int tex_anaglyph_color(uint32_t c) {

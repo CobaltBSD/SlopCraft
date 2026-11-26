@@ -70,8 +70,6 @@ int   modlua_reg_adv_trigger_known(const char *name) { (void)name; return -1; }
 #include <stdlib.h>
 #include <string.h>
 
-int server_is_running(void);
-
 static const char K_POTIONS = 0;     /* "mod:name" -> {ready, perform, affect, mod} */
 static const char K_ENCHS = 0;       /* "mod:name" -> the definition's functions and mod */
 static const char K_TRADES = 0;      /* handle -> {fn, mod} */
@@ -80,27 +78,6 @@ static const char K_TRIGGERS = 0;    /* "mod:name" -> {test, mod} */
 static const char K_CONDITIONS = 0;  /* "mod:name" -> {test, mod} */
 static const char K_RANDOM_MT = 0;
 static int g_trade_handles;
-
-/* fn and nargs arguments on the stack: runs as mod, in world w; nres results left on success, nothing on failure */
-static int run_as(const char *mod, World *w, int nargs, int nres) {
-    char saved_mod[64];
-    World *saved_w = g_cur_world;
-    int ok;
-    if (mod_is_broken(mod)) { lua_pop(L, nargs + 1); return 0; }
-    snprintf(saved_mod, sizeof saved_mod, "%s", g_cur_mod);
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod);
-    g_cur_world = w;
-    ok = protected_call(nargs, nres, mod);
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", saved_mod);
-    g_cur_world = saved_w;
-    return ok;
-}
-
-/* "name" in the running mod's namespace unless it has one */
-static void full_name(lua_State *ls, const char *name, char *out, size_t cap) {
-    if (strchr(name, ':')) snprintf(out, cap, "%s", name);
-    else snprintf(out, cap, "%s:%s", cur_mod(ls), name);
-}
 
 /* a registry entry's callback table under the lock: pushes the function `which` of key in reg, with the entry's mod
  * in *mod. 0 (nothing pushed, the lock released) when there is none. The caller unlocks after its call. */
@@ -184,26 +161,6 @@ static void push_damage_source(lua_State *ls, const DamageSource *s) {
 
 static const char *const CREATURE_NAMES[4] = {"undefined", "undead", "arthropod", "illager"};
 
-/* a JSON value as a Lua value (an advancement's conditions, a condition's own object) */
-static void push_json(lua_State *ls, const JVal *v, int depth) {
-    if (!v || depth > 32) { lua_pushnil(ls); return; }
-    switch (v->type) {
-    case J_NULL: lua_pushnil(ls); break;
-    case J_BOOL: lua_pushboolean(ls, v->boolean); break;
-    case J_NUM: lua_pushnumber(ls, v->num); break;
-    case J_STR: lua_pushstring(ls, v->str ? v->str : ""); break;
-    case J_ARR:
-        lua_createtable(ls, v->count, 0);
-        for (int i = 0; i < v->count; i++) { push_json(ls, v->items[i], depth + 1); lua_rawseti(ls, -2, i + 1); }
-        break;
-    case J_OBJ:
-        lua_createtable(ls, 0, v->count);
-        for (int i = 0; i < v->count; i++) { push_json(ls, v->items[i], depth + 1); lua_setfield(ls, -2, v->keys[i]); }
-        break;
-    default: lua_pushnil(ls); break;
-    }
-}
-
 /* an entity id argument at idx, in the optional dimension at dim_idx */
 static Entity *arg_entity_id(lua_State *ls, int idx, int dim_idx) {
     World *w = arg_world(ls, dim_idx);
@@ -263,7 +220,7 @@ static int l_potion_register(lua_State *ls) {
             if (a->attr < 0) return luaL_error(ls, "unknown attribute \"%s\"", an);
             snprintf(a->uuid, sizeof a->uuid, "%s", tstr(ls, t, "uuid", ""));
             int64_t most, least;
-            if (!uuid_from_string(a->uuid, &most, &least)) return luaL_error(ls, "attribute modifier uuid \"%s\" is not a UUID", a->uuid);
+            if (!uuid_parse_java(a->uuid, &most, &least)) return luaL_error(ls, "attribute modifier uuid \"%s\" is not a UUID", a->uuid);
             a->amount = tnum(ls, t, "amount", 0.0);
             a->op = (int)tnum(ls, t, "operation", 0);
             if (a->op < 0 || a->op > 2) return luaL_error(ls, "an attribute modifier's operation is 0, 1 or 2");
@@ -1058,7 +1015,7 @@ static int l_adv_fire(lua_State *ls) {
             if (!c->mod_trigger || strcmp(c->mod_trigger, full) || adv_player_obtained(p, a, k, NULL)) continue;
             JVal *cj = json_parse(c->mod_conditions ? c->mod_conditions : "{}");
             lua_getfield(ls, tt, "test");
-            push_json(ls, cj, 0);
+            modlua_push_jval(ls, cj, 32);
             json_free(cj);
             lua_pushvalue(ls, 3);
             push_entity(ls, &p->e);
@@ -1792,7 +1749,7 @@ int modlua_reg_adv_condition(const char *type, const char *json) {
     int r = -1;
     if (!callback_begin(&K_CONDITIONS, type, "test", mod, sizeof mod)) return -1;
     JVal *j = json_parse(json ? json : "{}");
-    push_json(L, j, 0);
+    modlua_push_jval(L, j, 32);   /* an advancement's conditions, a condition's own object */
     json_free(j);
     if (run_as(mod, g_cur_world, 1, 1)) { r = lua_toboolean(L, -1); lua_pop(L, 1); }
     else r = 0;
@@ -1842,7 +1799,7 @@ void modlua_reg_open(void) {
         {"get_string", l_cfg_get_string}, {"get_list", l_cfg_get_list}, {"set", l_cfg_set}, {"has", l_cfg_has},
         {"remove", l_cfg_remove}, {"comment", l_cfg_comment}, {"categories", l_cfg_categories}, {"keys", l_cfg_keys},
         {"save", l_cfg_save}, {"has_changed", l_cfg_changed}, {"path", l_cfg_path}, {NULL, NULL}};
-    for (const luaL_Reg *r = CFG; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, CFG);
     lua_setfield(L, -2, "__index");
     lua_pop(L, 1);
 

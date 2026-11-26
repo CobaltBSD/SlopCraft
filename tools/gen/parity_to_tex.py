@@ -165,7 +165,7 @@ def emit(domain, entries, coverage, verified):
         lines += [r'\bottomrule', r'\end{longtable}', '']
     if verified:
         lines += [r'\section*{Verified by}', r'\addcontentsline{toc}{section}{Verified by}', prose_tex(verified), '']
-    open(os.path.join(OUT, 'gen-%s.tex' % domain), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+    open(os.path.join(OUT, 'gen-%s.tex' % domain), 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
     return {s: len(entries[s]) for s in SECTIONS}
 
 
@@ -207,7 +207,7 @@ def emit_summary(all_entries):
             for name, where, prose in rows:
                 lines.append(r'\item \texttt{\small %s}: %s' % (tex_escape(name), prose_tex(prose)))
             lines += [r'\end{itemize}', '']
-    open(os.path.join(OUT, 'gen-summary.tex'), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+    open(os.path.join(OUT, 'gen-summary.tex'), 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
 
 
 def main():

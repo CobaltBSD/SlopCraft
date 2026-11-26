@@ -7,6 +7,7 @@
 #include "gen_biome.h"      /* Biome.canRain (enableSnow / enableRain) for EntityAIMoveIndoors */
 #include "tile_tick.h"      /* TileEntityChest.numPlayersUsing for EntityAIOcelotSit */
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
+#include "enchant.h"
 
 /* ------------------------------------------------------------------ helpers */
 static JRandom *RNG(Entity *e) { return &e->rand; }
@@ -1331,7 +1332,7 @@ static int indoors_exec(Entity *e, AITask *t) {
      * rains and the villager stands in a biome where it cannot rain (desert, savanna, mesa, snowy) - vanilla quirk. */
     const GenBiome *bio = biome_get(world_get_biome(w, x, z));
     int can_rain = bio && !bio->snow && bio->rain;
-    if ((world_is_daytime(w) && (!(w->rain_strength > 0.2f) || can_rain)) || !w->has_sky_light) return 0;
+    if ((world_is_daytime(w) && (!((double)w->rain_strength > 0.2) || can_rain)) || !w->has_sky_light) return 0;
     if (jr_next_int_n(RNG(e), 50) != 0) return 0;
     if (t->state && entity_dist_sq_xyz(e, t->bx, e->posY, t->bz) < 4.0) return 0;
     Village *v = village_nearest(w, x, y, z, 14);
@@ -1809,10 +1810,9 @@ static void rac_update(Entity *e, AITask *t) {
 const AITaskClass AI_RUN_AROUND_LIKE_CRAZY = {"RunAroundLikeCrazy", 1, rac_exec, rac_cont, NULL, wander_start, NULL, rac_update};
 
 static int sr_exec(Entity *e, AITask *t) { (void)t; return world_is_any_player_within(e->world, e->posX, e->posY, e->posZ, 10.0); }
-ItemStack ench_add_random(JRandom *r, ItemStack st, int level, int allow_treasure);   /* EnchantmentHelper.addRandomEnchantment */
 
 /* AbstractHorse.setHorseTamed(true). audit: the tame flag lives in the horse STATUS byte (horse_is_tame), not only in
- * lv->tamed; "horse.tame" is the hook requested from mobs_passive2.c (horse_set_int), a no-op until it exists. */
+ * lv->tamed; "horse.tame" is mobs_passive2.c's hook (horse_set_int), which sets it. */
 static void sr_set_tamed(Entity *h) {
     entity_set_int(h, "horse.tame", 1);
     h->lv->tamed = 1;
@@ -1983,3 +1983,32 @@ static void lfc_update(Entity *e, AITask *t) {
     nav_try_move_to_xyz(e, e->posX + v.x, e->posY + v.y, e->posZ + v.z, t->speed);
 }
 const AITaskClass AI_LLAMA_FOLLOW_CARAVAN = {"LlamaFollowCaravan", 1, lfc_exec, lfc_cont, NULL, NULL, lfc_reset, lfc_update};
+
+/* ------------------------------------------------------------------ the common task constructors (entity_internal.h) */
+AITask *ai_watch_closest(Entity *e, int pri, const char *type, float dist) {
+    AITask *t = ai_add(e, pri, &AI_WATCH_CLOSEST);
+    t->type_name = type;
+    t->f1 = dist;
+    return t;
+}
+
+AITask *ai_wander_avoid_water(Entity *e, int pri, double speed) {
+    AITask *t = ai_add(e, pri, &AI_WANDER);
+    t->speed = speed;
+    t->b1 = 1;
+    return t;
+}
+
+AITask *ai_nearest_attackable_target(Entity *e, int pri, const char *type, int sight) {
+    AITask *t = ai_add_target(e, pri, &AI_NEAREST_ATTACKABLE_TARGET);
+    t->type_name = type;
+    t->b1 = sight;
+    return t;
+}
+
+AITask *ai_hurt_by_target(Entity *e, int pri, int help, const char *excluded) {
+    AITask *t = ai_add_target(e, pri, &AI_HURT_BY_TARGET);
+    t->i1 = help;
+    t->type_name2 = excluded;
+    return t;
+}

@@ -312,13 +312,14 @@ the JRE does. The download catches its own errors, so --- as in vanilla --- the 
 \texttt{SUCCESSFULLY\_LOADED} as soon as it ends, whether or not the file was usable; the hash is then checked and the
 pack applied, or the file deleted. Leaving the world cancels a download and drops the server's pack.
 
-The trust anchors are a JRE's own when there is one on the machine: the trusted entries of its
-\texttt{lib/security/cacerts} keystore, from \texttt{\$JAVA\_HOME} or the JDK the Forge layer uses under
-\texttt{tools/}, read as the JRE's default trust manager reads them; TLS goes up to 1.2, as Java~8's client.
+The trust anchors are a Java~8 JRE's own when there is one on the machine: the trusted entries of its
+\texttt{lib/security/cacerts} keystore, from \texttt{\$JAVA\_HOME} or the Java~8 JDK the Forge layer uses under
+\texttt{tools/}, read as the JRE's default trust manager reads them; TLS goes up to 1.2, as Java~8's client. A home
+of any other Java is passed over, as the Forge layer passes it over.
 
 \begin{deviation}{trusted certificates and proxies}
-Vanilla trusts the \texttt{cacerts} of the JRE the launcher bundles (1.8.0\_51), an older list than any JRE found
-here, and without a JRE (or with a Java~18+ PKCS12 \texttt{cacerts}) the operating system's roots stand in. A proxy
+Vanilla trusts the \texttt{cacerts} of the JRE the launcher bundles (1.8.0\_51), an older list than any Java~8 found
+here, and without one the operating system's roots stand in. A proxy
 is never used; vanilla uses one only when the client was started with \texttt{--proxyHost}.
 Allowed under the fourth exception: every pack vanilla's client downloads is downloaded here too; the
 operating system's roots, used only without a JRE, can only accept more servers, and nothing a pack does changes.
@@ -578,17 +579,19 @@ block or an entity has a window open, with that kind's vanilla slot layout first
 because the slot index \emph{is} the protocol --- a vanilla client draws slot 7 of a chest window where a chest's
 seventh slot goes.
 
-The slot arithmetic is not written twice. \java{Container.slotClick} is already ported, in
-\src{gui\_inventory.c}, because single player clicks through it: all seven \java{ClickType}s, the
-\java{QUICK\_CRAFT} drag state machine with its three events and three modes, the shift-click merge, the hotbar
-swap, the throw and the double-click pickup-all. The server builds \java{Container}s for that same function, with
-one field added --- the \java{EntityPlayer} whose cursor stack and hotbar the click uses, which stays null for
-every client container, so single player runs the code it always ran.
+The slot arithmetic is written once. \java{Container.slotClick} is ported in \src{container.c}: all seven
+\java{ClickType}s, the \java{QUICK\_CRAFT} drag state machine with its three events and three modes, the shift-click
+merge, the hotbar swap, the throw and the double-click pickup-all, and with them the \java{transferStackInSlot} and the
+slot rules of every vanilla container. The server builds its \java{Container}s on it with one field set --- the
+\java{EntityPlayer} whose cursor stack and hotbar the click uses --- and the client builds its copy of the same
+window on it, with that field null (the local player), to predict each click as vanilla's client does
+(\src{net\_gui.c}). Single player is such a client: it plays over the integrated server's loopback connection.
 
 What the server adds around it is the protocol. Window ids come from \java{getNextWindowId}, which counts 1 to 100
 and wraps. \java{SPacketOpenWindow} goes out with the window type string, the title and the slot count, and it is
-reached through the same \java{g\_client\_hooks.open\_container} path a block uses in single player: the server
-chains itself in front of that hook, takes the containers of players it owns, and passes everything else on.
+reached through the \java{g\_client\_hooks.open\_container} path a block opens its container through: the server
+chains itself in front of that hook, takes the containers of players it owns, and passes everything else on (to the
+client, which opens only the command block, structure block and command minecart editors itself).
 \java{detectAndSendChanges} compares each slot against the last stack sent for it and emits
 \java{SPacketSetSlot}, with \java{EntityPlayerMP.sendSlotContents}'s two exceptions: a \java{SlotCrafting} result
 is never sent, and nothing is sent while \texttt{isChangingQuantityOnly} says the client's own prediction is still
@@ -913,7 +916,11 @@ and $\downarrow$ clientbound.
 \subsection{Clientbound play packets}
 
 All 80 ids are decoded. The notes say what the client does with each; the sections after the table describe the
-important ones in detail.
+important ones in detail. \texttt{handle\_play} (\src{net\_client.c}) is \java{NetHandlerPlayClient}'s dispatch: one
+\texttt{switch} over the id, with each packet's handling in a function of its own (\texttt{handle\_set\_slot},
+\texttt{handle\_world\_border}, \ldots), static so that the compiler puts it back into the switch. The server's
+\texttt{sv\_handle\_play} (\src{server\_play.c}) is built the same way, with \java{NetHandlerPlayServer}'s
+\texttt{process\_\ldots} functions.
 
 {\small
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.07\linewidth}>{\raggedright\arraybackslash}p{0.33\linewidth}>{\raggedright\arraybackslash}p{0.54\linewidth}@{}}
@@ -1713,7 +1720,7 @@ titles and more. The fake server checks the client's replies: keep-alive, telepo
 clicks, transactions and vehicle moves.
 
 \src{tests/test\_saves.c} runs every world in \texttt{build/testgame/saves} --- the test worlds
-\src{tools/testworlds.sh} builds (\S\ref{sec:testworlds}), never the real \texttt{saves} folder, which the test
+\src{tests/testworlds.sh} builds (\S\ref{sec:testworlds}), never the real \texttt{saves} folder, which the test
 refuses to run on --- through the save code without writing into it. The NBT identity checks below need chunks a
 real client wrote, so in practice they run over the \src{halloween} copy. For every world and dimension it
 checks:

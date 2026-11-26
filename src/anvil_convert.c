@@ -13,8 +13,6 @@
 #include <string.h>
 #include <sys/stat.h>
 
-Nbt *nbt_clone(const Nbt *t);   /* item.c */
-
 #define SECTOR 4096
 
 /* ------------------------------------------------------------------ world info */
@@ -277,8 +275,6 @@ static void add_region_files(const char *dim_dir, NameList *out) {
     if (out->count > 1) qsort(out->names, (size_t)out->count, sizeof(char *), name_cmp);
 }
 
-static int java_round(double v) { return (int)floor(v + 0.5); }   /* Math.round(double) */
-
 typedef struct {
     AnvilProgressFn fn;
     void *ctx;
@@ -329,8 +325,8 @@ static void convert_chunks(const char *region_dir, const char *name, const Anvil
             nbt_free(out);
         }
         if (aborted) break;
-        int before = java_round(100.0 * (double)(done * 1024) / (double)(total * 1024));
-        int now = java_round(100.0 * (double)((i + 1) * 32 + done * 1024) / (double)(total * 1024));
+        int before = (int)java_round(100.0 * (double)(done * 1024) / (double)(total * 1024));
+        int now = (int)java_round(100.0 * (double)((i + 1) * 32 + done * 1024) / (double)(total * 1024));
         if (now > before) set_progress(pr, now);
     }
     free(f.data);
@@ -344,7 +340,7 @@ static void convert_file(const char *dim_dir, const NameList *files, const Anvil
     for (int i = 0; i < files->count; i++) {
         convert_chunks(region_dir, files->names[i], bp, done, total, pr);
         ++done;
-        set_progress(pr, java_round(100.0 * (double)done / (double)total));
+        set_progress(pr, (int)java_round(100.0 * (double)done / (double)total));
     }
 }
 

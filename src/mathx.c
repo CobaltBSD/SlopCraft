@@ -1,5 +1,6 @@
 /* mathx.c - ports of AxisAlignedBB, EnumFacing, MathHelper and java.util.Random. */
 #include "mathx.h"
+#include "compat.h"
 #include <string.h>
 
 const int FACE_DX[6] = {0, 0, 0, 0, -1, 1};
@@ -103,20 +104,21 @@ int aabb_intercept(AABB b, Vec3d from, Vec3d to, Vec3d *hit, Facing *face) {
     return found;
 }
 
-static float sin_table[65536];
-static int sin_ready;
+float g_mh_sin_table[65536];
+int g_mh_sin_ready;
 
 /* filled before main where the compiler can arrange it, so no thread ever sees the flag before the table */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((constructor))
+#if SC_GNUC   /* compat.h; without it the table is filled on first use */
+SC_CONSTRUCTOR
 #endif
-static void sin_init(void) {
-    for (int n = 0; n < 65536; n++) sin_table[n] = (float)sin((double)n * M_PI * 2.0 / 65536.0);
-    sin_ready = 1;
+void mh_sin_init(void) {
+    for (int n = 0; n < 65536; n++) g_mh_sin_table[n] = (float)sin((double)n * M_PI * 2.0 / 65536.0);
+    g_mh_sin_ready = 1;
 }
 
-float mh_sin(float v) { if (!sin_ready) sin_init(); return sin_table[(int)(v * 10430.378f) & 0xFFFF]; }
-float mh_cos(float v) { if (!sin_ready) sin_init(); return sin_table[(int)(v * 10430.378f + 16384.0f) & 0xFFFF]; }
+/* mathx.h's inline forms, out of line (the parentheses keep the macros from expanding) */
+float (mh_sin)(float v) { return mh_sin_inl(v); }
+float (mh_cos)(float v) { return mh_cos_inl(v); }
 
 /* MathHelper's static init: ASINE_TAB[n] = Math.asin(n / 256.0) and COS_TAB[n] = Math.cos(ASINE_TAB[n]), as the
  * bits a Java 8 HotSpot computes them (libm's asin / cos differ from those in the last bit for a few entries) */
@@ -312,37 +314,19 @@ float wrap_degrees(float f) {
 
 void jr_seed(JRandom *r, int64_t seed) { r->seed = (seed ^ JR_MULT) & JR_MASK; r->have_gaussian = 0; }
 
-int32_t jr_next(JRandom *r, int bits) {
-    r->seed = (int64_t)(((uint64_t)r->seed * (uint64_t)JR_MULT + 0xBULL) & (uint64_t)JR_MASK);
-    return (int32_t)((uint64_t)r->seed >> (48 - bits));
-}
-
-int32_t jr_next_int(JRandom *r) { return jr_next(r, 32); }
-
-int32_t jr_next_int_n(JRandom *r, int32_t bound) {
-    if (bound <= 0) return 0;
-    if ((bound & -bound) == bound) return (int32_t)(((int64_t)bound * (int64_t)jr_next(r, 31)) >> 31);
-    int32_t bits, val;
-    do {
-        bits = jr_next(r, 31);
-        val = bits % bound;
-    } while ((int32_t)((uint32_t)bits - (uint32_t)val + (uint32_t)(bound - 1)) < 0);
-    return val;
-}
+/* mathx.h's inline forms, out of line (the parentheses keep the macros from expanding) */
+int32_t (jr_next)(JRandom *r, int bits) { return jr_next_inl(r, bits); }
+int32_t (jr_next_int)(JRandom *r) { return jr_next_inl(r, 32); }
+int32_t (jr_next_int_n)(JRandom *r, int32_t bound) { return jr_next_int_n_inl(r, bound); }
 
 int64_t jr_next_long(JRandom *r) {
     int64_t hi = (int64_t)jr_next(r, 32);
     return (int64_t)((uint64_t)hi << 32) + (int64_t)jr_next(r, 32);
 }
 
-int jr_next_bool(JRandom *r) { return jr_next(r, 1) != 0; }
-float jr_next_float(JRandom *r) { return (float)jr_next(r, 24) / (float)(1 << 24); }
-double jr_next_double(JRandom *r) {
-    /* Random.nextDouble: ((long)next(26) << 27) + next(27), the 26 bits first (C leaves the operands of + in either
-     * order, Java does not) */
-    int64_t hi = (int64_t)jr_next(r, 26) << 27;
-    return (double)(hi + jr_next(r, 27)) * (1.0 / (double)(1LL << 53));
-}
+int (jr_next_bool)(JRandom *r) { return jr_next_inl(r, 1) != 0; }
+float (jr_next_float)(JRandom *r) { return jr_next_float_inl(r); }
+double (jr_next_double)(JRandom *r) { return jr_next_double_inl(r); }
 
 /* the differences vanilla writes as rand.nextFloat() - rand.nextFloat(), with Java's left operand drawn first */
 float jr_float_diff(JRandom *r) { float a = jr_next_float(r); return a - jr_next_float(r); }

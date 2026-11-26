@@ -206,10 +206,6 @@ int fml_client_join_game(void) {
     return 0;
 }
 
-int fml_client_modded(void) { return g_modded_conn; }
-
-const char *fml_client_rejection(void) { return g_reject[0] ? g_reject : NULL; }
-
 /* GameData.injectSnapshot(server, false, false) for the blocks and the items: each name the server numbers is ours
  * by name, so its number is read as ours; what we lack is the mods' to remap (MissingMappings); what nobody remaps
  * makes the connection fail */

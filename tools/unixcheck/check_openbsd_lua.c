@@ -21,6 +21,7 @@
 #include <setjmp.h>
 #include <signal.h>
 
+#include <time.h>       /* util.h and sc_thread.h's: mingw's refuses to be included once _WIN32 is gone */
 #undef _WIN32
 #define __OpenBSD__ 1
 

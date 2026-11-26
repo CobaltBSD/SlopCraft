@@ -1,7 +1,7 @@
 /* test_platform.c - smoke test for the platform layer. Which of the three implementations of src/platform.h it
  * tests is decided by which one is linked, and the test asks plat_is_headless() which that was.
  *
- * Linked against src/platform_headless.c + src/gl_null.c (what the recipe below builds, and what the suite runs)
+ * Linked against src/platform_headless.c + src/gl_null.c (what the recipe below builds; it is run by hand)
  * it is the unattended mode: no window, no window system, no GL driver, nothing read from the desktop, so it runs
  * on a machine with no display and while the machine is in use. It pushes a scripted burst of input through
  * plat_inject_event / plat_inject_mouse and checks that the events come back out of plat_poll_event with the right

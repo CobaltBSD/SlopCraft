@@ -1,5 +1,7 @@
-/* audio.h - audio output backend (waveOut on Windows: audio_win32.c, ALSA elsewhere: audio_alsa.c) plus the
- * small threading helpers sound.c needs, and a few extra sound.c controls not in sound.h.
+/* audio.h - audio output backend (waveOut on Windows: audio_win32.c, sndio on OpenBSD: audio_sndio.c, ALSA
+ * elsewhere: audio_alsa.c, none in the dedicated server: server_headless.c) plus the small threading helpers
+ * sound.c needs, and a few extra sound.c controls not in sound.h. The helpers are sc_thread.h's, written once in
+ * audio_thread.inc, which every backend includes.
  *
  * Link flags: Windows  -lwinmm
  *             Linux    -lasound -lpthread */
@@ -90,5 +92,11 @@ void sound_mix_offline(int16_t *out, int frames);
  * whose ogg is still queued for decoding. Those channels mix as silence until it is done, and it works on the real
  * clock, so an offline capture that wants the same samples on every run pumps this to zero before it mixes. */
 int  sound_loader_pending(void);
+/* the decoded sounds' bytes; the plays of a non-streamed sound so far and how many of them found it not yet decoded
+ * (a first play, which waits for the loader); the loader's decodes and their wall time (the mem script op) */
+void sound_cache_stats(long long *bytes, int *plays, int *cold_plays, int *decodes, double *decode_seconds);
+/* the high memory profile's decode-ahead runs only on ticks the game says are idle (no section build waiting): the
+ * meshes of the view and of the turns come first. Game thread, before sound_tick. */
+void sound_decode_ahead_allow(int allowed);
 
 #endif

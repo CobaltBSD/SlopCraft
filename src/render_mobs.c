@@ -13,22 +13,21 @@
 #include "blocks_internal.h"
 #include "mods.h"   /* ModEntityDef: types only, reached through the hooks below */
 #include "render_shader.h"
+#include "render_gl.h"   /* gpt_mark: SC_GPUTIME's "ents" stretch */
 #include "assets.h"
 #include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
+#include "entity_internal.h"   /* world_entity_count / world_entity_at, entity_parts */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-int world_entity_count(World *w);
-Entity *world_entity_at(World *w, int i);
-
 /* optional pieces implemented by other files (weak so partial builds link) */
-void render_mobs_register_passive(void) __attribute__((weak));
-void render_mobs_register_hostile(void) __attribute__((weak));
-void render_misc_register(void) __attribute__((weak));
-void render_player_register(void) __attribute__((weak));
-void render_item_stack_builtin(const ItemStack *st, int transform_slot) __attribute__((weak));
-void render_tile_skull(float x, float y, float z, int facing, float rotation, int skull_type, const Nbt *owner, float anim) __attribute__((weak));
+void render_mobs_register_passive(void) SC_WEAK;
+void render_mobs_register_hostile(void) SC_WEAK;
+void render_misc_register(void) SC_WEAK;
+void render_player_register(void) SC_WEAK;
+void render_item_stack_builtin(const ItemStack *st, int transform_slot) SC_WEAK;
+void render_tile_skull(float x, float y, float z, int facing, float rotation, int skull_type, const Nbt *owner, float anim) SC_WEAK;
 
 RenderMgr g_rm;
 
@@ -82,6 +81,17 @@ void rm_light_rgb_at(World *w, int x, int y, int z, float rgb[3]) {
 void rm_fullbright(void) { rm_set_light_packed(0xF000F0); }
 
 void rm_bind(const char *path) { tex_bind(path); }
+
+/* glBegin for the entity pass's primitive blocks (shadow, fire, leash, name plate backing; render_misc.c's item frame,
+ * painting, arrow, XP orb), whose vertices go through rb_* and rb_end: one array draw (render_gl.h) of the vertices,
+ * attributes and order immediate mode would submit. Between the models' buffer draws an immediate-mode block costs
+ * this driver a switch of its own each time; an array draw does not. "entbatch" (SC_GLOFF=entbatch, the script's
+ * "glpath entbatch 0|1") puts glBegin back, the rb_* setters then being the GL calls themselves. */
+void rm_begin(GLenum mode) {
+    static int on = -1;
+    if (on < 0) glx_register("entbatch", &on);
+    if (on) rb_begin(mode); else glBegin(mode);
+}
 
 void rm_lighting(int on) {
     if (!on) { glDisable(GL_LIGHTING); glDisable(GL_LIGHT0); glDisable(GL_LIGHT1); glDisable(GL_COLOR_MATERIAL); return; }
@@ -280,12 +290,12 @@ void rm_draw_nameplate(const char *text, float x, float y, float z, int n, float
     int n2 = font_width(text) / 2;
     glDisable(GL_TEXTURE_2D);
     glColor4f(0.0f, 0.0f, 0.0f, 0.25f);
-    glBegin(GL_QUADS);
-    glVertex3f((float)(-n2 - 1), (float)(-1 + n), 0.0f);
-    glVertex3f((float)(-n2 - 1), (float)(8 + n), 0.0f);
-    glVertex3f((float)(n2 + 1), (float)(8 + n), 0.0f);
-    glVertex3f((float)(n2 + 1), (float)(-1 + n), 0.0f);
-    glEnd();
+    rm_begin(GL_QUADS);
+    rb_vertex3f((float)(-n2 - 1), (float)(-1 + n), 0.0f);
+    rb_vertex3f((float)(-n2 - 1), (float)(8 + n), 0.0f);
+    rb_vertex3f((float)(n2 + 1), (float)(8 + n), 0.0f);
+    rb_vertex3f((float)(n2 + 1), (float)(-1 + n), 0.0f);
+    rb_end();
     glEnable(GL_TEXTURE_2D);
     if (!bl2) {
         font_draw(text, (float)(-font_width(text) / 2), (float)n, 0x20FFFFFF);
@@ -394,7 +404,126 @@ void rl_render_model_default(LivingRenderer *r, Entity *e, float f, float f2, fl
     rm_model_render(r->model, e, f, f2, f3, f4, f5, f6);
 }
 
-/* setBrightness: returns 1 and arms the overlay pass when a tint applies */
+/* RenderLivingBase.setBrightness / unsetBrightness with vanilla's own texture combiners (OpenGL 1.3's
+ * texture_env_combine, 1.4's crossbar, three texture units - what every driver vanilla starts on has):
+ *   unit 0  COMBINE: rgb = texture * primary colour, alpha = the texture's alpha (REPLACE);
+ *   unit 1  (the lightmap's unit) INTERPOLATE: rgb = constant.rgb * constant.a + previous * (1 - constant.a), the
+ *           constant being GL_TEXTURE_ENV_COLOR = the tint and its weight; alpha = previous;
+ *   unit 2  TEXTURE_BRIGHTNESS (a white 16x16 texture) bound, rgb = previous * the lightmap (GL_TEXTURE1 through the
+ *           crossbar), so the light still multiplies after the tint, as it does without one.
+ * unsetBrightness puts the three units back as they were (unit 2 off). Only on the OpenGL 1.1 fallback - no
+ * lightmap texture, units or combiners, where vanilla does not start - is the tint drawn as a second, depth-EQUAL
+ * pass in the tint colour over the model instead (rm_model_render), the same mix up to the framebuffer's rounding. */
+#define SC_TEXTURE0 0x84C0
+#define SC_TEXTURE1 0x84C1
+#define SC_TEXTURE2 0x84C2
+#define SC_MAX_TEXTURE_UNITS 0x84E2
+#define SC_COMBINE 0x8570
+#define SC_COMBINE_RGB 0x8571
+#define SC_COMBINE_ALPHA 0x8572
+#define SC_INTERPOLATE 0x8575
+#define SC_CONSTANT 0x8576
+#define SC_PRIMARY_COLOR 0x8577
+#define SC_PREVIOUS 0x8578
+#define SC_SOURCE0_RGB 0x8580
+#define SC_SOURCE1_RGB 0x8581
+#define SC_SOURCE2_RGB 0x8582
+#define SC_SOURCE0_ALPHA 0x8588
+#define SC_OPERAND0_RGB 0x8590
+#define SC_OPERAND1_RGB 0x8591
+#define SC_OPERAND2_RGB 0x8592
+#define SC_OPERAND0_ALPHA 0x8598
+typedef void (APIENTRY *PFNActiveTextureRM)(GLenum);
+static PFNActiveTextureRM p_rm_active_texture;
+static int g_combiners = -1;       /* -1 not asked yet */
+static GLuint g_brightness_tex;    /* RenderLivingBase.TEXTURE_BRIGHTNESS */
+static int g_combined;             /* the combiners are set (unset_brightness restores them) */
+
+static int combiners_ok(void) {
+    if (g_combiners < 0) {
+        const GlCaps *c = gl_caps();
+        int combine = c->version >= 13 || gl_has_extension("GL_ARB_texture_env_combine");
+        int crossbar = c->version >= 14 || gl_has_extension("GL_ARB_texture_env_crossbar");
+        GLint units = 0;
+        glGetIntegerv(SC_MAX_TEXTURE_UNITS, &units);
+        p_rm_active_texture = (PFNActiveTextureRM)(uintptr_t)gl_proc_checked(c->version >= 13, "glActiveTexture", c->multitexture,
+                                                                  "glActiveTextureARB");
+        g_combiners = combine && crossbar && units >= 3 && p_rm_active_texture != NULL;
+    }
+    return g_combiners && chunks_lightmap_tex();
+}
+
+static void texenv_modulate(GLenum src0) {   /* COMBINE_RGB = MODULATE of (src0, ...) with SRC_COLOR operands */
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, SC_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_RGB, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_RGB, (GLint)src0);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_RGB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND1_RGB, GL_SRC_COLOR);
+}
+
+static void combiners_set(const float color[4]) {
+    if (!g_brightness_tex || !glIsTexture(g_brightness_tex)) {   /* a 16x16 white DynamicTexture */
+        static uint8_t white[16 * 16 * 4];
+        memset(white, 0xFF, sizeof white);
+        glGenTextures(1, &g_brightness_tex);
+        glBindTexture(GL_TEXTURE_2D, g_brightness_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    }
+    /* outside the world's entity pass (GuiInventory.drawEntityOnScreen) the lightmap's unit is off but still holds the
+     * lightmap and its matrix, and the coordinates last set (OpenGlHelper.setLightmapTextureCoords: the hand's light,
+     * for the inventory) are still the current ones: setBrightness's enableTexture2D brings it back, so vanilla's
+     * tinted preview is darkened by that light - and stays so for the layers, until drawEntityOnScreen turns it off */
+    if (!g_rm.lm_unit) chunks_lightmap_bind(1);
+    p_rm_active_texture(SC_TEXTURE0);
+    glEnable(GL_TEXTURE_2D);
+    texenv_modulate(SC_TEXTURE0);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE1_RGB, SC_PRIMARY_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_ALPHA, GL_REPLACE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_ALPHA, SC_TEXTURE0);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_ALPHA, GL_SRC_ALPHA);
+    p_rm_active_texture(SC_TEXTURE1);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, SC_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_RGB, SC_INTERPOLATE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_RGB, SC_CONSTANT);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE1_RGB, SC_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE2_RGB, SC_CONSTANT);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_RGB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND1_RGB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND2_RGB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_ALPHA, GL_REPLACE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_ALPHA, SC_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_ALPHA, GL_SRC_ALPHA);
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, color);
+    p_rm_active_texture(SC_TEXTURE2);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, g_brightness_tex);
+    texenv_modulate(SC_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE1_RGB, SC_TEXTURE1);
+    glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_ALPHA, GL_REPLACE);
+    glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_ALPHA, SC_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_ALPHA, GL_SRC_ALPHA);
+    p_rm_active_texture(SC_TEXTURE0);
+}
+
+/* unsetBrightness: vanilla leaves units 0 and 1 in COMBINE modes that compute what GL_MODULATE does, which is the
+ * mode the rest of this renderer sets them to; unit 2 off with nothing bound */
+static void combiners_unset(void) {
+    p_rm_active_texture(SC_TEXTURE0);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    p_rm_active_texture(SC_TEXTURE1);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    p_rm_active_texture(SC_TEXTURE2);
+    glDisable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    p_rm_active_texture(SC_TEXTURE0);
+}
+
+/* setBrightness: returns 1 when a tint applies, with the combiners set (or the overlay pass armed) */
 static int set_brightness(LivingRenderer *r, Entity *e, float partial, int combine) {
     int n = r->color_multiplier ? r->color_multiplier(r, e, rm_entity_brightness(e), partial) : 0;
     int has_mult = (n >> 24 & 0xFF) > 0;
@@ -411,19 +540,40 @@ static int set_brightness(LivingRenderer *r, Entity *e, float partial, int combi
          * interpolation weight of the overlay colour, so a creeper's alpha 51 means a near-white flash. */
         g_rm.overlay[3] = 1.0f - (float)(n >> 24 & 0xFF) / 255.0f;
     }
+    if (combiners_ok()) {
+        combiners_set(g_rm.overlay);
+        g_combined = 1;
+        return 1;
+    }
     g_rm.overlay_active = 1;
     return 1;
 }
 
+/* unsetBrightness */
+static void unset_brightness(void) {
+    if (g_combined) { combiners_unset(); g_combined = 0; }
+    g_rm.overlay_active = 0;
+}
+
+/* RenderLivingBase.canRenderName, which decides whether Render.renderLivingLabel draws the name: the scoreboard
+ * team's nameTagVisibility first */
 static int can_render_name_living(LivingRenderer *r, Entity *e) {
     if (g_rm.in_gui) return 0;
+    /* every way through below ends in "no name, no tag" for an entity other than a player without a custom name, so
+     * its team (a UUID formatted and looked up per mob per frame) is not asked; the lookups have no side effects
+     * (SC_TEAMFAST=0: asked anyway, scoreboard.c) */
+    static int fast = -1;
+    if (fast < 0) { const char *s = getenv("SC_TEAMFAST"); fast = !(s && !strcmp(s, "0")); }
+    if (fast && e->kind != ENT_PLAYER && !custom_name(e)) return 0;
     /* RenderLivingBase.canRenderName: flag = !isInvisibleToPlayer(mc.player); an entity (other than the player) on a
      * scoreboard team answers by the team's nameTagVisibility and skips the gui / view entity / riding checks
      * (commands agent: scoreboard teams from the client mirror) */
     int flag = !sb_client_invisible_to_player(e);
     int team = sb_client_name_visible(e, flag);
     if (team == 0) return 0;
-    if (team < 0 && (g_options.hide_gui || e == g_rm.view_entity || !flag || e->passenger_count > 0)) return 0;
+    /* (in a portal's view the camera is a copy of the view entity: the real one is still its own camera) */
+    int is_view = e == g_rm.view_entity || (g_rm_portal_view && g_rm.viewer && e == &g_rm.viewer->e);
+    if (team < 0 && (g_options.hide_gui || is_view || !flag || e->passenger_count > 0)) return 0;
     if (e->kind == ENT_PLAYER) return 1;
     const char *name = custom_name(e);
     if (!name) return 0;
@@ -507,14 +657,14 @@ void rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, fl
     int bl = set_brightness(r, e, partial, 1);
     if (r->render_model) r->render_model(r, e, f10, f9, f3, f6, f7, f8);
     else rl_render_model_default(r, e, f10, f9, f3, f6, f7, f8);
-    if (bl) g_rm.overlay_active = 0;
+    if (bl) unset_brightness();
     glDepthMask(GL_TRUE);
     for (int i = 0; layers && i < r->layer_count; i++) {
         if (e->kind == ENT_PLAYER && !(g_rm_player_layers & 1u << i)) continue;
         int b2 = set_brightness(r, e, partial, r->layers[i].combine_textures);
         rm_color(1, 1, 1, 1);
         r->layers[i].fn(r, e, f10, f9, partial, f3, f6, f7, f8, r->layers[i].data);
-        if (b2) g_rm.overlay_active = 0;
+        if (b2) unset_brightness();
     }
     g_rm.overlay_active = 0;
     /* the layers a mod added to the renderer, after vanilla's (renderLayers walks them in the order added) */
@@ -792,10 +942,11 @@ static void register_mod_renderers(void) {
         EntityRenderDef def;
         char full[160];
         if (!d || d->legacy_id < 0) continue;
+        /* [luaent] a Lua mob with a model built in code: its own RenderLiving (mod_lua_mob.c); [bodies] a Lua body:
+         * its own renderer (mod_lua_body.c) */
+        if (g_mods_entity_render_hook && g_mods_entity_render_hook(d)) continue;
         if (!d->base[0] && !d->model[0]) continue;   /* an entity of the mod's own kind: its Java draws it */
         if (d->java_render) continue;                 /* a Forge mob its own Render draws (Draw's entity pass) */
-        /* [luaent] a Lua mob with a model built in code: its own RenderLiving (mod_lua_mob.c) */
-        if (g_mods_entity_render_hook && g_mods_entity_render_hook(d)) continue;
         snprintf(full, sizeof full, "minecraft:%s", d->model[0] ? d->model : d->base);
         base = render_lookup(full);
         if (!base) base = render_lookup(d->model[0] ? d->model : d->base);
@@ -849,11 +1000,12 @@ static void shadow_single(World *w, BState st, double d, double d2, double d3, i
     double d11 = (double)bz + bb.minZ + d6, d12 = (double)bz + bb.maxZ + d6;
     float f3 = (float)((d - d8) / 2.0 / (double)f2 + 0.5), f4 = (float)((d - d9) / 2.0 / (double)f2 + 0.5);
     float f5 = (float)((d3 - d11) / 2.0 / (double)f2 + 0.5), f6 = (float)((d3 - d12) / 2.0 / (double)f2 + 0.5);
-    glColor4f(1, 1, 1, (float)d7);
-    glTexCoord2f(f3, f5); glVertex3d(d8, d10, d11);
-    glTexCoord2f(f3, f6); glVertex3d(d8, d10, d12);
-    glTexCoord2f(f4, f6); glVertex3d(d9, d10, d12);
-    glTexCoord2f(f4, f5); glVertex3d(d9, d10, d11);
+    /* glVertex3d: GL keeps the position as floats, rounded to nearest as the cast does */
+    rb_color4f(1, 1, 1, (float)d7);
+    rb_texcoord2f(f3, f5); rb_vertex3f((float)d8, (float)d10, (float)d11);
+    rb_texcoord2f(f3, f6); rb_vertex3f((float)d8, (float)d10, (float)d12);
+    rb_texcoord2f(f4, f6); rb_vertex3f((float)d9, (float)d10, (float)d12);
+    rb_texcoord2f(f4, f5); rb_vertex3f((float)d9, (float)d10, (float)d11);
 }
 
 static void render_shadow(Entity *e, double d, double d2, double d3, float f, float partial, float size) {
@@ -872,7 +1024,7 @@ static void render_shadow(Entity *e, double d, double d2, double d3, float f, fl
     int y0 = floor_i(d5 - (double)f3), y1 = floor_i(d5);
     int z0 = floor_i(d6 - (double)f3), z1 = floor_i(d6 + (double)f3);
     double d7 = d - d4, d8 = d2 - d5, d9 = d3 - d6;
-    glBegin(GL_QUADS);
+    rm_begin(GL_QUADS);
     for (int x = x0; x <= x1; x++)
         for (int y = y0; y <= y1; y++)
             for (int z = z0; z <= z1; z++) {
@@ -882,7 +1034,7 @@ static void render_shadow(Entity *e, double d, double d2, double d3, float f, fl
                 if (b->cls->render_type(b, st) == RENDER_INVISIBLE || world_get_light(w, x, y, z, 1) <= 3) continue;
                 shadow_single(w, st, d, d2, d3, x, y, z, f, f3, d7, d8, d9);
             }
-    glEnd();
+    rb_end();
     glColor4f(1, 1, 1, 1);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
@@ -906,22 +1058,22 @@ static void render_leash(Entity *e, double d, double d2, double d3, float partia
     glDisable(GL_LIGHTING);
     glDisable(GL_CULL_FACE);
     for (int pass = 0; pass < 2; pass++) {
-        glBegin(GL_TRIANGLE_STRIP);
+        rm_begin(GL_TRIANGLE_STRIP);
         for (int i = 0; i <= 24; i++) {
             float r = 0.5f, g = 0.4f, b = 0.3f;
             if (i % 2 == 0) { r *= 0.7f; g *= 0.7f; b *= 0.7f; }
             float t = (float)i / 24.0f;
             double sag = d2 + dy * (double)(t * t + t) * 0.5 + (double)((24.0f - (float)i) / 18.0f + 0.125f);
-            glColor4f(r, g, b, 1.0f);
-            if (pass == 0) {
-                glVertex3d(d + dx * (double)t, sag, d3 + dz * (double)t);
-                glVertex3d(d + dx * (double)t + 0.025, sag + 0.025, d3 + dz * (double)t);
+            rb_color4f(r, g, b, 1.0f);
+            if (pass == 0) {   /* glVertex3d: the position as floats, rounded to nearest */
+                rb_vertex3f((float)(d + dx * (double)t), (float)sag, (float)(d3 + dz * (double)t));
+                rb_vertex3f((float)(d + dx * (double)t + 0.025), (float)(sag + 0.025), (float)(d3 + dz * (double)t));
             } else {
-                glVertex3d(d + dx * (double)t, sag + 0.025, d3 + dz * (double)t);
-                glVertex3d(d + dx * (double)t + 0.025, sag, d3 + dz * (double)t + 0.025);
+                rb_vertex3f((float)(d + dx * (double)t), (float)(sag + 0.025), (float)(d3 + dz * (double)t));
+                rb_vertex3f((float)(d + dx * (double)t + 0.025), (float)sag, (float)(d3 + dz * (double)t + 0.025));
             }
         }
-        glEnd();
+        rb_end();
     }
     glColor4f(1, 1, 1, 1);
     glEnable(GL_CULL_FACE);
@@ -945,22 +1097,22 @@ static void render_on_fire(Entity *e, double d, double d2, double d3) {
     float f7 = 0.0f;
     int n = 0;
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
-    glBegin(GL_QUADS);
+    rm_begin(GL_QUADS);
     while (f5 > 0.0f) {
         const Sprite *sp = n % 2 == 0 ? sp0 : sp1;
         float u0 = sp->u0, v0 = sp->v0, u1 = sp->u1, v1 = sp->v1;
         if (n / 2 % 2 == 0) { float t = u1; u1 = u0; u0 = t; }
-        glTexCoord2f(u1, v1); glVertex3f(f3, 0.0f - f6, f7);
-        glTexCoord2f(u0, v1); glVertex3f(-f3, 0.0f - f6, f7);
-        glTexCoord2f(u0, v0); glVertex3f(-f3, 1.4f - f6, f7);
-        glTexCoord2f(u1, v0); glVertex3f(f3, 1.4f - f6, f7);
+        rb_texcoord2f(u1, v1); rb_vertex3f(f3, 0.0f - f6, f7);
+        rb_texcoord2f(u0, v1); rb_vertex3f(-f3, 0.0f - f6, f7);
+        rb_texcoord2f(u0, v0); rb_vertex3f(-f3, 1.4f - f6, f7);
+        rb_texcoord2f(u1, v0); rb_vertex3f(f3, 1.4f - f6, f7);
         f5 -= 0.45f;
         f6 -= 0.45f;
         f3 *= 0.9f;
         f7 += 0.03f;
         n++;
     }
-    glEnd();
+    rb_end();
     glPopMatrix();
     glEnable(GL_LIGHTING);
 }
@@ -981,8 +1133,6 @@ static void draw_bounding_box(double d, double d2, double d3, double d4, double 
     glEnd();
 #undef BV
 }
-
-int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
 
 /* the white bounding box, the green boxes of its parts (the dragon's MultiPartEntityPart; drawn from their boxes
  * relative to the camera, moved by the part's own last step times the partial tick, as vanilla does), the red
@@ -1029,9 +1179,70 @@ static void render_debug_bounding_box(Entity *e, double d, double d2, double d3,
     glColor4f(1, 1, 1, 1);
 }
 
+/* Render.renderOffsetAABB: the box untextured and white, its faces with their normals (POSITION_NORMAL), moved by
+ * (x, y, z) */
+static void render_offset_aabb(const AABB *b, double x, double y, double z) {
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glPushMatrix();
+    glTranslated(x, y, z);
+    glBegin(GL_QUADS);
+    glNormal3f(0.0f, 0.0f, -1.0f);
+    glVertex3d(b->minX, b->maxY, b->minZ); glVertex3d(b->maxX, b->maxY, b->minZ);
+    glVertex3d(b->maxX, b->minY, b->minZ); glVertex3d(b->minX, b->minY, b->minZ);
+    glNormal3f(0.0f, 0.0f, 1.0f);
+    glVertex3d(b->minX, b->minY, b->maxZ); glVertex3d(b->maxX, b->minY, b->maxZ);
+    glVertex3d(b->maxX, b->maxY, b->maxZ); glVertex3d(b->minX, b->maxY, b->maxZ);
+    glNormal3f(0.0f, -1.0f, 0.0f);
+    glVertex3d(b->minX, b->minY, b->minZ); glVertex3d(b->maxX, b->minY, b->minZ);
+    glVertex3d(b->maxX, b->minY, b->maxZ); glVertex3d(b->minX, b->minY, b->maxZ);
+    glNormal3f(0.0f, 1.0f, 0.0f);
+    glVertex3d(b->minX, b->maxY, b->maxZ); glVertex3d(b->maxX, b->maxY, b->maxZ);
+    glVertex3d(b->maxX, b->maxY, b->minZ); glVertex3d(b->minX, b->maxY, b->minZ);
+    glNormal3f(-1.0f, 0.0f, 0.0f);
+    glVertex3d(b->minX, b->minY, b->maxZ); glVertex3d(b->minX, b->maxY, b->maxZ);
+    glVertex3d(b->minX, b->maxY, b->minZ); glVertex3d(b->minX, b->minY, b->minZ);
+    glNormal3f(1.0f, 0.0f, 0.0f);
+    glVertex3d(b->maxX, b->minY, b->minZ); glVertex3d(b->maxX, b->maxY, b->minZ);
+    glVertex3d(b->maxX, b->maxY, b->maxZ); glVertex3d(b->maxX, b->minY, b->maxZ);
+    glEnd();
+    glPopMatrix();
+    glEnable(GL_TEXTURE_2D);
+}
+
+/* Render.doRenderShadowAndFire: the shadow, then the fire */
+static void do_render_shadow_and_fire(Entity *e, const EntityRenderDef *d, double x, double y, double z, float partial) {
+    float size = d->living ? d->living->shadow_size : d->shadow_size;
+    float opaque = d->living ? d->living->shadow_opaque : d->shadow_opaque;
+    /* the Entity Shadows option alone decides (graphics mode does not matter) */
+    if (g_options.entity_shadows && size > 0.0f && !e->invisible && g_rm.render_shadow) {
+        double dx = e->posX - g_rm.view_x, dy = e->posY - g_rm.view_y, dz = e->posZ - g_rm.view_z;
+        double dist = dx * dx + dy * dy + dz * dz;
+        float f3 = (float)((1.0 - dist / 256.0) * (double)opaque);
+        if (f3 > 0.0f) render_shadow(e, x, y, z, f3, partial, size);
+    }
+    /* Entity.canRenderOnFire = isBurning (a charging blaze burns without fire ticks) */
+    if (entity_is_burning(e) && !(e->kind == ENT_PLAYER && e->player && e->player->game_type == 3))
+        render_on_fire(e, x, y, z);
+}
+
+/* RenderManager.renderEntity: the renderer's doRender, then Render.doRenderShadowAndFire, the leash and the F3+B box */
 void rm_render_entity(Entity *e, double x, double y, double z, float yaw, float partial, int shadow_and_fire) {
     const EntityRenderDef *d = render_lookup(ent_type(e));
-    if (!d) return;
+    if (!d) {
+        /* RenderEntity: RenderManager.getEntityClassRenderObject's fallback (the renderer registered for Entity.class)
+         * for an entity class nothing registered a renderer for - a mod's. Its bounding box, then Render.doRender's
+         * renderName (getAlwaysRenderNameTagForRender && hasCustomName) unless outlines are being drawn; its
+         * shadowSize is 0, so doRenderShadowAndFire draws only the fire. */
+        AABB bb = e->bb;
+        render_offset_aabb(&bb, x - e->lastTickPosX, y - e->lastTickPosY, z - e->lastTickPosZ);
+        if (!g_rm.outline && !g_rm.in_gui && ent_int(e, "custom_name_visible", 0) && custom_name(e))
+            rm_name_label(e, custom_name(e), x, y, z, 64);
+        if (!shadow_and_fire || g_rm.in_gui) return;
+        if (entity_is_burning(e) && !(e->kind == ENT_PLAYER && e->player && e->player->game_type == 3))
+            render_on_fire(e, x, y, z);
+        return;
+    }
     if (d->living) {
         if (d->living->do_render) d->living->do_render(d->living, e, x, y, z, yaw, partial);
         else rl_do_render(d->living, e, x, y, z, yaw, partial);
@@ -1044,18 +1255,7 @@ void rm_render_entity(Entity *e, double x, double y, double z, float yaw, float 
         if (show && !g_rm.in_gui) rm_name_label(e, custom_name(e), x, y, z, 64);
     }
     if (!shadow_and_fire || g_rm.in_gui) return;
-    float size = d->living ? d->living->shadow_size : d->shadow_size;
-    float opaque = d->living ? d->living->shadow_opaque : d->shadow_opaque;
-    /* Render.doRenderShadowAndFire: the Entity Shadows option alone decides (graphics mode does not matter) */
-    if (g_options.entity_shadows && size > 0.0f && !e->invisible && g_rm.render_shadow) {
-        double dx = e->posX - g_rm.view_x, dy = e->posY - g_rm.view_y, dz = e->posZ - g_rm.view_z;
-        double dist = dx * dx + dy * dy + dz * dz;
-        float f3 = (float)((1.0 - dist / 256.0) * (double)opaque);
-        if (f3 > 0.0f) render_shadow(e, x, y, z, f3, partial, size);
-    }
-    /* Render.doRenderShadowAndFire: Entity.canRenderOnFire = isBurning (a charging blaze burns without fire ticks) */
-    if (entity_is_burning(e) && !(e->kind == ENT_PLAYER && e->player && e->player->game_type == 3))
-        render_on_fire(e, x, y, z);
+    do_render_shadow_and_fire(e, d, x, y, z, partial);
     if (ent_int(e, "leash.leashed", 0)) render_leash(e, x, y, z, partial);
     if (g_debug_bb && !e->invisible && !rw_reduced_debug(g_rm.world ? g_rm.world : e->world))
         render_debug_bounding_box(e, x, y, z, partial);
@@ -1082,8 +1282,9 @@ static int should_render_default(Entity *e, const Frustum *f, double cx, double 
  * the texture environment replaces the colour by a constant and keeps the texture's alpha), with the depth test
  * passing always - and the group's Sobel edge and blur passes turn the silhouettes into a soft ring that
  * RenderGlobal.renderEntityOutlineFramebuffer lays over the finished world. render_shader.c runs vanilla's JSON and
- * GLSL for it. Without framebuffers and GLSL vanilla draws no outlines at all; the OpenGL 1.1 fallback here builds a
- * hard 3 pixel ring in the team colour with the stencil buffer instead (render_outlines_stencil). */
+ * GLSL for it. Without framebuffers and GLSL (or with "Use FBOs" off) vanilla draws no outlines at all, and neither
+ * does this renderer; only under --ultrafps does a GL without them get a hard 3 pixel ring in the team colour, built
+ * with the stencil buffer (render_outlines_stencil). */
 static int entity_glows(Entity *e) {
     return e->glowing || entity_potion_amplifier(e, EFF_GLOWING) >= 0;
 }
@@ -1239,6 +1440,15 @@ static void render_outlines_shader(ShaderGroup *sg, float partial) {
 
 void render_entity_outline_overlay(int width, int height) {
     if (!g_outline_sg || g_outline_final < 0 || !g_game.player || !sg_supported()) return;
+    /* While nothing has been outlined since the target was last cleared (entityOutlinesRendered false: it is
+     * cleared when made, resized, and on the frame the last outline went), every texel of it is (0, 0, 0, 0), and
+     * this draw - alpha 0 through SRC_ALPHA, ONE_MINUS_SRC_ALPHA with the alpha channel masked, no depth, and every
+     * attribute pushed and popped around it - leaves every pixel and every piece of GL state as it found them.
+     * Vanilla makes the draw anyway, every frame; it is left out ("outlineskip", SC_GLOFF=outlineskip to keep it),
+     * which saves the attribute push and pop and a validated draw (the manual's performance chapter). */
+    static int skip = -1;
+    if (skip < 0) glx_register("outlineskip", &skip);
+    if (skip && !g_outlines_rendered) return;
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
@@ -1255,7 +1465,7 @@ void render_entity_outline_overlay(int width, int height) {
     glPopAttrib();
 }
 
-/* The OpenGL 1.1 fallback: pass 1 marks each silhouette in the stencil buffer (depth test off, colour writes off),
+/* UltraFPS's OpenGL 1.1 fallback: pass 1 marks each silhouette in the stencil buffer (depth test off, colour writes off),
  * pass 2 draws the models as 3 px wide lines where the stencil is NOT marked, which leaves a ring just outside the
  * silhouette. The flat team colour comes from a fog whose factor is 0 at every depth (fragment colour = fog colour),
  * a GL 1.0 way to override textured colours. Hard-edged: the blur needs the shader. */
@@ -1327,6 +1537,47 @@ static int cmp_ent_order(const void *a, const void *b) {
 }
 /* [gui] RenderGlobal.countEntitiesRendered / countEntitiesTotal of the last frame, for the F3 screen's "E:" line */
 int g_rm_entities_rendered, g_rm_entities_total;
+
+int g_rm_portal_view;
+
+/* render_portal.c: entity e drawn once more, carried by xf (a column-major affine matrix applied to the entity's
+ * geometry in camera-relative coordinates: the portal's transform, put where render_world_entities left the camera).
+ * What is half through a portal is drawn on both sides of it this way. Same light and state as the loop above. */
+void render_world_entity_xf(Entity *e, const double xf[16], float partial) {
+    const EntityRenderDef *d = render_lookup(ent_type(e));
+    if (!d || e->isDead || e->removed) return;
+    double lx = e->lastTickPosX, ly = e->lastTickPosY, lz = e->lastTickPosZ;
+    if (e->ticksExisted == 0) { lx = e->posX; ly = e->posY; lz = e->posZ; }
+    double ex = lx + (e->posX - lx) * (double)partial;
+    double ey = ly + (e->posY - ly) * (double)partial;
+    double ez = lz + (e->posZ - lz) * (double)partial;
+    float yaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * partial;
+    rm_lightmap_begin();
+    rm_lighting(1);
+    glEnable(GL_NORMALIZE);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    int light = rm_entity_light(e);
+    if (entity_is_burning(e)) light = 0xF000F0;
+    rm_set_light_packed(light);
+    glColor4f(1, 1, 1, 1);
+    glPushMatrix();
+    glMultMatrixd(xf);
+    int shadow = g_rm.render_shadow;
+    g_rm.render_shadow = 0;
+    rm_render_entity(e, ex - g_rm.view_x, ey - g_rm.view_y, ez - g_rm.view_z, yaw, partial, 1);
+    g_rm.render_shadow = shadow;
+    g_rm.overlay_active = 0;
+    glPopMatrix();
+    rm_lighting(0);
+    rm_lightmap_end();
+    glDisable(GL_NORMALIZE);
+    glEnable(GL_CULL_FACE);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glColor4f(1, 1, 1, 1);
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+}
 
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f) {
     render_mobs_init();
@@ -1400,8 +1651,9 @@ void render_world_entities(World *w, Player *viewer, float partial, const Frustu
         const char *type = ent_type(e);
         const EntityRenderDef *d = render_lookup(type);
         if (!d) continue;
-        /* RenderPlayer.doRender: the local player (isUser) is drawn only while it is the render view entity */
-        if (e == &viewer->e && e != v) continue;
+        /* RenderPlayer.doRender: the local player (isUser) is drawn only while it is the render view entity - and in
+         * the view through a portal (render_portal.c), whose camera is somewhere else */
+        if (e == &viewer->e && e != v && !g_rm_portal_view) continue;
         if (e != v && !entity_client_tracked(e)) continue;   /* [entities] EntityTracker: never sent to the client */
         int vis = d->should_render ? d->should_render(e, f, g_rm.view_x, g_rm.view_y, g_rm.view_z)
                                    : should_render_default(e, f, g_rm.view_x, g_rm.view_y, g_rm.view_z, weight);
@@ -1426,7 +1678,7 @@ void render_world_entities(World *w, Player *viewer, float partial, const Frustu
     }
     ShaderGroup *sg = outline_group();
     if (sg) render_outlines_shader(sg, partial);
-    else render_outlines_stencil(partial);
+    else if (g_ultrafps && !gl_caps()->shaders) render_outlines_stencil(partial);   /* UltraFPS only: vanilla, none */
     rm_lighting(0);
     rm_lightmap_end();                    /* EntityRenderer.disableLightmap */
     glDisable(GL_NORMALIZE);
@@ -1435,4 +1687,5 @@ void render_world_entities(World *w, Player *viewer, float partial, const Frustu
     glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    gpt_mark("ents");   /* SC_GPUTIME: the entities, apart from the block entities after them ("entities") */
 }

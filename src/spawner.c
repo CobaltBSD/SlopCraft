@@ -6,6 +6,7 @@
 #include "mods.h"        /* g_mods_possible_creatures_hook */
 #include "mods_reg.h"    /* the Lua mods' biomes and EntityRegistry.addSpawn */
 #include "server.h"      /* g_server: a dedicated server's spawn-monsters / spawn-animals / spawn-npcs */
+#include "server_internal.h"
 
 /* placement: EntitySpawnPlacementRegistry's type when a mod's list gave it (1 in water, 0 on the ground), -1 for the
  * engine's own table (entity_spawn_placement) */
@@ -320,12 +321,13 @@ static int category_of(const Entity *e) {
     return e->type->category;
 }
 
-/* World.countEntities(Class): entities whose isNoDespawnRequired() is true are not counted against the cap. */
+/* World.countEntities(Class): entities whose isNoDespawnRequired() is true are not counted against the cap. Over
+ * loadedEntityList, so a mob killed after its own turn in the last updateEntities (dead, still listed) counts too. */
 static int count_category(World *w, int cat) {
     int n = 0;
     for (int i = 0; i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
-        if (e->isDead || e->kind == ENT_PLAYER || category_of(e) != cat) continue;
+        if (e->kind == ENT_PLAYER || category_of(e) != cat) continue;
         if (e->lv && e->lv->persistence_required) continue;
         n++;
     }
@@ -352,9 +354,37 @@ static int in_list(const SpawnList *l, const SpawnList *from, const SpawnEntry *
 
 typedef struct { int cx, cz; } CPos;
 
-/* server_chunks.c (PlayerChunkMap): -1 when the chunk has no entry, *sent = PlayerChunkMapEntry.isSentToPlayers */
-int sv_chunkmap_entry_players(World *w, int cx, int cz, int *sent, struct ServerPlayer **out, int max);
-int sv_chunkmap_player_count(World *w);
+/* java.util.HashSet<ChunkPos> iteration: bucket order of HashMap.hash(ChunkPos.hashCode) in a table that starts at 16
+ * and doubles past three quarters full - and, the set being one field of the world's spawner cleared each tick,
+ * never shrinks - then insertion order within a bucket (the buckets stay far below treeifying) */
+static uint32_t chunkpos_hash(int x, int z) {
+    uint32_t a = 1664525u * (uint32_t)x + 1013904223u;
+    uint32_t b = 1664525u * ((uint32_t)z ^ 0xDEADBEEFu) + 1013904223u;
+    uint32_t h = a ^ b;
+    return h ^ (h >> 16);
+}
+static void hashset_order(World *w, CPos *v, int n) {
+    int cap = w->spawner_set_cap > 16 ? w->spawner_set_cap : 16;
+    while (n > cap / 4 * 3) cap *= 2;
+    w->spawner_set_cap = cap;
+    if (n < 2) return;
+    CPos *out = xmalloc(sizeof *out * (size_t)n);
+    int *start = xcalloc((size_t)cap + 1, sizeof *start);
+    for (int i = 0; i < n; i++) start[(chunkpos_hash(v[i].cx, v[i].cz) & (uint32_t)(cap - 1)) + 1]++;
+    for (int b = 0; b < cap; b++) start[b + 1] += start[b];
+    for (int i = 0; i < n; i++) out[start[chunkpos_hash(v[i].cx, v[i].cz) & (uint32_t)(cap - 1)]++] = v[i];
+    memcpy(v, out, sizeof *out * (size_t)n);
+    free(out);
+    free(start);
+}
+/* the same for (x, z) pairs (tests) */
+void spawner_order_chunks(World *w, int *xz, int n) {
+    CPos *v = xmalloc(sizeof *v * (size_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) { v[i].cx = xz[2 * i]; v[i].cz = xz[2 * i + 1]; }
+    hashset_order(w, v, n);
+    for (int i = 0; i < n; i++) { xz[2 * i] = v[i].cx; xz[2 * i + 1] = v[i].cz; }
+    free(v);
+}
 
 #define math_random java_math_random   /* the shared java.lang.Math.random() stream (entity.c) */
 
@@ -389,6 +419,7 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                 chunks[count].cx = cx; chunks[count].cz = cz; count++;
             }
     }
+    hashset_order(w, chunks, count);       /* "for (ChunkPos chunkPos : this.eligibleChunksForSpawning)" */
     int spawned_total = 0;
     int sx, sy, sz;
     world_spawn_point(w, &sx, &sy, &sz);   /* WorldServer.getSpawnPoint */

@@ -1,9 +1,11 @@
 /* test_skins.c - headless checks for src/skins.c: DefaultPlayerSkin (UUID.hashCode & 1, Alex for the offline "Player"
  * profile), the skull owner rule (Id, else the offline UUID of the name), MinecraftProfileTexture.getHash,
  * YggdrasilMinecraftSessionService.isWhitelistedDomain, ImageBufferDownload.parseUserSkin on a legacy 64x32 skin, and
- * that an unsigned "textures" property is refused (getTextures with requireSecure).
+ * that an unsigned "textures" property is refused (getTextures with requireSecure), and ThreadDownloadImageData's download
+ * against a local HTTP server: a skin into the cache file through parseUserSkin, a 404, a body that is no image and a
+ * refused connection.
  * Expected values were worked out from the Java: java.util.UUID.hashCode and UUID.nameUUIDFromBytes.
- * Usage: test_skins   (built and run by ../runtests.sh skins, linking every object like the other suites) */
+ * Usage: test_skins   (built and run by "sh tests/run.sh skins", linking every object like the other suites) */
 #include "../src/skins.h"
 #include "../src/util.h"
 #include "../src/net.h"
@@ -11,6 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define rmdir _rmdir
+#else
+#include <unistd.h>
+#endif
 
 static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-60s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
@@ -133,9 +141,96 @@ static void test_signature(void) {
     CHECK("a changed signature does not", !skins_signature_valid(&k, VALUE, bad), "-");
 }
 
+
+/* ThreadDownloadImageData's download against a local HTTP server (127.0.0.1 only: nothing leaves the machine) that
+ * answers each request from a list of canned replies */
+typedef struct { NetSocket listener; const char *replies[4]; size_t lens[4]; int n; } TinyHttp;
+
+static void tiny_http_main(void *arg) {
+    TinyHttp *t = arg;
+    for (int i = 0; i < t->n; i++) {
+        NetSocket c = net_sock_accept(t->listener, 10000);
+        if (c == NET_INVALID_SOCKET) return;
+        char req[2048] = "";
+        size_t got = 0;
+        while (got < sizeof req - 1 && !strstr(req, "\r\n\r\n")) {   /* the request, up to its blank line */
+            if (net_sock_wait_readable(c, 5000) <= 0) break;
+            int r = net_sock_recv(c, (uint8_t *)req + got, sizeof req - 1 - got);
+            if (r < 0) break;
+            got += (size_t)r;
+            req[got] = 0;
+        }
+        for (size_t off = 0; off < t->lens[i];) {
+            int w = net_sock_send(c, (const uint8_t *)t->replies[i] + off, t->lens[i] - off);
+            if (w < 0) break;
+            if (w == 0) net_sleep_ms(1);
+            off += (size_t)w;
+        }
+        net_sock_close(c);
+    }
+}
+
+static void test_download(void) {
+    /* a 64x32 legacy skin: grey, with the marked texel test_parse_user_skin mirrors */
+    uint8_t *src = xcalloc(64 * 32, 4);
+    for (int i = 0; i < 64 * 32; i++) { src[i * 4] = 90; src[i * 4 + 1] = 90; src[i * 4 + 2] = 90; src[i * 4 + 3] = 255; }
+    src[(16 * 64 + 4) * 4] = 200;
+    char png_path[256];
+    snprintf(png_path, sizeof png_path, "tmp/skin_dl_src.png");
+    int wrote = png_write(png_path, src, 64, 32);
+    free(src);
+    size_t plen = 0;
+    uint8_t *png = wrote ? file_read(png_path, &plen) : NULL;
+    remove(png_path);
+    CHECK("download: a legacy skin to serve", png != NULL, "-");
+    if (!png) return;
+    static char ok_reply[8192];
+    int hl = snprintf(ok_reply, sizeof ok_reply, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: %d\r\n\r\n", (int)plen);
+    memcpy(ok_reply + hl, png, plen);
+    free(png);
+    static const char missing[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found";
+    static const char notimg[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    TinyHttp t;
+    memset(&t, 0, sizeof t);
+    int port = 0;
+    t.listener = net_sock_listen(&port);
+    CHECK("download: a local listener", t.listener != NET_INVALID_SOCKET && port > 0, "port %d", port);
+    if (t.listener == NET_INVALID_SOCKET) return;
+    t.replies[0] = ok_reply; t.lens[0] = (size_t)hl + plen;
+    t.replies[1] = missing; t.lens[1] = sizeof missing - 1;
+    t.replies[2] = notimg; t.lens[2] = sizeof notimg - 1;
+    t.n = 3;
+    NetThread *th = net_thread_start(tiny_http_main, &t);
+    char url[128], file[256];
+    uint8_t *px = NULL;
+    int w = 0, h = 0;
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/texture/abcdef", port);
+    snprintf(file, sizeof file, "tmp/skins_dl/ab/abcdef");
+    remove(file);
+    int r = skins_download(url, file, 1, &px, &w, &h);
+    CHECK("download: 200 delivers the skin", r == 1 && px && w == 64 && h == 64, "%d %p %dx%d", r, (void *)px, w, h);
+    CHECK("download: ImageBufferDownload ran (the legacy leg copy)", px && px[(48 * 64 + 23) * 4] == 200 && px[(48 * 64 + 23) * 4 + 3] == 255,
+          "%d", px ? px[(48 * 64 + 23) * 4] : -1);
+    CHECK("download: the cache file is written, its parent made", file_exists(file), "%s", file);
+    free(px);
+    px = NULL;
+    remove(file);
+    r = skins_download(url, file, 1, &px, &w, &h);
+    CHECK("download: 404 gives nothing and no cache file", r == 0 && !px && !file_exists(file), "%d", r);
+    r = skins_download(url, file, 0, &px, &w, &h);
+    CHECK("download: a body that is no image is available, with no image", r == 1 && !px, "%d %p", r, (void *)px);
+    remove(file);
+    net_thread_join(th);
+    net_sock_close(t.listener);
+    r = skins_download(url, file, 1, &px, &w, &h);   /* the listener is gone: a refused connection */
+    CHECK("download: a refused connection gives nothing", r == 0 && !px && !file_exists(file), "%d", r);
+    rmdir("tmp/skins_dl/ab");
+    rmdir("tmp/skins_dl");
+}
+
 int main(int argc, char **argv) {
     test_signature();
-    /* the real key, from the launcher's authlib jar under the root (runtests passes ".." from build/) */
+    /* the real key, from the launcher's authlib jar under the root (tests/run.sh passes ".." from build/) */
     assets_init(argc > 1 ? argv[1] : "..");
     CHECK("yggdrasil_session_pubkey.der from authlib", skins_session_key_ok(), "%s", assets_root() ? assets_root() : "(no root)");
     test_default_skin();
@@ -143,6 +238,7 @@ int main(int argc, char **argv) {
     test_urls();
     test_parse_user_skin();
     test_property();
+    test_download();
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;
 }

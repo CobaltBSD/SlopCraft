@@ -138,17 +138,6 @@ int potion_lookup(const char *n, int *id) {
     return 0;
 }
 
-static int potion_by_name(const char *n) {
-    if (!n) return 0;
-    if (strncmp(n, "minecraft:", 10) && strchr(n, ':')) {
-        int m = g_mod_potion_hooks ? g_mod_potion_hooks->by_name(n) : -1;
-        return m > 0 ? m : 0;
-    }
-    if (!strncmp(n, "minecraft:", 10)) n += 10;
-    for (int i = 1; i < EFF_COUNT; i++) if (POTIONS[i].name && !strcmp(POTIONS[i].name, n)) return i;
-    return 0;
-}
-
 static Effect *find_effect(const Entity *e, int potion) {
     Living *lv = e->lv;
     if (!lv) return NULL;
@@ -177,7 +166,7 @@ static void apply_modifiers(Entity *e, int potion, int amp) {
     if (potion == EFF_ABSORPTION) lv->absorption_amount += (float)(4 * (amp + 1));
     if (d->attr < 0) return;
     int64_t most, least;
-    if (!uuid_from_string(d->uuid, &most, &least)) return;
+    if (!uuid_parse_java(d->uuid, &most, &least)) return;
     double amount = (potion == EFF_STRENGTH || potion == EFF_WEAKNESS) ? d->amount * (double)(amp + 1) : d->amount * (double)(amp + 1);
     char name[64];
     snprintf(name, sizeof name, "%s %d", d->key, amp);
@@ -196,7 +185,7 @@ static void remove_modifiers(Entity *e, int potion, int amp) {
     }
     if (d->attr >= 0) {
         int64_t most, least;
-        if (uuid_from_string(d->uuid, &most, &least)) living_remove_modifier(e, d->attr, most, least);
+        if (uuid_parse_java(d->uuid, &most, &least)) living_remove_modifier(e, d->attr, most, least);
     }
     if (potion == EFF_HEALTH_BOOST && e->health > entity_max_health(e)) e->health = entity_max_health(e);
 }
@@ -650,8 +639,9 @@ void potion_splash(Entity *pe, const ItemStack *stack, Entity *hit, int lingerin
     thrower = projectile_thrower(pe);
     PotionSpec sp[16];
     int n = potion_effects_from_stack(stack, sp, 16);
-    const char *type = stack->tag ? nbt_string(stack->tag, "Potion", "") : "";
-    int water = (!strcmp(type, "minecraft:water") || !strcmp(type, "water")) && n == 0;
+    char type[160];   /* PotionUtils.getPotionFromItem == PotionTypes.WATER: by its ResourceLocation, case and all */
+    potion_type_canonical(stack->tag ? nbt_string(stack->tag, "Potion", NULL) : NULL, type, sizeof type);
+    int water = !strcmp(type, "minecraft:water") && n == 0;
     if (water) {
         Entity *list[1024];   /* World.getEntitiesWithinAABB has no limit; a mob farm can pack hundreds in range */
         int c = world_entities_in_aabb(w, NULL, aabb_grow(pe->bb, 4.0, 2.0, 4.0), living_filter, NULL, list, 1024);
@@ -693,4 +683,3 @@ int potion_is_instant(int p) {
     if (potion_is_mod(p)) return g_mod_potion_hooks->instant(p);
     return p > 0 && p < EFF_COUNT && POTIONS[p].instant;
 }
-int potion_id_by_name(const char *n) { return potion_by_name(n); }

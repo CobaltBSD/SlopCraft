@@ -16,19 +16,21 @@ There are three kinds of check in this project, and they answer different questi
 \end{description}
 
 Every test file's header comment carries its own build command, because they link different subsets of the
-client; \src{tests/run.sh} --- what \texttt{make check} runs --- knows all of them and is the way to run the suite.
+client; \src{tests/run.sh} --- what \texttt{make check} runs --- knows all but the five run by hand (below) and is
+the way to run the suite.
 
 \section{The suite}
 \label{sec:make-check}
 
 Before the first run, build the client and the test worlds the suite opens: \texttt{make}, then
-\texttt{make testworlds} (which runs \src{tools/testworlds.sh}). They live under \src{build/testgame/saves} and are
+\texttt{make testworlds} (which runs \src{tests/testworlds.sh}). They live under \src{build/testgame/saves} and are
 declared in \src{tests/testworlds.h}; \S\ref{sec:testworlds} says what each one is and why. Then:
 
 \begin{lstlisting}
 make check                          # every suite: sh tests/run.sh
 make check SUITES='server saves'    # just those
 sh tests/run.sh --list              # the suite names
+make check ASAN=1                   # every suite under AddressSanitizer (below)
 \end{lstlisting}
 
 \noindent Each suite is built into \src{build/tmp/test\_\emph{suite}} and run from the directory it expects (below),
@@ -40,14 +42,14 @@ builds nothing of the client: the suites that drive the whole engine link the ob
 Makefile recorded when it linked the client --- the platform's libraries, the audio backend, LuaJIT and the speed
 libraries as its probe found them --- so the same command works on Windows, Linux, OpenBSD and the other BSDs. The
 smaller suites (\texttt{core}, \texttt{net}, \texttt{gen}, \texttt{render\_chunks}, \texttt{sound\_mix} and the
-rest) compile the few sources they need themselves, with each system's audio backend. \texttt{particles} is one of
-them too, but is run by name only for now (\texttt{make check SUITES=particles}): four of its checks predate the
-view-entity test in \texttt{particles\_spawn}.
+rest) compile the few sources they need themselves, with each system's audio backend; \texttt{particles} is one
+of them too.
 
 A suite whose prerequisite is missing says so and is counted as skipped rather than failed: \texttt{mods} and
 \texttt{luareg} when the build has no LuaJIT, \texttt{forge} when there is no JDK, \texttt{png} without
 \src{build/deps} (\texttt{make fastlibs}), \texttt{forgefix}, \texttt{screentest} and \texttt{fluidmix} without the
-Forge layer's full shim and its test mods (\texttt{make forge}), \texttt{screentest} and \texttt{fluidmix} also without
+Forge layer's full shim and its test mods (a client built with \texttt{FORGE=yes}), \texttt{forgetty} also without a
+terminal build with the layer in (\texttt{make FORGE=yes tty}), \texttt{screentest} and \texttt{fluidmix} also without
 LuaJIT. None of them is specific to
 Windows. Not every file in the table below
 is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl}, \src{test\_models\_entity},
@@ -94,6 +96,12 @@ is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl
 \src{test\_ultrafps.c}        & UltraFPS mode: with it off every value the engine reads is vanilla's whatever the
   settings say; with it on they follow the settings; \texttt{ultrafps.txt} round-trips and is clamped \\
 \src{test\_saves.c}           & region files, \java{AnvilSaveConverter}, \src{level.dat} and the data fixer \\
+\src{test\_simd.c} (the \texttt{simd} suite) & every version of every vector kernel of \src{src/simd.c} against its
+                                portable C on random inputs, the same bytes and doubles out: the versions this
+                                machine runs, then the NEON and the RVV ones (RVV at vector lengths 128, 256 and
+                                1024) compiled against C models of their intrinsics (\src{tests/simd\_emul}), and
+                                \src{test\_gl\_soft.c}'s scenes the same two ways (\S\ref{sec:perf-arch}).
+                                \texttt{test\_simd bench} times each version \\
 \src{test\_deflate.c}         & every chunk and \texttt{.dat} file in the test worlds recompressed and compared
                                 byte for byte with what vanilla wrote \\
 \src{test\_vorbis.c}, \src{test\_sound\_mix.c}, \src{test\_sound\_play.c} & Ogg~Vorbis decoding and the sound mixer \\
@@ -121,6 +129,14 @@ is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl
                                 \java{UniversalBucket}) filled with either one's fluid from either side, and each
                                 one's fluid seen by the other's code; \src{config/fluidmix.txt} and the Lua mod's
                                 lines in the run's log, each checked \\
+\texttt{forgetty} (\src{tests/run.sh}) & the Forge layer in the terminal front end: \src{build/slopcraft-tty} as
+                                \texttt{make FORGE=yes tty} last built it, its picture written into a file instead
+                                of a terminal, over a new world with the Forge test mods \src{coppercraft} and
+                                \src{screentest}, driven by \src{tests/forgetty/script.txt}: Coppercraft loads and
+                                gives the engine its blocks and items, \texttt{/give} and \texttt{/setblock} take
+                                their names, right-clicking its wand opens its Copper Forge screen (Escape then
+                                closes that screen, in ScreenTest's log, rather than opening the pause menu), and
+                                frames were drawn. Skipped without a terminal build with the layer in \\
 \bottomrule
 \end{longtable}
 
@@ -154,6 +170,44 @@ should raise \texttt{maxFps}, or the run will photograph a world that is still a
 \paragraph{And under the sanitisers.} The same walk-through, extended to 13\,000 frames and repeated six times,
 is run under AddressSanitizer with \texttt{SC\_THREADGUARD=1} (Chapter~\ref{ch:architecture}) in both shapes.
 
+\section{Under AddressSanitizer}
+\label{sec:asan}
+
+\begin{lstlisting}
+make check ASAN=1                   # every suite, instrumented
+ASAN=1 sh tests/run.sh server saves # just those
+\end{lstlisting}
+
+\noindent runs the same suites with clang's (or gcc's) AddressSanitizer. Nothing about the plain build changes for
+it: \src{tests/run.sh} compiles every object the last \texttt{make} left in \src{src/}, \src{src/forge/} and
+\src{src/tls/} once more, from its source and with the flags that build recorded in \src{build/.cflags} plus
+\texttt{-fsanitize=address -fno-omit-frame-pointer}, into \src{build/asan/src/} --- a CPU's worth at a time, and on
+a later run only what is older than its source, or everything when a header or the flags changed
+(\src{build/asan/.cflags}). The suites are built from those objects into \src{build/asan/tmp}, with their logs
+beside them, and the three that run the client (\texttt{forgefix}, \texttt{screentest}, \texttt{fluidmix}) run
+\src{build/asan/slopcraft}, linked from the same objects. So \texttt{make}, \texttt{make check} and
+\texttt{make check ASAN=1} can follow each other in any order without either build being redone, and
+\texttt{make clean} removes \src{build/asan} with the rest.
+
+\src{tools/gen/frontend.sh} answers for the system (its \texttt{asan} target): the flags, and on Windows the
+sanitizer's runtime, \src{libclang\_rt.asan\_dynamic-x86\_64.dll}, which every instrumented executable loads and
+which is copied next to each of them, because Windows looks for a DLL beside the executable before it looks on
+\texttt{PATH}. That is clang with compiler-rt --- the bundled llvm-mingw toolchain --- and a Windows compiler without
+it stops the run with a message saying so. On Linux and the BSDs clang and gcc link the runtime into the executable
+and there is no DLL. \texttt{ASAN\_OPTIONS} is passed through, with \texttt{detect\_leaks=0} when it is unset: the
+suites exit with their worlds still allocated, which LeakSanitizer would report as leaks by the thousand. A report
+stops its suite with a non-zero exit, and the summary line of each suite counts the reports in its log.
+
+The first full run (2026-11-25, Windows, the bundled clang 23; every suite, the three that run the client with the JVM
+and the Forge layer in it included) found nothing in the engine. It found five reads of freed memory in the suites
+themselves. Three were one mistake: a pointer to an entity kept across a tick in which the entity died, and which
+\texttt{World.updateEntities} therefore took out of the world and freed, read again to ask whether it was dead (a creeper
+that had exploded, a TNT minecart, an arrow that had hit); \src{test\_mobs} asks \texttt{dead\_or\_gone} now, which
+looks the pointer up in the world's list before it reads it, and so do three more checks of the same shape the run had
+not reached (a snowball, a skeleton trap horse, a zombie). The fourth read an NBT list after the compound holding it was
+freed, and the fifth was \src{test\_tiles} freeing a player that was still in its world's entity list, which the path
+finder's cache then walked.
+
 \section{Where to run them from}
 
 The tests take the game root as an argument and default it differently, so the working directory matters. Most of
@@ -171,7 +225,7 @@ generated worlds have no saved chunks for them to read.
 
 Two more used to take over the machine, and no longer have to. \src{test\_platform} opened a window and ran until
 it was closed. Which of the three \src{platform.h} implementations it tests is now decided by which one is linked,
-and the recipe in its header --- the one the suite runs --- links the headless pair
+and the recipe in its header --- the one to run it by hand with --- links the headless pair
 (\src{platform\_headless.c} and \src{gl\_null.c}, with \texttt{-Isrc/headless -DSC\_HEADLESS} and no GL or
 windowing library at all, \S\ref{sec:headless}). It then opens nothing, drives itself through
 \texttt{plat\_inject\_event} and \texttt{plat\_inject\_mouse}, checks the events and the state accessors against
@@ -190,7 +244,7 @@ themselves, not merely that the device calls are harmless.
 \src{tests/scripts} holds the frame-timed input scripts for \flag{--script} (\S\ref{sec:running-script}) that the parity
 reports in \src{docs/parity} cite as the scripted checks behind their entries. Each run writes its screenshots
 (\texttt{shot} lines) relative to the working directory, to be inspected by eye. They run against the test game
-directory, never the real \src{1.12.2/saves}; \texttt{--new-world} adds a throwaway world of its own beside the ones
+directory, never the user's own saves; \texttt{--new-world} adds a throwaway world of its own beside the ones
 the suite uses:
 
 \begin{lstlisting}
@@ -213,6 +267,10 @@ build/slopcraft --gamedir build/testgame --new-world <name> <seed> --script test
 \src{gui\_cmd.txt}      & the command block editor (modes, conditional, the output toggle) \\
 \src{gui\_struct.txt}   & the structure block editor in every mode \\
 \src{gui\_rb.txt}       & the recipe book's alternatives overlay \\
+\src{gui\_cont.txt}     & every container screen in single player --- chest, ender chest, crafting table (a log in
+  and out of the grid, the result), furnace (its output shifted out, the experience), dispenser, dropper, hopper,
+  brewing stand, shulker box, enchanting table, anvil, beacon, a villager's trades, a donkey's chest, the chest and
+  hopper minecarts --- each with a shift-click and the chest with a drag; it builds its own platform at y = 140 \\
 \src{gui\_lan.txt}      & LAN world discovery in the multiplayer list \\
 \src{gui\_misc.txt}     & the hotbar pop animation, the error screen ignoring Escape \\
 \src{items1.txt}        & buckets, item use and the inventory \\
@@ -221,6 +279,12 @@ build/slopcraft --gamedir build/testgame --new-world <name> <seed> --script test
 \src{worldgen1.txt}, \src{worldgen2.txt} & spectator fly-overs of villages, huts, mesa, monuments and mansions
   (seed 1234567890123) \\
 \src{pgo.txt}           & the training run of \texttt{make pgo} (\S\ref{sec:release-build}) \\
+\src{farview128.txt}    & the far ring at render distance 128 with the \src{farsight} mod (Chapter~\ref{ch:rendering},
+  \emph{Far terrain}): two minutes of streaming from high above a fresh world, the far ring's memory in the
+  \texttt{mem} lines, a shot \\
+\src{lodhorizon.txt}    & the level-of-detail horizon with the \src{distantlands} mod: render distance 8 and a
+  4096-block horizon, a shot at noon and one at dusk; with the software GL of \texttt{TTY\_GL=soft make tty} its shots
+  are real pictures without a window \\
 \bottomrule
 \end{longtable}
 
@@ -244,8 +308,14 @@ of the Forge layer (Chapter~\ref{ch:forge}). Each directory has \src{src/} (MCP-
 is loaded through the path a downloaded mod would take. A directory with a \src{needs-full-shim} file compiles only
 against the full shim (\S\ref{sec:forge-shims} of the Forge chapter): the loader-only build skips it and says so.
 
+A mod loads when it is in the game directory's \src{mods}, and only then: the suites that need one
+(\texttt{forgefix}, \texttt{screentest}, \texttt{fluidmix}) copy it into a game directory of their own and run the
+client with no other switch. \src{tests/test\_mods.c} checks exactly that: it copies
+\src{docs/examples/mods/examplemod} into a fresh game directory, with no config file, and sees it load and a jar beside
+it handed to the Forge layer, then takes the example out again and sees it gone.
+
 \begin{lstlisting}
-make forge                                   the client, the shim and every test mod this machine can build
+make FORGE=yes                               the client, the shim and every test mod this machine can build
 make -f java/Makefile ROOT=. testmods        the loader-only shim's mods (hellomod)
 make -f java/Makefile ROOT=. full full-mods  the full shim and the mods that need it
 \end{lstlisting}
@@ -329,8 +399,8 @@ one piece that has to be fetched: the library tree here was copied from a Linux 
 \src{lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar} and
 \src{jinput-platform-2.0.5-natives-windows.jar} were unpacked into \src{tools/vanilla-ref/natives/}.
 \src{tools/vanilla-ref/README.md} has the commands and says what else to put where. The game directory is
-\src{build/vanilla\_ref}; the user's \src{1.12.2/} is read for \src{options.txt} and never written, and
-\src{1.12.2/saves} is never touched at all.
+\src{build/vanilla\_ref}; the user's own game directory is read for \src{options.txt} and never written, and its
+\src{saves/} is never touched at all.
 
 \src{session.sh} is the front door: it launches the client, waits for the window to exist rather than sleeping
 and hoping, replays a list of \src{drive.c} operations and then shuts the client down --- through ``Save and Quit
@@ -405,15 +475,20 @@ The Java client has no read-only mode. It exists here so tests can open real sav
 Allowed under DESIGN.md's fourth exception: a testing aid that changes nothing when it is not asked for.
 \end{deviation}
 
-Every one of those worlds is declared in \src{tests/testworlds.h} and built by \src{tools/testworlds.sh}. Nothing
+Every one of those worlds is declared in \src{tests/testworlds.h} and built by \src{tests/testworlds.sh}. Nothing
 else creates them, and no test opens a world path of its own:
 
 \begin{verbatim}
     make
-    sh tools/testworlds.sh
+    sh tests/testworlds.sh
 \end{verbatim}
 
 \noindent
+The script compiles \src{tests/testworlds.c} and links it with every object of the last build, with the compile and
+link flags that build recorded in \src{build/.cflags} and \src{build/.libs} (\S\ref{sec:tree}), so it links on any
+system the client does and needs nothing but \texttt{make} first. \texttt{-f} makes worlds again, \texttt{-n}
+\emph{name} only the ones named; it writes nothing outside \src{build/}, and reads only the save it copies from.
+
 The rule this enforces is that a test may not depend on state that nothing in the tree creates. It was written
 after the opposite happened: \src{build/testgame/saves} had been assembled by hand in an earlier session and never
 scripted, a clean-up of \src{build/} deleted it, and eight tests began failing for reasons that had nothing to do
@@ -434,8 +509,10 @@ real vanilla 1.12.2 client wrote, which by definition we cannot generate: \src{t
 and requires the list it writes back to be identical to the client's, and \src{test\_deflate} uses every chunk in
 them as a \java{java.util.zip.Deflater} oracle. The script copies a \emph{subset} --- \texttt{level.dat},
 \texttt{data/} and the four region files around the origin, about 20\,MB out of the 3.4\,GB the save takes --- from
-the save named at the top of \src{tools/testworlds.sh}; point \texttt{HALLOWEEN\_SRC} at another vanilla save to
-use that instead. A copied world is never created automatically: opening one that is missing fails with the
+the save named at the top of \src{tests/testworlds.sh}, in the \src{saves/} folder that \texttt{SAVES} names
+(\texttt{make testworlds SAVES=/path/to/your/game/saves}); point \texttt{HALLOWEEN\_SRC} at another vanilla save to
+use that instead. The game directory is wherever the user plays, so there is no default: without either, the script
+makes the generated worlds and then stops with an error that says so, unless the copy is already there. A copied world is never created automatically: opening one that is missing fails with the
 directory, the save it comes from, why it has to be a copy, and the command that makes it.
 
 \begin{center}

@@ -40,6 +40,11 @@ const char *skins_for_uuid(const uint8_t uuid[16]);         /* a player list ent
 Entity *skins_player_by_uuid(World *w, const uint8_t uuid[16]);   /* World.getPlayerEntityByUUID */
 const char *skins_legacy_for_name(const char *name);       /* AbstractClientPlayer.getDownloadImageSkin's fallback */
 
+/* ThreadDownloadImageData's download as its thread runs it: url into the cache file, read back, parseUserSkin for a
+ * skin. 1 when something came (*px NULL when it was no image), 0 when not (not 2xx, or an exception, logged). */
+int  skins_download(const char *url, const char *file, int is_skin, uint8_t **px, int *w, int *h);
+extern int g_skins_download;   /* 0: nothing is downloaded, only the cache is read (default 1) */
+
 /* the pieces the tests check on their own */
 void skins_texture_hash(const char *url, char out[72]);              /* MinecraftProfileTexture.getHash */
 int  skins_url_whitelisted(const char *url);                         /* isWhitelistedDomain */

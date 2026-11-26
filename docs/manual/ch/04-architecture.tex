@@ -34,7 +34,11 @@ a structure the simulation thread can resize or free. Where vanilla can be carel
 keeps objects alive --- \java{ChunkCache} holding live \java{Chunk} references across a mesh build is the obvious
 case --- this client has to make the lifetime explicit instead.
 
-\src{src/game.c} holds the main loop, a direct port of \java{Minecraft.runGameLoop}. Each iteration:
+\src{src/game.c} holds \texttt{main}, in its phases: \texttt{parse\_command\_line}, \texttt{early\_setup} (the root,
+and the one-time \flag{--import-jar} and \flag{--fetch-assets} runs, which exit there), \texttt{open\_game\_dir},
+\texttt{start\_engine} (\java{Minecraft.init}: the mods, the registries, the resources, the window and the loading
+screen), \texttt{open\_first\_world}, then \texttt{run\_frame} until the game stops. \texttt{run\_frame} is the main
+loop's body, a direct port of \java{Minecraft.runGameLoop}. Each iteration:
 
 \begin{enumerate}[nosep]
   \item accumulates elapsed real time into a tick counter at 20\,Hz, capped at ten owed ticks as \java{Timer} caps
@@ -64,27 +68,49 @@ stops mattering: what is left in the frame loop is the client's own tick, a frac
 \src{util.c}, \src{compress.c}, \src{zip.c}, \src{png.c}, \src{json.c}, \src{nbt.c}, \src{vorbis.c} &
   Formats: logging and allocation, inflate/deflate, jar reading, PNG, JSON, NBT, Ogg~Vorbis. \src{compress.c},
   \src{png.c} and \src{vorbis.c} are thin layers over zlib, libpng and libvorbisfile (\S\ref{sec:syslibs}); the
-  rest is this repository's own code. \\
+  rest is this repository's own code. \src{util.c} also holds the Java value helpers that many modules share
+  (\texttt{Integer.parseInt}/\texttt{Long.parseLong}, \texttt{java.util.UUID} formatting and parsing), and
+  \src{nbt.c} the generic NBT operations (copy, \texttt{equals}, \texttt{removeTag}). \src{util.c} is in
+  every test link set (\texttt{tests/run.sh}) and \src{nbt.c} in every one that has NBT, so a helper kept there
+  needs no private copy in a module that a test builds without the rest of the engine. \\
 \src{mathx.c} &
   Vectors, bounding boxes, facings, matrices, and a bit-exact \texttt{java.util.Random} plus vanilla's sine table. \\
 \src{platform\_x11.c}, \src{platform\_win32.c}, \src{audio\_*.c} &
   Window, input, GL context, clipboard, timing; audio device backends. The interface is \src{platform.h} and
-  \src{audio.h}; key codes are LWJGL~2 codes, as in vanilla's options file. \\
+  \src{audio.h}; key codes are LWJGL~2 codes, as in vanilla's options file. What these two and the three front
+  ends below do alike is \src{platform\_input.h}: the event queue, the key and button state, the pointer, the
+  emitters that keep the three in step, and the clock behind \texttt{plat\_time}. Where the front ends differ
+  it is a parameter of that header, not a copy edited apart: a full queue drops its oldest event in the windowed
+  ones (1024 events) and the new one in the terminal and DRM ones (512) and the headless one (256, with a
+  warning), and only Win32's and X11's key events carry the pointer position. \src{audio.h}'s thread and mutex
+  helpers are written once, in \src{audio\_thread.inc}, which every audio backend (\src{server\_headless.c} in
+  the dedicated server) includes. \\
+\src{sc\_thread.h} &
+  The threading layer: a mutex, a condition variable with a timed wait on the monotonic clock (a wall clock
+  stepped back would stretch a short wait into hours), threads with an optional stack size, the processor count, a
+  monotonic clock and a sleep, all \texttt{static inline} over Win32 and POSIX threads. \src{net.h}'s
+  \texttt{NetThread}/\texttt{NetMutex} (the heap handles the server and the network code keep) and \src{audio.h}'s
+  helpers are built on it, and so are the terrain generation workers (\src{gen\_pool.c}), the chunk writer and
+  its compressors (\src{region.c}) and the chunk batcher threads (\src{render\_chunks.c}). \\
 \src{platform\_headless.c}, \src{gl\_null.c} &
   The third implementation of \src{platform.h}, and the OpenGL~1.1 behind it, for a machine with no display: an
   off-screen framebuffer, a synthetic keyboard and pointer fed by \texttt{plat\_inject\_event}, and a GL that keeps
   real state but rasterises nothing. Its build links no windowing or GL library at all
-  (\texttt{make headless}, \S\ref{sec:headless}). \\
-\src{platform\_tty.c}, \src{gl\_fb.h}, \src{gl\_egl.c}, \src{gl\_soft.c} &
+  (\texttt{make headless}, \S\ref{sec:headless}). The state it keeps the same way \src{gl\_soft.c} does --- the
+  matrix stacks, fog, the shade model, the clear colour, the viewport and the \texttt{glGet} family --- is one
+  file, \src{gl\_fixed\_state.inc}, which both include (the two can never be linked together: both define the
+  \texttt{gl*} entry points). \\
+\src{platform\_tty.c}, \src{tty\_curses.c}, \src{gl\_fb.h}, \src{gl\_egl.c}, \src{gl\_soft.c} &
   The fourth implementation of \src{platform.h}, and an OpenGL that draws into a buffer rather than onto a
   surface behind it, for the same machine with no display --- but with a picture. \src{gl\_fb.h} is the contract
   between the two and \src{gl\_egl.c} is what a build prefers: EGL with no window system at all, a
   \emph{desktop} GL context, and \texttt{glReadPixels} once a frame, so on a machine with no GPU it is Mesa's
   llvmpipe and not this tree rasterising. \src{gl\_soft.c} is the fallback, and on Windows the only one there is
   --- no Mesa here and no EGL in the bundled toolchain --- and draws the fixed-function OpenGL~1.1 the client
-  uses into an RGBA framebuffer itself, linking no GL library at all. \src{platform\_tty.c} prints that
-  framebuffer to a terminal as 24-bit ANSI colour, two pixels a cell (U+2580), and reads the keyboard and mouse
-  back from it. Links no windowing library either way (\texttt{make tty}, \S\ref{sec:tty}). \\
+  uses into an RGBA framebuffer itself, linking no GL library at all. \src{platform\_tty.c} puts that
+  framebuffer on a terminal in colour, two pixels a cell (U+2580), and reads the keyboard and mouse back from
+  it --- on Unix through ncurses, whose half is \src{tty\_curses.c}, and with escape sequences of its own on
+  Windows. Links no windowing library either way (\texttt{make tty}, \S\ref{sec:tty}). \\
 \src{platform\_drm.c}, \src{drm\_input.h}, \src{drm\_input\_evdev.c}, \src{drm\_input\_wscons.c} &
   The fifth implementation of \src{platform.h}: a bare console, with the display driven through DRM/KMS and no X
   server, compositor or terminal anywhere. \src{platform\_drm.c} picks a card, a connector and a mode, saves and
@@ -125,6 +151,34 @@ stops mattering: what is left in the frame loop is the client's own tick, a frac
   Advancements and their triggers, statistics, and the command system. \\
 \bottomrule
 \end{longtable}
+
+\subsection{Headers and prototypes}
+
+A function that another file calls is declared once, in its owning module's header --- \src{foo.c}'s in
+\src{foo.h}, or in the header its family shares (\src{blocks\_internal.h}, \src{entity\_internal.h},
+\src{server\_internal.h}, \src{mod\_lua\_internal.h}, \src{gui\_screens.h}) --- and the caller includes that header.
+A function no other file calls is \texttt{static}. A \texttt{.c} file does not repeat another module's prototype
+locally: a local copy is a second statement of the signature that nothing checks against the definition, and the
+build's \texttt{-Wmissing-prototypes} only holds the \emph{definition} to a prototype in scope. The rule is written
+at the top of \src{util.h} as well.
+
+The \texttt{\_internal.h} headers are a family's own, but not private to it: \src{entity\_internal.h} (which
+includes \src{blocks\_internal.h}) is included wherever the simulation reaches into entities --- the server files
+through \src{server\_internal.h}, the item and container code, \src{world.c}, the mod front ends --- and each says at
+its top who includes it. The I18n table has a header of its own, \src{lang.h}, since blocks, items, entities and the
+server translate through it as much as the GUI does; \src{gui.h} includes it. What the three files of the section
+mesher share among themselves --- the \texttt{RMesh} type, \src{render\_util.c}'s mesh and lightmap helpers,
+\src{render\_block.c}'s \texttt{blockrender\_block}, \src{render\_chunks.c}'s lightmap table and test entry points ---
+is in \src{render.h}, in its own section, rather than copied into each of them.
+
+The exceptions are deliberate link decoupling. The \verb|__attribute__((weak))| declarations in
+\src{model\_entity.c}, \src{render\_mobs.c}, \src{render\_misc.c}, \src{render\_colors.c} and \src{mods\_tiles.c}
+let a test link the module without the one behind them, and the hook pointers (\texttt{g\_client\_hooks},
+\texttt{g\_mods\_*\_hook}, \ldots) are filled in at run time by the module that owns the behaviour. A function that
+no build references --- client, headless, server, terminal, Forge, and the test suites --- is removed rather than
+kept unused; the check is the linker's (\texttt{-ffunction-sections} and \texttt{--gc-sections} over every front
+end), with the Lua registration tables and the Forge layer's \texttt{RegisterNatives} tables counting as references,
+and \src{mods.h}'s API kept whatever the engine itself calls.
 
 \section{Block states}
 

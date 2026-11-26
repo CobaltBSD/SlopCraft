@@ -83,15 +83,16 @@ Screen *screen_sounds(Screen *parent);
 /* ---- gui_customize.c: the world generator editors reached from GuiCreateWorld's "Customize" button ---- */
 Screen *screen_create_flat_world(const char *preset);        /* GuiCreateFlatWorld */
 Screen *screen_customize_world(const char *settings);        /* GuiCustomizeWorldScreen */
+Screen *screen_customize_presets(void);                      /* GuiScreenCustomizePresets */
+Screen *screen_creative_inventory(void);                     /* GuiContainerCreative (gui_inventory.c) */
 /* GuiCreateWorld keeps its state across a trip to those screens (screens are freed when replaced) */
 Screen *screen_create_world_resume(void);
 void gui_create_world_set_options(const char *generator_options);
-const char *gui_create_world_options(void);
 
 /* ---- gui_options.c: sub screens of GuiOptions ---- */
 Screen *screen_language(Screen *parent);        /* GuiLanguage */
 Screen *screen_chat_options(Screen *parent);    /* GuiScreenOptionsChat */
-Screen *screen_resource_packs(Screen *parent);  /* GuiScreenResourcePacks (stub: no packs supported) */
+Screen *screen_resource_packs(Screen *parent);  /* GuiScreenResourcePacks (gui_resourcepacks.c) */
 Screen *screen_skin_customisation(Screen *parent);  /* GuiCustomizeSkin */
 
 /* ---- gui_chat.c ---- */
@@ -110,9 +111,6 @@ typedef struct TabCompleter {
 } TabCompleter;
 void tabcomp_key(TabCompleter *tc, TextField *t, int key);   /* keyTyped prologue: resetRequested, complete / resetDidComplete */
 void tabcomp_poll(TabCompleter *tc, TextField *t);           /* ITabCompleter.setCompletions from SPacketTabComplete */
-/* GuiNewChat scroll offset used by the HUD chat drawing (scrollChat / resetScroll) */
-void chat_scroll(int lines);
-void chat_reset_scroll(void);
 int  gui_screen_is_chat(const Screen *s);          /* GuiChat or its subclass GuiSleepMP (GuiNewChat.getChatOpen) */
 
 /* ---- net_lan.c: LanServerDetector / LanServerList for GuiMultiplayer ---- */
@@ -125,7 +123,6 @@ typedef struct LanServer {           /* LanServerInfo */
 } LanServer;
 int  lan_detector_start(void);       /* joins 224.0.2.60:4445 and clears the list; 0 = unavailable (logged) */
 void lan_detector_stop(void);
-int  lan_detector_running(void);
 void lan_detector_poll(void);        /* receives pending announcements (call every tick) */
 int  lan_was_updated(void);          /* LanServerList.getWasUpdated / setWasNotUpdated */
 void lan_set_not_updated(void);
@@ -148,6 +145,7 @@ Screen *screen_memory_error(void);         /* GuiMemoryErrorScreen: after runnin
 Screen *screen_main_menu_resume(void);     /* back to the same GuiMainMenu (splash kept) */
 /* GuiModList, the main menu's "Mods" button: the Lua mods that loaded and failed, plus the Forge layer's jars */
 Screen *screen_mod_list(void);
+Screen *screen_mod_list_back(void);   /* the Mods screen again with the "SlopCraft" entry picked */
 extern const ScreenClass MOD_LIST_CLASS;
 void gui_menu_displayed(Game *g);          /* displayGuiScreen(GuiMainMenu / GuiMultiplayer) side effects */
 /* ---- gui_chat.c: GuiNewChat.clearChatMessages and NarratorChatListener ---- */
@@ -177,6 +175,9 @@ Screen *screen_snooper(Screen *parent);    /* GuiSnooper */
  * whose GuiOptions goes back to options_parent; and the chunk renderer told the settings changed, as Graphics does */
 Screen *screen_ultrafps_settings(const ScreenClass *options_parent);
 Screen *screen_video_settings_back(const ScreenClass *options_parent);
+/* the same screen as the Config of the Mods screen's "SlopCraft" entry (normal mode's way to it), which goes back
+ * to the Mods screen with that entry picked */
+Screen *screen_slopcraft_settings_from_mods(void);
 void gui_apply_render_settings(Game *g);
 /* ---- misc ---- */
 void gui_save_options(Game *g);

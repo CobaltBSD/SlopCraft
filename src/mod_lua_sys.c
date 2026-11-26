@@ -41,13 +41,12 @@
 #include <lua.h>
 #include <lualib.h>
 #include "mod_lua_internal.h"
+#include "render.h"
+#include "server_internal.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-World *sv_world(int dim);                  /* server_net.c */
-int server_is_running(void);
 
 static const char K_GLUE = 0;     /* what mod_lua_sys.lua returned: the engine's way in */
 static const char K_SYS = 0;      /* __sys */
@@ -87,7 +86,7 @@ static int l_call(lua_State *ls) {
     snprintf(m, sizeof m, "%s", mod);
     lua_remove(ls, 1);
     lua_remove(ls, 1);   /* fn, args */
-    if (!modlua_run_as(m, w, nargs, 2)) { lua_pushboolean(ls, 0); return 1; }
+    if (!run_as(m, w, nargs, 2)) { lua_pushboolean(ls, 0); return 1; }
     lua_pushboolean(ls, 1);
     lua_insert(ls, -3);
     return 3;
@@ -130,7 +129,6 @@ static int l_mods(lua_State *ls) {
 }
 
 /* UUID.nameUUIDFromBytes(name) as 32 hex digits: a fake player's profile id when the mod gives none */
-void sv_md5(const uint8_t *p, size_t n, uint8_t out[16]);
 static int l_name_uuid(lua_State *ls) {
     size_t n;
     const char *s = luaL_checklstring(ls, 1, &n);
@@ -475,14 +473,18 @@ static void views_expire(void) {
     g_scratch_n = 0;
 }
 
-/* ================================================================== a java.util.Random for the mods' callbacks */
+/* ================================================================== a java.util.Random for the mods' callbacks
+ * One userdata type for every Random a mod holds: a callback's (a reference to the engine's, valid while the callback
+ * runs, as the NBT views are) and one of its own (sc.random's, mod_lua_struct.c's) */
+#define RAND_MT "sc.sys.random"
 typedef struct { JRandom *r; JRandom own; unsigned gen; } RandRef;
 
-static JRandom *check_rand(lua_State *ls) {
-    RandRef *r = luaL_checkudata(ls, 1, "sc.sys.random");
+JRandom *modlua_check_random(lua_State *ls, int idx) {
+    RandRef *r = luaL_checkudata(ls, idx, RAND_MT);
     if (r->r != &r->own && r->gen != g_nbt_gen) luaL_error(ls, "this Random is no longer valid");
     return r->r;
 }
+static JRandom *check_rand(lua_State *ls) { return modlua_check_random(ls, 1); }
 static int l_r_int(lua_State *ls) {
     JRandom *r = check_rand(ls);
     if (lua_isnumber(ls, 2)) { int n = (int)lua_tonumber(ls, 2); if (n <= 0) return luaL_error(ls, "bound must be positive"); lua_pushinteger(ls, jr_next_int_n(r, n)); }
@@ -495,39 +497,39 @@ static int l_r_bool(lua_State *ls) { lua_pushboolean(ls, jr_next_bool(check_rand
 static int l_r_long(lua_State *ls) { lua_pushnumber(ls, (lua_Number)jr_next_long(check_rand(ls))); return 1; }
 static int l_r_gaussian(lua_State *ls) { lua_pushnumber(ls, jr_next_gaussian(check_rand(ls))); return 1; }
 /* a long a Lua number cannot hold exactly (past 2^53) crosses as hi (signed), lo (the unsigned low 32 bits) */
-static int64_t long_arg(lua_State *ls, int idx) {
+int64_t modlua_long_arg(lua_State *ls, int idx) {
     if (lua_isnumber(ls, idx + 1))
         return (int64_t)(((uint64_t)(uint32_t)(int32_t)(int64_t)luaL_checknumber(ls, idx) << 32)
                          | (uint32_t)(int64_t)luaL_checknumber(ls, idx + 1));
     return (int64_t)luaL_optnumber(ls, idx, 0);
 }
-/* random:long_parts(): nextLong() exactly, as hi, lo */
-static int l_r_long_parts(lua_State *ls) {
-    uint64_t v = (uint64_t)jr_next_long(check_rand(ls));
-    lua_pushnumber(ls, (lua_Number)(int32_t)(uint32_t)(v >> 32));
-    lua_pushnumber(ls, (lua_Number)(uint32_t)v);
-    return 2;
+void modlua_push_long_parts(lua_State *ls, int64_t v) {
+    lua_pushnumber(ls, (lua_Number)(int32_t)(uint32_t)((uint64_t)v >> 32));
+    lua_pushnumber(ls, (lua_Number)(uint32_t)(uint64_t)v);
 }
+/* random:long_parts(): nextLong() exactly, as hi, lo */
+static int l_r_long_parts(lua_State *ls) { modlua_push_long_parts(ls, jr_next_long(check_rand(ls))); return 2; }
 /* random:set_seed(seed | hi, lo): Random.setSeed */
-static int l_r_set_seed(lua_State *ls) { JRandom *r = check_rand(ls); jr_seed(r, long_arg(ls, 2)); return 0; }
+static int l_r_set_seed(lua_State *ls) { JRandom *r = check_rand(ls); jr_seed(r, modlua_long_arg(ls, 2)); return 0; }
 
-static void push_rand(lua_State *ls, JRandom *r) {
+static RandRef *new_rand(lua_State *ls) {
     RandRef *u = lua_newuserdata(ls, sizeof *u);
     memset(u, 0, sizeof *u);
-    u->r = r;
     u->gen = g_nbt_gen;
-    luaL_getmetatable(ls, "sc.sys.random");
+    luaL_getmetatable(ls, RAND_MT);
     lua_setmetatable(ls, -2);
+    return u;
+}
+static void push_rand(lua_State *ls, JRandom *r) { new_rand(ls)->r = r; }
+/* a Random of the holder's own, its state all zero (not yet seeded) */
+JRandom *modlua_new_random(lua_State *ls) {
+    RandRef *u = new_rand(ls);
+    return u->r = &u->own;
 }
 
 /* __sys.random(seed | hi, lo): a Random of the mod's own, seeded as new Random(seed) */
 static int l_new_random(lua_State *ls) {
-    RandRef *u = lua_newuserdata(ls, sizeof *u);
-    memset(u, 0, sizeof *u);
-    u->r = &u->own;
-    jr_seed(&u->own, long_arg(ls, 1));
-    luaL_getmetatable(ls, "sc.sys.random");
-    lua_setmetatable(ls, -2);
+    jr_seed(modlua_new_random(ls), modlua_long_arg(ls, 1));
     return 1;
 }
 
@@ -685,8 +687,6 @@ static int l_tint_item(lua_State *ls) {
 
 /* __sys.color_of(kind, name, meta, tint) -> BlockColors.colorMultiplier(state, null, null, tint) (kind 0, the state of
  * the metadata value) / ItemColors.colorMultiplier of a stack of the item and damage with no tag (1): -1 for none */
-int block_color_multiplier_raw(BState s, World *w, int x, int y, int z, int tint_index);   /* render.h */
-int item_color_multiplier_raw(int item_id, int damage, int tint_index);
 static int l_color_of(lua_State *ls) {
     int kind = (int)luaL_checknumber(ls, 1), meta = (int)luaL_optnumber(ls, 3, 0), tint = (int)luaL_optnumber(ls, 4, 0);
     const char *name = luaL_checkstring(ls, 2);
@@ -788,22 +788,8 @@ static int l_forced(lua_State *ls) {
     return 1;
 }
 
-/* an entity's persistent id as 32 hex digits, and back */
-static void uuid_hex(const Entity *e, char out[33]) {
-    snprintf(out, 33, "%016llx%016llx", (unsigned long long)e->uuid_most, (unsigned long long)e->uuid_least);
-}
-static int hex_uuid(const char *s, int64_t *most, int64_t *least) {
-    unsigned long long a = 0, b = 0;
-    if (!s || strlen(s) != 32) return 0;
-    for (int i = 0; i < 32; i++) {
-        int c = s[i], v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-        if (v < 0) return 0;
-        if (i < 16) a = a << 4 | (unsigned)v; else b = b << 4 | (unsigned)v;
-    }
-    *most = (int64_t)a;
-    *least = (int64_t)b;
-    return 1;
-}
+/* a UUID (an entity's persistent id, a ticket's, a profile's) crosses to the Lua side as 32 hex digits, no dashes:
+ * util.h's uuid_format_hex32 / uuid_parse_hex32 */
 
 /* __sys.entity_info(dim, id) -> uuid hex, chunk x, chunk z */
 static int l_entity_info(lua_State *ls) {
@@ -811,7 +797,7 @@ static int l_entity_info(lua_State *ls) {
     Entity *e = w ? world_entity_by_id(w, (int)luaL_checknumber(ls, 2)) : NULL;
     char hex[33];
     if (!e || e->isDead) return 0;
-    uuid_hex(e, hex);
+    uuid_format_hex32(e->uuid_most, e->uuid_least, hex);
     lua_pushstring(ls, hex);
     lua_pushinteger(ls, (int)floor(e->posX / 16.0));
     lua_pushinteger(ls, (int)floor(e->posZ / 16.0));
@@ -822,7 +808,7 @@ static int l_entity_info(lua_State *ls) {
 static int l_entity_by_uuid(lua_State *ls) {
     World *w = server_world((int)luaL_checknumber(ls, 1));
     int64_t most, least;
-    if (!w || !hex_uuid(luaL_checkstring(ls, 2), &most, &least)) return 0;
+    if (!w || !uuid_parse_hex32(luaL_checkstring(ls, 2), &most, &least)) return 0;
     if (lua_isnumber(ls, 3) && lua_isnumber(ls, 4)) world_get_chunk(w, (int)lua_tonumber(ls, 3), (int)lua_tonumber(ls, 4));
     Entity *e = world_entity_by_uuid(w, most, least);
     if (!e || e->isDead) return 0;
@@ -868,8 +854,7 @@ static int l_forced_read(lua_State *ls) {
             if (md && md->type == TAG_COMPOUND) { modlua_push_nbt(ls, md); lua_setfield(ls, -2, "data"); }
             if (nbt_int(t, "Type", 0) == 1) {
                 char hex[33];
-                snprintf(hex, sizeof hex, "%016llx%016llx", (unsigned long long)nbt_int(t, "PersistentIDMSB", 0),
-                         (unsigned long long)nbt_int(t, "PersistentIDLSB", 0));
+                uuid_format_hex32(nbt_int(t, "PersistentIDMSB", 0), nbt_int(t, "PersistentIDLSB", 0), hex);
                 lua_pushstring(ls, hex); lua_setfield(ls, -2, "uuid");
                 lua_pushinteger(ls, (int)nbt_int(t, "chunkX", 0)); lua_setfield(ls, -2, "cx");
                 lua_pushinteger(ls, (int)nbt_int(t, "chunkZ", 0)); lua_setfield(ls, -2, "cz");
@@ -898,8 +883,8 @@ static int g_forced_n;
 /* the file and g_forced are the server thread's and vanilla's file IO thread's (the hook): a lock of their own, not
  * mods_lock, which the server thread holds while the layer waits for that thread at a world's unload */
 static volatile int g_forced_spin;
-static void forced_lock(void) { while (__sync_lock_test_and_set(&g_forced_spin, 1)) plat_sleep_ms(1); }
-static void forced_unlock(void) { __sync_lock_release(&g_forced_spin); }
+static void forced_lock(void) { while (sc_sync_lock_test_and_set(&g_forced_spin, 1)) plat_sleep_ms(1); }
+static void forced_unlock(void) { sc_sync_lock_release(&g_forced_spin); }
 
 static int forced_owner(const Nbt *lua, const char *mod) {
     const Nbt *o = nbt_get(lua, "Owners");
@@ -1013,7 +998,7 @@ static int l_forced_write(lua_State *ls) {
             int64_t most, least;
             if (type == 1) {
                 /* an entity ticket is written only with its entity (saveWorld: tick.entity != null) */
-                if (hex_uuid(tstr(ls, -1, "uuid", ""), &most, &least)) {
+                if (uuid_parse_hex32(tstr(ls, -1, "uuid", ""), &most, &least)) {
                     nbt_set_int(t, TAG_INT, "chunkX", (int)tnum(ls, -1, "cx", 0));
                     nbt_set_int(t, TAG_INT, "chunkZ", (int)tnum(ls, -1, "cz", 0));
                     nbt_set_int(t, TAG_LONG, "PersistentIDMSB", most);
@@ -1066,11 +1051,6 @@ typedef struct { Player *p; int dim; int dead; } FakeRef;
 static FakeRef *g_fakes[MAX_FAKES];
 static int g_fake_count;
 
-int modlua_is_fake_player(const Entity *e) {
-    for (int i = 0; i < g_fake_count; i++) if (g_fakes[i] && !g_fakes[i]->dead && &g_fakes[i]->p->e == e) return 1;
-    return 0;
-}
-
 /* EntityPlayerMP's constructor as FakePlayer makes it: in the world, not in its entity list */
 static Player *fake_new(World *w, const char *name, int64_t most, int64_t least) {
     Player *p = xcalloc(1, sizeof *p);
@@ -1106,7 +1086,7 @@ static int l_fake_player(lua_State *ls) {
     int64_t most, least;
     World *w = server_world(dim);
     if (!w) return luaL_error(ls, "dimension %d is not loaded on the server", dim);
-    if (!hex_uuid(luaL_checkstring(ls, 3), &most, &least)) return luaL_error(ls, "a UUID of 32 hex digits");
+    if (!uuid_parse_hex32(luaL_checkstring(ls, 3), &most, &least)) return luaL_error(ls, "a UUID of 32 hex digits");
     FakeRef *f = NULL;
     for (int i = 0; i < g_fake_count && !f; i++)
         if (g_fakes[i] && !g_fakes[i]->dead && g_fakes[i]->dim == dim && g_fakes[i]->p->e.uuid_most == most && g_fakes[i]->p->e.uuid_least == least)
@@ -1151,7 +1131,13 @@ static void fake_world_listener(void *ctx, ModEvent *ev) {
 }
 
 static int l_fp_name(lua_State *ls) { lua_pushstring(ls, check_fake(ls)->p->e.custom_name); return 1; }
-static int l_fp_uuid(lua_State *ls) { char hex[33]; uuid_hex(&check_fake(ls)->p->e, hex); lua_pushstring(ls, hex); return 1; }
+static int l_fp_uuid(lua_State *ls) {
+    const Entity *e = &check_fake(ls)->p->e;
+    char hex[33];
+    uuid_format_hex32(e->uuid_most, e->uuid_least, hex);
+    lua_pushstring(ls, hex);
+    return 1;
+}
 static int l_fp_dimension(lua_State *ls) { lua_pushinteger(ls, check_fake(ls)->dim); return 1; }
 
 /* fp:set_position(x, y, z [, yaw, pitch]): where it stands and looks (a machine faces the block it works on) */
@@ -1438,24 +1424,6 @@ static int l_regids_hook(lua_State *ls) {
 /* ================================================================== loot (loot.c's hooks) */
 static int g_loot_on;
 
-static void push_jval(lua_State *ls, const JVal *v, int depth) {
-    if (!v || depth > 32) { lua_pushnil(ls); return; }
-    switch (v->type) {
-    case J_BOOL: lua_pushboolean(ls, v->boolean); break;
-    case J_NUM: lua_pushnumber(ls, v->num); break;
-    case J_STR: lua_pushstring(ls, v->str ? v->str : ""); break;
-    case J_ARR:
-        lua_createtable(ls, v->count, 0);
-        for (int i = 0; i < v->count; i++) { push_jval(ls, v->items[i], depth + 1); lua_rawseti(ls, -2, i + 1); }
-        break;
-    case J_OBJ:
-        lua_createtable(ls, 0, v->count);
-        for (int i = 0; i < v->count; i++) if (v->keys[i]) { push_jval(ls, v->items[i], depth + 1); lua_setfield(ls, -2, v->keys[i]); }
-        break;
-    default: lua_pushnil(ls); break;
-    }
-}
-
 static void push_loot_ctx(lua_State *ls, const LootCtx *c) {
     lua_createtable(ls, 0, 5);
     if (c) {
@@ -1475,7 +1443,7 @@ static int loot_function(const char *name, const JVal *f, ItemStack *st, JRandom
     mods_lock();
     if (glue_fn("loot_function")) {
         lua_pushstring(L, name);
-        push_jval(L, f, 0);
+        modlua_push_jval(L, f, 32);
         if (validate) { glue_call(2, 1); r = lua_toboolean(L, -1); }
         else {
             push_stack(L, st);
@@ -1498,7 +1466,7 @@ static int loot_condition(const char *name, const JVal *c, JRandom *rand, const 
     mods_lock();
     if (glue_fn("loot_condition")) {
         lua_pushstring(L, name);
-        push_jval(L, c, 0);
+        modlua_push_jval(L, c, 32);
         if (validate) glue_call(2, 1);
         else {
             push_rand(L, rand);
@@ -1587,34 +1555,32 @@ static int l_loot_loads(lua_State *ls) { lua_pushboolean(ls, loot_table_loads(lu
 /* ================================================================== what the other parts share (mod_lua_internal.h) */
 int  modlua_glue_fn(const char *name) { return glue_fn(name); }
 int  modlua_glue_call(int nargs, int nres) { return glue_call(nargs, nres); }
-void modlua_push_nbt_view(lua_State *ls, Nbt *n) { push_view(ls, n); }
-Nbt *modlua_check_nbt_view(lua_State *ls, int idx) { return check_view(ls, idx); }
 void modlua_nbt_views_expire(void) { views_expire(); }
 void modlua_push_stack(lua_State *ls, const ItemStack *s) { push_stack(ls, s); }
 ItemStack modlua_to_stack(lua_State *ls, int idx) { return to_stack(ls, idx); }
-void modlua_push_random(lua_State *ls, void *jrandom) { push_rand(ls, (JRandom *)jrandom); }
 World *modlua_server_world(int dim) { return server_world(dim); }
 
 /* ================================================================== install */
 
 #include "mod_lua_sys_lua.inc"   /* MOD_LUA_SYS_LUA, MOD_LUA_FLUID_LUA, MOD_LUA_GUI_LUA, MOD_LUA_STRUCT_LUA: the .lua files */
 
+/* a .lua file as compiled in: pieces of at most C99's 4095-character string literal (tools/gen/lua2inc.sh), handed
+ * to lua_load one after the other */
+static const char *pieces_read(lua_State *ls, void *ud, size_t *size) {
+    const char *const **p = ud;
+    (void)ls;
+    if (!**p) { *size = 0; return NULL; }
+    *size = strlen(**p);
+    return *(*p)++;
+}
+static int load_pieces(const char *const *src, const char *name) { return lua_load(L, pieces_read, (void *)&src, name); }
+
 /* one of the other parts, run with the glue's table (at the top of the stack), to which it adds */
-static void load_part(const char *src, size_t len, const char *name) {
-    if (luaL_loadbuffer(L, src, len, name) != 0) { log_warn("mods: %s", lua_tostring(L, -1)); lua_pop(L, 1); return; }
+static void load_part(const char *const *src, const char *name) {
+    if (load_pieces(src, name) != 0) { log_warn("mods: %s", lua_tostring(L, -1)); lua_pop(L, 1); return; }
     lua_pushvalue(L, -2);
     if (lua_pcall(L, 1, 0, 0) != 0) { log_warn("mods: %s", lua_tostring(L, -1)); lua_pop(L, 1); }
 }
-
-static void set_fns(lua_State *ls, const luaL_Reg *r) { for (; r->name; r++) { lua_pushcfunction(ls, r->func); lua_setfield(ls, -2, r->name); } }
-
-/* mod_lua_fluid.c, mod_lua_gui.c, mod_lua_struct.c add their primitives to __sys (at the top of the stack) */
-void modlua_fluid_sys(lua_State *ls);
-void modlua_gui_sys(lua_State *ls);
-void modlua_struct_sys(lua_State *ls);
-void modlua_fluid_close(void);
-void modlua_gui_close(void);
-void modlua_struct_close(void);
 
 void modlua_sys_open(void) {
     static const luaL_Reg SYS[] = {
@@ -1658,9 +1624,9 @@ void modlua_sys_open(void) {
     luaL_newmetatable(L, "sc.sys.fakeplayer");
     lua_newtable(L); set_fns(L, FAKE_M); lua_setfield(L, -2, "__index");
     lua_pop(L, 1);
-    luaL_newmetatable(L, "sc.sys.random");
+    luaL_newmetatable(L, RAND_MT);
     lua_newtable(L); set_fns(L, RAND_M); lua_setfield(L, -2, "__index");
-    lua_pop(L, 1);
+    lua_setfield(L, LUA_REGISTRYINDEX, "sc.struct.random");   /* mod_lua_struct.c's own name for it, kept */
 
     lua_newtable(L);
     set_fns(L, SYS);
@@ -1670,7 +1636,7 @@ void modlua_sys_open(void) {
     lua_pushvalue(L, -1);
     reg_set(&K_SYS);
     /* the glue: mod_lua_sys.lua(__sys, sc) returns the engine's way in */
-    if (luaL_loadbuffer(L, MOD_LUA_SYS_LUA, sizeof MOD_LUA_SYS_LUA - 1, "=mod_lua_sys.lua") != 0) {
+    if (load_pieces(MOD_LUA_SYS_LUA, "=mod_lua_sys.lua") != 0) {
         log_warn("mods: mod_lua_sys.lua: %s", lua_tostring(L, -1));
         lua_pop(L, 2);
         return;
@@ -1682,9 +1648,9 @@ void modlua_sys_open(void) {
         lua_pop(L, 1);
         return;
     }
-    load_part(MOD_LUA_FLUID_LUA, sizeof MOD_LUA_FLUID_LUA - 1, "=mod_lua_fluid.lua");
-    load_part(MOD_LUA_GUI_LUA, sizeof MOD_LUA_GUI_LUA - 1, "=mod_lua_gui.lua");
-    load_part(MOD_LUA_STRUCT_LUA, sizeof MOD_LUA_STRUCT_LUA - 1, "=mod_lua_struct.lua");
+    load_part(MOD_LUA_FLUID_LUA, "=mod_lua_fluid.lua");
+    load_part(MOD_LUA_GUI_LUA, "=mod_lua_gui.lua");
+    load_part(MOD_LUA_STRUCT_LUA, "=mod_lua_struct.lua");
     reg_set(&K_GLUE);
     mods_listen(MOD_EV_WORLD_LOAD, MOD_PRIO_HIGH, 1, world_listener, NULL);
     mods_listen(MOD_EV_WORLD_SAVE, MOD_PRIO_LOW, 1, world_listener, NULL);

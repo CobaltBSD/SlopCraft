@@ -44,6 +44,7 @@
  * so this is a supported configuration and not an error - see the Makefile's REQUIRE fragment. */
 int  modlua_available(void) { return 0; }
 int  modlua_open(void) { return 0; }
+long modlua_memory_kb(void) { return 0; }
 void modlua_close(void) {}
 int  modlua_run(const char *mod_id, const char *chunkname, const char *src, size_t len, const char **err) {
     (void)mod_id; (void)chunkname; (void)src; (void)len;
@@ -101,6 +102,9 @@ void modlua_entity_tracking(const char *mod_id, const char *name, struct Entity 
 #include <lua.h>
 #include <lualib.h>
 #include "mod_lua_internal.h"
+#include "blocks_internal.h"
+#include "server_internal.h"
+#include "entity_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,7 +164,9 @@ static const char *const EVENT_NAMES[MOD_EV_COUNT] = {
     /* [luagui] */
     "gui_action_pre", "gui_action_post", "render_world_last", "init_map_gen", "force_chunk", "unforce_chunk",
     /* [luasys] */
-    "fluid_motion", "fluid_filling", "fluid_draining", "fluid_spilled"
+    "fluid_motion", "fluid_filling", "fluid_draining", "fluid_spilled",
+    /* portal.h */
+    "portal_cross"
 };
 /* every event has a name: a new MOD_EV_* without one fails to compile here rather than crash sc.on */
 typedef char event_names_complete[sizeof EVENT_NAMES / sizeof EVENT_NAMES[0] == MOD_EV_COUNT ? 1 : -1];
@@ -330,7 +336,7 @@ static void client_ops_run(void *ctx, ModEvent *ev) {
  * work a frame), and the lock is only tried: while the server is in the middle of a tick the queue waits for the
  * next frame rather than the frame for the tick. */
 void modlua_client_frame(void) {
-    if (!__atomic_load_n(&g_client_op_count, __ATOMIC_RELAXED) || on_server_thread()) return;
+    if (!sc_atomic_load_n(&g_client_op_count, SC_ATOMIC_RELAXED) || on_server_thread()) return;
     if (!mods_lock_try()) return;
     if (g_client_op_count) client_ops_run_locked();
     mods_unlock();
@@ -632,7 +638,8 @@ static int l_item_register(lua_State *ls) {
 
 /* need_world: defined with the rest of sc.world, below */
 
-static int l_entity_register(lua_State *ls) {
+/* sc.entities.register's definition (mod_lua_mob.c's, which is the one registered, takes a model and AI first) */
+int modlua_l_entity_register(lua_State *ls) {
     ModEntityDef d;
     const char *err = NULL, *s;
     if (!g_loading) return luaL_error(ls, "entities can only be registered while the mod loads");
@@ -1080,7 +1087,8 @@ static int l_dimension_id(lua_State *ls) {
     return 1;
 }
 
-static int l_gui_register(lua_State *ls) {
+/* sc.gui.register (mod_lua_ent.c's, which is the one registered, keeps the definition for server windows too) */
+int modlua_l_gui_register(lua_State *ls) {
     ModGuiDef d;
     const char *err = NULL;
     if (!g_loading) return luaL_error(ls, "screens can only be registered while the mod loads");
@@ -1111,11 +1119,11 @@ static int l_gui_register(lua_State *ls) {
 }
 
 /* sc.gui.open("name"): EntityPlayer.openGui on the client side - the screen shown there and nowhere else. With a
- * player named, or from server code, mod_lua_ent.c's wrapper (l_gui_open there) opens it as a server window for that
- * player instead, remote or the host, which is FML's openGui for an EntityPlayerMP; this is what it falls back to.
- * Refused outside a callback for the same reason sc.world is: that is when we are certainly on the game thread with
- * a world open. */
-static int l_gui_open(lua_State *ls) {
+ * player named, or from server code, mod_lua_ent.c's (modlua_ent_l_gui_open, the one registered) opens it as a server
+ * window for that player instead, remote or the host, which is FML's openGui for an EntityPlayerMP; this is what it
+ * falls back to. Refused outside a callback for the same reason sc.world is: that is when we are certainly on the game
+ * thread with a world open. */
+int modlua_l_gui_open(lua_State *ls) {
     const char *name = luaL_checkstring(ls, 1);
     const ModGuiDef *d;
     if (g_loading) return luaL_error(ls, "sc.gui.open cannot be called while the mod loads: there is no world yet");
@@ -1219,29 +1227,6 @@ static int l_creative_tab(lua_State *ls) {
  * function that takes an optional trailing dimension uses the world the event being handled belongs to when it
  * is left out, and the overworld outside any event (a scheduled task, a command run from the console). */
 
-World *sv_world(int dim);                                    /* server_net.c */
-int server_is_running(void);
-int potion_id_by_name(const char *n);                        /* potion.c */
-int potion_lookup(const char *n, int *id);                   /* potion.c: a mod's potion (id 0 too) */
-void entity_add_potion(Entity *e, int potion, int duration, int amplifier, int ambient, int particles);
-int player_inv_add_stack(Player *p, ItemStack *st);          /* player.c */
-void world_spawn_item(World *w, double x, double y, double z, ItemStack stack);
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
-void world_play_sound(World *w, Entity *except, double x, double y, double z, const char *sound, int category, float volume, float pitch);
-int world_get_height(World *w, int x, int z);
-int world_get_biome(World *w, int x, int z);
-int world_get_light(World *w, int x, int y, int z, int check_neighbors);
-Entity *world_spawn_mob_at(World *w, const char *name, double x, double y, double z);
-void entity_set_location_and_angles(Entity *e, double x, double y, double z, float yaw, float pitch);
-int entity_attack(Entity *e, int source, float amount);
-void entity_heal(Entity *e, float amount);
-const char *gen_biome_name(int id);
-void sv_change_dimension(ServerPlayer *sp, int dim);
-void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place);
-void sv_set_player_location(ServerPlayer *sp, double x, double y, double z, float yaw, float pitch, int flags);
-void sv_send_chat_text(ServerPlayer *sp, const char *formatted, int type);
-void sv_player_set_game_type(ServerPlayer *sp, int gt);
-int commands_execute_console_in(Game *g, World *w, const char *line);
 extern int (*g_mods_command_hook)(const char *name, const char *sender, Entity *who, World *w, int perm, int argc,
                                   char **argv, void (*reply)(void *ctx, const char *text), void *ctx);
 
@@ -1291,6 +1276,8 @@ void push_entity(lua_State *ls, Entity *e) {
     lua_pushnumber(ls, e->motionX); lua_setfield(ls, -2, "motion_x");
     lua_pushnumber(ls, e->motionY); lua_setfield(ls, -2, "motion_y");
     lua_pushnumber(ls, e->motionZ); lua_setfield(ls, -2, "motion_z");
+    lua_pushnumber(ls, e->rotationYaw); lua_setfield(ls, -2, "yaw");
+    lua_pushnumber(ls, e->rotationPitch); lua_setfield(ls, -2, "pitch");
     lua_pushinteger(ls, e->world ? e->world->dimension : e->dimension); lua_setfield(ls, -2, "dimension");
     lua_pushnumber(ls, e->health); lua_setfield(ls, -2, "health");
     lua_pushboolean(ls, e->isDead); lua_setfield(ls, -2, "dead");
@@ -2289,10 +2276,6 @@ static int l_ent_near(lua_State *ls) {
 /* sc.entities.damage(id, amount [, dim [, type [, attacker id]]]) -> whether it took the hit: attackEntityFrom
  * with DamageSource.GENERIC, one of vanilla's named sources ("inFire", "lava", "fall", "magic", ...) or, given an
  * attacker, causeMobDamage / causePlayerDamage */
-DamageSource ds_generic(int type);
-DamageSource ds_mob(Entity *mob);
-DamageSource ds_player(Entity *player);
-
 static int l_ent_damage(lua_State *ls) {
     Entity *e = arg_entity(ls, 1, 3);
     float amount = (float)luaL_checknumber(ls, 2);
@@ -2408,6 +2391,24 @@ static int l_player_get(lua_State *ls) {
     lua_pushboolean(ls, p->e.sneaking); lua_setfield(ls, -2, "sneaking");
     push_item_name(ls, stack_empty(&p->main[p->current_item]) ? NULL : item_by_id(p->main[p->current_item].id));
     lua_setfield(ls, -2, "held");
+    /* [bodies] where the player looks (degrees, Minecraft's: yaw 0 south, pitch down positive) */
+    lua_pushnumber(ls, p->e.rotationYaw); lua_setfield(ls, -2, "yaw");
+    lua_pushnumber(ls, p->e.rotationPitch); lua_setfield(ls, -2, "pitch");
+    return 1;
+}
+
+/* [bodies] sc.players.take_held(name [, "off_hand" [, count]]) -> how many were taken: ItemStack.shrink on the stack in
+ * the hand, as an item that places something (a boat, a minecart) uses itself up - nothing in creative mode */
+static int l_player_take_held(lua_State *ls) {
+    Player *p = arg_player(ls, 1, NULL);
+    int off = lua_isstring(ls, 2) && !strcmp(lua_tostring(ls, 2), "off_hand");
+    int n = (int)luaL_optnumber(ls, 3, 1);
+    ItemStack *st = off ? &p->offhand : &p->main[p->current_item];
+    if (p->game_type == 1 || stack_empty(st) || n <= 0) { lua_pushinteger(ls, 0); return 1; }
+    if (n > st->count) n = st->count;
+    st->count -= n;
+    if (st->count <= 0) stack_free(st);
+    lua_pushinteger(ls, n);
     return 1;
 }
 
@@ -2712,6 +2713,7 @@ static void register_more_api(void) {
     static const luaL_Reg PLAYERS[] = {
         {"list", l_players_list}, {"get", l_player_get}, {"give", l_player_give}, {"message", l_player_message},
         {"teleport", l_player_teleport}, {"set_game_mode", l_player_game_mode}, {"inventory", l_player_inventory},
+        {"take_held", l_player_take_held},   /* [bodies] */
         {NULL, NULL}
     };
     static const luaL_Reg WORLD[] = {
@@ -2750,17 +2752,17 @@ static void register_more_api(void) {
     lua_pushcfunction(L, l_config_save); lua_setfield(L, -2, "save");
     lua_setfield(L, -2, "config");
     lua_newtable(L);
-    for (const luaL_Reg *r = ENTITIES; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, ENTITIES);
     lua_getfield(L, -2, "entities");                  /* keep sc.entities.register */
     lua_getfield(L, -1, "register");
     lua_setfield(L, -3, "register");
     lua_pop(L, 1);
     lua_setfield(L, -2, "entities");
     lua_newtable(L);
-    for (const luaL_Reg *r = PLAYERS; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, PLAYERS);
     lua_setfield(L, -2, "players");
     lua_getfield(L, -1, "world");
-    for (const luaL_Reg *r = WORLD; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, WORLD);
     lua_pop(L, 1);
     lua_newtable(L);
     lua_pushcfunction(L, l_net_register); lua_setfield(L, -2, "register");
@@ -2959,6 +2961,15 @@ static lua_State *lua_state_new_guarded(void) {
 }
 #endif /* __OpenBSD__ */
 
+/* the script op "mem": what the Lua heap holds, under the bus lock (the server's thread may be running Lua) */
+long modlua_memory_kb(void) {
+    if (!L) return 0;
+    mods_lock();
+    long kb = (long)lua_gc(L, LUA_GCCOUNT, 0);
+    mods_unlock();
+    return kb;
+}
+
 int modlua_open(void) {
     static int refused;                  /* a runtime that faulted once is not asked a second time */
     if (L) return 1;
@@ -2976,7 +2987,7 @@ int modlua_open(void) {
 
     /* sc.* */
     lua_newtable(L);
-    for (const luaL_Reg *r = SC_FUNCS; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, SC_FUNCS);
     lua_newtable(L);
     lua_pushcfunction(L, l_block_register);
     lua_setfield(L, -2, "register");
@@ -2990,7 +3001,7 @@ int modlua_open(void) {
     lua_setfield(L, -2, "tab");
     lua_setfield(L, -2, "creative");
     lua_newtable(L);
-    lua_pushcfunction(L, l_entity_register);
+    lua_pushcfunction(L, modlua_mob_l_entity_register);   /* models and AI, then modlua_l_entity_register */
     lua_setfield(L, -2, "register");
     lua_setfield(L, -2, "entities");
     lua_newtable(L);
@@ -3000,9 +3011,10 @@ int modlua_open(void) {
     lua_setfield(L, -2, "id");
     lua_setfield(L, -2, "dimensions");
     lua_newtable(L);
-    lua_pushcfunction(L, l_gui_register);
+    /* mod_lua_ent.c's: server windows, then modlua_l_gui_register / modlua_l_gui_open */
+    lua_pushcfunction(L, modlua_ent_l_gui_register);
     lua_setfield(L, -2, "register");
-    lua_pushcfunction(L, l_gui_open);
+    lua_pushcfunction(L, modlua_ent_l_gui_open);
     lua_setfield(L, -2, "open");
     lua_setfield(L, -2, "gui");
     lua_newtable(L);
@@ -3010,7 +3022,7 @@ int modlua_open(void) {
     lua_setfield(L, -2, "change_dimension");
     lua_setfield(L, -2, "player");
     lua_newtable(L);
-    for (const luaL_Reg *r = SC_WORLD; r->name; r++) { lua_pushcfunction(L, r->func); lua_setfield(L, -2, r->name); }
+    set_fns(L, SC_WORLD);
     lua_setfield(L, -2, "world");
     lua_pushstring(L, "1.12.2");
     lua_setfield(L, -2, "mc_version");
@@ -3053,6 +3065,7 @@ int modlua_open(void) {
     register_more_api();
     modlua_ext_open();
     modlua_reg_open();     /* luareg: mod_lua_reg.c */
+    modlua_portal_open();  /* portal.h: mod_lua_portal.c */
     return 1;
 }
 
@@ -3060,6 +3073,7 @@ void modlua_close(void) {
     if (!L) return;
     modlua_ext_close();
     modlua_reg_close();    /* luareg */
+    modlua_portal_close(); /* portal.h */
     g_mods_command_hook = NULL;
     g_mods_command_owner_hook = NULL;
     g_mods_command_names_hook = NULL;          /* [luaevents] */
@@ -3096,8 +3110,9 @@ void modlua_close(void) {
  *
  * The three ways around a view are closed with it: getfenv(0) or getfenv of a C function answers the caller's own
  * environment rather than the state's real globals, and a chunk made by load / loadstring runs in the environment of
- * the code that made it (in plain Lua 5.1 it would run in the real globals). pairs(sc) on a proxy lists nothing -
- * LuaJIT has no __pairs - so a mod that wants the names asks for the documented ones. */
+ * the code that made it (in plain Lua 5.1 it would run in the real globals). pairs(sc) on a proxy walks the real
+ * table's keys with the values the proxy reads: LuaJIT's own pairs has no __pairs, so the state's pairs is replaced
+ * by Lua 5.2's, which honours it (l_proxy_next, below). */
 static const char K_VIEWS = 0;      /* the mod's proxies: real table -> proxy, while one view is built */
 static const char *const SHARED_LIBS[] = {"sc", "string", "table", "math", "bit", "coroutine", "os", "jit", NULL};
 
@@ -3361,8 +3376,6 @@ void modlua_lifecycle(const char *phase) {
 }
 
 /* ---------------------------------------------------------------- dispatch */
-
-Nbt *nbt_clone(const Nbt *t);   /* item.c */
 
 /* A stack crosses as {item = "mod:name", count, damage}, with the index it had in the event's list (_i) so that a
  * stack a listener leaves alone keeps its tag */
@@ -3833,6 +3846,11 @@ static const char *const MAP_GENS[] = {"cave", "mineshaft", "nether_bridge", "ne
 /* the [luaevents] events' fields (mods.h names what each carries) */
 static void push_event_luaevents(ModEvent *ev) {
     switch (ev->type) {
+    case MOD_EV_PORTAL_CROSS:
+        /* portal.h: the portal and where the entity's eye or centre was before it; where it is now is e.entity's */
+        set_int("portal", ev->i0);
+        set_num("from_x", ev->d0); set_num("from_y", ev->d1); set_num("from_z", ev->d2);
+        break;
     case MOD_EV_PLAYER_TICK:
         set_str("phase", ev->i0 ? "end" : "start");
         set_str("side", ev->w && ev->w->is_remote ? "client" : "server");

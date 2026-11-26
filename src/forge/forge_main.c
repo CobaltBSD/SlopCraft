@@ -15,7 +15,7 @@
  * Settings live in <gamedir>/slopcraft-forge.txt, one "key=value" per line (# comments, blank lines ignored):
  *
  *   enabled=0                    do not start Java at all
- *   javaHome=/usr/local/jdk-17   use this JDK rather than searching
+ *   javaHome=/usr/local/jdk-1.8.0   use this Java 8 rather than searching (the layer runs on Java 8 only)
  *   jar=/path/slopcraft-forge.jar   the API shim, if it is not next to the executable
  *   jvmArgs=-Xmx1G -Dfoo=bar     extra JVM options, space separated
  */
@@ -38,8 +38,8 @@ extern char g_jvm_java_version[64];   /* mods.c (mods.h): the F3 screen's "Java:
 /* HotSpot's code cache is memory that is writable and executable at once, which OpenBSD's W^X allows only to a
  * process whose executable carries PT_OPENBSD_WXNEEDED (and which the kernel then runs only from a file system
  * mounted wxallowed). Without it the JVM fails with "Could not reserve enough space for code cache" - and HotSpot
- * ends the whole process when it fails to initialise, so the game would go with it. make forge links the client
- * with -z wxneeded on OpenBSD (tools/gen/jvmlink.sh); a client linked some other way is asked here, first.
+ * ends the whole process when it fails to initialise, so the game would go with it. A build with the layer in links
+ * the client with -z wxneeded on OpenBSD (tools/gen/jvmlink.sh); a client linked some other way is asked here, first.
  * dl_iterate_phdr reports the executable first, and the callback stops there. */
 static int exe_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
@@ -98,8 +98,6 @@ static void settings_load(struct settings *s, const char *gamedir) {
 
 /* ------------------------------------------------------------------ is there anything to load? */
 
-/* True when <gamedir>/mods holds at least one .jar or .zip. Starting a JVM takes a good fraction of a second and
- * 30-odd megabytes, so a FORGE=1 build that finds no mods never pays for one. */
 /* Whether a jar names an entry: its central directory holds every entry's name, uncompressed, at the end of the
  * file, so a byte search over the tail finds it without inflating anything. */
 static int jar_has_entry(const char *jar, const char *entry) {
@@ -121,6 +119,14 @@ static int jar_has_entry(const char *jar, const char *entry) {
     return found;
 }
 
+/* one file of mods/: a .jar or .zip, which the layer loads */
+static int mod_file(const char *name) {
+    const char *dot = strrchr(name, '.');
+    return dot && (!strcmp(dot, ".jar") || !strcmp(dot, ".zip"));
+}
+
+/* True when <gamedir>/mods holds at least one .jar or .zip. Starting a JVM takes a good fraction of a second and
+ * 30-odd megabytes, so a FORGE=1 build that finds no mods never pays for one. */
 static int mods_present(const char *gamedir) {
     char dir[1200];
     snprintf(dir, sizeof dir, "%s/mods", gamedir);
@@ -132,18 +138,15 @@ static int mods_present(const char *gamedir) {
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
-        const char *dot = strrchr(fd.cFileName, '.');
-        if (dot && (!strcmp(dot, ".jar") || !strcmp(dot, ".zip"))) found = 1;
-    } while (!found && FindNextFileA(h, &fd));
+        if (mod_file(fd.cFileName)) found = 1;
+    } while (FindNextFileA(h, &fd));
     FindClose(h);
 #else
     DIR *d = opendir(dir);
     if (!d) return 0;
     struct dirent *e;
-    while (!found && (e = readdir(d))) {
-        const char *dot = strrchr(e->d_name, '.');
-        if (dot && (!strcmp(dot, ".jar") || !strcmp(dot, ".zip"))) found = 1;
-    }
+    while ((e = readdir(d)))
+        if (mod_file(e->d_name)) found = 1;
     closedir(d);
 #endif
     return found;
@@ -202,8 +205,8 @@ static jint JNICALL n_progress(JNIEnv *env, jclass cls, jint op, jint bar, jstri
 }
 
 static const JNINativeMethod g_natives[] = {
-    {(char *)"log", (char *)"(ILjava/lang/String;)V", (void *)(void (*)(void))n_log},
-    {(char *)"gameVersion", (char *)"()Ljava/lang/String;", (void *)(void (*)(void))n_game_version},
+    {(char *)"log", (char *)"(ILjava/lang/String;)V", (void *)(uintptr_t)(void (*)(void))n_log},
+    {(char *)"gameVersion", (char *)"()Ljava/lang/String;", (void *)(uintptr_t)(void (*)(void))n_game_version},
 };
 
 /* A transformer of the game class loader's (LaunchClassLoader.registerTransformer), put in before the layer loads a
@@ -234,7 +237,7 @@ static int register_natives(JNIEnv *env) {
         /* the progress bars on their own: a shim from before them has no Native.progress and still loads (its
          * ProgressManager then draws nothing) */
         static const JNINativeMethod progress[] = {
-            {(char *)"progress", (char *)"(IILjava/lang/String;I)I", (void *)(void (*)(void))n_progress},
+            {(char *)"progress", (char *)"(IILjava/lang/String;I)I", (void *)(uintptr_t)(void (*)(void))n_progress},
         };
         if ((*env)->RegisterNatives(env, c, progress, 1) != JNI_OK) (*env)->ExceptionClear(env);
     }
@@ -302,16 +305,17 @@ int forge_boot(const char *root, const char *gamedir) {
     char home[1024], lib[1200];
     if (!fj_find_java(s.java_home, root, home, sizeof home, lib, sizeof lib)) {
         snprintf(g_status, sizeof g_status,
-                 "no Java on this machine; install a JRE, or set javaHome in %s/slopcraft-forge.txt", gamedir);
-        log_warn("forge: there are mods in %s/mods but no Java; set javaHome in slopcraft-forge.txt or JAVA_HOME", gamedir);
+                 "no Java 8 on this machine; install a Java 8 JRE, or set javaHome in %s/slopcraft-forge.txt", gamedir);
+        log_warn("forge: there are mods in %s/mods but no Java 8 (the only Java the layer runs on); set javaHome in "
+                 "slopcraft-forge.txt or JAVA_HOME", gamedir);
         return -1;
     }
 #ifdef __OpenBSD__
     if (!exe_wxneeded()) {
         snprintf(g_status, sizeof g_status,
-                 "this client was not linked for a JVM (OpenBSD W^X); build it with \"make forge\"");
+                 "this client was not linked for a JVM (OpenBSD W^X); build it again with the layer in (make FORGE=yes)");
         log_warn("forge: this executable has no PT_OPENBSD_WXNEEDED, so OpenBSD would refuse the JVM its code cache "
-                 "and the JVM would end the game; build the client with \"make forge\" (it links -z wxneeded) and run it "
+                 "and the JVM would end the game; build the client again with \"make FORGE=yes\" (it links -z wxneeded) and run it "
                  "from a file system mounted wxallowed. The game runs unmodded");
         return -1;
     }
@@ -366,7 +370,7 @@ int forge_boot(const char *root, const char *gamedir) {
     }
     JNIEnv *env = fj_env;
     {
-        /* which Java this is: Java 8 and every later one run the layer, and a log that does not say which is no use.
+        /* which Java this is: a Java 8 (fj_start refuses any other), and its build, VM and vendor are worth a line.
          * Only JDK classes are touched, so nothing of the layer's is loaded before early_transformer below. */
         static const char *const keys[] = {"java.version", "java.vm.name", "java.vm.version", "java.vendor"};
         char val[4][128];

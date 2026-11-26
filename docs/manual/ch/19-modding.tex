@@ -65,32 +65,213 @@ and \texttt{"\#name"} constants from \src{\_constants.json}; results with \textt
 is not one, and a bad one is logged and left out, as Forge does. \src{\_factories.json} names Java classes, which a
 Lua mod has none of: its factories are \texttt{sc.recipes.condition} and \texttt{sc.recipes.factory}.
 
-Three worked examples are in \src{docs/examples/mods}: \src{examplemod} (a block and an item),
-\src{blockguard} (nothing but events) and \src{copper\_tools} (a dependency on another mod); \src{coppercraft} and
-\src{coppermagic} go through the rest of the API, and \src{duskwatch} through the client's, the terrain generator's
-and FML's events, a dimension's sky and clock, commands' aliases and completion, and JSON recipes. Between them
-they also show both creative-tab models: \src{examplemod} declares a tab of its own and puts its block and its
-ingot on it, and \src{copper\_tools} puts its lamp at the end of vanilla's \emph{Decoration Blocks} instead. Copy
-any of them into \src{<gamedir>/mods} and start the game, or let the Makefile do it:
-
-\begin{lstlisting}
-  make example-mods                            into 1.12.2/mods, the default game directory
-  make example-mods GAMEDIR=build/testgame     into some other one
-\end{lstlisting}
-
-That target also installs the example Forge mod when a build with a JDK has produced it
-(chapter~\ref{ch:forge}). Nothing else in the game directory is touched, and a mod is picked up on the next
-start --- there is no reload.
+Worked examples of both interfaces --- twelve Lua mods in \src{docs/examples/mods} and four Forge mods in
+\src{java/testmods} --- are described in section~\ref{sec:modding-examples}, with how to install them.
 
 The dedicated server (\src{build/slopcraft-server}) loads the Lua mods of its own directory's \src{mods} the same way,
 before its registries are made (\flag{--no-mods} leaves them out): a server and the SlopCraft clients that join it
 with the same mods have the same blocks, items and mobs under the same ids, as Forge servers and clients do, and a
 mod's blocks, screens, tile entities and mobs work for every player. \src{copperworks} is the example that shows it.
 
-With all four installed, the client shows four entries on the Mods screen, a \emph{Copper Lamp} at the end of
-vanilla's \emph{Decoration Blocks} tab, and an \emph{Example Mod} tab of its own on page 2 of the creative menu
+With all four installed, the client shows four entries on the Mods screen,
+a \emph{Copper Lamp} at the end of vanilla's \emph{Decoration Blocks} tab, and an \emph{Example Mod} tab of its own on
+page 2 of the creative menu
 holding the \emph{Block of Copper} and the \emph{Copper Ingot}. Typing \texttt{copper} into the search tab finds all
 three.
+
+Whether a mod loads is decided by whether it is in \src{<gamedir>/mods}. Copying a mod's directory, \texttt{.zip}
+or \texttt{.jar} there loads it at the next start, and taking it out unloads it; \flag{--no-mods} loads none of them.
+One file can switch a mod that is there off, for Lua and Forge mods alike: FML's own
+\src{<gamedir>/config/fmlModState.properties}, read as FML reads it (\java{Loader.disableRequestedMods}). A line
+\texttt{modid=false} switches that mod off --- it is not loaded, a mod that requires it fails for it, and the Mods
+screen lists it as DISABLED --- and \texttt{modid=true}, or deleting the line, switches it back on. The file is read
+with Java's \java{Properties} rules (\texttt{\#} and \texttt{!} comments, \texttt{=}, \texttt{:} or a space
+between key and value, the last of two lines for a key wins), and only \texttt{true}, in any case, means on. The
+Forge layer also reads the JVM system property \texttt{fml.modStates} over it, for Forge mods
+(chapter~\ref{ch:forge}).
+
+\subsection{The example mods}
+\label{sec:modding-examples}
+
+Sixteen worked examples of SlopCraft's two modding interfaces come with the source. Twelve are Lua mods and live in
+\src{docs/examples/mods}; the other four are Forge mods and live in \src{java/testmods}, because they have to be
+compiled (a plain \texttt{make} builds them into \src{build/testmods} when it finds a JDK). None of them is in a
+\src{mods} folder, so none of them loads until it is copied into one.
+
+\begin{longtable}{@{}p{0.17\linewidth}p{0.08\linewidth}p{0.69\linewidth}@{}}
+\toprule
+\textbf{Mod} & \textbf{Kind} & \textbf{What it shows} \\
+\midrule
+\endhead
+\src{examplemod} & Lua & the smallest complete mod: a block and an item, with their textures, generated models and
+                          translated names, on a creative tab of the mod's own \\
+\src{blockguard} & Lua & nothing but the event bus: cancelling a block break, reacting to a place, greeting a player,
+                          rewriting chat, counting ticks \\
+\src{copper\_tools} & Lua & dependencies: it declares \src{examplemod} as required and \src{blockguard} as
+                          optional, drops another mod's item, and puts its block on one of \emph{vanilla's} creative
+                          tabs \\
+\src{coppercraft} & Lua & all four registries at once: items and a block, a mob, a dimension of its own and a screen,
+                          tied together by a wand; the rest of the API --- recipes over the ore dictionary, smelting,
+                          ore in the world, a config file, a \texttt{/copper} command, events, the scheduler and a
+                          network round trip; and what Forge has beyond its registries --- a lamp with block states and
+                          behaviour, a beacon tile entity that ticks, saves, syncs and draws, a capability, a key
+                          binding (K) over a channel of its own, drawing in the world and on the HUD, the Copper
+                          Islands with a chunk generator of their own (\texttt{/coppercore islands}), and a coremod
+                          (\src{core.lua}) \\
+\src{coppermagic} & Lua & Forge's registries past blocks and items: a potion with an icon, an attribute modifier and
+                          its own effect, three potion types brewed from an awkward potion, an enchantment with its own
+                          damage bonus and hit effect, the Copper Grove biome in the overworld's generator and in a
+                          dimension of its own (\texttt{/grove}), a coppersmith villager with his skin and trades, a
+                          sound event with its \src{sounds.json} and \src{.ogg} (\texttt{/zap}), advancements with
+                          Forge's conditions and a trigger of the mod's own, and Forge's \java{Configuration} over
+                          \src{config/coppermagic/coppermagic.cfg} \\
+\src{duskwatch} & Lua & the events Forge posts on the client, in the terrain generator and in FML's lifecycle, and a
+                          dimension's provider: the Dusklands of endless dusk with a sky colour, sunrise glow, fixed
+                          sun and moon and a sky renderer of their own; HUD parts held back there
+                          (\texttt{render\_overlay\_pre}), fog, camera roll and field of view; lava lakes and trees left
+                          out of their terrain; greyer grass; \texttt{/duskwatch go} (alias \texttt{/dw}, with Tab
+                          completion) and a client command \texttt{/dusksky}; JSON recipes in \src{assets/recipes}
+                          with \src{\_constants.json}, an ore ingredient, NBT and a \texttt{forge:mod\_loaded}
+                          condition, and a recipe of its own kind \\
+\src{copperworks} & Lua & blocks and mobs past the basics: a pipe of its own shape and actual states, a crate with an
+                          inventory that hoppers and comparators reach, a battery whose charge is an item stack
+                          capability, and a crab with its own model and AI tasks \\
+\src{copperflow} & Lua & Forge's systems (section~\ref{sec:modding-systems}): molten iron, a fluid with its own block
+                          and bucket; a smelter whose screen is its own shape --- the furnace's background, a flame,
+                          an arrow and a tank gauge from the machine's synced data, a button --- and whose tank fills a
+                          bucket; and a chunk loader that keeps its chunk loaded through ForgeChunkManager's tickets,
+                          across restarts \\
+\src{farsight} & Lua & render distances up to 128 chunks (\texttt{sc.view}, section~\ref{sec:modding-view}): the
+                          Video Settings slider's maximum, the view the integrated server sends and its simulation distance (the far
+                          ring's chunks sent and let go, not ticked), the far ring's reduced detail; \texttt{/farsight [n]} for its figures;
+                          the config's \texttt{max\_distance}, \texttt{distance}, \texttt{simulation\_distance} and \texttt{far\_detail} \\
+\src{distantlands} & Lua & a level-of-detail horizon far past the loaded chunks (\texttt{sc.lod}): blocky
+                          terrain in rings of 2- to 32-block cells from the client's chunks, the save and the world generator, under the
+                          terrain's fog and light; a sampler of the mod's own in the generator's place (\texttt{flat\_sampler} in its
+                          config); \texttt{/distantlands [distance|on|off]} \\
+\src{vehicles} & Lua & an engine API past Forge's (section~\ref{sec:modding-bodies}): a sedan, a pickup, a go-kart
+                          and a light propeller plane driven and flown as rigid bodies --- raycast suspension, tyres on a Pacejka curve,
+                          engines, gearboxes and brakes, wings that stall, contacts with blocks, each other and mobs, water that floats and
+                          then floods them --- with meshes built in code, seats, a cockpit and a chase camera, key bindings sent to the
+                          server, a HUD, per-tick state sync, items, a creative tab, recipes and \texttt{/vehicles} for scripts \\
+\src{noneuclid} & Lua & seamless portals and gravity regions (\S\ref{sec:modding-portals}): a shed bigger on the
+                          inside, an endless corridor and staircase, a tunnel six blocks long outside and forty inside, a hut with a
+                          different room behind each door, a mirror, rooms of low and upside-down gravity, and a Portal Wand that joins two
+                          doorways (\texttt{/neu}) \\
+\src{hellomod} & Forge & that a Forge \texttt{.jar} is discovered, constructed and driven through FML's whole
+                          lifecycle; it touches no game class, so it runs on either shim \\
+\src{coppercraft} & Forge & the same things written as a real Forge 1.12.2 mod, working in the game on the full shim
+                          (chapter~\ref{ch:forge}): its blocks, items, golem, dimension and its own
+                          \java{GuiContainer}, a ticking tile entity with a \java{TileEntitySpecialRenderer}, a key
+                          binding over a \java{SimpleNetworkWrapper}, \java{RenderWorldLastEvent} and HUD drawing, and
+                          the Copper Islands with its own \java{IChunkGenerator} and \java{ITeleporter}
+                          (\texttt{/copperdim}) \\
+\src{coretest} & Forge & a coremod: an \java{IFMLLoadingPlugin} whose \java{IClassTransformer} rewrites a method with
+                          ASM's tree API before its own \java{@Mod} class loads \\
+\src{rendertest} & Forge & drawing past \java{GlStateManager}: a \java{Framebuffer} of its own, a GL15 vertex buffer,
+                          a GL20 program, the main framebuffer's texture, the light map (\java{enableLightmap},
+                          \java{setLightmapTextureCoords}, a vertex's own light), a layer on the players' renderers, a
+                          re-skinned spider with a renderer of its own, and the player and hand render events (its
+                          source's header says what a screenshot shows) \\
+\bottomrule
+\end{longtable}
+
+\paragraph{Installing them.} A mod loads because it is in \src{<gamedir>/mods} and unloads when it is taken out
+(section~\ref{sec:mods-visible} for the one file that can switch one off). From the repository root the Makefile
+copies all of them in:
+
+\begin{lstlisting}
+  make example-mods                            into ./mods: the game directory of a game started
+                                               from the repository root
+  make example-mods GAMEDIR=build/testgame     into some other one, such as the folder you play in
+\end{lstlisting}
+
+\noindent The game directory is the directory the game is started in (or \flag{--gamedir}). The target copies each
+directory of \src{docs/examples/mods} into \src{<gamedir>/mods}, and \src{build/testmods/hellomod.jar} too when a
+build has produced it; nothing else in the game directory is touched, and the mods load the next time the game
+starts --- there is no reload. The Forge \src{coppercraft} is not installed with them: it is the Lua one's twin,
+with the same mod id, and the two would register the same names. It needs a game directory of its own, after a
+build that made the full shim (chapter~\ref{ch:forge}):
+
+\begin{lstlisting}
+  mkdir -p build/forgegame/mods && cp build/testmods/coppercraft.jar build/forgegame/mods/
+  ./build/slopcraft --gamedir build/forgegame
+\end{lstlisting}
+
+\noindent By hand it is the same thing: a Lua mod is a plain directory, and the client also takes it zipped.
+
+\begin{lstlisting}
+  cp -r docs/examples/mods/examplemod ~/mc/mods/
+  cd docs/examples/mods/examplemod && zip -r ~/mc/mods/examplemod.zip .
+\end{lstlisting}
+
+\paragraph{Checking that they loaded.} The Mods screen (section~\ref{sec:modding-mods-screen}) lists every mod that
+loaded with its version and description, and every mod that did not in red with the reason; the start-up log's
+one summary line says the same (section~\ref{sec:mods-visible}). When the count is zero, that line names the
+directory that was searched, which is usually the answer. A \texttt{.jar} nothing loaded is on the Mods screen
+too, by file name, with the reason --- a client built without the Forge layer, or one that found no Java to run it.
+
+\paragraph{What they do once they are in.}
+\begin{itemize}
+\item \src{examplemod} adds \texttt{examplemod:copper\_block} and \texttt{examplemod:copper\_ingot}, both on an
+  \emph{Example Mod} tab of its own --- page 2 of the creative menu, reached with the \texttt{>} button above the
+  window. \texttt{/give @p examplemod:copper\_ingot} works as well; mod ids start above vanilla's, so nothing is
+  displaced.
+\item \src{copper\_tools} adds \texttt{copper\_tools:copper\_lamp}, which loads only because \src{examplemod}
+  loaded first. It takes the other creative option and puts the lamp at the end of vanilla's \emph{Decoration
+  Blocks} tab instead of on a tab of its own.
+\item Whatever tab a mod item is on, the search tab finds it: \texttt{copper} brings up all three.
+\item \src{blockguard} is deliberately intrusive, because that is how an event bus can be seen working: it refuses
+  to break bedrock and obsidian, refuses to build against obsidian and greets the player who joins. It rewrites
+  chat only when asked: a message starting with \texttt{!shout } goes out in capitals.
+\item \src{coppercraft} (Lua) adds \texttt{coppercraft:copper\_ore} and two items on a \emph{Coppercraft} tab, a
+  Copper Golem (\texttt{/summon coppercraft:copper\_golem}), a flat dimension of its own, and a 3$\times$9 Copper
+  Forge screen. The copper wand ties them together: right-click a block to open the forge, sneak and right-click to
+  travel to the dimension and back. The start-up line names what it registered (\texttt{1 Lua mod(s) loaded, 0
+  failed, 0 disabled, 1 blocks, 2 items, 1 mobs, 1 dimensions, 1 screens}).
+\item \src{duskwatch} adds the Dusklands (\texttt{/duskwatch go}, and \texttt{/dw home} to come back): a flat world
+  held just past sunset under a full moon, with a band of stars of its own, violet fog and a camera that sways a
+  little; no vignette, air bubbles or boss bars are drawn there, and no lava lake or tree grows in it. Grass
+  everywhere is a shade greyer. Three glass in the crafting grid make Dusk Glass, and with \src{blockguard}
+  installed obsidian and glowstone dust make two obsidian.
+\item \src{farsight}: the render distance's maximum is 128 (the config's \texttt{max\_distance}); options.txt's
+  \texttt{renderDistance} past 32 is let in, the slider goes to 128, and past 32 chunks the far ring is
+  drawn with leaves as fast graphics draws them and without plants (\texttt{far\_detail} = \texttt{"full"}
+  keeps them). \texttt{/farsight} prints the far ring's columns, sections and walks; \texttt{/farsight 64}
+  sets the distance.
+\item \src{distantlands}: the horizon reaches 2048 blocks (the config's \texttt{distance}, \texttt{detail});
+  \texttt{/distantlands} prints its tiles, memory and where its cells came from, \texttt{/distantlands 4096}
+  moves it out, \texttt{off} and \texttt{on} switch it.
+\item \src{vehicles} adds four items on a \emph{Vehicles} tab --- the Ferro Sedan, the Haulmark Pickup, the Pebble
+  Kart and the Skylark Trainer --- each of which places its vehicle on the block it is used on. Right-click a
+  vehicle to get in, sneak to get out. The movement keys drive (W throttle, S brake and then reverse, A and D steer,
+  Space the handbrake) and fly (W and S pitch, A and D roll, Space the wheel brakes); the mod's own bindings, under
+  \emph{Vehicles} in Controls, are R and V for the throttle (the plane) or a manual gearbox's shifts, Z and X for the
+  rudder and G for the gearbox's mode. F5 switches between the chase camera and the cockpit. A HUD in the bottom
+  right corner shows the speed, gear and engine speed, or the airspeed, height, climb, throttle and a stall
+  warning. An iron ingot mends a damaged one. The plane wants about 200 blocks of flat ground to take off from. The
+  textures are drawn by \src{tools/gen/vehicles\_textures.py}.
+  end of the vehicles block
+\item \src{noneuclid}: \texttt{/neu demo} builds every one of them to the east of you (or one at a time:
+  \texttt{/neu room}, \texttt{corridor}, \texttt{stairs}, \texttt{tunnel}, \texttt{rooms}, \texttt{mirror},
+  \texttt{gravity}); walk through the doorways. \texttt{/neu wand} gives the Portal Wand: right-click a block to mark
+  a doorway, again for the second, sneak-click to remove the wand's portals. \texttt{/neu list}, \texttt{/neu info}
+  (crossings counted by \texttt{portal\_cross}), \texttt{/neu clear [kind]}.
+\item \src{hellomod} does nothing that can be seen. It logs each FML callback as it arrives and writes the sequence
+  to \src{<gamedir>/config/hellomod-stages.txt}: the order in which the Forge layer discovers, constructs and runs a
+  mod through its lifecycle, which a mod's registrations rely on (the Forge \src{coppercraft} shows those).
+\end{itemize}
+
+\paragraph{Writing one of your own.} This chapter is the reference: the manifest (\src{mod.json},
+below), the lifecycle, the sandbox and threading rules, the registry calls and the full event list. The shortest
+possible mod is a directory holding two files:
+
+\begin{lstlisting}
+  mod.json    {"id": "mymod", "name": "My Mod", "version": "1.0.0"}
+  init.lua    sc.on("ready", function() sc.log("hello") end)
+\end{lstlisting}
+
+\noindent To start from one of the examples instead, copy its directory and give the copy an \texttt{id} of its own.
 
 \subsection{Seeing what loaded}
 \label{sec:mods-visible}
@@ -99,9 +280,9 @@ A mod that loads invisibly cannot be told apart from one that failed, so the loa
 what it found. Every start prints one line naming the directory it searched, whatever the answer was:
 
 \begin{lstlisting}
-  [INFO] mods: 1.12.2/mods: 3 Lua mod(s) loaded, 0 failed, 2 blocks, 1 items
+  [INFO] mods: /home/you/mc/mods: 3 Lua mod(s) loaded, 0 failed, 0 disabled, 2 blocks, 1 items
          (main menu -> Mods for the list)
-  [INFO] mods: no Lua mods loaded: 1.12.2/mods does not exist (create it and put a
+  [INFO] mods: no Lua mods loaded: /home/you/mc/mods does not exist (create it and put a
          mod directory, .zip or .jar in it)
 \end{lstlisting}
 
@@ -111,10 +292,13 @@ directory is a Forge mod rather than a Lua one, and is left to the Forge layer (
 \subsection{The Mods screen}
 \label{sec:modding-mods-screen}
 
-The main menu has a \textbf{Mods} button beside \textbf{Minecraft Realms}, in the place Forge puts its own, and behind
+The main menu has a \textbf{Mods} button beside \textbf{Realms}, where Forge puts its own (Mods on the left, Realms
+halved on the right without ``Minecraft'' in its label), and behind
 it is FML's \java{GuiModList} (\src{src/gui\_menus.c}), laid out as FML lays it out. On the left every mod --- Lua and
 Forge together --- with its name, its version and a third line (``Lua mod'', or for a Forge mod FML's child mod
-count); a mod that failed is in red with ``NOT LOADED'' or ``ERRORED''. Above the list are FML's sort buttons
+count); a mod that failed is in red with ``NOT LOADED'' or ``ERRORED'', and a mod --- Lua or Forge --- that
+\src{config/fmlModState.properties} switches off in red with ``DISABLED'', as FML's \java{GuiSlotModList} draws a
+\java{ModState.DISABLED} mod. Above the list are FML's sort buttons
 (Normal, A-Z, Z-A), below it a search field that filters by name (a right click empties it), then \textbf{Config},
 which opens a Forge mod's config screen when it has one, and \textbf{Open mods folder} where FML has a
 \textbf{Disable} button that does nothing in 1.12.2.
@@ -1308,6 +1492,86 @@ match any.
 \bottomrule
 \end{longtable}
 
+\section{Non-Euclidean space}
+\label{sec:modding-portals}
+
+SlopCraft's own, with nothing in Forge to stand for: \emph{seamless portals} --- a rectangle that is a window onto
+another place in the same world, seen through with the right perspective, walked and thrown through, with no
+loading screen and nothing on screen jumping --- and \emph{gravity regions}. The engine does all of the drawing
+(chapter~\ref{ch:rendering}, ``Portals''), the crossing, the saving and the network; a mod says where the doorways
+are. \src{src/portal.c} is the engine's half, \src{src/mod\_lua\_portal.c} the Lua API, and
+\src{docs/examples/mods/noneuclid} uses all of it.
+
+\begin{verbatim}
+local a, b = sc.portals.add {
+    x = 10.5, y = 65, z = 3, facing = "west",  -- the entrance's centre, and the side it is seen from
+    width = 1, height = 2,                     -- (or normal = {nx, ny, nz}; up = {0, 1, 0} by default)
+    to = { x = 40.5, y = 35, z = 3, facing = "east" },   -- the exit: you walk out of it towards `facing`
+    pair = true,                               -- and the way back (b): the exit's doorway leads here
+    scale = 1, depth = 3, tint = {0.1, 0.1, 0.15}, tag = "door",
+    visible = true, players = true, entities = true, mirror = false, dimension = 0,
+}
+\end{verbatim}
+
+What lies behind the entrance is what lies in front of the exit: the portal's transform takes a point at
+entrance-local (x, y, z) to the exit's (-x, y, -z), times \texttt{scale}, so walking into the entrance you come out of
+the exit facing on. The exit may be turned any way against the entrance (a doorway facing west can open out of one
+facing north, or out of a floor). A portal is one-sided; a doorway that leads somewhere from both sides is a pair,
+each the other's way back (\texttt{pair = true}, linked through \texttt{link}). A \texttt{mirror} is a portal onto
+itself, reflected: it shows the world and you in it, and moves nothing. \texttt{depth} is how many portals deep a
+view through it goes (1--6); past it the portal is filled with \texttt{tint}. \texttt{visible = false} makes one
+that only moves things; \texttt{players} and \texttt{entities} say what it moves.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.40\linewidth}>{\raggedright\arraybackslash}p{0.54\linewidth}@{}}
+\toprule
+\textbf{Call} & \textbf{Does} \\
+\midrule
+\endhead
+\texttt{sc.portals.add(def)} & a portal (and its pair): the id(s) \\
+\texttt{sc.portals.get(id [, dim])} & its table, as \texttt{add} takes it, with \texttt{id}, \texttt{link} \\
+\texttt{sc.portals.list([dim [, tag]])} & every portal of the world (with that tag) \\
+\texttt{sc.portals.set(id, fields [, dim])} & changes the fields given, keeps the rest \\
+\texttt{sc.portals.remove(id [, dim])}, \texttt{clear([dim [, tag]])} & removes one; all (with that tag), regions too \\
+\texttt{sc.portals.transform(id, x, y, z [, dim])} & where a point goes through it \\
+\texttt{sc.portals.direction(id, dx, dy, dz [, dim])} & where a direction goes (scaled) \\
+\texttt{sc.portals.trace(x0, y0, z0, x1, y1, z1 [, dim])} & the first entrance the segment passes front to back:
+  its id and the fraction of the way, or nil \\
+\texttt{sc.regions.add\{min, max, gravity, roll, tag\}} & a box (block coordinates, max exclusive) where gravity is
+  \texttt{gravity} times vanilla's (-4..4; negative pulls up) and the camera of a player inside rolls by
+  \texttt{roll} degrees (default 180 where gravity is negative, else 0) \\
+\texttt{sc.regions.get / list / set / remove / at(x, y, z)} & as for portals \\
+\texttt{sc.on("portal\_cross", fn)} & something went through, on the server: \texttt{e.entity}, \texttt{e.portal},
+  where its eye (a player's) or centre was before (\texttt{e.from\_x/y/z}), \texttt{e.dimension}; not cancellable \\
+\bottomrule
+\end{longtable}
+
+\paragraph{The crossing.} Every move of an entity is a segment from where its eye (a player's) or centre was to
+where it is; when that segment passes through an entrance front to back, the entity's whole state goes through the
+transform at once --- position, the last tick's and previous positions (so the frame's interpolation stays on one
+side), look, body and head, motion --- and since the view through the portal was already the view from the carried
+eye, nothing on screen moves. A client moves its own player and the entities it simulates (items) through itself;
+the server, handed a move packet whose position is across a portal from the last good one, checks the move on the
+near side as vanilla checks any move and carries its player through afterwards, so ``moved too quickly'' never sees
+the jump; every other entity the server moves itself, and a client carries its copy through the same portal before
+interpolating it to the server's new position. Riding entities and vehicles do not cross. A portal's exit must have
+air behind it for the half of the box still on the way through.
+
+\paragraph{Where they live.} In the server's world: saved with it in \src{<world>/data/slopcraft\_portals.dat}
+(\src{DIM<n>/data} for the other dimensions), a gzipped NBT file of SlopCraft's own that vanilla never reads, and sent
+whole to every SlopCraft client in that world over the \texttt{SC|portal} channel whenever it changes or the player
+arrives (a vanilla client ignores the channel; a vanilla server never sends it). Changes belong to server-side code
+--- a command, a server event, an item's use with \texttt{e.remote} false --- as block changes do. A portal and its exit
+are in one dimension, and the exit should be within the render distance of where the portal is seen: the client
+draws only what it has loaded.
+
+\paragraph{Without them.} Every engine hook is a function pointer that stays NULL until the first portal or region
+exists in the process (a mod makes one, or a save has some), so without them nothing anywhere costs more than a NULL
+test, and nothing is drawn, saved or sent.
+
+\paragraph{Gravity regions, honestly.} Gravity is scaled where living entities and items fall; upside down, what
+stops a move up is the ground (jumping goes down), and the camera rolls over and moves to the feet's end of the box.
+Mouse and strafe keys are not mirrored under the roll, and gravity is not turned sideways.
+
 \section{Beyond the registries}
 \label{sec:modding-beyond}
 
@@ -1445,7 +1709,11 @@ sc.dimensions.register { name = "copper_islands", generator = "custom", chunk_ge
 A dimension's own \java{IChunkGenerator}: \texttt{generate} fills a chunk --- \texttt{chunk:set(x, y, z, block [,
 properties])}, \texttt{:get}, \texttt{:fill(x0, y0, z0, x1, y1, z1, block [, properties])}, \texttt{:biome(x, z [,
 id])}, \texttt{:height(x, z)}, chunk-local, with \texttt{chunk.x}, \texttt{chunk.z}, \texttt{chunk.seed} --- and
-\texttt{populate} decorates once the neighbours exist.
+\texttt{populate} decorates once the neighbours exist. A block is a name (\texttt{"minecraft:stone"}), a name with
+its metadata (\texttt{"minecraft:stone@3"}), or a name with its properties, either as the argument after it or as one
+table, \texttt{\{"minecraft:log", \{axis = "x"\}\}}; a property or value the block does not have is passed over. The
+chunk is the one binding a replaced carver's chunk is too (section~\ref{sec:modding-structures}), which reads blocks
+the same way but refuses such a property.
 
 \subsection{Coremods}
 
@@ -1453,6 +1721,221 @@ A manifest's \texttt{"coremod": "core.lua"} names a file that runs before every 
 \texttt{sc.core} open. \texttt{sc.core.transform(fn(modid, file, source))} is FML's \java{IClassTransformer} for
 Lua: every mod's entry point passes through it as it loads, and what it returns is what runs. A coremod may also
 replace \texttt{sc.*} functions before any mod uses them. \texttt{sc.core} refuses an ordinary entry point.
+
+\section{How far the client sees}
+\label{sec:modding-view}
+
+Two parts of the API change what the client draws at a distance: \texttt{sc.view}, which raises the render
+distance past vanilla's 32 chunks, and \texttt{sc.lod}, a level-of-detail horizon far beyond the loaded chunks.
+Neither does anything until a mod calls it: the maximum stays 32, the simulation distance 32 and the horizon off,
+and the client is then exactly what it was. Chapter~\ref{ch:rendering} (\emph{Far terrain}) has how the engine does
+it and what it costs; \src{docs/examples/mods/farsight} and \src{distantlands} are the two worked examples.
+
+\begin{verbatim}
+sc.view.set_max_distance(128)          -- the maximum: 32..sc.view.LIMIT (128), never below 32
+sc.view.set_simulation_distance(32)    -- the integrated server holds and ticks this far: 3..32
+sc.view.set_far_detail("reduced")      -- past 32 chunks: "full" (the default) or "reduced"
+sc.view.set_distance(64)               -- the distance itself, as the slider sets it (not saved)
+local s = sc.view.stats()              -- distance, max, simulation, near, far_columns, far_sections,
+                                       -- far_drawn, far_walk_ms, far_walks, far_freed, far_detail
+
+sc.lod.enable { distance = 4096, detail = 2, generator = true, saves = true }
+sc.lod.set { distance = 2048 }         -- the same settings, on or off as they are
+sc.lod.disable()                       -- off, and its memory given back
+sc.lod.sampler(function(x, z, cell) return 70, 0x7FB238 end)   -- or nil: no sampler
+local t = sc.lod.stats()               -- tiles, meshed, pending, cells_drawn, gpu_bytes, cpu_bytes,
+                                       -- from_client, from_saves, from_generator, from_sampler, mesh_ms
+\end{verbatim}
+
+\paragraph{The render distance.} \texttt{sc.view.set\_max\_distance(n)} raises
+\java{GameSettings.Options.RENDER\_DISTANCE}'s maximum to \texttt{n}, held to 32..128, and returns it. The Video
+Settings slider, F3+F and \texttt{options.txt}'s \texttt{renderDistance} then go up to it; a distance the file
+asked for that was past the old maximum (the file is read before the mods load) is let in the first time a maximum
+allows it, and a smaller maximum takes the distance down to it. The integrated server follows the client's
+distance as vanilla's does (\java{IntegratedServer}'s ``Changing view distance''), so the chunks are there to draw.
+A remote server decides its own: \texttt{server.properties}' \texttt{view-distance} (3..32 on a vanilla server and on
+SlopCraft's dedicated one), whatever the client asks for, and the slider's larger values then show what the server
+sends and no more. The client's settings packet carries the distance as a signed byte, at most 127.
+
+\texttt{sc.view.set\_simulation\_distance(n)} is how far from a player (3..32, Chebyshev, in chunks) the integrated
+server holds and ticks chunks. Past it the view's chunks are generated or read, sent once they are lit, and let go
+again: saved and unloaded like any chunk nobody watches, the client keeping its copy. A chunk whose player comes
+back within the distance is loaded again, not sent again. Only a view larger than the simulation distance has such
+chunks, so without a mod nothing changes; with one, a 128-chunk view is not 66\,000 chunks held and ticked by the
+server. Mobs, crops, furnaces and redstone in the far ring stand still, as they do past vanilla's own view
+distance.
+
+\texttt{sc.view.set\_far\_detail("reduced")} meshes the sections past 32 chunks with leaves as fast graphics draws
+them (opaque, no faces between two leaves) and without the plants --- the non-cube models of the plant and vine
+materials: grass, flowers, crops, saplings, vines --- which at 500 blocks are a pixel or less and the larger part of a
+forest's geometry. A section that comes within 32 chunks is built again in full. \texttt{"full"} is the default.
+
+The setters may run on either side's thread (an entry point, a command, a tick handler): they set what the client's
+next frame takes in, never the renderer's state. Every one returns what is in force afterwards.
+
+\paragraph{The horizon.} \texttt{sc.lod.enable([opts])} turns it on with the options given over those in force
+(\texttt{distance} 2048 blocks, 256..16384; \texttt{detail} 2, 1..4; \texttt{generator} and \texttt{saves} true) and
+returns them as a table with \texttt{enabled}. The horizon is terrain out to \texttt{distance} blocks in tiles of 128
+blocks, each a grid of cells 2, 4, 8, 16 or 32 blocks wide in rings: cells of $2^k$ blocks out to $128 \cdot
+\textit{detail} \cdot 2^{k-1}$ blocks, so detail 2 has 2-block cells to 256 blocks, 4 to 512, 8 to 1024, 16 to 2048 and
+32 beyond. A cell is a block of one height and one colour --- the highest top block among its columns and the average
+of their colours --- from, best first, the chunks the client holds, the save's region files (\texttt{saves}, single
+player) and the world generator's height and biome at the cell's centre (\texttt{generator}, single player; nothing
+is generated or written, and the Nether, the End and a mod's own generator have none). It is drawn only where the
+chunk renderer draws nothing, under the same fog and through the same lightmap as the terrain. On a server it has
+only what the server has sent the client.
+
+\texttt{sc.lod.sampler(fn)} puts a mod's own source in the generator's place, for land nothing has generated:
+\texttt{fn(x, z, cell)} is asked for the column at block \texttt{(x, z)} of a cell \texttt{cell} blocks wide and
+returns its height (the top block's $y + 1$, 0..256) and colour (\texttt{0xRRGGBB}, grey if left out), or
+\texttt{nil} to leave the cell empty. It runs on the client's thread with the mods' lock, two milliseconds a frame at
+most, and its errors are its mod's (the mod is disabled and the sampler with it). One sampler at a time: a second
+mod's replaces the first's, and says so in the log. \texttt{sc.lod.sampler(nil)} takes it away.
+
+When the mods go (the game closing), the maximum, the simulation distance, the far ring's detail and the horizon go
+back to vanilla's.
+
+\section{Bodies and vehicles}
+\label{sec:modding-bodies}
+
+Forge has no rigid bodies: a Forge mod that wants a car writes its own \java{Entity} subclass, its own renderer, its
+own packets and its own physics. The Lua API has the parts such a mod needs as an engine API of its own, general
+enough for anything that moves as one solid thing --- a car, a plane, a boat, a crate that tumbles down a hill ---
+and the example mod \src{docs/examples/mods/vehicles} builds four vehicles on it. The code is
+\src{src/mod\_lua\_body.c} (the entity type, its sync, its drawing, the rider's camera and controls, the world
+queries) and \src{src/mod\_lua\_body.lua} (\texttt{sc.physics}, compiled in as the systems' Lua halves are).
+
+\paragraph{A body type.} \texttt{sc.bodies.register\{\ldots\}} returns the type's name, \texttt{"mod:name"}; it is an
+entity type (\texttt{/summon} knows it, a spawn egg can name it, the world saves it) with no vanilla base and no
+vanilla behaviour at all:
+
+\begin{longtable}{@{}p{0.2\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Field} & \textbf{What it is} \\
+\midrule
+\endhead
+\texttt{name}, \texttt{display\_name} & the registry name; the entity's name \\
+\texttt{boxes} & oriented boxes, \texttt{\{\{x0, y0, z0, x1, y1, z1\}, \ldots\}} in body coordinates: \emph{x left,
+    y up, z forward} about the entity's position (an unturned body faces south, as an entity of yaw 0 does). The
+    entity's bounding box is the world box of all of them; with \texttt{solid} (the default) each one, turned, is a
+    collision box of its own to players and mobs, as a boat's box is --- they stand on a car's roof and walk into its
+    side \\
+\texttt{seats} & \texttt{\{\{x, y, z [, exit = \{x, y, z\}]\}, \ldots\}}: each rider's eye in body coordinates and where
+    it gets off. Right-click mounts the next free seat (unless \texttt{on\_interact} took the click), sneaking
+    dismounts, as vanilla's riding does; the first seat drives. The riders turn with the body \\
+\texttt{camera} & \texttt{\{first, third, distance\}}: \texttt{"full"} turns the rider's view with the body's pitch
+    and roll as well as its yaw (a cockpit; a chase camera that banks with a plane), \texttt{"yaw"} with its yaw only;
+    \texttt{distance} is the third-person camera's \\
+\texttt{controls} & \texttt{\{name = binding, \ldots\}}: key bindings of \texttt{sc.keys.register}. While a player drives
+    the body, that player's client sends their states to the server every tick, and the server's
+    \texttt{body.input} has them by name beside vanilla's steering input (\texttt{forward}, \texttt{strafe},
+    \texttt{jump}, \texttt{sneak}: \java{CPacketInput}) \\
+\texttt{model} & \texttt{\{texture, parts, animate\}}: meshes built in code (below) \\
+\texttt{on\_tick(body)} & the server's tick: what moves it (below) \\
+\texttt{on\_interact(body, player, hand)} & a right-click; true takes it (no mounting) \\
+\texttt{on\_hurt(body, info, amount)} & a hit (\texttt{info.damage\_type}, \texttt{.source}, \texttt{.immediate}); true
+    when it took it. Without one a creative player's hit removes the body \\
+\texttt{sync\_every}, \texttt{tracking\_range}, \texttt{shadow} & ticks between state packets (1); the tracker's range
+    (160); the shadow's size (none) \\
+\bottomrule
+\end{longtable}
+
+\paragraph{The body table.} Every callback gets the body's table, one per entity and side, which lasts as long as the
+entity and is where a mod keeps what it computes (the example keeps its \texttt{sc.physics} body and its wheels'
+spin there). The engine refreshes its fields before each call: \texttt{id}, \texttt{type}, \texttt{remote}, the pose
+--- \texttt{x}, \texttt{y}, \texttt{z}, the orientation quaternion \texttt{qx}, \texttt{qy}, \texttt{qz},
+\texttt{qw}, the velocity \texttt{vx}, \texttt{vy}, \texttt{vz} (m/s), the angular velocity \texttt{wx}, \texttt{wy},
+\texttt{wz} (rad/s), and \texttt{yaw}, \texttt{pitch} derived from it --- \texttt{age}, \texttt{dimension},
+\texttt{riders} (\texttt{\{id, seat, name\}}), \texttt{driver} and \texttt{input}. On the server,
+\texttt{body.data} is saved with the world (its NBT, in the entity's \texttt{SlopCraftBody} compound with the pose) and
+\texttt{body.sync} is up to 32 numbers of the mod's own that go to the clients with the pose. \texttt{on\_tick} moves
+the body by writing the pose; the engine keeps the entity's position, bounding box, yaw and pitch from it.
+
+\paragraph{Sync and smoothness.} The server is the one authority. It sends each tracking client the pose, the
+velocities and \texttt{body.sync} every tick on the \texttt{SC|body} plugin channel (its first packet right after
+the spawn), and clients draw a body a tick behind, between the last two states: the position interpolated, the
+orientation slerped, so every client sees it move smoothly whatever its frame rate; a state late by a tick or two is
+carried on with its velocities. Only a client with the mods is sent a body (an integrated server's own client, or one
+that joined with FML's marker): a vanilla client is never sent one, so it sees nothing rather than an entity it
+cannot draw.
+
+\paragraph{Meshes.} \texttt{model.parts} are \texttt{\{name, parent, pivot, rotation, mesh\}}: a part's pivot is in
+blocks (its parent's frame for a child), its rotation in radians (applied z, y, x, as a \java{ModelRenderer}'s), and
+its mesh \texttt{\{vertices = \{x, y, z, \ldots\}, uvs = \{u, v, \ldots\}, normals = \{x, y, z, \ldots\}, triangles = \{i,
+j, k, \ldots\} or quads = \{i, j, k, l, \ldots\}\}} with 1-based indices, vertices relative to the pivot. A part with
+normals is shaded smooth (one normal a vertex), one without flat (each face's own, counter-clockwise from its front).
+The parts are the engine's model parts: each a display list, or a range of the shared part buffer when UltraFPS
+batches models, drawn with the body's interpolated orientation; faces show from both sides, clear texels are cut
+out (an open window) and part-clear ones blended (a propeller's disc). \texttt{texture} is a name
+(\texttt{textures/<mod>/entity/<name>.png}) or a \texttt{"mod:path"}. \texttt{animate(pose, body)} runs on the
+client once a tick: \texttt{pose[part]} has the rest values \texttt{x}, \texttt{y}, \texttt{z}, \texttt{rx},
+\texttt{ry}, \texttt{rz}, \texttt{visible} to change (from \texttt{body.sync}: wheels that spin and steer, ailerons),
+and the parts are interpolated between ticks too.
+
+\paragraph{The rest of sc.bodies.} \texttt{.spawn(type, x, y, z [, yaw [, dim]])} (the server's; returns the id),
+\texttt{.get(id [, remote])} (the table of that side), \texttt{.list([remote])}, \texttt{.riding([player])} (the body a
+player rides --- the client's own without an argument, for a HUD --- and the seat), \texttt{.mount(id, player)},
+\texttt{.dismount(player)}, \texttt{.remove(id)}, \texttt{.types()} and \texttt{.shape(type)} (its boxes and seats).
+\texttt{sc.players.take\_held(player [, hand [, count]])} uses up what an item that places a body was (not in
+creative mode), and \texttt{sc.players.get} has the player's \texttt{yaw} and \texttt{pitch}.
+
+\paragraph{The world for a physics step.} Three queries fill a table the caller keeps and reuses, so a step allocates
+nothing; each takes a box (at most 64 blocks a side) and an optional dimension:
+\begin{itemize}
+\item \texttt{sc.world.collision\_boxes(x0, y0, z0, x1, y1, z1, out)} returns the number of block collision boxes
+  (\java{World.getCollisionBoxes} with no entity: blocks and the world border), eight numbers each from
+  \texttt{out[1]}: the box, the block's slipperiness (0.6 for most, 0.8 slime, 0.98 ice: a tyre's grip) and, for a
+  whole block, the faces another whole block covers (1 down, 2 up, 4 north, 8 south, 16 west, 32 east), which a
+  contact against a flat run of blocks must not push along;
+\item \texttt{sc.world.liquids(\ldots, out)}: the liquid blocks, five numbers each (the block, its surface's height,
+  1 water or 2 lava);
+\item \texttt{sc.world.entity\_boxes(\ldots, out [, except\_id])}: players, mobs, vehicles and bodies, not
+  \texttt{except\_id} and nothing that rides (its vehicle is what is met), ten numbers each (id, box, velocity in m/s)
+  and \texttt{out.kind[i]} (\texttt{"player"}, \texttt{"living"}, \texttt{"body"}, \texttt{"vehicle"}).
+\end{itemize}
+\texttt{sc.entities.push(id, vx, vy, vz)} adds to an entity's velocity (m/s), as a knock does, and tells a player's
+client.
+
+\paragraph{sc.physics.} A rigid body for \texttt{on\_tick}, in Lua (LuaJIT compiles it):
+\begin{itemize}
+\item \texttt{sc.physics.body\{mass, inertia = \{ix, iy, iz\} or size = \{w, h, l\}, com, hulls, friction,
+  restitution, gravity, linear\_damping, angular\_damping\}}: the inertia tensor is diagonal in body axes (a solid
+  box's from \texttt{size}); \texttt{com} the centre of mass in body coordinates; \texttt{hulls} its oriented boxes;
+\item \texttt{b:from(body)}, \texttt{b:to(body)}: the pose from and into a body table (origin and centre of mass
+  told apart); \texttt{b:point}, \texttt{:dir}, \texttt{:local\_point}, \texttt{:local\_dir}, \texttt{:velocity\_at}
+  between body and world;
+\item \texttt{b:force(fx, fy, fz [, px, py, pz])} (at a world point, or the centre of mass), \texttt{:torque},
+  \texttt{:impulse}, \texttt{:mass\_along}; \texttt{b:integrate(dt)}: the velocities from the forces and gravity,
+  the gyroscopic term included, then the pose (semi-implicit Euler, the quaternion renormalised);
+\item \texttt{b:gather(dt, margin, below)}: the block boxes and liquids round the hulls' sweep over \texttt{dt}, once a
+  tick, into the body's own tables; then, as often as the step wants, \texttt{b:raycast(o, d, len)} (the distance,
+  the face's normal and the block's slipperiness), \texttt{b:collide()} (the hulls against the gathered boxes: a
+  separating-axis test of the 15 axes, contact points from the corners of each box inside the other, sequential
+  impulses with Coulomb friction and restitution, a positional correction; the contacts and the hardest impact in
+  m/s), \texttt{b:collide\_body(other)} (two bodies, both moved), \texttt{b:collide\_entities(except\_id, hit,
+  mass\_of)} (entities pushed out and away, \texttt{hit(id, kind, speed)} for each one met), \texttt{b:nearby\_bodies},
+  \texttt{b:liquid\_at(x, y, z)} and \texttt{b:buoyancy(points, drag)} (Archimedes over sample points of a volume
+  each);
+\item \texttt{sc.physics.quat\_mul}, \texttt{.quat\_axis}, \texttt{.quat\_from\_yaw}, \texttt{.quat\_rotate},
+  \texttt{.sat}, \texttt{.obb\_of\_box}.
+\end{itemize}
+
+\paragraph{What it costs.} Nothing is installed until a mod registers a body type: no channel, no camera hook, no
+renderer. Without mods the engine runs exactly as before --- the only additions on the paths it always takes are a
+test of a null function pointer (the rider's camera, an entity's list of solid boxes) and of a type flag (the
+tracker). The default scene with no mods ran no slower than without them (medians of 848 and 886\,fps against 721
+and 812, two interleaved rounds on a busy 4-core desktop). \src{tests/test\_vehicles.c} times the server's entity
+update with a dozen vehicles driven at once: 2--7\,ms a tick on the same machine (8 sub-steps each), against 1.5--1.9
+with none; parked ones fall asleep and cost nothing measurable.
+
+\paragraph{The example.} \src{docs/examples/mods/vehicles}: a rear-wheel-drive sedan, a pickup truck, a go-kart and a
+light propeller plane, with the physics of each in its \src{init.lua}: raycast suspension, tyres on a Pacejka curve
+with slip ratio and slip angle, an engine's torque curve, an automatic gearbox, a differential, brakes with ABS,
+Ackermann steering, drag; the plane's wing panels, tail and fin with lift and drag against the angle of attack, a
+stall, control surfaces, a propeller and its landing gear; water that floats and then floods them. Its header says how
+to drive and fly them and why the server alone simulates them. \src{tests/test\_vehicles.c} checks the API and the
+physics: a sedan's 0--100~km/h, top speed and stopping distance, a wall met at speed, a head-on meeting, the plane's
+lift-off speed and stall.
 
 \section{Forge's systems}
 \label{sec:modding-systems}
@@ -2048,6 +2531,8 @@ running mod, for errors and registration, is always the innermost one.
 \src{src/mod\_lua\_mob.c} & a mob's AI tasks and its model built in code \\
 \src{src/mod\_lua\_reg.c} & potions, potion types, brewing, enchantments, biomes, professions, sound events,
                        advancements and configuration files --- the Lua side of section~\ref{sec:modding-registries} \\
+\src{src/mod\_lua\_view.c} & section~\ref{sec:modding-view}: \texttt{sc.view} and \texttt{sc.lod}; the engine's side
+                       is \src{src/render\_lod.c} (the horizon) and \src{src/render\_chunks.c} (the far ring) \\
 \src{src/mod\_lua\_sys.c}, \src{mod\_lua\_sys.lua} & section~\ref{sec:modding-systems}: colour handlers,
                        chunk capabilities, chunk loading, fake players, data fixers and \texttt{sc.nbt}, a mod's own
                        registries, loot; the Lua half compiled in by \src{tools/gen/lua2inc.sh} \\

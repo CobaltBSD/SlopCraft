@@ -1,0 +1,7 @@
+{
+    "id": "vehicles",
+    "name": "Vehicles",
+    "version": "1.0.0",
+    "description": "A rear-wheel-drive sedan, a pickup truck, a go-kart and a light propeller plane that are driven and flown: rigid bodies with suspension, tyres, engines, gearboxes and wings, colliding with the world and with each other.",
+    "entry": "init.lua"
+}

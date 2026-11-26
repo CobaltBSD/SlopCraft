@@ -17,7 +17,12 @@ public class Loader {
         if (modClassLoader == null) modClassLoader = new ModClassLoader(slopcraft.forge.ModLoader.classLoader);
         return modClassLoader;
     }
-    public static boolean isModLoaded(String modid) { return slopcraft.forge.ModLoader.byId(modid) != null; }
+    /** a mod, or a container FML lists beside the mods: a coremod's (MixinBooter's) */
+    public static boolean isModLoaded(String modid) {
+        if (slopcraft.forge.ModLoader.byId(modid) != null) return true;
+        for (ModContainer c : slopcraft.forge.ModLoader.foreignContainers()) if (modid != null && modid.equals(c.getModId())) return true;
+        return false;
+    }
     public List<ModContainer> getModList() { return new ArrayList<>(slopcraft.forge.ModLoader.MODS); }
     public List<ModContainer> getActiveModList() {
         List<ModContainer> l = new ArrayList<>();
@@ -29,6 +34,7 @@ public class Loader {
     public Map<String, ModContainer> getIndexedModList() {
         Map<String, ModContainer> m = new LinkedHashMap<>();
         for (String id : new String[] {"minecraft", "mcp", "FML", "forge"}) m.put(id, slopcraft.forge.ModLoader.byId(id));
+        for (ModContainer c : slopcraft.forge.ModLoader.foreignContainers()) m.put(c.getModId(), c);
         for (ModContainer c : slopcraft.forge.ModLoader.MODS) m.put(c.getModId(), c);
         return m;
     }

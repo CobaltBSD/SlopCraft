@@ -15,50 +15,14 @@ enum { I_IRON_SHOVEL = 256, I_IRON_AXE = 258, I_FLINT_AND_STEEL = 259, I_BOW = 2
 #define MONSTER (ETF_LIVING | ETF_AI | ETF_MONSTER)
 
 static JRandom *R(Entity *e) { return &e->rand; }
-static float limit_angle(float cur, float target, float max) {
-    float f = wrapf(target - cur);
-    if (f > max) f = max;
-    if (f < -max) f = -max;
-    float r = cur + f;
-    if (r < 0.0f) r += 360.0f;
-    else if (r > 360.0f) r -= 360.0f;
-    return r;
-}
 
-static AITask *watch(Entity *e, int pri, const char *type, float dist) {
-    AITask *t = ai_add(e, pri, &AI_WATCH_CLOSEST);
-    t->type_name = type;
-    t->f1 = dist;
-    return t;
-}
-static AITask *wander_avoid(Entity *e, int pri, double speed) {
-    AITask *t = ai_add(e, pri, &AI_WANDER);
-    t->speed = speed;
-    t->b1 = 1;
-    return t;
-}
-static AITask *nat(Entity *e, int pri, const char *type, int sight) {
-    AITask *t = ai_add_target(e, pri, &AI_NEAREST_ATTACKABLE_TARGET);
-    t->type_name = type;
-    t->b1 = sight;
-    return t;
-}
-static AITask *hurt_by(Entity *e, int pri, int help, const char *excluded) {
-    AITask *t = ai_add_target(e, pri, &AI_HURT_BY_TARGET);
-    t->i1 = help;
-    t->type_name2 = excluded;
-    return t;
-}
-
-static void uuid_const(const char *s, int64_t *m, int64_t *l) { uuid_from_string(s, m, l); }
+static void uuid_const(const char *s, int64_t *m, int64_t *l) { uuid_parse_java(s, m, l); }
 
 static int is_halloween(void) {
     time_t now = time(NULL);
     struct tm *tm = util_localtime(&now, &(struct tm){0});
     return tm && tm->tm_mon + 1 == 10 && tm->tm_mday == 31;
 }
-
-int stack_is_damageable(const ItemStack *s);   /* item.c: ItemStack.isItemStackDamageable */
 
 /* EntityZombie / AbstractSkeleton onLivingUpdate: the helmet-or-burn part once the sun check passed */
 static void sun_damage_helmet_or_burn(Entity *e) {
@@ -111,9 +75,7 @@ static void copy_name(Entity *to, Entity *from) {
     if (from->custom_name) { free(to->custom_name); to->custom_name = xstrdup(from->custom_name); to->custom_name_visible = from->custom_name_visible; }
 }
 
-static int undead_attr(const Entity *e) { (void)e; return CREATURE_UNDEAD; }
 static int arthropod_attr(const Entity *e) { (void)e; return CREATURE_ARTHROPOD; }
-static void no_fall(Entity *e, float d, float m) { (void)e; (void)d; (void)m; }
 static int peaceful_ok(Entity *e) { return e->world->info.difficulty != 0; }
 static int not_colliding_no_liquid(Entity *e) {
     if (!world_check_no_entity_collision(e->world, e->bb, e)) return 0;
@@ -189,14 +151,14 @@ static void zombie_construct(Entity *e) {
     ai_add(e, 0, &AI_SWIMMING);
     AITask *t = ai_add(e, 2, &AI_ATTACK_MELEE); t->speed = 1.0; t->b2 = 1;
     ai_add(e, 5, &AI_MOVE_TOWARDS_RESTRICTION)->speed = 1.0;
-    wander_avoid(e, 7, 1.0);
-    watch(e, 8, "player", 8.0f);
+    ai_wander_avoid_water(e, 7, 1.0);
+    ai_watch_closest(e, 8, "player", 8.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
     ai_add(e, 6, &AI_MOVE_THROUGH_VILLAGE)->speed = 1.0;
-    hurt_by(e, 1, 1, "zombie_pigman");
-    nat(e, 2, "player", 1);
-    nat(e, 3, "villager", 0);
-    nat(e, 3, "villager_golem", 1);
+    ai_hurt_by_target(e, 1, 1, "zombie_pigman");
+    ai_nearest_attackable_target(e, 2, "player", 1);
+    ai_nearest_attackable_target(e, 3, "villager", 0);
+    ai_nearest_attackable_target(e, 3, "villager_golem", 1);
 }
 
 static void pigman_construct(Entity *e) {
@@ -208,8 +170,8 @@ static void pigman_construct(Entity *e) {
     ai_add(e, 0, &AI_SWIMMING);
     AITask *t = ai_add(e, 2, &AI_ATTACK_MELEE); t->speed = 1.0; t->b2 = 1;
     ai_add(e, 5, &AI_MOVE_TOWARDS_RESTRICTION)->speed = 1.0;
-    wander_avoid(e, 7, 1.0);
-    watch(e, 8, "player", 8.0f);
+    ai_wander_avoid_water(e, 7, 1.0);
+    ai_watch_closest(e, 8, "player", 8.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
 }
 
@@ -263,7 +225,7 @@ static void pigman_setup_ai(Entity *e) {
         AI_PIGMAN_HURT_BY.start = pigman_hbt_start;
     }
     ai_add_target(e, 1, &AI_PIGMAN_HURT_BY)->i1 = 1;
-    AITask *t = nat(e, 2, "player", 1);
+    AITask *t = ai_nearest_attackable_target(e, 2, "player", 1);
     t->exec_hook = pigman_target_exec;
 }
 
@@ -638,7 +600,7 @@ static void zombie_read(Entity *e, const Nbt *t) {
         d->anger = (int16_t)nbt_int(t, "Anger", 0);
         const char *s = nbt_string(t, "HurtBy", "");
         if (s && *s) {
-            d->has_hurt_by = uuid_from_string(s, &d->hurt_most, &d->hurt_least);
+            d->has_hurt_by = uuid_parse_java(s, &d->hurt_most, &d->hurt_least);
             if (d->has_hurt_by) {
                 Entity *p = world_player_by_uuid(e->world, d->hurt_most, d->hurt_least);
                 pigman_set_revenge(e, p);
@@ -664,7 +626,7 @@ static void zombie_write(Entity *e, Nbt *t) {
     }
     if (is_pigman(e)) {
         nbt_set_int(t, TAG_SHORT, "Anger", (int16_t)d->anger);
-        if (d->has_hurt_by) { char buf[40]; uuid_to_string(d->hurt_most, d->hurt_least, buf); nbt_set_string(t, "HurtBy", buf); }
+        if (d->has_hurt_by) { char buf[40]; uuid_format(d->hurt_most, d->hurt_least, buf); nbt_set_string(t, "HurtBy", buf); }
         else nbt_set_string(t, "HurtBy", "");
     }
 }
@@ -699,7 +661,7 @@ static int zombie_set_int(Entity *e, const char *k, int v) {
     .tick = zombie_tick, .living_update = zombie_living_update, .attack_from = zombie_attack_from, \
     .attack_entity_as_mob = zombie_attack_as_mob, .on_initial_spawn = zombie_initial, .on_kill_entity = zombie_on_kill, \
     .experience = zombie_experience, .eye_height = zombie_eye, .y_offset = zombie_y_offset, .is_child = zombie_is_child, \
-    .creature_attribute = undead_attr, .ambient_sound = zombie_ambient, .hurt_sound = zombie_hurt, .death_sound = zombie_death, \
+    .creature_attribute = living_undead_attribute, .ambient_sound = zombie_ambient, .hurt_sound = zombie_hurt, .death_sound = zombie_death, \
     .step_sound = zombie_step, .loot_table = zombie_loot, .read_nbt = zombie_read, .write_nbt = zombie_write, \
     .get_int = zombie_get_int, .set_int = zombie_set_int, .can_equip_item = zombie_can_equip, .update_ai_tasks = zombie_update_ai, \
     .on_death = zombie_on_death
@@ -784,12 +746,12 @@ static void skeleton_construct(Entity *e) {
     ai_add(e, 2, &AI_RESTRICT_SUN);
     ai_add(e, 3, &AI_FLEE_SUN)->speed = 1.0;
     AITask *t = ai_add(e, 3, &AI_AVOID_ENTITY); t->type_name = "wolf"; t->f1 = 6.0f; t->speed = 1.0; t->speed2 = 1.2;
-    wander_avoid(e, 5, 1.0);
-    watch(e, 6, "player", 8.0f);
+    ai_wander_avoid_water(e, 5, 1.0);
+    ai_watch_closest(e, 6, "player", 8.0f);
     ai_add(e, 6, &AI_LOOK_IDLE);
-    hurt_by(e, 1, 0, NULL);
-    nat(e, 2, "player", 1);
-    nat(e, 3, "villager_golem", 1);
+    ai_hurt_by_target(e, 1, 0, NULL);
+    ai_nearest_attackable_target(e, 2, "player", 1);
+    ai_nearest_attackable_target(e, 3, "villager_golem", 1);
     skeleton_set_combat_task(e);
 }
 
@@ -891,7 +853,7 @@ static void skeleton_on_death(Entity *e, const DamageSource *s) {
     .construct = skeleton_construct, .tick = skeleton_tick, .living_update = skeleton_living_update, \
     .on_initial_spawn = skeleton_initial, .ranged_attack = skeleton_ranged, .attack_entity_as_mob = skeleton_attack_as_mob, \
     .on_set_slot = skeleton_set_slot_hook, .read_nbt = skeleton_read, .eye_height = skeleton_eye, \
-    .y_offset = skeleton_y_offset, .creature_attribute = undead_attr, .ambient_sound = skeleton_ambient, \
+    .y_offset = skeleton_y_offset, .creature_attribute = living_undead_attribute, .ambient_sound = skeleton_ambient, \
     .hurt_sound = skeleton_hurt, .death_sound = skeleton_death, .step_sound = skeleton_step, .loot_table = skeleton_loot, \
     .get_int = skeleton_get_int, .on_death = skeleton_on_death
 
@@ -925,11 +887,11 @@ static void creeper_construct(Entity *e) {
     ai_add(e, 2, &AI_CREEPER_SWELL);
     AITask *t = ai_add(e, 3, &AI_AVOID_ENTITY); t->type_name = "ocelot"; t->f1 = 6.0f; t->speed = 1.0; t->speed2 = 1.2;
     ai_add(e, 4, &AI_ATTACK_MELEE)->speed = 1.0;
-    wander_avoid(e, 5, 0.8);
-    watch(e, 6, "player", 8.0f);
+    ai_wander_avoid_water(e, 5, 0.8);
+    ai_watch_closest(e, 6, "player", 8.0f);
     ai_add(e, 6, &AI_LOOK_IDLE);
-    nat(e, 1, "player", 1);
-    hurt_by(e, 2, 0, NULL);
+    ai_nearest_attackable_target(e, 1, "player", 1);
+    ai_hurt_by_target(e, 2, 0, NULL);
 }
 
 static int creeper_max_fall(Entity *e) { return living_attack_target(e) ? 3 + (int)(e->health - 1.0f) : 3; }
@@ -1109,12 +1071,12 @@ static void spider_construct(Entity *e) {
     ai_add(e, 3, &AI_LEAP_AT_TARGET)->f1 = 0.4f;
     AITask *t = ai_add(e, 4, &AI_SPIDER_ATTACK); t->speed = 1.0; t->b1 = 1;
     t->f1 = 4.0f;
-    wander_avoid(e, 5, 0.8);
-    watch(e, 6, "player", 8.0f);
+    ai_wander_avoid_water(e, 5, 0.8);
+    ai_watch_closest(e, 6, "player", 8.0f);
     ai_add(e, 6, &AI_LOOK_IDLE);
-    hurt_by(e, 1, 0, NULL);
-    t = nat(e, 2, "player", 1); t->exec_hook = spider_target_exec;
-    t = nat(e, 3, "villager_golem", 1); t->exec_hook = spider_target_exec;
+    ai_hurt_by_target(e, 1, 0, NULL);
+    t = ai_nearest_attackable_target(e, 2, "player", 1); t->exec_hook = spider_target_exec;
+    t = ai_nearest_attackable_target(e, 3, "villager_golem", 1); t->exec_hook = spider_target_exec;
 }
 
 static void spider_tick(Entity *e) {
@@ -1375,16 +1337,16 @@ static void enderman_construct(Entity *e) {
     e->health = 40.0f;
     ai_add(e, 0, &AI_SWIMMING);
     ai_add(e, 2, &AI_ATTACK_MELEE)->speed = 1.0;
-    AITask *t = wander_avoid(e, 7, 1.0); t->f1 = -1.0f;   /* audit: probability 0.0f (entity_ai.c: f1 < 0 = explicit 0) */
-    watch(e, 8, "player", 8.0f);
+    AITask *t = ai_wander_avoid_water(e, 7, 1.0); t->f1 = -1.0f;   /* audit: probability 0.0f (entity_ai.c: f1 < 0 = explicit 0) */
+    ai_watch_closest(e, 8, "player", 8.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
     ai_add(e, 10, &AI_ENDERMAN_PLACE);
     ai_add(e, 11, &AI_ENDERMAN_TAKE);
     /* audit: AIFindPlayer is target priority 1 and HurtByTarget 2 (were swapped); the endermite target task is
      * NearestAttackableTarget(this, EntityEndermite, 10, checkSight=true, false, isSpawnedByPlayer) (checkSight was false) */
     ai_add_target(e, 1, &AI_ENDERMAN_FIND_PLAYER);
-    hurt_by(e, 2, 0, NULL);
-    t = nat(e, 3, "endermite", 1); t->i1 = 10; t->pred = endermite_player_spawned;
+    ai_hurt_by_target(e, 2, 0, NULL);
+    t = ai_nearest_attackable_target(e, 3, "endermite", 1); t->i1 = 10; t->pred = endermite_player_spawned;
 }
 
 /* EntityEnderman.onLivingUpdate's world.isRemote part: two portal particles a tick from the copy's own Random, which
@@ -1610,18 +1572,18 @@ static void silverfish_construct(Entity *e) {
         e->lv->experience_value = 3;
         ai_add(e, 1, &AI_SWIMMING);
         ai_add(e, 2, &AI_ATTACK_MELEE)->speed = 1.0;
-        wander_avoid(e, 3, 1.0);
-        watch(e, 7, "player", 8.0f);
+        ai_wander_avoid_water(e, 3, 1.0);
+        ai_watch_closest(e, 7, "player", 8.0f);
         ai_add(e, 8, &AI_LOOK_IDLE);
-        hurt_by(e, 1, 1, NULL);
-        nat(e, 2, "player", 1);
+        ai_hurt_by_target(e, 1, 1, NULL);
+        ai_nearest_attackable_target(e, 2, "player", 1);
     } else {
         ai_add(e, 1, &AI_SWIMMING);
         ai_add(e, 3, &AI_SILVERFISH_SUMMON);
         ai_add(e, 4, &AI_ATTACK_MELEE)->speed = 1.0;
         AITask *h = ai_add(e, 5, &AI_SILVERFISH_HIDE); h->speed = 1.0; h->i1 = 10;
-        hurt_by(e, 1, 1, NULL);
-        nat(e, 2, "player", 1);
+        ai_hurt_by_target(e, 1, 1, NULL);
+        ai_nearest_attackable_target(e, 2, "player", 1);
     }
 }
 
@@ -1736,11 +1698,11 @@ static void witch_construct(Entity *e) {
     e->health = 26.0f;
     ai_add(e, 1, &AI_SWIMMING);
     AITask *t = ai_add(e, 2, &AI_ATTACK_RANGED); t->speed = 1.0; t->i1 = 60; t->i2 = 60; t->f1 = 10.0f;
-    wander_avoid(e, 2, 1.0);
-    watch(e, 3, "player", 8.0f);
+    ai_wander_avoid_water(e, 2, 1.0);
+    ai_watch_closest(e, 3, "player", 8.0f);
     ai_add(e, 3, &AI_LOOK_IDLE);
-    hurt_by(e, 1, 0, NULL);
-    nat(e, 2, "player", 1);
+    ai_hurt_by_target(e, 1, 0, NULL);
+    ai_nearest_attackable_target(e, 2, "player", 1);
 }
 
 static ItemStack potion_stack(int id, const char *type) {
@@ -1903,11 +1865,11 @@ static void blaze_construct(Entity *e) {
     BZD(e)->height_offset = 0.5f;
     ai_add(e, 4, &AI_BLAZE_FIREBALL);
     ai_add(e, 5, &AI_MOVE_TOWARDS_RESTRICTION)->speed = 1.0;
-    AITask *t = wander_avoid(e, 7, 1.0); t->f1 = -1.0f;   /* audit: probability 0.0f (entity_ai.c: f1 < 0 = explicit 0) */
-    watch(e, 8, "player", 8.0f);
+    AITask *t = ai_wander_avoid_water(e, 7, 1.0); t->f1 = -1.0f;   /* audit: probability 0.0f (entity_ai.c: f1 < 0 = explicit 0) */
+    ai_watch_closest(e, 8, "player", 8.0f);
     ai_add(e, 8, &AI_LOOK_IDLE);
-    hurt_by(e, 1, 1, NULL);
-    nat(e, 2, "player", 1);
+    ai_hurt_by_target(e, 1, 1, NULL);
+    ai_nearest_attackable_target(e, 2, "player", 1);
 }
 
 /* EntityBlaze.onLivingUpdate's world.isRemote part: the burning sound one tick in 24, played by the client itself
@@ -1962,7 +1924,7 @@ static float blaze_eye(const Entity *e) { (void)e; return 1.53f; }
 
 static int blaze_set_int(Entity *e, const char *k, int v) { if (!strcmp(k, "blaze.on_fire")) { BZD(e)->on_fire = v != 0; return 1; } return 0; }
 const EntityVT BLAZE_VT = {
-    .construct = blaze_construct, .living_update = blaze_living_update, .update_ai_tasks = blaze_update_ai, .fall = no_fall,
+    .construct = blaze_construct, .living_update = blaze_living_update, .update_ai_tasks = blaze_update_ai, .fall = entity_no_fall,
     .client_tick = blaze_client_tick, .get_int = blaze_get_int, .set_int = blaze_set_int, .can_spawn_here = blaze_can_spawn, .ambient_sound = blaze_ambient, .hurt_sound = blaze_hurt,
     .death_sound = blaze_death, .loot_table = blaze_loot, .eye_height = blaze_eye,
 };
@@ -2119,7 +2081,7 @@ const EntityVT GHAST_VT = {
     .construct = ghast_construct, .tick = ghast_tick, .attack_from = ghast_attack_from, .can_spawn_here = ghast_can_spawn,
     .max_spawned_in_chunk = ghast_max_spawned, .sound_volume = ghast_volume, .eye_height = ghast_eye, .read_nbt = ghast_read,
     .write_nbt = ghast_write, .get_int = ghast_get_int, .set_int = ghast_set_int, .ambient_sound = ghast_ambient, .hurt_sound = ghast_hurt,
-    .death_sound = ghast_death, .loot_table = ghast_loot, .move_helper = ghast_move_helper, .fall = no_fall,
+    .death_sound = ghast_death, .loot_table = ghast_loot, .move_helper = ghast_move_helper, .fall = entity_no_fall,
 };
 
 /* ================================================================== slime / magma cube */
@@ -2431,7 +2393,7 @@ const EntityVT MAGMA_CUBE_VT = {
     .can_spawn_here = slime_can_spawn, .read_nbt = slime_read, .write_nbt = slime_write, .get_int = slime_get_int, .set_int = slime_set_int,
     .get_float = slime_get_float, .eye_height = slime_eye, .sound_volume = slime_volume, .vertical_face_speed = slime_vface,
     .hurt_sound = slime_hurt, .death_sound = slime_death, .loot_table = slime_loot, .move_helper = slime_move_helper,
-    .is_not_colliding = slime_is_not_colliding, .block_path_weight = slime_path_weight, .fall = no_fall,
+    .is_not_colliding = slime_is_not_colliding, .block_path_weight = slime_path_weight, .fall = entity_no_fall,
 };
 
 /* ================================================================== registration */

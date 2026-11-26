@@ -1,5 +1,8 @@
 /* gui_ultrafps.c - the "UltraFPS Settings" screen, reached from Video Settings when the client runs with --ultrafps
- * (ultrafps.h). It is SlopCraft's own screen, so there is no vanilla class behind it, but it is built the way
+ * (ultrafps.h), and without the flag the "SlopCraft Settings" screen, which holds the one SlopCraft setting that is
+ * not UltraFPS's: the memory profile (memprofile.h), the last row of the first and the only row of the second.
+ * Without the flag Video Settings is vanilla's, so the screen is reached as the Config of the "SlopCraft" entry on
+ * the Mods screen (gui_menus.c), as Forge's own settings are of its entry there; in both modes that entry opens it. It is SlopCraft's own screen, so there is no vanilla class behind it, but it is built the way
  * GuiVideoSettings is: a GuiOptionsRowList of two 150-wide GuiOptionButton / GuiOptionSlider widgets a row (slot
  * height 25, the list from y 32 to height - 32), the title centred at y 5, and Done (200 wide) at height - 27. A
  * button cycles forward on a click as GameSettings.setOptionValue does; a slider follows the mouse while it is held.
@@ -12,15 +15,18 @@
 #include "gui_screens.h"
 #include "render.h"
 #include "ultrafps.h"
+#include "memprofile.h"
 #include <stdlib.h>
 #include <string.h>
 
+#define UOPT_MEMORY (-1)   /* the memory profile's row, which is not in ultrafps.c's table */
+
 typedef struct {
-    int opt;               /* ultra_opt index */
+    int opt;               /* ultra_opt index, or UOPT_MEMORY */
     Slider s;              /* s.b is the button for both kinds */
 } UWidget;
 
-#define UROWS 16
+#define UROWS 20
 typedef struct {
     Button done;
     ScrollList list;
@@ -30,9 +36,14 @@ typedef struct {
     int resources_dirty;   /* a texture setting changed: reload on Done */
     int threads_at_start;  /* the chunk builder setting the running pool was made with */
     const ScreenClass *options_parent;   /* what Video Settings' GuiOptions goes back to */
+    int from_mods;         /* opened as the Mods screen's Config (GuiConfig): Done and Escape go back there */
 } UltraData;
 
 static void uw_label(UWidget *w) {
+    if (w->opt == UOPT_MEMORY) {
+        snprintf(w->s.b.label, sizeof w->s.b.label, "Memory: %s", memp_label(memp_get()));
+        return;
+    }
     ultra_label(ultra_opt(w->opt), w->s.b.label, (int)sizeof w->s.b.label, i18n("options.on"), i18n("options.off"));
 }
 
@@ -53,7 +64,7 @@ static void uw_make(UWidget *w, int opt, int x) {
     w->opt = opt;
     button_init(&w->s.b, 100 + opt, x, 0, 150, 20, "");
     const UltraOpt *o = ultra_opt(opt);
-    if (o->kind == UOPT_RANGE) w->s.value = range_norm(o, ultra_get(o));
+    if (o && o->kind == UOPT_RANGE) w->s.value = range_norm(o, ultra_get(o));
     uw_label(w);
 }
 
@@ -65,8 +76,22 @@ static void apply_change(Game *g, UltraData *d, const UltraOpt *o, int old) {
     ultra_save_current();
 }
 
+/* The memory profile: low, balanced, high, wrapping. A choice made here replaces --memory-profile's for the rest of
+ * the run, and is saved in options.txt (slopcraftMemoryProfile) as the other options are, at once. What it changes
+ * applies at once too: the renderer drops or stops keeping what the new profile does not allow
+ * (chunks_memory_profile_changed) and the sound cache is trimmed on the next tick. Nothing waits for a restart. */
+static void memory_cycle(Game *g) {
+    int next = (memp_get() + 1) % MEMP_COUNT;
+    memp_set_override(-1);
+    memp_set(next);
+    g_options.memory_profile = next;
+    chunks_memory_profile_changed();
+    gui_save_options(g);
+}
+
 /* GuiOptionButton: the next value, wrapping */
 static void uw_cycle(Game *g, UltraData *d, UWidget *w) {
+    if (w->opt == UOPT_MEMORY) { memory_cycle(g); uw_label(w); return; }
     const UltraOpt *o = ultra_opt(w->opt);
     int old = ultra_get(o), v = old;
     if (o->kind == UOPT_BOOL) v = !old;
@@ -93,7 +118,7 @@ static void uw_slide(Game *g, UltraData *d, UWidget *w, int mx) {
 
 static void uw_draw(Game *g, UltraData *d, UWidget *w, int mx, int my) {
     const UltraOpt *o = ultra_opt(w->opt);
-    if (o->kind == UOPT_RANGE) {
+    if (o && o->kind == UOPT_RANGE) {
         if (w->s.dragging) uw_slide(g, d, w, mx);
         slider_draw(&w->s, mx, my);
     } else {
@@ -121,14 +146,15 @@ static void ultra_init(Screen *s, Game *g) {
     d->list.amount = amount;
     d->list.ctx = d;
     d->list.draw_entry = ultra_draw_entry;
-    int n = ultra_opt_count();
+    /* UltraFPS's settings (none without the flag), then the memory profile */
+    int n = g_ultrafps ? ultra_opt_count() : 0, total = n + 1;
     d->nrows = 0;
-    for (int i = 0; i < n && d->nrows < UROWS; i += 2) {
+    for (int i = 0; i < total && d->nrows < UROWS; i += 2) {
         int r = d->nrows++;
         d->has[r][0] = 1;
-        d->has[r][1] = i + 1 < n;
-        uw_make(&d->rows[r][0], i, s->width / 2 - 155);
-        if (d->has[r][1]) uw_make(&d->rows[r][1], i + 1, s->width / 2 - 155 + 160);
+        d->has[r][1] = i + 1 < total;
+        uw_make(&d->rows[r][0], i < n ? i : UOPT_MEMORY, s->width / 2 - 155);
+        if (d->has[r][1]) uw_make(&d->rows[r][1], i + 1 < n ? i + 1 : UOPT_MEMORY, s->width / 2 - 155 + 160);
     }
     d->list.size = d->nrows;
 }
@@ -138,11 +164,17 @@ static void ultra_draw(Screen *s, Game *g, int mx, int my, float partial) {
     UltraData *d = s->data;
     gui_draw_default_background(g);
     sl_draw(&d->list, g, mx, my);
-    font_draw_centered("UltraFPS Settings", s->width / 2, 5, 0xFFFFFF);
-    if (g_ultra.builder_threads != d->threads_at_start)
+    font_draw_centered(g_ultrafps ? "UltraFPS Settings" : "SlopCraft Settings", s->width / 2, 5, 0xFFFFFF);
+    static const char *const MEMORY_NOTE[MEMP_COUNT] = {
+        "Memory: Low caps the sound cache and trims the heap",
+        "Memory: Balanced is SlopCraft's usual use of memory",
+        "Memory: High fills free memory with meshes and sounds"};
+    if (g_ultrafps && g_ultra.builder_threads != d->threads_at_start)
         font_draw_centered("Chunk Builders applies at the next start", s->width / 2, 17, 0xA0A0A0);
     else if (d->resources_dirty)
         font_draw_centered("Textures reload on Done", s->width / 2, 17, 0xA0A0A0);
+    else if (!g_ultrafps)
+        font_draw_centered(MEMORY_NOTE[memp_get()], s->width / 2, 17, 0xA0A0A0);
     button_draw(&d->done, mx, my);
 }
 
@@ -153,7 +185,8 @@ static void ultra_leave(Screen *s, Game *g, int to_video) {
     if (d->resources_dirty) { d->resources_dirty = 0; game_refresh_resources(g); }
     ultra_save_current();
     gui_save_options(g);
-    game_display_screen(g, to_video ? screen_video_settings_back(back) : NULL);
+    if (d->from_mods) game_display_screen(g, screen_mod_list_back());   /* GuiConfig: parentScreen, either way */
+    else game_display_screen(g, to_video ? screen_video_settings_back(back) : NULL);
 }
 
 static void ultra_action(Screen *s, Game *g, Button *b) {   /* actionPerformed: Done, id 200 ([forgegui3] a mod's too) */
@@ -177,7 +210,7 @@ static void ultra_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         UWidget *w = &d->rows[idx][c];
         w->s.b.y = sl_entry_y(l, idx);
         if (!button_hit(&w->s.b, x, y)) continue;
-        if (ultra_opt(w->opt)->kind == UOPT_RANGE) {
+        if (ultra_opt(w->opt) && ultra_opt(w->opt)->kind == UOPT_RANGE) {
             uw_slide(g, d, w, x);
             w->s.dragging = 1;
         } else {
@@ -207,8 +240,9 @@ static void ultra_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void ultra_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass ULTRAFPS_CLASS = {"UltraFPSSettings", ultra_init, ultra_draw, NULL, ultra_key, ultra_mouse_down,
-                                           ultra_mouse_up, NULL, ultra_wheel, ultra_close, 1, NULL};
+static const ScreenClass ULTRAFPS_CLASS = {.name = "UltraFPSSettings", .init = ultra_init, .draw = ultra_draw,
+    .key = ultra_key, .mouse_down = ultra_mouse_down, .mouse_up = ultra_mouse_up, .wheel = ultra_wheel,
+    .close = ultra_close, .pauses_game = 1};
 
 Screen *screen_ultrafps_settings(const ScreenClass *options_parent) {
     static int threads_at_start = -1;   /* the setting the batcher pool was started with: only this screen changes it */
@@ -217,4 +251,12 @@ Screen *screen_ultrafps_settings(const ScreenClass *options_parent) {
     d->options_parent = options_parent;
     d->threads_at_start = threads_at_start;
     return screen_new(&ULTRAFPS_CLASS, d);
+}
+
+/* the same screen as the Config of the Mods screen's "SlopCraft" entry, which is where it is reached in normal mode
+ * (Video Settings stays vanilla's there) */
+Screen *screen_slopcraft_settings_from_mods(void) {
+    Screen *s = screen_ultrafps_settings(NULL);
+    ((UltraData *)s->data)->from_mods = 1;
+    return s;
 }

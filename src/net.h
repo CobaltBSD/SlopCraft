@@ -38,7 +38,6 @@ int  net_connect_local(Game *g);
 #define NET_RESOURCE_DISABLED 0
 #define NET_RESOURCE_ENABLED  1
 void net_set_server_resource_mode(int mode);
-int  net_server_resource_mode(void);
 /* the answer to the ->resource_pack_prompt GuiYesNo: accepts (and applies) or declines the pack the server sent,
  * and moves the server out of PROMPT the way GuiYesNoCallback.confirmClicked does. */
 void net_resource_pack_confirm(int accept);
@@ -160,7 +159,8 @@ int       net_sock_send(NetSocket s, const uint8_t *p, size_t n);   /* bytes sen
 int       net_sock_recv(NetSocket s, uint8_t *p, size_t n);         /* bytes read (0 = would block), -1 closed/error */
 void      net_sock_close(NetSocket s);
 void      net_sock_set_blocking(NetSocket s, int blocking);
-NetSocket net_sock_listen(int *port);                                 /* 127.0.0.1, port 0 = pick a free one */
+void      net_sock_set_recv_timeout(NetSocket s, int timeout_ms);    /* SO_RCVTIMEO: a blocking read gives up after it */
+NetSocket net_sock_listen(int *port);                                /* 127.0.0.1, port 0 = pick a free one */
 /* NULL / "" = every interface, dual-stack where the system allows (server-ip=), else an address or a name */
 NetSocket net_sock_listen_on(const char *ip, int *port);
 int       net_sock_peer_ip(NetSocket s, char *out, size_t n);         /* InetAddress.getHostAddress of the peer */
@@ -174,6 +174,8 @@ NetSocket net_sock_accept(NetSocket listener, int timeout_ms);
 int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 readable, 0 timeout, -1 error */
 int       net_sock_wait_readwrite(NetSocket s, int timeout_ms);       /* 1 readable or writable, 0 timeout, -1 error */
 
+/* Heap handles over sc_thread.h's primitives (src/net_socket.c), for callers that keep a pointer. A thread started
+ * here gets a 16 MiB stack: the integrated server runs the game, and the Forge layer's Java, on one. */
 typedef struct NetThread NetThread;
 NetThread *net_thread_start(void (*fn)(void *), void *arg);
 int        net_thread_is_current(NetThread *t);                       /* the caller is that thread */
@@ -206,8 +208,11 @@ typedef struct NetTlsOps {
     void (*close)(void *t);                                                  /* also frees */
 } NetTlsOps;
 extern const NetTlsOps *g_http_tls;
-/* the game's root: the TLS client looks for the JRE's cacerts under <root>/tools when $JAVA_HOME has none */
+/* the game's root: the TLS client looks for a Java 8's cacerts under <root>/tools when $JAVA_HOME has none */
 extern char g_http_java_root[1024];
+/* how long a download may wait for its next bytes before it fails ("Read timed out"); 0, HttpURLConnection's default
+ * and the game's, waits for ever. --fetch-assets (fetch.c) sets it, so that a stalled connection is retried. */
+extern int g_http_read_timeout_ms;
 enum { NET_HTTP_LENGTH, NET_HTTP_BYTES };   /* progress: the Content-Length (-1: none), then the bytes so far */
 typedef void (*NetHttpProgress)(void *ctx, int what, int64_t value);
 /* GET url into path. headers: nheaders key/value pairs. Returns 1 on success (including "the file already there has
@@ -506,9 +511,7 @@ int  fml_has_marker(const char *addr, size_t len);
 void fml_client_begin(int local);
 int  fml_client_payload(struct Game *g, const char *channel, const uint8_t *data, size_t len);
 int  fml_client_join_game(void);
-int  fml_client_modded(void);
 void fml_client_reset(void);
-const char *fml_client_rejection(void);
 /* the server's numbers on the wire as this client's (identity unless a remote server's registry data came; the tables
  * are net_protocol.c's, set by net_fml.c - a NULL ends them) */
 extern int g_fml_remap;
@@ -676,6 +679,14 @@ extern NetClient g_net;
 /* Hooks into the game / renderer / screens. gui_multiplayer.c installs the real ones in net_connect;
  * headless drivers (tests) may leave any of them NULL. */
 struct Advancement;   /* advancements.h */
+/* MC|DebugPath's Path (Path.read): PathPoint.createFromBuffer's fields the DebugRendererPathfinding draws */
+typedef struct { int x, y, z; float cost_malus; int node_type; } NetPathPoint;   /* node_type: PathNodeType ordinal */
+typedef struct {
+    int index;                                   /* currentPathIndex */
+    NetPathPoint target;
+    NetPathPoint *pts, *open, *closed;           /* points, openSet, closedSet */
+    int npts, nopen, nclosed;
+} NetDebugPath;
 typedef struct NetHooks {
     void (*world_created)(Game *g, World *w);          /* after g->world / g->player are set (renderer init) */
     void (*world_destroying)(Game *g, World *w);       /* before a world is freed (renderer shutdown) */
@@ -719,6 +730,11 @@ typedef struct NetHooks {
     void (*resources_reloaded)(Game *g);
     /* [gui] SPacketChangeGameState 5: 0 opens GuiScreenDemo, 101 / 102 / 103 print the demo's help lines */
     void (*demo_event)(Game *g, float value);
+    /* NetHandlerPlayClient.handleCustomPayload's two debug channels: DebugRendererPathfinding.addPath (MC|DebugPath:
+     * the entity id, the box half-size and the path) and DebugRendererNeighborsUpdate.addUpdate (MC|DebugNeighborsUpdate:
+     * the world time and the block); the path's arrays are only valid during the call */
+    void (*debug_path)(Game *g, int entity_id, float max_distance, const NetDebugPath *path);
+    void (*debug_neighbor_update)(Game *g, int64_t time, int x, int y, int z);
 } NetHooks;
 extern NetHooks g_net_hooks;
 /* FML's OpenGui (a Forge mod's screen); the Forge layer sets it, NULL without one */
@@ -733,7 +749,6 @@ ItemStack *net_window_slot(int window_id, int slot);
 ItemStack *net_player_container_slot(Player *p, int slot);
 
 /* ---- scoreboard queries (Scoreboard / ScorePlayerTeam), usable from the renderer and the HUD ---- */
-const NetObjective *net_objective(const char *name);
 /* the mirror's storage (net_client.c): a free entry (zeroed, used set), growing the arrays as needed */
 NetObjective *net_mirror_new_objective(void);
 NetScore *net_mirror_new_score(void);

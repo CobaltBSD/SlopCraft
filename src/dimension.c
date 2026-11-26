@@ -1,135 +1,253 @@
-/* dimension.c - portal travel: Entity.setPortal and the portal counters (Entity.onEntityUpdate, EntityPlayerSP's
- * time-in-portal warp), PlayerList.transferEntityToWorld's coordinate scaling, Teleporter (placeInPortal /
- * placeInExistingPortal / makePortal) and, for single player in its default shape, switching the loaded World
- * between dimensions.
+/* dimension.c - portal travel: Entity.setPortal (lastPortalPos, lastPortalVec, teleportDirection), EntityPlayerSP's
+ * time-in-portal warp, and net.minecraft.world.Teleporter (placeInPortal / placeInExistingPortal / makePortal /
+ * removeStalePortalLocations).
  *
- * Two callers now. The local player's travel is game_change_dimension below, which closes one World and opens
- * another because single player keeps one dimension loaded at a time. The integrated server's is
- * sv_change_dimension (server_players.c), which moves an EntityPlayerMP between two WorldServers that are both
- * open; it shares the geometry here through dimension_place_in_portal. The per-player state the Teleporter reads
- * back (lastPortalVec, teleportDirection) therefore lives on the Player (player.h) rather than in a static: a
- * remote player standing in a portal must not write over the host's.
+ * The travel itself is the server's: sv_change_dimension (server_players.c, PlayerList.transferEntityToWorld) moves
+ * an EntityPlayerMP between two WorldServers that are both open, with the portal counter beside it, and places it
+ * through dimension_place_in_portal here. The per-player counter lives on the Player (player.h) and the record of
+ * the portal an entity went into on the Entity, rather than in statics: a remote player standing in a portal must
+ * not write over the host's. Each WorldServer has its own Teleporter (World.teleporter: the Random and the
+ * destination cache), as vanilla's WorldServer.worldTeleporter.
  *
- * A client connected to a server - including the loopback one every single player session runs over - keeps only
- * the screen warp: the counter and the travel belong to Entity.onEntityUpdate, which vanilla guards with
- * "!world.isRemote", and the client waits for SPacketRespawn instead.
+ * The client - every single player session runs over the loopback to the integrated server too - keeps only the
+ * screen warp (dimension_tick): the counter and the travel belong to Entity.onEntityUpdate, which vanilla guards
+ * with "!world.isRemote", and the client waits for SPacketRespawn instead.
  *
  * Entity.changeDimension for mobs and items is the server's (server_players.c, sv_entity_change_dimension): the
  * Nether and the End are open on the server from the start, and an entity that walks into a portal is copied into
  * the other WorldServer, with dimension_place_in_existing_portal below putting it into a portal that is already
  * there. */
 #include "game.h"
-#include "gui.h"
-#include "render.h"
-#include "render_world.h"
-#include "particles.h"
 #include "blocks_internal.h"
-#include "dragon_fight.h"
 #include "entity_internal.h"
-#include "server_internal.h"
+#include "server_internal.h"   /* dimension_place_in_portal / _existing_portal: the server's Teleporter */
 #include <stdlib.h>
 #include <string.h>
 
-int world_entity_count(World *w);
-Entity *world_entity_at(World *w, int i);
-Entity *world_add_entity(World *w, Entity *e);
-void world_remove_entity_ptr(World *w, Entity *e);
-void sound_play_ui(const char *name, float pitch);
-
 /* PortalState (player.h) now lives on the Player, because the integrated server has one EntityPlayerMP per
- * connected player and each needs its own lastPortalVec: a remote player walking into a portal must not write over
- * the host's. ps_of returns the state of the player an Entity belongs to. */
+ * connected player and each needs its own counter: a remote player walking into a portal must not write over the
+ * host's. ps_of returns the state of the player an Entity belongs to. */
 static PortalState *ps_of(Entity *e) { return e && e->kind == ENT_PLAYER && e->player ? &e->player->portal : NULL; }
 
-/* ------------------------------------------------------------------ portal geometry (BlockPortal.createPatternHelper) */
-typedef struct { Facing forwards; int top_left_x, top_left_y, top_left_z; int width, height; } PortalPattern;
+static double pct(double v, double a, double b) { return (v - a) / (b - a); }   /* MathHelper.pct */
+static int facing_positive(Facing f) { return FACE_DX[f] + FACE_DY[f] + FACE_DZ[f] > 0; }   /* getAxisDirection */
+static int facing_on_x(Facing f) { return f == FACE_EAST || f == FACE_WEST; }
 
-static int is_portal(World *w, int x, int y, int z) { return BS_ID(world_get_state(w, x, y, z)) == ID_PORTAL; }
-
-static void portal_pattern(World *w, int x, int y, int z, PortalPattern *out) {
-    BState s = world_get_state(w, x, y, z);
-    /* PROP_HAXIS (x,z): axis X means the portal plane spans X */
-    int axis_x = bs_get(s, &PROP_HAXIS) != 1;
-    int dx = axis_x ? 1 : 0, dz = axis_x ? 0 : 1;
-    int x0 = x, z0 = z, x1 = x, z1 = z, y0 = y, y1 = y;
-    while (is_portal(w, x0 - dx, y, z0 - dz)) { x0 -= dx; z0 -= dz; }
-    while (is_portal(w, x1 + dx, y, z1 + dz)) { x1 += dx; z1 += dz; }
-    while (is_portal(w, x, y0 - 1, z)) y0--;
-    while (is_portal(w, x, y1 + 1, z)) y1++;
-    /* vanilla's pattern "forwards" for an X-axis portal is NORTH or SOUTH; use the positive rotation convention */
-    out->forwards = axis_x ? FACE_NORTH : FACE_WEST;
-    out->width = axis_x ? x1 - x0 + 1 : z1 - z0 + 1;
-    out->height = y1 - y0 + 1;
-    /* frontTopLeft: the top corner in the direction forwards.rotateY() is negative */
-    out->top_left_y = y1;
-    if (axis_x) { out->top_left_x = x1; out->top_left_z = z; }
-    else { out->top_left_x = x; out->top_left_z = z0; }
-}
-
-static double pct(double v, double a, double b) { return (v - a) / (b - a); }
-
+/* ------------------------------------------------------------------ Entity.setPortal */
+/* The cooldown (timeUntilPortal > 0 only restarts it), then - on the server, and only for a portal block other than
+ * the last one - the record of where in the portal the entity is: lastPortalVec's x is how far across the portal it
+ * stands, measured from the side forwards.rotateY() starts at, and y how far down from the top (both 0..1), and
+ * teleportDirection the pattern's forwards (BlockPortal.createPatternHelper). Then inPortal. */
 void dimension_entity_in_portal(Entity *e, int x, int y, int z) {
     PortalState *ps = ps_of(e);
-    if (!ps) return;
+    int *until = ps ? &ps->time_until_portal : &e->portal_cooldown;
+    if (*until > 0) { *until = entity_portal_cooldown(e); return; }
     World *w = e->world;
-    if (ps->time_until_portal > 0) { ps->time_until_portal = 10; return; }
-    if (!ps->have_last || ps->last_x != x || ps->last_y != y || ps->last_z != z) {
-        ps->last_x = x; ps->last_y = y; ps->last_z = z; ps->have_last = 1;
+    if (w && !w->is_remote &&
+        (!e->have_last_portal || e->last_portal_x != x || e->last_portal_y != y || e->last_portal_z != z)) {
+        e->last_portal_x = x; e->last_portal_y = y; e->last_portal_z = z; e->have_last_portal = 1;
         PortalPattern pp;
-        portal_pattern(w, x, y, z, &pp);
-        int along_x = pp.forwards == FACE_NORTH;
-        double corner = along_x ? pp.top_left_x : pp.top_left_z;
-        double pos = along_x ? e->posX : e->posZ;
-        ps->vec_x = fabs(pct(pos, corner + 1.0, corner + 1.0 - pp.width));
-        ps->vec_y = pct(e->posY - 1.0, pp.top_left_y, pp.top_left_y - pp.height);
-        ps->teleport_direction = pp.forwards;
+        block_portal_pattern(w, x, y, z, &pp);
+        int along_z = facing_on_x(pp.forwards);          /* forwards on X: the portal runs along Z */
+        double d0 = along_z ? pp.top_left_z : pp.top_left_x;
+        double d1 = along_z ? e->posZ : e->posX;
+        d1 = fabs(pct(d1 - (double)(facing_positive(facing_rotate_y(pp.forwards)) ? 0 : 1), d0, d0 - (double)pp.width));
+        double d2 = pct(e->posY - 1.0, (double)pp.top_left_y, (double)(pp.top_left_y - pp.height));
+        e->portal_vec_x = d1;
+        e->portal_vec_y = d2;
+        e->teleport_direction = pp.forwards;
     }
-    ps->in_portal = 1;
+    if (ps) ps->in_portal = 1;
+    else e->in_portal = 1;
 }
 
 /* ------------------------------------------------------------------ Teleporter */
-static int teleporter_find_existing(World *w, Entity *e, float yaw) {
-    const PortalState *ps = ps_of(e);
-    double vec_x = ps ? ps->vec_x : 0.0, vec_y = ps ? ps->vec_y : 0.0;
-    int ex = floor_i(e->posX), ey = floor_i(e->posY), ez = floor_i(e->posZ);
-    double best = -1.0;
-    int bx = 0, by = 0, bz = 0;
-    for (int i = -128; i <= 128; i++)
-        for (int j = -128; j <= 128; j++) {
-            int x = ex + i, z = ez + j;
-            if (!world_is_chunk_loaded(w, x >> 4, z >> 4)) continue;
-            int top = w->dimension == -1 ? 127 : 255;
-            for (int y = top; y >= 0; y--) {
-                if (!is_portal(w, x, y, z)) continue;
-                while (is_portal(w, x, y - 1, z)) y--;
-                double d = (double)(x - ex) * (x - ex) + (double)(y - ey) * (y - ey) + (double)(z - ez) * (z - ez);
-                if (best < 0.0 || d < best) { best = d; bx = x; by = y; bz = z; }
-            }
+/* Teleporter.PortalPosition in destinationCoordinateCache: the portal found for an entity arriving at one block
+ * column, and the last world time it was used */
+struct TeleporterPortalPos { int64_t key; int x, y, z; int64_t last_update_time; };
+
+/* World.getActualHeight: WorldProvider's "nether ? 128 : 256" */
+static int actual_height(const World *w) { return w->dimension == -1 ? 128 : 256; }
+
+/* World.getTotalWorldTime: the Nether's and the End's are the overworld's (DerivedWorldInfo), read live - an
+ * overworld entity travelling during the overworld's tick sees the clock that tick already moved */
+static int64_t teleporter_time(const World *w) { return (w->derived_from ? w->derived_from : w)->info.total_time; }
+
+/* Teleporter.random: new Random(world.getSeed()) in the constructor, drawn from by makePortal alone */
+static JRandom *teleporter_random(World *w) {
+    if (!w->teleporter.seeded) { jr_seed(&w->teleporter.rand, w->info.seed); w->teleporter.seeded = 1; }
+    return &w->teleporter.rand;
+}
+
+static struct TeleporterPortalPos *teleporter_cached(World *w, int64_t key) {
+    for (int i = 0; i < w->teleporter.cache_count; i++)
+        if (w->teleporter.cache[i].key == key) return &w->teleporter.cache[i];
+    return NULL;
+}
+
+static void teleporter_cache_put(World *w, int64_t key, int x, int y, int z, int64_t time) {
+    struct TeleporterPortalPos *p = teleporter_cached(w, key);
+    if (!p) {
+        if (w->teleporter.cache_count == w->teleporter.cache_cap) {
+            w->teleporter.cache_cap = w->teleporter.cache_cap ? w->teleporter.cache_cap * 2 : 8;
+            w->teleporter.cache = xrealloc(w->teleporter.cache, sizeof *w->teleporter.cache * (size_t)w->teleporter.cache_cap);
         }
-    if (best < 0.0) return 0;
-    PortalPattern pp;
-    portal_pattern(w, bx, by, bz, &pp);
-    int along_x = pp.forwards == FACE_NORTH;
-    double px = bx + 0.5, pz = bz + 0.5;
-    double corner = along_x ? pp.top_left_x : pp.top_left_z;
-    double py = (double)(pp.top_left_y + 1) - vec_y * (double)pp.height;
-    if (along_x) px = corner + 1.0 - vec_x * (double)pp.width;
-    else pz = corner + 1.0 - vec_x * (double)pp.width;
-    e->rotationYaw = yaw;
-    entity_set_position(e, px, py, pz);
-    e->motionX = e->motionY = e->motionZ = 0.0;
+        p = &w->teleporter.cache[w->teleporter.cache_count++];
+        p->key = key;
+    }
+    p->x = x; p->y = y; p->z = z;
+    p->last_update_time = time;
+}
+
+/* Teleporter.removeStalePortalLocations, which WorldServer.tick calls every tick with getTotalWorldTime(): on every
+ * hundredth tick the cache entries not used for 300 ticks go */
+void dimension_remove_stale_portals(World *w, int64_t world_time) {
+    if (!w || world_time % 100 != 0) return;
+    int64_t oldest = world_time - 300;
+    int n = 0;
+    for (int i = 0; i < w->teleporter.cache_count; i++)
+        if (!(w->teleporter.cache[i].last_update_time < oldest)) w->teleporter.cache[n++] = w->teleporter.cache[i];
+    w->teleporter.cache_count = n;
+}
+
+/* the cached portal for an arrival at block column (x, z), or 0 (tests) */
+int dimension_portal_cached(World *w, int x, int z, int *px, int *py, int *pz) {
+    const struct TeleporterPortalPos *p = teleporter_cached(w, (int64_t)(((uint64_t)(uint32_t)z << 32) | (uint32_t)x));
+    if (!p) return 0;
+    *px = p->x; *py = p->y; *pz = p->z;
     return 1;
 }
 
+static int chunk_portal_at(const Chunk *c, int lx, int y, int lz) {
+    if (y < 0 || y >= WORLD_HEIGHT) return 0;
+    const ChunkSection *s = c->sections[y >> 4];
+    return s && (s->blocks[((y & 15) << 8) | (lz << 4) | lx] >> 4) == ID_PORTAL;
+}
+
+/* the sections of c up to top that hold a nether portal block, a bit each: the search skips the others */
+static unsigned portal_sections(const Chunk *c, int top) {
+    unsigned mask = 0;
+    for (int i = 0; i <= top >> 4; i++) {
+        const ChunkSection *s = c->sections[i];
+        if (!s) continue;
+        for (int k = 0; k < 4096; k++)
+            if ((s->blocks[k] >> 4) == ID_PORTAL) { mask |= 1u << i; break; }
+    }
+    return mask;
+}
+
+/* placeInExistingPortal's search: every column within 128 blocks (x outside, z inside, as vanilla's loops), each
+ * from getActualHeight() - 1 down; a portal block found is followed down to the bottom of its column, which is the
+ * candidate, and the search goes on below it. The first nearest (distanceSq to the entity's block, strictly less to
+ * replace) wins. Vanilla's world.getBlockState loads or generates every chunk the square touches (provideChunk),
+ * strip by strip of chunk columns in that order, and so does this - the terrain workers told the chunks ahead - but
+ * the columns are then read out of the chunks directly, skipping the sections with no portal block. -1 for none. */
+static double teleporter_search(World *w, int ex, int ey, int ez, int *bx, int *by, int *bz) {
+    enum { R = 128, STRIP = ((2 * R) >> 4) + 2 };
+    int top = actual_height(w) - 1;
+    int cx0 = (ex - R) >> 4, cx1 = (ex + R) >> 4, cz0 = (ez - R) >> 4, cz1 = (ez + R) >> 4;
+    int ncz = cz1 - cz0 + 1, n = (cx1 - cx0 + 1) * ncz, ahead = 0;
+    Chunk *strip[STRIP];
+    unsigned mask[STRIP];
+    double best = -1.0;
+    for (int cx = cx0; cx <= cx1; cx++) {
+        unsigned any = 0;
+        for (int k = 0; k < ncz; k++) {
+            int idx = (cx - cx0) * ncz + k;
+            for (; w->generator && ahead < n && ahead < idx + 40; ahead++)
+                world_prefetch_chunk(w, cx0 + ahead / ncz, cz0 + ahead % ncz);
+            /* a world with nothing to generate from (no generator) has only what is loaded */
+            strip[k] = w->generator ? world_get_chunk(w, cx, cz0 + k) : world_get_chunk_if_loaded(w, cx, cz0 + k);
+        }
+        for (int k = 0; k < ncz; k++) any |= mask[k] = strip[k] ? portal_sections(strip[k], top) : 0;
+        if (!any) continue;
+        int xa = ex - R > cx * 16 ? ex - R : cx * 16, xb = ex + R < cx * 16 + 15 ? ex + R : cx * 16 + 15;
+        for (int x = xa; x <= xb; x++)
+            for (int z = ez - R; z <= ez + R; z++) {
+                int k = (z >> 4) - cz0;
+                if (!mask[k]) { z |= 15; continue; }          /* on to the next chunk's first column */
+                const Chunk *c = strip[k];
+                int lx = x & 15, lz = z & 15;
+                for (int y = top; y >= 0; y--) {
+                    if (!((mask[k] >> (y >> 4)) & 1)) { y &= ~15; continue; }
+                    if (!chunk_portal_at(c, lx, y, lz)) continue;
+                    while (chunk_portal_at(c, lx, y - 1, lz)) y--;
+                    double dx = (double)x - ex, dy = (double)y - ey, dz = (double)z - ez;
+                    double d = dx * dx + dy * dy + dz * dz;
+                    if (best < 0.0 || d < best) { best = d; *bx = x; *by = y; *bz = z; }
+                }
+            }
+    }
+    return best;
+}
+
+/* Teleporter.placeInExistingPortal. The destination cache is keyed by ChunkPos.asLong of the entity's BLOCK x and z
+ * (vanilla's own quirk: one entry per arrival column, not per chunk); a hit is used as it is - even when the portal
+ * has gone since - and has its lastUpdateTime refreshed, a fresh find is put in. The entity is then lined up in the
+ * portal's pattern: across it mirrored (1 - lastPortalVec.x), down from its top by lastPortalVec.y, its motion
+ * turned by the angle between the portal it went in by (teleportDirection) and this one's forwards, and its yaw
+ * likewise; a player is moved with NetHandlerPlayServer.setPlayerLocation (its client is sent the position), anything
+ * else with setLocationAndAngles. Pitch is kept. */
+static int teleporter_place_in_existing(World *w, Entity *e, float yaw) {
+    int ex = floor_i(e->posX), ey = floor_i(e->posY), ez = floor_i(e->posZ);
+    int64_t key = (int64_t)(((uint64_t)(uint32_t)ez << 32) | (uint32_t)ex);
+    double best = -1.0;
+    int bx = 0, by = 0, bz = 0;
+    struct TeleporterPortalPos *hit = teleporter_cached(w, key);
+    if (hit) {
+        best = 0.0;
+        bx = hit->x; by = hit->y; bz = hit->z;
+        hit->last_update_time = teleporter_time(w);
+    } else {
+        best = teleporter_search(w, ex, ey, ez, &bx, &by, &bz);
+        if (best >= 0.0) teleporter_cache_put(w, key, bx, by, bz, teleporter_time(w));
+    }
+    if (best < 0.0) return 0;
+    PortalPattern pp;
+    block_portal_pattern(w, bx, by, bz, &pp);
+    Facing fwd = pp.forwards, rot = facing_rotate_y(fwd);
+    /* an entity that never went into a portal has no record (vanilla's nulls would throw): it comes out as if it had
+     * gone in straight towards this portal, in the middle and at the bottom */
+    double vx = e->have_last_portal ? e->portal_vec_x : 0.5, vy = e->have_last_portal ? e->portal_vec_y : 1.0;
+    Facing dir = e->have_last_portal ? (Facing)e->teleport_direction : FACE_OPPOSITE[fwd];
+    double px = (double)bx + 0.5, pz = (double)bz + 0.5;
+    double d2 = facing_on_x(fwd) ? (double)pp.top_left_z : (double)pp.top_left_x;
+    double py = (double)(pp.top_left_y + 1) - vy * (double)pp.height;
+    if (!facing_positive(rot)) d2++;
+    double across = d2 + (1.0 - vx) * (double)pp.width * (double)(facing_positive(rot) ? 1 : -1);
+    if (facing_on_x(fwd)) pz = across;
+    else px = across;
+    float f = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+    Facing back = FACE_OPPOSITE[fwd];
+    if (back == dir) { f = 1.0f; f1 = 1.0f; }
+    else if (back == FACE_OPPOSITE[dir]) { f = -1.0f; f1 = -1.0f; }
+    else if (back == facing_rotate_y(dir)) { f2 = 1.0f; f3 = -1.0f; }
+    else { f2 = -1.0f; f3 = 1.0f; }
+    double mx = e->motionX, mz = e->motionZ;
+    e->motionX = mx * (double)f + mz * (double)f3;
+    e->motionZ = mx * (double)f2 + mz * (double)f1;
+    e->rotationYaw = yaw - (float)(facing_horizontal_index(FACE_OPPOSITE[dir]) * 90) + (float)(facing_horizontal_index(fwd) * 90);
+    ServerPlayer *sp = e->kind == ENT_PLAYER ? sv_player_of(e) : NULL;
+    if (sp && sp->c && sp->p) sv_set_player_location(sp, px, py, pz, e->rotationYaw, e->rotationPitch, 0);
+    else entity_set_location_and_angles(e, px, py, pz, e->rotationYaw, e->rotationPitch);
+    return 1;
+}
+
+/* Teleporter.makePortal: the place nearest the entity (within 16 blocks across, any height) where a 3-deep, 4-wide
+ * floor of something solid has 4 x 4 of air above it, in one of four directions starting at random.nextInt(4); if
+ * there is none, a 1-deep one in one of two; if not even that, at the entity's own column with its y kept between 70
+ * and getActualHeight() - 10, on an obsidian platform with air cleared above it. A direction that does not fit ends
+ * that y (vanilla's "continue label"), the rest of the directions there untried. The frame and the portal are set
+ * four times over without neighbour updates (flag 2), each time followed by notifyNeighborsOfStateChange around all
+ * twenty blocks. */
 static void teleporter_make(World *w, Entity *e) {
-    JRandom rnd;
-    jr_seed(&rnd, w->info.seed);
     int ex = floor_i(e->posX), ey = floor_i(e->posY), ez = floor_i(e->posZ);
     int best_x = ex, best_y = ey, best_z = ez, best_dir = 0;
     double best = -1.0;
-    int start = jr_next_int_n(&rnd, 4);
-    int height = w->dimension == -1 ? 128 : 256;
+    int start = jr_next_int_n(teleporter_random(w), 4);
+    int height = actual_height(w);
     for (int pass = 0; pass < 2 && best < 0.0; pass++) {
+        int dirs = pass == 0 ? 4 : 2, depth = pass == 0 ? 3 : 1;
         for (int x = ex - 16; x <= ex + 16; x++) {
             double dx = (double)x + 0.5 - e->posX;
             for (int z = ez - 16; z <= ez + 16; z++) {
@@ -137,20 +255,17 @@ static void teleporter_make(World *w, Entity *e) {
                 for (int y = height - 1; y >= 0; y--) {
                     if (!world_is_air(w, x, y, z)) continue;
                     while (y > 0 && world_is_air(w, x, y - 1, z)) y--;
-                    for (int dir = start; dir < start + (pass == 0 ? 4 : 2); dir++) {
+                    for (int dir = start; dir < start + dirs; dir++) {
                         int ox = dir % 2, oz = 1 - ox;
                         if (pass == 0 && dir % 4 >= 2) { ox = -ox; oz = -oz; }
                         int ok = 1;
-                        for (int a = 0; a < (pass == 0 ? 3 : 1) && ok; a++)
+                        for (int a = 0; a < depth && ok; a++)
                             for (int b = 0; b < 4 && ok; b++)
                                 for (int c = -1; c < 4 && ok; c++) {
-                                    int px = x + (b - 1) * ox + (pass == 0 ? a * oz : 0);
-                                    int py = y + c;
-                                    int pz = z + (b - 1) * oz - (pass == 0 ? a * ox : 0);
-                                    if (c < 0 && !blk_material(world_get_state(w, px, py, pz))->solid) ok = 0;
-                                    if (c >= 0 && !world_is_air(w, px, py, pz)) ok = 0;
+                                    int px = x + (b - 1) * ox + a * oz, py = y + c, pz = z + (b - 1) * oz - a * ox;
+                                    if (c < 0 ? !blk_material(world_get_state(w, px, py, pz))->solid : !world_is_air(w, px, py, pz)) ok = 0;
                                 }
-                        if (!ok) continue;
+                        if (!ok) break;                  /* continue label: on to the next y */
                         double dy = (double)y + 0.5 - e->posY;
                         double d = dx * dx + dy * dy + dz * dz;
                         if (best < 0.0 || d < best) { best = d; best_x = x; best_y = y; best_z = z; best_dir = pass == 0 ? dir % 4 : dir % 2; }
@@ -167,156 +282,64 @@ static void teleporter_make(World *w, Entity *e) {
         for (int a = -1; a <= 1; a++)
             for (int b = 1; b < 3; b++)
                 for (int c = -1; c < 3; c++)
-                    world_set_state(w, best_x + (b - 1) * ox + a * oz, best_y + c, best_z + (b - 1) * oz - a * ox, c < 0 ? obsidian : BS_AIR, 3);
+                    world_set_state(w, best_x + (b - 1) * ox + a * oz, best_y + c, best_z + (b - 1) * oz - a * ox, c < 0 ? obsidian : BS_AIR, SET_DEFAULT);
     }
     BState portal = bs_with(block_by_id(ID_PORTAL)->default_state, &PROP_HAXIS, ox == 0 ? 1 : 0);
     for (int pass = 0; pass < 4; pass++) {
         for (int b = 0; b < 4; b++)
             for (int c = -1; c < 4; c++) {
                 int frame = b == 0 || b == 3 || c == -1 || c == 3;
-                world_set_state(w, best_x + (b - 1) * ox, best_y + c, best_z + (b - 1) * oz, frame ? obsidian : portal, 2);
+                world_set_state(w, best_x + (b - 1) * ox, best_y + c, best_z + (b - 1) * oz, frame ? obsidian : portal, SET_SEND_TO_CLIENT);
+            }
+        for (int b = 0; b < 4; b++)
+            for (int c = -1; c < 4; c++) {
+                int x = best_x + (b - 1) * ox, y = best_y + c, z = best_z + (b - 1) * oz;
+                world_notify_neighbors(w, x, y, z, bs_block(world_get_state(w, x, y, z)), 0);
             }
     }
 }
 
 /* Teleporter.placeInExistingPortal alone: Entity.changeDimension for everything but a player only looks for a
- * portal (in the chunks that are loaded) and never builds one; 0 when there is none */
-int dimension_place_in_existing_portal(World *w, Entity *e, float yaw) { return teleporter_find_existing(w, e, yaw); }
+ * portal - loading or generating the chunks the search covers, as vanilla's does - and never builds one; 0 when
+ * there is none. Everything the Teleporter reads goes through provideChunk on a WorldServer, hence
+ * world_load_on_read around it. */
+int dimension_place_in_existing_portal(World *w, Entity *e, float yaw) {
+    World *was = world_load_on_read(w);
+    int r = teleporter_place_in_existing(w, e, yaw);
+    world_load_on_read(was);
+    return r;
+}
+
+/* Teleporter.makePortal alone (the Forge bridge's, for a mod's Teleporter that overrides placeInExistingPortal):
+ * always 1, as vanilla's returns true */
+int dimension_make_portal(World *w, Entity *e) {
+    World *was = world_load_on_read(w);
+    teleporter_make(w, e);
+    world_load_on_read(was);
+    return 1;
+}
 
 /* Teleporter.placeInPortal: also the integrated server's route for an EntityPlayerMP changing dimension
- * (server_players.c, PlayerList.transferEntityToWorld), which is why it is not static. */
+ * (server_players.c, PlayerList.transferEntityToWorld), which is why it is not static. Into the End it is the 5 x 5
+ * obsidian platform under the entity with three blocks of air cleared above it, the entity put on it with its own
+ * yaw (the 90 transferEntityToWorld gave it) and pitch 0; anywhere else an existing portal, or a new one and then
+ * that. */
 void dimension_place_in_portal(World *w, Entity *e, float yaw) {
+    World *was = world_load_on_read(w);
     if (w->dimension == 1) {
         int x = floor_i(e->posX), y = floor_i(e->posY) - 1, z = floor_i(e->posZ);
         BState obsidian = block_by_id(ID_OBSIDIAN)->default_state;
         for (int i = -2; i <= 2; i++)
             for (int j = -2; j <= 2; j++)
                 for (int k = -1; k < 3; k++)
-                    world_set_state(w, x + j, y + k, z - i, k < 0 ? obsidian : BS_AIR, 3);
-        entity_set_position(e, x, y, z);
-        e->rotationYaw = yaw;
-        e->rotationPitch = 0.0f;
+                    world_set_state(w, x + j, y + k, z - i, k < 0 ? obsidian : BS_AIR, SET_DEFAULT);
+        entity_set_location_and_angles(e, (double)x, (double)y, (double)z, e->rotationYaw, 0.0f);
         e->motionX = e->motionY = e->motionZ = 0.0;
-        return;
+    } else if (!teleporter_place_in_existing(w, e, yaw)) {
+        teleporter_make(w, e);
+        teleporter_place_in_existing(w, e, yaw);
     }
-    if (teleporter_find_existing(w, e, yaw)) return;
-    teleporter_make(w, e);
-    teleporter_find_existing(w, e, yaw);
-}
-
-/* ------------------------------------------------------------------ world switching */
-static void move_player_to_world(Game *g, World *nw) {
-    Player *p = g->player;
-    World *ow = g->world;
-    /* detach player from the old entity list (the End's exit portal may have done that already) */
-    for (int i = 0; i < world_entity_count(ow); i++) {
-        if (world_entity_at(ow, i) == &p->e) { world_entity_at(ow, i)->isDead = 0; break; }
-    }
-    world_remove_entity_ptr(ow, &p->e);
-    world_add_entity(nw, &p->e);
-    p->e.world = nw;
-}
-
-static int end_exit_queued;   /* EntityPlayerMP.queuedEndExit */
-void game_change_dimension(Game *g, int dim);
-static int g_respawning;   /* recreatePlayerEntity, not a portal transfer */
-static void end_exit_after_credits(Game *g) {
-    end_exit_queued = 0;
-    if (g->world && g->world->dimension == 1) game_change_dimension(g, 1);
-}
-
-void game_change_dimension(Game *g, int dim) {
-    Player *p = g->player;
-    World *ow = g->world;
-    if (!p || !ow) return;
-    /* EntityPlayerMP.changeDimension: the End exit portal asks for dimension 1 again, which means "leave the End".
-     * The first time, the end poem and credits (GuiWinGame) are shown and the player leaves when they finish; while
-     * the exit is queued further portal contact is ignored.
-     *
-     * This is the old shape of single player, in which the local player lived in a World of its own. Every world is
-     * served now: g->world is a WorldClient and the host is a loopback client, whose End exit is
-     * sv_change_dimension_ex's (World.removeEntity, the credits, recreatePlayerEntity). In a world of its own the
-     * player leaves the End's entity list while the credits run, as vanilla's does, so nothing there can see, target
-     * or collide with it; move_player_to_world finds it already gone. It is not set dead: in this shape it is also
-     * the client's own player. A WorldClient's list is left alone - it cannot be left (world_open fails below). */
-    if (ow->dimension == 1 && dim == 1) {
-        if (end_exit_queued) return;
-        if (!p->seen_credits) {
-            p->seen_credits = 1;
-            end_exit_queued = 1;
-            if (!ow->is_remote) world_remove_entity_ptr(ow, &p->e);
-            game_display_screen(g, screen_win_game(1, end_exit_after_credits));
-            return;
-        }
-        dim = 0;
-    }
-    if (dim == ow->dimension) return;
-    int from = ow->dimension;
-    float yaw = p->e.rotationYaw;
-    double x = p->e.posX, y = p->e.posY, z = p->e.posZ;
-    /* keep level-wide state in sync, then save the old dimension */
-    Nbt *data = ow->info.raw ? nbt_get(ow->info.raw, "Data") : NULL;
-    if (data) nbt_add(data, player_save(p, "Player"));
-    dragon_fight_save(ow);          /* WorldProviderEnd.onWorldSave -> WorldInfo.setDimensionData */
-    world_save_all(ow);
-    dragon_fight_free(ow);
-    World *nw = world_open(ow->dir, dim);
-    if (!nw) { game_chat(g, "Could not open dimension %d", dim); return; }
-    nw->session_lock_time = ow->session_lock_time;   /* one SaveHandler (and session.lock) for every dimension */
-    nw->info.total_time = ow->info.total_time;
-    nw->info.world_time = ow->info.world_time;
-    nw->info.raining = ow->info.raining;
-    nw->info.thundering = ow->info.thundering;
-    nw->game = g;
-    nw->on_block_change = ow->on_block_change;
-    nw->on_light_change = ow->on_light_change;
-    nw->listener_ctx = ow->listener_ctx;
-    move_player_to_world(g, nw);
-    /* the integrated server's players live in ow's entity list, which is about to go (server.h) */
-    void server_world_closing(World *w);
-    server_world_closing(ow);
-    chunks_shutdown();
-    particles_clear();
-    void world_free_entities(World *w);
-    world_free_entities(ow);
-    world_close(ow);
-    g->world = nw;
-    /* PlayerList.transferEntityToWorld. A respawn is recreatePlayerEntity, not a portal transfer: no coordinate
-     * scaling, no portal placement, and player_respawn does the bed / world-spawn placement afterwards. */
-    if (!g_respawning && dim == -1) { x = clampd(x / 8.0, -29999872.0, 29999872.0); z = clampd(z / 8.0, -29999872.0, 29999872.0); }
-    else if (!g_respawning && dim == 0 && from == -1) { x = clampd(x * 8.0, -29999872.0, 29999872.0); z = clampd(z * 8.0, -29999872.0, 29999872.0); }
-    if (!g_respawning && dim == 1) { x = 100.0; y = 50.0; z = 0.0; }
-    if (!g_respawning && from == 1 && dim == 0) {
-        /* leaving the End: respawn at the bed or world spawn (credits screen omitted) */
-        if (p->has_spawn) { x = p->spawn_x + 0.5; y = p->spawn_y + 0.1; z = p->spawn_z + 0.5; }
-        else { x = nw->info.spawn_x + 0.5; z = nw->info.spawn_z + 0.5; world_get_chunk(nw, floor_i(x) >> 4, floor_i(z) >> 4); y = world_get_top_solid_or_liquid(nw, floor_i(x), floor_i(z)); }
-    }
-    x = clampd(x, -29999872.0 + 16, 29999872.0 - 16);
-    entity_set_position(&p->e, x, y, z);
-    world_request_chunks(nw, floor_i(x) >> 4, floor_i(z) >> 4, 3, 1000);
-    if (!g_respawning && !(from == 1 && dim == 0)) dimension_place_in_portal(nw, &p->e, yaw);
-    p->e.prevPosX = p->e.lastTickPosX = p->e.posX;
-    p->e.prevPosY = p->e.lastTickPosY = p->e.posY;
-    p->e.prevPosZ = p->e.lastTickPosZ = p->e.posZ;
-    RenderSettings rs = {g_options.render_distance, g_options.ao, g_options.fancy_graphics, g_options.mipmap_levels, 1};
-    chunks_init(nw, &rs);
-    rw_set_nether_brightness(dim);
-    p->portal.have_last = 0;
-    log_info("changed dimension %d -> %d at %.1f %.1f %.1f", from, dim, p->e.posX, p->e.posY, p->e.posZ);
-}
-
-/* NetHandlerPlayServer.processClientStatus(PERFORM_RESPAWN) -> PlayerList.recreatePlayerEntity(player, 0, ...):
- * a dead player is always recreated in dimension 0, and the bed spawn is validated against that world. Without the
- * world switch player_respawn ran against the dimension the player died in and put them back in the Nether or the
- * End at the overworld's spawn coordinates. */
-void game_respawn_player(Game *g) {
-    if (!g || !g->player) return;
-    if (g->world && g->world->dimension != 0) {
-        g_respawning = 1;
-        game_change_dimension(g, 0);
-        g_respawning = 0;
-    }
-    player_respawn(g->player);
+    world_load_on_read(was);
 }
 
 /* called once per client tick after player_tick */
@@ -325,22 +348,14 @@ void dimension_tick(Game *g) {
     if (!p) return;
     PortalState *ps = &p->portal;
     /* EntityPlayerSP.onLivingUpdate keeps only timeInPortal - the screen warp. portalCounter and the travel itself
-     * belong to Entity.onEntityUpdate, which is guarded by "!world.isRemote && world instanceof WorldServer": a
-     * client connected to a server (or to the integrated one, over the loopback) waits for SPacketRespawn. */
-    int remote = g->world && g->world->is_remote;
+     * belong to Entity.onEntityUpdate, which is guarded by "!world.isRemote && world instanceof WorldServer": the
+     * client (single player's too, over the loopback) waits for SPacketRespawn, and the server's player counts
+     * (server_players.c). */
     p->prev_time_in_portal = p->time_in_portal;
     if (ps->in_portal) {
         if (p->time_in_portal == 0.0f) sound_play_ui("block.portal.trigger", jr_next_float(&g->world->rand) * 0.4f + 0.8f);
         p->time_in_portal += 0.0125f;
         if (p->time_in_portal >= 1.0f) p->time_in_portal = 1.0f;
-        int max_time = p->disable_damage ? 1 : 80;
-        if (!remote && ps->portal_counter++ >= max_time) {
-            ps->portal_counter = max_time;
-            ps->time_until_portal = 10;
-            ps->in_portal = 0;
-            game_change_dimension(g, g->world->dimension == -1 ? 0 : -1);
-            return;
-        }
         ps->in_portal = 0;
     } else if (entity_potion_duration(&p->e, EFF_NAUSEA) > 60) {
         /* EntityPlayerSP.onLivingUpdate: Nausea drives the same warp, more slowly, while over 3 seconds remain */
@@ -349,8 +364,6 @@ void dimension_tick(Game *g) {
     } else {
         if (p->time_in_portal > 0.0f) p->time_in_portal -= 0.05f;
         if (p->time_in_portal < 0.0f) p->time_in_portal = 0.0f;
-        if (ps->portal_counter > 0) ps->portal_counter -= 4;
-        if (ps->portal_counter < 0) ps->portal_counter = 0;
     }
     if (ps->time_until_portal > 0) ps->time_until_portal--;
 }

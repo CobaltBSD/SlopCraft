@@ -14,9 +14,10 @@
  * and it is what the DRM front end's software path (-DSC_DRM_SOFT) scans out of a dumb buffer.
  *
  * Correctness and legibility come before speed: a terminal is a couple of hundred cells across, and there is no
- * binner. But the DRM front end fills a whole screen with it, so the span loop and the fragment stage also have an
- * SSE2 form (four pixels, or four channels, in the lanes of a register) that computes the same bits as the portable
- * code, operation for operation; tests/test_gl_soft.c compares the two pixel for pixel (the manual, ch. 16). What
+ * binner. But the DRM front end fills a whole screen with it, so the span loop and the fragment stage also have a
+ * vector form (four pixels, or four channels, in the lanes of a register: SSE2 on x86_64, NEON on arm64, RVV on
+ * riscv64) that computes the same bits as the portable code, operation for operation; tests/test_gl_soft.c compares
+ * the two pixel for pixel (the manual, ch. 16). What
  * is here is the ordinary fixed-function pipeline, once, in floats:
  *
  *   vertex stage   object -> eye (modelview) -> clip (projection); per-vertex lighting when GL_LIGHTING is on;
@@ -61,17 +62,15 @@
 #include <GL/gl.h>
 
 #include "gl_fb.h"
-#include "cpu.h"        /* the SSE2 fragment path */
+#include "cpu.h"        /* the vector fragment path */
+#include "compat.h"
 
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#if SC_X86_SIMD
-#include <immintrin.h>
-#endif
 
-/* Every float operation rounded on its own, so that the SSE2 path (one lane per channel or per pixel, the same
+/* Every float operation rounded on its own, so that the vector path (one lane per channel or per pixel, the same
  * operations in the same order) and the scalar one compute the same bits whatever -march a build is given. */
 #ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
@@ -90,148 +89,26 @@
 #define SC_MAX_TEXTURE_UNITS 0x84E2     /* GL_MAX_TEXTURE_UNITS_ARB, not in the 1.1 header */
 
 enum { UNITS = 2 };             /* unit 0 is the atlas, unit 1 the lightmap; the client uses no more */
-enum { MAT_STACK = 64 };
-enum { MAX_CAPS = 128, ATTRIB_STACK = 32 };
 enum { MAX_LIGHTS = 8 };
 
 /* ================================================================= matrices
  * Four stacks: modelview, projection and one texture matrix per unit, because glMatrixMode(GL_TEXTURE) names the
  * active unit's matrix and the chunk renderer relies on that for the lightmap's 1/256 scale. */
 
-static float g_mat[2 + UNITS][MAT_STACK][16];
-static int g_top[2 + UNITS];
-static int g_which;
-static GLenum g_matrix_mode = GL_MODELVIEW;
 static int g_active_unit, g_client_unit;
-static int g_mat_init;
 
-static void mat_identity(float *m) {
-    memset(m, 0, 16 * sizeof *m);
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
-
-static void mat_init(void) {
-    if (g_mat_init) return;
-    g_mat_init = 1;
-    for (int i = 0; i < 2 + UNITS; i++) mat_identity(g_mat[i][0]);
-}
-
-static float *cur(void) { mat_init(); return g_mat[g_which][g_top[g_which]]; }
-static const float *mat_of(int which) { mat_init(); return g_mat[which][g_top[which]]; }
-
-static void mat_mul(float *out, const float *a, const float *b) {
-    float r[16];
-    for (int c = 0; c < 4; c++)
-        for (int row = 0; row < 4; row++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++) s += a[k * 4 + row] * b[c * 4 + k];
-            r[c * 4 + row] = s;
-        }
-    memcpy(out, r, sizeof r);
-}
-
-static void mat_post(const float *m) { float *c = cur(); mat_mul(c, c, m); }
+/* The stacks, glMatrixMode and the glLoad / glMult / glPush / glPop / glTranslate / glRotate / glScale / glOrtho /
+ * glFrustum that act on them are gl_null.c's too: src/gl_fixed_state.inc, included in two halves (the second after
+ * GLState below). */
+#define GLFS_MATRICES (2 + UNITS)
+#define GLFS_TEXTURE_MATRIX (2 + g_active_unit)
+#define GLFS_PART 1
+#include "gl_fixed_state.inc"
 
 /* out = m * v, column major */
 static void mat_xform(float *out, const float *m, const float *v) {
     for (int row = 0; row < 4; row++)
         out[row] = m[row] * v[0] + m[4 + row] * v[1] + m[8 + row] * v[2] + m[12 + row] * v[3];
-}
-
-static void select_matrix(void) {
-    g_which = g_matrix_mode == GL_PROJECTION ? 1 : g_matrix_mode == GL_TEXTURE ? 2 + g_active_unit : 0;
-}
-
-void APIENTRY glMatrixMode(GLenum mode) { g_matrix_mode = mode; select_matrix(); }
-void APIENTRY glLoadIdentity(void) { mat_identity(cur()); }
-void APIENTRY glLoadMatrixf(const GLfloat *m) { if (m) memcpy(cur(), m, 16 * sizeof *m); }
-
-void APIENTRY glLoadMatrixd(const GLdouble *m) {
-    float f[16];
-    if (!m) return;
-    for (int i = 0; i < 16; i++) f[i] = (float)m[i];
-    glLoadMatrixf(f);
-}
-
-void APIENTRY glMultMatrixf(const GLfloat *m) { if (m) mat_post(m); }
-
-void APIENTRY glMultMatrixd(const GLdouble *m) {
-    float f[16];
-    if (!m) return;
-    for (int i = 0; i < 16; i++) f[i] = (float)m[i];
-    mat_post(f);
-}
-
-void APIENTRY glPushMatrix(void) {
-    mat_init();
-    if (g_top[g_which] + 1 >= MAT_STACK) return;
-    memcpy(g_mat[g_which][g_top[g_which] + 1], g_mat[g_which][g_top[g_which]], 16 * sizeof(float));
-    g_top[g_which]++;
-}
-
-void APIENTRY glPopMatrix(void) { mat_init(); if (g_top[g_which] > 0) g_top[g_which]--; }
-
-void APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
-    float m[16];
-    mat_identity(m);
-    m[12] = x; m[13] = y; m[14] = z;
-    mat_post(m);
-}
-
-void APIENTRY glTranslated(GLdouble x, GLdouble y, GLdouble z) { glTranslatef((GLfloat)x, (GLfloat)y, (GLfloat)z); }
-
-void APIENTRY glScalef(GLfloat x, GLfloat y, GLfloat z) {
-    float m[16];
-    mat_identity(m);
-    m[0] = x; m[5] = y; m[10] = z;
-    mat_post(m);
-}
-
-void APIENTRY glScaled(GLdouble x, GLdouble y, GLdouble z) { glScalef((GLfloat)x, (GLfloat)y, (GLfloat)z); }
-
-void APIENTRY glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z) {
-    float m[16], len = (float)sqrt((double)(x * x + y * y + z * z));
-    double a = (double)angle * 3.14159265358979323846 / 180.0;
-    float c = (float)cos(a), s = (float)sin(a), t;
-    if (len <= 0.0f) return;
-    x /= len; y /= len; z /= len;
-    t = 1.0f - c;
-    mat_identity(m);
-    m[0] = t * x * x + c;      m[4] = t * x * y - s * z;  m[8]  = t * x * z + s * y;
-    m[1] = t * x * y + s * z;  m[5] = t * y * y + c;      m[9]  = t * y * z - s * x;
-    m[2] = t * x * z - s * y;  m[6] = t * y * z + s * x;  m[10] = t * z * z + c;
-    mat_post(m);
-}
-
-void APIENTRY glRotated(GLdouble angle, GLdouble x, GLdouble y, GLdouble z) {
-    glRotatef((GLfloat)angle, (GLfloat)x, (GLfloat)y, (GLfloat)z);
-}
-
-void APIENTRY glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f) {
-    float m[16];
-    if (r == l || t == b || f == n) return;
-    mat_identity(m);
-    m[0] = (float)(2.0 / (r - l));
-    m[5] = (float)(2.0 / (t - b));
-    m[10] = (float)(-2.0 / (f - n));
-    m[12] = (float)(-(r + l) / (r - l));
-    m[13] = (float)(-(t + b) / (t - b));
-    m[14] = (float)(-(f + n) / (f - n));
-    mat_post(m);
-}
-
-void APIENTRY glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f) {
-    float m[16];
-    if (r == l || t == b || f == n || n <= 0.0 || f <= 0.0) return;
-    memset(m, 0, sizeof m);
-    m[0] = (float)(2.0 * n / (r - l));
-    m[5] = (float)(2.0 * n / (t - b));
-    m[8] = (float)((r + l) / (r - l));
-    m[9] = (float)((t + b) / (t - b));
-    m[10] = (float)(-(f + n) / (f - n));
-    m[11] = -1.0f;
-    m[14] = (float)(-2.0 * f * n / (f - n));
-    mat_post(m);
 }
 
 /* ================================================================= state */
@@ -287,10 +164,9 @@ typedef struct { GLState s; GLbitfield mask; } AttribSave;
 static AttribSave g_attrib[ATTRIB_STACK];
 static int g_attrib_top;
 
-static int cap_index(GLenum cap) {
-    for (int i = 0; i < S.ncaps; i++) if (S.caps[i] == cap) return i;
-    return -1;
-}
+#undef GLFS_PART
+#define GLFS_PART 2
+#include "gl_fixed_state.inc"
 
 static int enabled(GLenum cap) { return cap_index(cap) >= 0; }
 
@@ -368,7 +244,6 @@ void APIENTRY glPopAttrib(void) {
     if (m & GL_LINE_BIT) S.line_width = o->line_width;
 }
 
-void APIENTRY glShadeModel(GLenum mode) { S.shade = mode; }
 void APIENTRY glBlendFunc(GLenum s, GLenum d) { S.blend_s = s; S.blend_d = d; }
 void APIENTRY glAlphaFunc(GLenum f, GLclampf ref) { S.alpha_func = f; S.alpha_ref = ref; }
 void APIENTRY glDepthFunc(GLenum f) { S.depth_func = f; }
@@ -388,34 +263,6 @@ void APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
 }
 
 void APIENTRY glColorMaterial(GLenum face, GLenum mode) { (void)face; S.color_material_mode = mode; }
-
-void APIENTRY glFogf(GLenum pname, GLfloat param) {
-    switch (pname) {
-    case GL_FOG_START:   S.fog_start = param; break;
-    case GL_FOG_END:     S.fog_end = param; break;
-    case GL_FOG_DENSITY: S.fog_density = param; break;
-    case GL_FOG_MODE:    S.fog_mode = (GLint)param; break;
-    default: break;
-    }
-}
-
-void APIENTRY glFogi(GLenum pname, GLint param) {
-    if (pname == GL_FOG_MODE) S.fog_mode = param;
-    else glFogf(pname, (GLfloat)param);
-}
-
-void APIENTRY glFogfv(GLenum pname, const GLfloat *params) {
-    if (!params) return;
-    if (pname == GL_FOG_COLOR) memcpy(S.fog_color, params, sizeof S.fog_color);
-    else glFogf(pname, params[0]);
-}
-
-void APIENTRY glFogiv(GLenum pname, const GLint *params) {
-    if (!params) return;
-    if (pname == GL_FOG_COLOR)
-        for (int i = 0; i < 4; i++) S.fog_color[i] = (float)params[i] / 2147483647.0f;
-    else glFogi(pname, params[0]);
-}
 
 /* GL_POSITION is transformed by the modelview in force when it is set, which is what RenderHelper relies on: it
  * rotates the matrix into the item's frame first and then places the two lights. */
@@ -440,10 +287,6 @@ void APIENTRY glLightModelf(GLenum pname, GLfloat param) { (void)pname; (void)pa
 void APIENTRY glLightModeli(GLenum pname, GLint param) { (void)pname; (void)param; }
 void APIENTRY glMaterialfv(GLenum f, GLenum p, const GLfloat *v) { (void)f; (void)p; (void)v; }
 void APIENTRY glMaterialf(GLenum f, GLenum p, GLfloat v) { (void)f; (void)p; (void)v; }
-
-void APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
-    S.viewport[0] = x; S.viewport[1] = y; S.viewport[2] = (GLint)w; S.viewport[3] = (GLint)h;
-}
 
 void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
     S.scissor[0] = x; S.scissor[1] = y; S.scissor[2] = (GLint)w; S.scissor[3] = (GLint)h;
@@ -482,17 +325,7 @@ const uint8_t *glfb_pixels(int *w, int *h) {
     return g_color;
 }
 
-void APIENTRY glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
-    S.clear[0] = r; S.clear[1] = g; S.clear[2] = b; S.clear[3] = a;
-}
-
 void APIENTRY glClearDepth(GLclampd d) { S.clear_depth = (float)d; }
-
-static uint8_t to_byte(float v) {
-    if (v <= 0.0f) return 0;
-    if (v >= 1.0f) return 255;
-    return (uint8_t)(v * 255.0f + 0.5f);
-}
 
 /* The scissor box intersected with the framebuffer, in pixels, as [x0, x1) x [y0, y1). */
 static void clip_box(int *x0, int *y0, int *x1, int *y1) {
@@ -617,10 +450,6 @@ static void read_texel(const uint8_t *s, GLenum format, uint8_t out[4]) {
     }
 }
 
-/* models_gl_max_texture_size offers ever smaller squares to GL_PROXY_TEXTURE_2D; accept them all, as the null GL
- * does, so the atlas is stitched exactly as it is against a real driver. */
-static GLint g_proxy_w, g_proxy_h;
-
 void APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                            GLint border, GLenum format, GLenum type, const GLvoid *pixels) {
     (void)internalformat; (void)border;
@@ -695,15 +524,6 @@ void APIENTRY glTexParameteriv(GLenum target, GLenum pname, const GLint *p) {
 
 void APIENTRY glTexParameterfv(GLenum target, GLenum pname, const GLfloat *p) {
     if (p) glTexParameteri(target, pname, (GLint)p[0]);
-}
-
-void APIENTRY glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *params) {
-    (void)level;
-    if (!params) return;
-    *params = 0;
-    if (target != GL_PROXY_TEXTURE_2D) return;
-    if (pname == GL_TEXTURE_WIDTH) *params = g_proxy_w;
-    else if (pname == GL_TEXTURE_HEIGHT) *params = g_proxy_h;
 }
 
 void APIENTRY glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid *pixels) {
@@ -893,7 +713,7 @@ typedef struct {
     const Tex *tex[UNITS];  /* the unit's texture, NULL when the unit is off or has nothing bound */
     int replace[UNITS];     /* GL_REPLACE (else GL_MODULATE) */
     int fog, alpha_test, depth_test, blend;
-    int simd;               /* the SSE2 path (cpu.h) */
+    int simd;               /* the vector path: SSE2, NEON or RVV (cpu.h) */
 } FragState;
 
 static void frag_setup(FragState *fs) {
@@ -908,6 +728,10 @@ static void frag_setup(FragState *fs) {
     fs->blend = enabled(GL_BLEND);
 #if SC_X86_SIMD
     fs->simd = (cpu_features() & CPU_SSE2) != 0;
+#elif SC_NEON
+    fs->simd = (cpu_features() & CPU_NEON) != 0;
+#elif SC_RVV
+    fs->simd = (cpu_features() & CPU_RVV) != 0;
 #else
     fs->simd = 0;
 #endif
@@ -951,90 +775,63 @@ static void shade_fragment(const FragState *fs, int x, int y, float depth, const
     if (S.depth_mask) g_depth[idx] = depth;
 }
 
+#if SC_X86_SIMD || SC_NEON || SC_RVV
+/* The same fragment stage with the four channels in the four lanes of a vector register, and the span loop below with
+ * four pixels in them: every step is the same operation on each channel (or, for fog, on the first three), or on each
+ * pixel, so doing them side by side rounds each one exactly as the scalar code does - tests/test_gl_soft.c draws
+ * scenes both ways and compares every pixel and depth.
+ *
+ * The two loops are written once, against the few four-lane operations below (V4: four floats; M4: the lane mask a
+ * comparison gives), which each architecture spells in its own instructions:
+ *   x86_64   SSE2, which every x86_64 CPU has;
+ *   arm64    NEON, which every arm64 CPU has;
+ *   riscv64  RVV at a vector length of 4 (the V extension guarantees 128-bit registers, so four floats always fit),
+ *            compiled for V function by function (CPU_RVV_TARGET) and only called where cpu_features() has it.
+ * The rules that keep the three bit-identical to the scalar code and to each other:
+ *   - v4_min(a, b) is a < b ? a : b and v4_max(a, b) is a > b ? a : b, operand order and all, which is what MINPS
+ *     and MAXPS do and what clampf's comparisons do with a NaN; NEON's FMIN/FMAX and RVV's vfmin/vfmax treat a NaN
+ *     differently, so on those two they are a compare and a select;
+ *   - the "not less than" style comparisons (m4_nlt, m4_ngt) are true for a NaN, as the scalar code's negated
+ *     comparisons are;
+ *   - v4_rgba8 is to_byte on each lane, NaN included (0).
+ * V4_FN marks the helpers and V4_TARGET the two loops: on riscv64 both carry the V target attribute. */
 #if SC_X86_SIMD
-/* The same fragment stage with the four channels in the four lanes of an SSE register: every step above is the same
- * operation on each channel (or, for fog, on the first three), so doing them side by side rounds each one exactly
- * as the scalar code does - tests/test_tty_input.c draws scenes both ways and compares every pixel and depth. */
-static inline __m128 texel_sse(const uint8_t *p) {
+#include <immintrin.h>
+typedef __m128 V4;
+typedef __m128 M4;
+#define V4_TARGET
+#define V4_FN static inline
+V4_FN V4 v4_set1(float f) { return _mm_set1_ps(f); }
+V4_FN V4 v4_setr(float a, float b, float c, float d) { return _mm_setr_ps(a, b, c, d); }
+V4_FN V4 v4_load(const float *p) { return _mm_loadu_ps(p); }
+V4_FN void v4_store(float *p, V4 v) { _mm_storeu_ps(p, v); }
+V4_FN V4 v4_add(V4 a, V4 b) { return _mm_add_ps(a, b); }
+V4_FN V4 v4_sub(V4 a, V4 b) { return _mm_sub_ps(a, b); }
+V4_FN V4 v4_mul(V4 a, V4 b) { return _mm_mul_ps(a, b); }
+V4_FN V4 v4_div(V4 a, V4 b) { return _mm_div_ps(a, b); }
+V4_FN V4 v4_min(V4 a, V4 b) { return _mm_min_ps(a, b); }
+V4_FN V4 v4_max(V4 a, V4 b) { return _mm_max_ps(a, b); }
+V4_FN M4 m4_eq(V4 a, V4 b) { return _mm_cmpeq_ps(a, b); }
+V4_FN M4 m4_ne(V4 a, V4 b) { return _mm_cmpneq_ps(a, b); }
+V4_FN M4 m4_nlt(V4 a, V4 b) { return _mm_cmpnlt_ps(a, b); }
+V4_FN M4 m4_ngt(V4 a, V4 b) { return _mm_cmpngt_ps(a, b); }
+V4_FN M4 m4_and(M4 a, M4 b) { return _mm_and_ps(a, b); }
+V4_FN M4 m4_andnot(M4 a, M4 b) { return _mm_andnot_ps(b, a); }   /* a and not b */
+V4_FN int m4_bits(M4 m) { return _mm_movemask_ps(m); }
+V4_FN M4 m4_rgb(void) { return _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0)); }
+V4_FN V4 v4_sel(M4 m, V4 a, V4 b) { return _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b)); }
+V4_FN V4 v4_splat3(V4 v) { return _mm_shuffle_ps(v, v, 0xFF); }
+V4_FN float v4_lane3(V4 v) { return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0xFF)); }
+/* four bytes to four floats 0..255 */
+V4_FN V4 v4_texel(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, 4);
     __m128i z = _mm_setzero_si128(), b = _mm_cvtsi32_si128((int)v);
     return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(b, z), z));
 }
-
-static __m128 tex_sample_sse(const Tex *t, float s, float u) {
-    const __m128 k = _mm_set1_ps(1.0f / 255.0f);
-    if (t->mag_filter != GL_LINEAR) {
-        int x = wrap_coord(ifloor(s * (float)t->w), t->w, t->wrap_s);
-        int y = wrap_coord(ifloor(u * (float)t->h), t->h, t->wrap_t);
-        return _mm_mul_ps(texel_sse(t->px + ((size_t)y * (size_t)t->w + (size_t)x) * 4), k);
-    }
-    float fx = s * (float)t->w - 0.5f, fy = u * (float)t->h - 0.5f;
-    int x0 = ifloor(fx), y0 = ifloor(fy);
-    float ax = fx - (float)x0, ay = fy - (float)y0;
-    int xs0 = wrap_coord(x0, t->w, t->wrap_s), xs1 = wrap_coord(x0 + 1, t->w, t->wrap_s);
-    int ys0 = wrap_coord(y0, t->h, t->wrap_t), ys1 = wrap_coord(y0 + 1, t->h, t->wrap_t);
-    __m128 c00 = texel_sse(t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs0) * 4);
-    __m128 c10 = texel_sse(t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs1) * 4);
-    __m128 c01 = texel_sse(t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs0) * 4);
-    __m128 c11 = texel_sse(t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs1) * 4);
-    __m128 vax = _mm_set1_ps(ax), vay = _mm_set1_ps(ay), nax = _mm_set1_ps(1.0f - ax), nay = _mm_set1_ps(1.0f - ay);
-    __m128 r0 = _mm_add_ps(_mm_mul_ps(c00, nax), _mm_mul_ps(c10, vax));
-    __m128 r1 = _mm_add_ps(_mm_mul_ps(c01, nax), _mm_mul_ps(c11, vax));
-    return _mm_mul_ps(_mm_add_ps(_mm_mul_ps(r0, nay), _mm_mul_ps(r1, vay)), k);
-}
-
-/* blend_factor for all four channels */
-static __m128 blend_factor_sse(GLenum f, __m128 src, __m128 dst) {
-    const __m128 one = _mm_set1_ps(1.0f);
-    switch (f) {
-    case GL_ZERO: return _mm_setzero_ps();
-    case GL_ONE: return one;
-    case GL_SRC_COLOR: return src;
-    case GL_ONE_MINUS_SRC_COLOR: return _mm_sub_ps(one, src);
-    case GL_DST_COLOR: return dst;
-    case GL_ONE_MINUS_DST_COLOR: return _mm_sub_ps(one, dst);
-    case GL_SRC_ALPHA: return _mm_shuffle_ps(src, src, 0xFF);
-    case GL_ONE_MINUS_SRC_ALPHA: return _mm_sub_ps(one, _mm_shuffle_ps(src, src, 0xFF));
-    case GL_DST_ALPHA: return _mm_shuffle_ps(dst, dst, 0xFF);
-    case GL_ONE_MINUS_DST_ALPHA: return _mm_sub_ps(one, _mm_shuffle_ps(dst, dst, 0xFF));
-    case GL_SRC_ALPHA_SATURATE: {
-        float s3 = _mm_cvtss_f32(_mm_shuffle_ps(src, src, 0xFF)), m = 1.0f - _mm_cvtss_f32(_mm_shuffle_ps(dst, dst, 0xFF));
-        return _mm_setr_ps(s3 < m ? s3 : m, s3 < m ? s3 : m, s3 < m ? s3 : m, 1.0f);
-    }
-    default: return one;
-    }
-}
-
-static void shade_fragment_sse(const FragState *fs, int x, int y, float depth, __m128 c, const float st[UNITS][2],
-                               float eye_z) {
-    size_t idx = (size_t)y * (size_t)g_fb_w + (size_t)x;
-    /* The depth test first: it and the alpha test only ever discard, and nothing between them writes, so taking it
-     * before the texture lookups changes nothing but the work an occluded fragment costs. */
-    if (fs->depth_test && !depth_pass(depth, g_depth[idx])) return;
-    for (int u = 0; u < UNITS; u++) {
-        if (!fs->tex[u]) continue;
-        __m128 tc = tex_sample_sse(fs->tex[u], st[u][0], st[u][1]);
-        c = fs->replace[u] ? tc : _mm_mul_ps(c, tc);
-    }
-    if (fs->fog) {
-        float f = fog_factor(eye_z);
-        __m128 fogged = _mm_add_ps(_mm_mul_ps(c, _mm_set1_ps(f)),
-                                   _mm_mul_ps(_mm_loadu_ps(S.fog_color), _mm_set1_ps(1.0f - f)));
-        __m128 rgb = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
-        c = _mm_or_ps(_mm_and_ps(rgb, fogged), _mm_andnot_ps(rgb, c));   /* alpha is not fogged */
-    }
-    if (fs->alpha_test && !alpha_pass(_mm_cvtss_f32(_mm_shuffle_ps(c, c, 0xFF)))) return;
-
-    uint8_t *px = g_color + idx * 4;
-    if (fs->blend) {
-        __m128 dst = _mm_mul_ps(texel_sse(px), _mm_set1_ps(1.0f / 255.0f));
-        __m128 v = _mm_add_ps(_mm_mul_ps(c, blend_factor_sse(S.blend_s, c, dst)),
-                              _mm_mul_ps(dst, blend_factor_sse(S.blend_d, c, dst)));
-        /* clampf: max(0, v) and min(1, v) in this operand order keep a NaN, as the comparisons there do */
-        c = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_setzero_ps(), v));
-    }
-    /* to_byte: (uint8_t)(v * 255 + 0.5) inside (0, 1), 0 at or below, 255 at or above */
+/* to_byte on each lane, packed RGBA: (v * 255 + 0.5) truncated inside (0, 1), 0 at or below (and for a NaN, whose
+ * conversion's low byte is 0), 255 at or above */
+V4_FN uint32_t v4_rgba8(V4 c) {
     __m128 le0 = _mm_cmple_ps(c, _mm_setzero_ps()), ge1 = _mm_cmpge_ps(c, _mm_set1_ps(1.0f));
     __m128i b = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, _mm_set1_ps(255.0f)), _mm_set1_ps(0.5f)));
     b = _mm_and_si128(b, _mm_set1_epi32(0xFF));
@@ -1042,19 +839,366 @@ static void shade_fragment_sse(const FragState *fs, int x, int y, float depth, _
     b = _mm_or_si128(_mm_andnot_si128(_mm_castps_si128(le0), _mm_and_si128(_mm_castps_si128(ge1), _mm_set1_epi32(0xFF))),
                      _mm_andnot_si128(_mm_castps_si128(ge1), b));
     b = _mm_packs_epi32(b, b);
-    uint32_t out = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(b, b));
+    return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(b, b));
+}
+/* channel ch (0 R .. 3 A) of four packed RGBA pixels, as four floats 0..255 */
+V4_FN V4 v4_chan(const uint32_t *p, int ch) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p), ff = _mm_set1_epi32(0xFF);
+    switch (ch) {
+    case 0: return _mm_cvtepi32_ps(_mm_and_si128(v, ff));
+    case 1: return _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(v, 8), ff));
+    case 2: return _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(v, 16), ff));
+    default: return _mm_cvtepi32_ps(_mm_srli_epi32(v, 24));
+    }
+}
+
+#elif SC_NEON
+#include <arm_neon.h>
+typedef float32x4_t V4;
+typedef uint32x4_t M4;
+#define V4_TARGET
+#define V4_FN static inline
+V4_FN V4 v4_set1(float f) { return vdupq_n_f32(f); }
+V4_FN V4 v4_setr(float a, float b, float c, float d) { float t[4] = {a, b, c, d}; return vld1q_f32(t); }
+V4_FN V4 v4_load(const float *p) { return vld1q_f32(p); }
+V4_FN void v4_store(float *p, V4 v) { vst1q_f32(p, v); }
+V4_FN V4 v4_add(V4 a, V4 b) { return vaddq_f32(a, b); }
+V4_FN V4 v4_sub(V4 a, V4 b) { return vsubq_f32(a, b); }
+V4_FN V4 v4_mul(V4 a, V4 b) { return vmulq_f32(a, b); }
+V4_FN V4 v4_div(V4 a, V4 b) { return vdivq_f32(a, b); }
+V4_FN V4 v4_min(V4 a, V4 b) { return vbslq_f32(vcltq_f32(a, b), a, b); }
+V4_FN V4 v4_max(V4 a, V4 b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
+V4_FN M4 m4_eq(V4 a, V4 b) { return vceqq_f32(a, b); }
+V4_FN M4 m4_ne(V4 a, V4 b) { return vmvnq_u32(vceqq_f32(a, b)); }
+V4_FN M4 m4_nlt(V4 a, V4 b) { return vmvnq_u32(vcltq_f32(a, b)); }
+V4_FN M4 m4_ngt(V4 a, V4 b) { return vmvnq_u32(vcgtq_f32(a, b)); }
+V4_FN M4 m4_and(M4 a, M4 b) { return vandq_u32(a, b); }
+V4_FN M4 m4_andnot(M4 a, M4 b) { return vbicq_u32(a, b); }
+V4_FN int m4_bits(M4 m) {
+    static const uint32_t weight[4] = {1, 2, 4, 8};
+    return (int)vaddvq_u32(vandq_u32(m, vld1q_u32(weight)));
+}
+V4_FN M4 m4_rgb(void) { static const uint32_t rgb[4] = {~0u, ~0u, ~0u, 0}; return vld1q_u32(rgb); }
+V4_FN V4 v4_sel(M4 m, V4 a, V4 b) { return vbslq_f32(m, a, b); }
+V4_FN V4 v4_splat3(V4 v) { return vdupq_laneq_f32(v, 3); }
+V4_FN float v4_lane3(V4 v) { return vgetq_lane_f32(v, 3); }
+V4_FN V4 v4_texel(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    uint16x8_t w = vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(v)));
+    return vcvtq_f32_u32(vmovl_u16(vget_low_u16(w)));
+}
+/* FCVTZS truncates as CVTTPS2DQ does, and gives 0 for a NaN */
+V4_FN uint32_t v4_rgba8(V4 c) {
+    uint32x4_t le0 = vcleq_f32(c, vdupq_n_f32(0.0f)), ge1 = vcgeq_f32(c, vdupq_n_f32(1.0f));
+    uint32x4_t b = vreinterpretq_u32_s32(vcvtq_s32_f32(vaddq_f32(vmulq_f32(c, vdupq_n_f32(255.0f)), vdupq_n_f32(0.5f))));
+    b = vandq_u32(b, vdupq_n_u32(0xFF));
+    b = vbicq_u32(vbslq_u32(ge1, vdupq_n_u32(0xFF), b), le0);
+    uint16x4_t h = vmovn_u32(b);
+    return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(h, h))), 0);
+}
+V4_FN V4 v4_chan(const uint32_t *p, int ch) {
+    uint32x4_t v = vld1q_u32(p), ff = vdupq_n_u32(0xFF);
+    switch (ch) {
+    case 0: return vcvtq_f32_u32(vandq_u32(v, ff));
+    case 1: return vcvtq_f32_u32(vandq_u32(vshrq_n_u32(v, 8), ff));
+    case 2: return vcvtq_f32_u32(vandq_u32(vshrq_n_u32(v, 16), ff));
+    default: return vcvtq_f32_u32(vshrq_n_u32(v, 24));
+    }
+}
+
+#else /* SC_RVV */
+#include <riscv_vector.h>
+typedef vfloat32m1_t V4;
+typedef vbool32_t M4;
+#define V4_TARGET CPU_RVV_TARGET
+#define V4_FN CPU_RVV_TARGET static inline
+V4_FN V4 v4_set1(float f) { return __riscv_vfmv_v_f_f32m1(f, 4); }
+V4_FN V4 v4_setr(float a, float b, float c, float d) { float t[4] = {a, b, c, d}; return __riscv_vle32_v_f32m1(t, 4); }
+V4_FN V4 v4_load(const float *p) { return __riscv_vle32_v_f32m1(p, 4); }
+V4_FN void v4_store(float *p, V4 v) { __riscv_vse32_v_f32m1(p, v, 4); }
+V4_FN V4 v4_add(V4 a, V4 b) { return __riscv_vfadd_vv_f32m1(a, b, 4); }
+V4_FN V4 v4_sub(V4 a, V4 b) { return __riscv_vfsub_vv_f32m1(a, b, 4); }
+V4_FN V4 v4_mul(V4 a, V4 b) { return __riscv_vfmul_vv_f32m1(a, b, 4); }
+V4_FN V4 v4_div(V4 a, V4 b) { return __riscv_vfdiv_vv_f32m1(a, b, 4); }
+V4_FN V4 v4_sel(M4 m, V4 a, V4 b) { return __riscv_vmerge_vvm_f32m1(b, a, m, 4); }
+V4_FN V4 v4_min(V4 a, V4 b) { return v4_sel(__riscv_vmflt_vv_f32m1_b32(a, b, 4), a, b); }
+V4_FN V4 v4_max(V4 a, V4 b) { return v4_sel(__riscv_vmfgt_vv_f32m1_b32(a, b, 4), a, b); }
+V4_FN M4 m4_eq(V4 a, V4 b) { return __riscv_vmfeq_vv_f32m1_b32(a, b, 4); }
+V4_FN M4 m4_ne(V4 a, V4 b) { return __riscv_vmfne_vv_f32m1_b32(a, b, 4); }
+V4_FN M4 m4_nlt(V4 a, V4 b) { return __riscv_vmnot_m_b32(__riscv_vmflt_vv_f32m1_b32(a, b, 4), 4); }
+V4_FN M4 m4_ngt(V4 a, V4 b) { return __riscv_vmnot_m_b32(__riscv_vmfgt_vv_f32m1_b32(a, b, 4), 4); }
+V4_FN M4 m4_and(M4 a, M4 b) { return __riscv_vmand_mm_b32(a, b, 4); }
+V4_FN M4 m4_andnot(M4 a, M4 b) { return __riscv_vmandn_mm_b32(a, b, 4); }
+/* the mask register's first byte: lanes 0-3 are its low four bits, the rest is tail */
+V4_FN int m4_bits(M4 m) { uint8_t b[1]; __riscv_vsm_v_b32(b, m, 4); return b[0] & 15; }
+V4_FN M4 m4_rgb(void) { return __riscv_vmsltu_vx_u32m1_b32(__riscv_vid_v_u32m1(4), 3, 4); }
+V4_FN V4 v4_splat3(V4 v) { return __riscv_vrgather_vx_f32m1(v, 3, 4); }
+V4_FN float v4_lane3(V4 v) { return __riscv_vfmv_f_s_f32m1_f32(__riscv_vslidedown_vx_f32m1(v, 3, 4)); }
+V4_FN V4 v4_texel(const uint8_t *p) {
+    return __riscv_vfcvt_f_xu_v_f32m1(__riscv_vzext_vf4_u32m1(__riscv_vle8_v_u8mf4(p, 4), 4), 4);
+}
+/* vfcvt_rtz truncates as CVTTPS2DQ does; a NaN, which it would turn into 0x7FFFFFFF, is made 0 first */
+V4_FN uint32_t v4_rgba8(V4 c) {
+    M4 le0 = __riscv_vmfle_vf_f32m1_b32(c, 0.0f, 4), ge1 = __riscv_vmfge_vf_f32m1_b32(c, 1.0f, 4);
+    V4 t = __riscv_vfadd_vf_f32m1(__riscv_vfmul_vf_f32m1(c, 255.0f, 4), 0.5f, 4);
+    vuint32m1_t b = __riscv_vand_vx_u32m1(__riscv_vreinterpret_v_i32m1_u32m1(__riscv_vfcvt_rtz_x_f_v_i32m1(t, 4)), 0xFF, 4);
+    b = __riscv_vmerge_vxm_u32m1(b, 0, __riscv_vmfne_vv_f32m1_b32(c, c, 4), 4);
+    b = __riscv_vmerge_vxm_u32m1(b, 0xFF, ge1, 4);
+    b = __riscv_vmerge_vxm_u32m1(b, 0, le0, 4);
+    uint8_t out[4];
+    __riscv_vse8_v_u8mf4(out, __riscv_vncvt_x_x_w_u8mf4(__riscv_vncvt_x_x_w_u16mf2(b, 4), 4), 4);
+    uint32_t v;
+    memcpy(&v, out, 4);
+    return v;
+}
+V4_FN V4 v4_chan(const uint32_t *p, int ch) {
+    vuint32m1_t v = __riscv_vle32_v_u32m1(p, 4);
+    if (ch) v = __riscv_vsrl_vx_u32m1(v, (size_t)(8 * ch), 4);
+    return __riscv_vfcvt_f_xu_v_f32m1(__riscv_vand_vx_u32m1(v, 0xFF, 4), 4);
+}
+#endif
+
+V4_FN V4 tex_sample_v4(const Tex *t, float s, float u) {
+    const V4 k = v4_set1(1.0f / 255.0f);
+    if (t->mag_filter != GL_LINEAR) {
+        int x = wrap_coord(ifloor(s * (float)t->w), t->w, t->wrap_s);
+        int y = wrap_coord(ifloor(u * (float)t->h), t->h, t->wrap_t);
+        return v4_mul(v4_texel(t->px + ((size_t)y * (size_t)t->w + (size_t)x) * 4), k);
+    }
+    float fx = s * (float)t->w - 0.5f, fy = u * (float)t->h - 0.5f;
+    int x0 = ifloor(fx), y0 = ifloor(fy);
+    float ax = fx - (float)x0, ay = fy - (float)y0;
+    int xs0 = wrap_coord(x0, t->w, t->wrap_s), xs1 = wrap_coord(x0 + 1, t->w, t->wrap_s);
+    int ys0 = wrap_coord(y0, t->h, t->wrap_t), ys1 = wrap_coord(y0 + 1, t->h, t->wrap_t);
+    V4 c00 = v4_texel(t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs0) * 4);
+    V4 c10 = v4_texel(t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs1) * 4);
+    V4 c01 = v4_texel(t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs0) * 4);
+    V4 c11 = v4_texel(t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs1) * 4);
+    V4 vax = v4_set1(ax), vay = v4_set1(ay), nax = v4_set1(1.0f - ax), nay = v4_set1(1.0f - ay);
+    V4 r0 = v4_add(v4_mul(c00, nax), v4_mul(c10, vax));
+    V4 r1 = v4_add(v4_mul(c01, nax), v4_mul(c11, vax));
+    return v4_mul(v4_add(v4_mul(r0, nay), v4_mul(r1, vay)), k);
+}
+
+/* blend_factor for all four channels */
+V4_FN V4 blend_factor_v4(GLenum f, V4 src, V4 dst) {
+    const V4 one = v4_set1(1.0f);
+    switch (f) {
+    case GL_ZERO: return v4_set1(0.0f);
+    case GL_ONE: return one;
+    case GL_SRC_COLOR: return src;
+    case GL_ONE_MINUS_SRC_COLOR: return v4_sub(one, src);
+    case GL_DST_COLOR: return dst;
+    case GL_ONE_MINUS_DST_COLOR: return v4_sub(one, dst);
+    case GL_SRC_ALPHA: return v4_splat3(src);
+    case GL_ONE_MINUS_SRC_ALPHA: return v4_sub(one, v4_splat3(src));
+    case GL_DST_ALPHA: return v4_splat3(dst);
+    case GL_ONE_MINUS_DST_ALPHA: return v4_sub(one, v4_splat3(dst));
+    case GL_SRC_ALPHA_SATURATE: {
+        float s3 = v4_lane3(src), m = 1.0f - v4_lane3(dst);
+        return v4_setr(s3 < m ? s3 : m, s3 < m ? s3 : m, s3 < m ? s3 : m, 1.0f);
+    }
+    default: return one;
+    }
+}
+
+V4_TARGET static void shade_v4(const FragState *fs, int x, int y, float depth, V4 c, const float st[UNITS][2], float eye_z) {
+    size_t idx = (size_t)y * (size_t)g_fb_w + (size_t)x;
+    /* The depth test first: it and the alpha test only ever discard, and nothing between them writes, so taking it
+     * before the texture lookups changes nothing but the work an occluded fragment costs. */
+    if (fs->depth_test && !depth_pass(depth, g_depth[idx])) return;
+    for (int u = 0; u < UNITS; u++) {
+        if (!fs->tex[u]) continue;
+        V4 tc = tex_sample_v4(fs->tex[u], st[u][0], st[u][1]);
+        c = fs->replace[u] ? tc : v4_mul(c, tc);
+    }
+    if (fs->fog) {
+        float f = fog_factor(eye_z);
+        V4 fogged = v4_add(v4_mul(c, v4_set1(f)), v4_mul(v4_load(S.fog_color), v4_set1(1.0f - f)));
+        c = v4_sel(m4_rgb(), fogged, c);   /* alpha is not fogged */
+    }
+    if (fs->alpha_test && !alpha_pass(v4_lane3(c))) return;
+
+    uint8_t *px = g_color + idx * 4;
+    if (fs->blend) {
+        V4 dst = v4_mul(v4_texel(px), v4_set1(1.0f / 255.0f));
+        V4 v = v4_add(v4_mul(c, blend_factor_v4(S.blend_s, c, dst)), v4_mul(dst, blend_factor_v4(S.blend_d, c, dst)));
+        /* clampf: max(0, v) and min(1, v) in this operand order keep a NaN, as the comparisons there do */
+        c = v4_min(v4_set1(1.0f), v4_max(v4_set1(0.0f), v));
+    }
+    uint32_t out = v4_rgba8(c);
     if (S.color_mask[0] && S.color_mask[1] && S.color_mask[2] && S.color_mask[3]) memcpy(px, &out, 4);
     else for (int i = 0; i < 4; i++) if (S.color_mask[i]) px[i] = (uint8_t)(out >> (8 * i));
     if (S.depth_mask) g_depth[idx] = depth;
 }
+
+V4_TARGET static void shade_fragment_v4(const FragState *fs, int x, int y, float depth, const float *color,
+                                        const float st[UNITS][2], float eye_z) {
+    shade_v4(fs, x, y, depth, v4_load(color), st, eye_z);
+}
+
+/* ---- The fragment stage four PIXELS at a time (raster_span4's quads), each channel a V4 whose lane i is pixel i:
+ * the per-pixel broadcasts and lane shuffles of shade_v4 go, and every value is still made by the operation
+ * shade_v4 makes it with - the texel's bytes times 1/255, the bilinear weights in the same order, c * f +
+ * fog * (1 - f), c * sfactor + dst * dfactor, the clamp, to_byte - so each lane is bit for bit the pixel shade_v4
+ * (and the portable shade_fragment) writes; tests/test_gl_soft.c checks it. What is per pixel and not arithmetic -
+ * the depth and alpha tests, the texel addresses, the exponential fogs' factor - stays scalar, per covered pixel
+ * (the linear fog factor is four lanes, as its scalar operations are). Pixels are
+ * independent (each test reads and each write lands on its own pixel), so taking four together changes nothing. */
+typedef struct {
+    int linear;
+    uint32_t c00[4], c10[4], c01[4], c11[4];   /* the texels (one for nearest), packed RGBA */
+    float ax[4], ay[4], nax[4], nay[4];         /* the bilinear weights: ax and 1 - ax as tex_sample_v4 has them */
+} Tex4;
+
+static void tex4_fetch(const Tex *t, const float *s4, const float *u4, int m, Tex4 *q) {
+    q->linear = t->mag_filter == GL_LINEAR;
+    for (int i = 0; i < 4; i++) {
+        if (!(m >> i & 1)) {
+            q->c00[i] = q->c10[i] = q->c01[i] = q->c11[i] = 0;
+            q->ax[i] = q->ay[i] = q->nax[i] = q->nay[i] = 0.0f;
+            continue;
+        }
+        float s = s4[i], u = u4[i];
+        if (!q->linear) {
+            int x = wrap_coord(ifloor(s * (float)t->w), t->w, t->wrap_s);
+            int y = wrap_coord(ifloor(u * (float)t->h), t->h, t->wrap_t);
+            memcpy(&q->c00[i], t->px + ((size_t)y * (size_t)t->w + (size_t)x) * 4, 4);
+            continue;
+        }
+        float fx = s * (float)t->w - 0.5f, fy = u * (float)t->h - 0.5f;
+        int x0 = ifloor(fx), y0 = ifloor(fy);
+        float ax = fx - (float)x0, ay = fy - (float)y0;
+        int xs0 = wrap_coord(x0, t->w, t->wrap_s), xs1 = wrap_coord(x0 + 1, t->w, t->wrap_s);
+        int ys0 = wrap_coord(y0, t->h, t->wrap_t), ys1 = wrap_coord(y0 + 1, t->h, t->wrap_t);
+        memcpy(&q->c00[i], t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs0) * 4, 4);
+        memcpy(&q->c10[i], t->px + ((size_t)ys0 * (size_t)t->w + (size_t)xs1) * 4, 4);
+        memcpy(&q->c01[i], t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs0) * 4, 4);
+        memcpy(&q->c11[i], t->px + ((size_t)ys1 * (size_t)t->w + (size_t)xs1) * 4, 4);
+        q->ax[i] = ax; q->ay[i] = ay; q->nax[i] = 1.0f - ax; q->nay[i] = 1.0f - ay;
+    }
+}
+
+/* channel ch of the four samples: tex_sample_v4's arithmetic on that channel of each */
+V4_FN V4 tex4_chan(const Tex4 *q, int ch) {
+    const V4 k = v4_set1(1.0f / 255.0f);
+    if (!q->linear) return v4_mul(v4_chan(q->c00, ch), k);
+    V4 vax = v4_load(q->ax), vay = v4_load(q->ay), nax = v4_load(q->nax), nay = v4_load(q->nay);
+    V4 r0 = v4_add(v4_mul(v4_chan(q->c00, ch), nax), v4_mul(v4_chan(q->c10, ch), vax));
+    V4 r1 = v4_add(v4_mul(v4_chan(q->c01, ch), nax), v4_mul(v4_chan(q->c11, ch), vax));
+    return v4_mul(v4_add(v4_mul(r0, nay), v4_mul(r1, vay)), k);
+}
+
+/* blend_factor_v4's factor for channel ch of four pixels: sc / sa the source's channel and alpha, dc / da the
+ * destination's */
+V4_FN V4 blend4(GLenum f, int ch, V4 sc, V4 sa, V4 dc, V4 da) {
+    const V4 one = v4_set1(1.0f);
+    switch (f) {
+    case GL_ZERO: return v4_set1(0.0f);
+    case GL_ONE: return one;
+    case GL_SRC_COLOR: return sc;
+    case GL_ONE_MINUS_SRC_COLOR: return v4_sub(one, sc);
+    case GL_DST_COLOR: return dc;
+    case GL_ONE_MINUS_DST_COLOR: return v4_sub(one, dc);
+    case GL_SRC_ALPHA: return sa;
+    case GL_ONE_MINUS_SRC_ALPHA: return v4_sub(one, sa);
+    case GL_DST_ALPHA: return da;
+    case GL_ONE_MINUS_DST_ALPHA: return v4_sub(one, da);
+    case GL_SRC_ALPHA_SATURATE: return ch == 3 ? one : v4_min(sa, v4_sub(one, da));   /* s3 < m ? s3 : m */
+    default: return one;
+    }
+}
+
+/* the covered pixels m (bit i: x + i) of a quad: shade_v4 on each, four at a time */
+V4_TARGET static void shade4(const FragState *fs, int x, int y, int m, const float *d4, V4 cr, V4 cg, V4 cb, V4 ca,
+                             const float s4[UNITS][4], const float t4[UNITS][4], const float *ez4) {
+    size_t idx = (size_t)y * (size_t)g_fb_w + (size_t)x;
+    if (fs->depth_test)
+        for (int i = 0; i < 4; i++)
+            if (m >> i & 1 && !depth_pass(d4[i], g_depth[idx + (size_t)i])) m &= ~(1 << i);
+    if (!m) return;
+    for (int u = 0; u < UNITS; u++) {
+        if (!fs->tex[u]) continue;
+        Tex4 q;
+        tex4_fetch(fs->tex[u], s4[u], t4[u], m, &q);
+        V4 tr = tex4_chan(&q, 0), tg = tex4_chan(&q, 1), tb = tex4_chan(&q, 2), ta = tex4_chan(&q, 3);
+        if (fs->replace[u]) { cr = tr; cg = tg; cb = tb; ca = ta; }
+        else { cr = v4_mul(cr, tr); cg = v4_mul(cg, tg); cb = v4_mul(cb, tb); ca = v4_mul(ca, ta); }
+    }
+    if (fs->fog) {
+        V4 f, nf;
+        if (S.fog_mode == GL_LINEAR) {
+            /* fog_factor's linear case in four lanes: |z| as eye_z < 0 ? -eye_z : eye_z (0 - z is -z for every z
+             * below 0), the same division, and clampf as its two comparisons (so a NaN and a zero's sign come out as
+             * there) */
+            const V4 zero = v4_set1(0.0f), one = v4_set1(1.0f), ez = v4_load(ez4);
+            float den = S.fog_end - S.fog_start != 0.0f ? S.fog_end - S.fog_start : 1.0f;
+            V4 dist = v4_sel(m4_nlt(ez, zero), ez, v4_sub(zero, ez));
+            V4 v = v4_div(v4_sub(v4_set1(S.fog_end), dist), v4_set1(den));
+            v = v4_sel(m4_nlt(v, zero), v, zero);   /* v < 0 ? 0 : v */
+            f = v4_sel(m4_ngt(v, one), v, one);     /* v > 1 ? 1 : v */
+            nf = v4_sub(one, f);
+        } else {
+            float f4[4], nf4[4];
+            for (int i = 0; i < 4; i++) { f4[i] = m >> i & 1 ? fog_factor(ez4[i]) : 1.0f; nf4[i] = 1.0f - f4[i]; }
+            f = v4_load(f4); nf = v4_load(nf4);
+        }
+        cr = v4_add(v4_mul(cr, f), v4_mul(v4_set1(S.fog_color[0]), nf));
+        cg = v4_add(v4_mul(cg, f), v4_mul(v4_set1(S.fog_color[1]), nf));
+        cb = v4_add(v4_mul(cb, f), v4_mul(v4_set1(S.fog_color[2]), nf));
+    }
+    if (fs->alpha_test) {
+        float a4[4];
+        v4_store(a4, ca);
+        for (int i = 0; i < 4; i++) if (m >> i & 1 && !alpha_pass(a4[i])) m &= ~(1 << i);
+        if (!m) return;
+    }
+    uint8_t *px = g_color + idx * 4;
+    if (fs->blend) {
+        uint32_t dpx[4] = {0, 0, 0, 0};
+        for (int i = 0; i < 4; i++) if (m >> i & 1) memcpy(&dpx[i], px + i * 4, 4);
+        const V4 k = v4_set1(1.0f / 255.0f), zero = v4_set1(0.0f), one = v4_set1(1.0f);
+        V4 dr = v4_mul(v4_chan(dpx, 0), k), dg = v4_mul(v4_chan(dpx, 1), k), db = v4_mul(v4_chan(dpx, 2), k),
+           da = v4_mul(v4_chan(dpx, 3), k);
+        GLenum bs = S.blend_s, bd = S.blend_d;
+        V4 nr = v4_add(v4_mul(cr, blend4(bs, 0, cr, ca, dr, da)), v4_mul(dr, blend4(bd, 0, cr, ca, dr, da)));
+        V4 ng = v4_add(v4_mul(cg, blend4(bs, 1, cg, ca, dg, da)), v4_mul(dg, blend4(bd, 1, cg, ca, dg, da)));
+        V4 nb = v4_add(v4_mul(cb, blend4(bs, 2, cb, ca, db, da)), v4_mul(db, blend4(bd, 2, cb, ca, db, da)));
+        V4 na = v4_add(v4_mul(ca, blend4(bs, 3, ca, ca, da, da)), v4_mul(da, blend4(bd, 3, ca, ca, da, da)));
+        cr = v4_min(one, v4_max(zero, nr));
+        cg = v4_min(one, v4_max(zero, ng));
+        cb = v4_min(one, v4_max(zero, nb));
+        ca = v4_min(one, v4_max(zero, na));
+    }
+    uint32_t r8 = v4_rgba8(cr), g8 = v4_rgba8(cg), b8 = v4_rgba8(cb), a8 = v4_rgba8(ca);
+    int all = S.color_mask[0] && S.color_mask[1] && S.color_mask[2] && S.color_mask[3];
+    for (int i = 0; i < 4; i++) {
+        if (!(m >> i & 1)) continue;
+        int sh = 8 * i;
+        uint32_t out = (r8 >> sh & 0xFF) | (g8 >> sh & 0xFF) << 8 | (b8 >> sh & 0xFF) << 16 | (a8 >> sh & 0xFF) << 24;
+        uint8_t *p = px + i * 4;
+        if (all) memcpy(p, &out, 4);
+        else for (int c = 0; c < 4; c++) if (S.color_mask[c]) p[c] = (uint8_t)(out >> (8 * c));
+        if (S.depth_mask) g_depth[idx + (size_t)i] = d4[i];
+    }
+}
+
+/* SC_SOFT_SOA=0: raster_span4 hands its pixels to shade_v4 one by one, as before the four-pixel stage (the measuring
+ * arm) */
+static int g_soa = -1;
 #endif
+
+/* SC_SOFT_FETCH=0: client arrays of the terrain's layout go through array_get like every other (array_vertex) */
+static int g_fetch28 = -1;
+static int env_on(const char *name) { const char *e = getenv(name); return !(e && !strcmp(e, "0")); }
 
 
 /* one fragment, down whichever path frag_setup chose */
 static void fragment(const FragState *fs, int x, int y, float depth, const float *color, const float st[UNITS][2],
                      float eye_z) {
-#if SC_X86_SIMD
-    if (fs->simd) { shade_fragment_sse(fs, x, y, depth, _mm_loadu_ps(color), st, eye_z); return; }
+#if SC_X86_SIMD || SC_NEON || SC_RVV
+    if (fs->simd) { shade_fragment_v4(fs, x, y, depth, color, st, eye_z); return; }
 #endif
     shade_fragment(fs, x, y, depth, color, st, eye_z);
 }
@@ -1077,6 +1221,107 @@ static void to_window(const SV *v, RV *o) {
 /* A top or left edge, for the fill rule: shared edges are drawn by exactly one of the two triangles. */
 static int top_left(float dx, float dy) { return dy > 0.0f || (dy == 0.0f && dx < 0.0f); }
 
+/* What raster_tri works out once per triangle and the span loop reads: the edge functions, the fill rule, and the
+ * attributes' deltas from v0 (see raster_tri for why deltas) */
+typedef struct {
+    float e0dx, e0dy, e1dx, e1dy, e2dx, e2dy;
+    int tl0, tl1, tl2;
+    float inv_area, zbias;
+    float dz1, dz2, dw1, dw2, dr1, dr2, dg1, dg2, db1, db2, da1, da2, de1, de2;
+    float ds1[UNITS], ds2[UNITS], dt1[UNITS], dt2[UNITS];
+} TriSetup;
+
+#if SC_X86_SIMD || SC_NEON || SC_RVV
+/* raster_tri's loop four pixels at a time: the edge functions, the coverage and range tests and every interpolated
+ * attribute are the same operations on each pixel, in four lanes. The tests are written as "not less than" and the
+ * like so that a NaN passes them as it passes the scalar comparisons. The covered pixels then go to the fragment
+ * stage together (shade4), or with SC_SOFT_SOA=0 one by one, left to right, to shade_v4. */
+V4_TARGET static void raster_span4(const FragState *fs, const RV *v0, const RV *v1, const RV *v2, const TriSetup *d,
+                                   int x0, int x1, int y0, int y1) {
+    const V4 zero = v4_set1(0.0f), one = v4_set1(1.0f), half = v4_set1(0.5f);
+    const V4 vinv = v4_set1(d->inv_area);
+    const V4 e0y = v4_set1(d->e0dy), e1y = v4_set1(d->e1dy), e2y = v4_set1(d->e2dy);
+    const V4 v1x = v4_set1(v1->x), v2x = v4_set1(v2->x), v0x = v4_set1(v0->x);
+    const V4 lanes = v4_setr(0.0f, 1.0f, 2.0f, 3.0f);
+    if (g_soa < 0) g_soa = env_on("SC_SOFT_SOA");
+    const int soa = g_soa;
+    /* the attributes' broadcasts, made once a triangle rather than once a quad (the same values) */
+    typedef char units_are_two[UNITS == 2 ? 1 : -1];
+    (void)sizeof(units_are_two);
+#define HOIST(n, base, d1, d2) const V4 n##0 = v4_set1(base), n##1 = v4_set1(d1), n##2 = v4_set1(d2)
+    HOIST(hz, v0->z, d->dz1, d->dz2);
+    HOIST(hw, v0->iw, d->dw1, d->dw2);
+    HOIST(hr, v0->r, d->dr1, d->dr2);
+    HOIST(hg, v0->g, d->dg1, d->dg2);
+    HOIST(hb, v0->b, d->db1, d->db2);
+    HOIST(ha, v0->a, d->da1, d->da2);
+    HOIST(he, v0->ez, d->de1, d->de2);
+    HOIST(hs0, v0->s[0], d->ds1[0], d->ds2[0]);
+    HOIST(ht0, v0->t[0], d->dt1[0], d->dt2[0]);
+    HOIST(hs1, v0->s[1], d->ds1[1], d->ds2[1]);
+    HOIST(ht1, v0->t[1], d->dt1[1], d->dt2[1]);
+#undef HOIST
+    const V4 zbias = v4_set1(d->zbias);
+    for (int y = y0; y < y1; y++) {
+        float py = (float)y + 0.5f;
+        const V4 a0 = v4_set1(d->e0dx * (py - v1->y)), a1 = v4_set1(d->e1dx * (py - v2->y)),
+                 a2 = v4_set1(d->e2dx * (py - v0->y));
+        for (int x = x0; x < x1; x += 4) {
+            /* (float)x + 0.5f for x .. x + 3: (float)(x + i) is exact, and so is adding i to (float)x */
+            V4 px = v4_add(v4_add(v4_set1((float)x), lanes), half);
+            V4 w0 = v4_sub(a0, v4_mul(e0y, v4_sub(px, v1x)));
+            V4 w1 = v4_sub(a1, v4_mul(e1y, v4_sub(px, v2x)));
+            V4 w2 = v4_sub(a2, v4_mul(e2y, v4_sub(px, v0x)));
+            M4 in = m4_and(m4_and(m4_nlt(w0, zero), m4_nlt(w1, zero)), m4_nlt(w2, zero));
+            if (!d->tl0) in = m4_andnot(in, m4_eq(w0, zero));
+            if (!d->tl1) in = m4_andnot(in, m4_eq(w1, zero));
+            if (!d->tl2) in = m4_andnot(in, m4_eq(w2, zero));
+            int m = m4_bits(in) & (x1 - x >= 4 ? 15 : (1 << (x1 - x)) - 1);
+            if (!m) continue;
+            V4 b1 = v4_mul(w1, vinv), b2 = v4_mul(w2, vinv);
+#define SPAN_LERP(base, d1, d2) v4_add(v4_add(v4_set1(base), v4_mul(b1, v4_set1(d1))), v4_mul(b2, v4_set1(d2)))
+#define SPAN_LERP4(n) v4_add(v4_add(n##0, v4_mul(b1, n##1)), v4_mul(b2, n##2))
+            V4 depth = v4_add(SPAN_LERP4(hz), zbias);
+            V4 iw = SPAN_LERP4(hw);
+            m &= m4_bits(m4_and(m4_and(m4_nlt(depth, zero), m4_ngt(depth, one)), m4_ne(iw, zero)));
+            if (!m) continue;
+            V4 rw = v4_div(one, iw);
+            if (soa) {
+                float s4[UNITS][4], t4[UNITS][4], ez4[4], d4[4];
+                v4_store(s4[0], v4_mul(SPAN_LERP4(hs0), rw));
+                v4_store(t4[0], v4_mul(SPAN_LERP4(ht0), rw));
+                v4_store(s4[1], v4_mul(SPAN_LERP4(hs1), rw));
+                v4_store(t4[1], v4_mul(SPAN_LERP4(ht1), rw));
+                v4_store(ez4, v4_mul(SPAN_LERP4(he), rw));
+                v4_store(d4, depth);
+                shade4(fs, x, y, m, d4, v4_mul(SPAN_LERP4(hr), rw), v4_mul(SPAN_LERP4(hg), rw), v4_mul(SPAN_LERP4(hb), rw),
+                       v4_mul(SPAN_LERP4(ha), rw), s4, t4, ez4);
+                continue;
+            }
+            float c4[4][4], st4[UNITS][2][4], ez4[4], d4[4];   /* [channel or coordinate][pixel] */
+            v4_store(c4[0], v4_mul(SPAN_LERP(v0->r, d->dr1, d->dr2), rw));
+            v4_store(c4[1], v4_mul(SPAN_LERP(v0->g, d->dg1, d->dg2), rw));
+            v4_store(c4[2], v4_mul(SPAN_LERP(v0->b, d->db1, d->db2), rw));
+            v4_store(c4[3], v4_mul(SPAN_LERP(v0->a, d->da1, d->da2), rw));
+            for (int u = 0; u < UNITS; u++) {
+                v4_store(st4[u][0], v4_mul(SPAN_LERP(v0->s[u], d->ds1[u], d->ds2[u]), rw));
+                v4_store(st4[u][1], v4_mul(SPAN_LERP(v0->t[u], d->dt1[u], d->dt2[u]), rw));
+            }
+            v4_store(ez4, v4_mul(SPAN_LERP(v0->ez, d->de1, d->de2), rw));
+#undef SPAN_LERP
+#undef SPAN_LERP4
+            v4_store(d4, depth);
+            for (; m; m &= m - 1) {
+                int i = sc_ctz((unsigned)m);
+                float st[UNITS][2];
+                for (int u = 0; u < UNITS; u++) { st[u][0] = st4[u][0][i]; st[u][1] = st4[u][1][i]; }
+                shade_v4(fs, x + i, y, d4[i], v4_setr(c4[0][i], c4[1][i], c4[2][i], c4[3][i]), (const float (*)[2])st, ez4[i]);
+            }
+        }
+    }
+}
+#endif
+
 static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
     int bx0, by0, bx1, by1;
     float area = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y);
@@ -1090,10 +1335,14 @@ static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
 
     clip_box(&bx0, &by0, &bx1, &by1);
     float minx = v0->x, maxx = v0->x, miny = v0->y, maxy = v0->y;
-    if (v1->x < minx) minx = v1->x; if (v1->x > maxx) maxx = v1->x;
-    if (v2->x < minx) minx = v2->x; if (v2->x > maxx) maxx = v2->x;
-    if (v1->y < miny) miny = v1->y; if (v1->y > maxy) maxy = v1->y;
-    if (v2->y < miny) miny = v2->y; if (v2->y > maxy) maxy = v2->y;
+    if (v1->x < minx) minx = v1->x;
+    if (v1->x > maxx) maxx = v1->x;
+    if (v2->x < minx) minx = v2->x;
+    if (v2->x > maxx) maxx = v2->x;
+    if (v1->y < miny) miny = v1->y;
+    if (v1->y > maxy) maxy = v1->y;
+    if (v2->y < miny) miny = v2->y;
+    if (v2->y > maxy) maxy = v2->y;
     if (minx > (float)bx1 || maxx < (float)bx0 || miny > (float)by1 || maxy < (float)by0) return;
     int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx), y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
     if (x0 < bx0) x0 = bx0;
@@ -1134,61 +1383,13 @@ static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
         dt1[u] = v1->t[u] - v0->t[u]; dt2[u] = v2->t[u] - v0->t[u];
     }
 
-#if SC_X86_SIMD
+#if SC_X86_SIMD || SC_NEON || SC_RVV
     if (fs.simd) {
-        /* The loop below four pixels at a time: the edge functions, the coverage and range tests and every
-         * interpolated attribute are the same operations on each pixel, in four lanes. The tests are written as
-         * "not less than" and the like so that a NaN passes them as it passes the scalar comparisons. The covered
-         * pixels then go to the fragment stage one by one, left to right, as before. */
-        const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1.0f), half = _mm_set1_ps(0.5f);
-        const __m128 vinv = _mm_set1_ps(inv_area);
-        const __m128 e0y = _mm_set1_ps(e0dy), e1y = _mm_set1_ps(e1dy), e2y = _mm_set1_ps(e2dy);
-        const __m128 v1x = _mm_set1_ps(v1->x), v2x = _mm_set1_ps(v2->x), v0x = _mm_set1_ps(v0->x);
-        const __m128 lanes = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
-        for (int y = y0; y < y1; y++) {
-            float py = (float)y + 0.5f;
-            const __m128 a0 = _mm_set1_ps(e0dx * (py - v1->y)), a1 = _mm_set1_ps(e1dx * (py - v2->y)),
-                         a2 = _mm_set1_ps(e2dx * (py - v0->y));
-            for (int x = x0; x < x1; x += 4) {
-                /* (float)x + 0.5f for x .. x + 3: (float)(x + i) is exact, and so is adding i to (float)x */
-                __m128 px = _mm_add_ps(_mm_add_ps(_mm_set1_ps((float)x), lanes), half);
-                __m128 w0 = _mm_sub_ps(a0, _mm_mul_ps(e0y, _mm_sub_ps(px, v1x)));
-                __m128 w1 = _mm_sub_ps(a1, _mm_mul_ps(e1y, _mm_sub_ps(px, v2x)));
-                __m128 w2 = _mm_sub_ps(a2, _mm_mul_ps(e2y, _mm_sub_ps(px, v0x)));
-                __m128 in = _mm_and_ps(_mm_and_ps(_mm_cmpnlt_ps(w0, zero), _mm_cmpnlt_ps(w1, zero)), _mm_cmpnlt_ps(w2, zero));
-                if (!tl0) in = _mm_andnot_ps(_mm_cmpeq_ps(w0, zero), in);
-                if (!tl1) in = _mm_andnot_ps(_mm_cmpeq_ps(w1, zero), in);
-                if (!tl2) in = _mm_andnot_ps(_mm_cmpeq_ps(w2, zero), in);
-                int m = _mm_movemask_ps(in) & (x1 - x >= 4 ? 15 : (1 << (x1 - x)) - 1);
-                if (!m) continue;
-                __m128 b1 = _mm_mul_ps(w1, vinv), b2 = _mm_mul_ps(w2, vinv);
-#define SPAN_LERP(base, d1, d2) _mm_add_ps(_mm_add_ps(_mm_set1_ps(base), _mm_mul_ps(b1, _mm_set1_ps(d1))), _mm_mul_ps(b2, _mm_set1_ps(d2)))
-                __m128 depth = _mm_add_ps(SPAN_LERP(v0->z, dz1, dz2), _mm_set1_ps(zbias));
-                __m128 iw = SPAN_LERP(v0->iw, dw1, dw2);
-                m &= _mm_movemask_ps(_mm_and_ps(_mm_and_ps(_mm_cmpnlt_ps(depth, zero), _mm_cmpngt_ps(depth, one)),
-                                                _mm_cmpneq_ps(iw, zero)));
-                if (!m) continue;
-                __m128 rw = _mm_div_ps(one, iw);
-                __m128 cr = _mm_mul_ps(SPAN_LERP(v0->r, dr1, dr2), rw), cg = _mm_mul_ps(SPAN_LERP(v0->g, dg1, dg2), rw);
-                __m128 cb = _mm_mul_ps(SPAN_LERP(v0->b, db1, db2), rw), ca = _mm_mul_ps(SPAN_LERP(v0->a, da1, da2), rw);
-                float st4[UNITS][2][4], ez4[4], d4[4];
-                for (int u = 0; u < UNITS; u++) {
-                    _mm_storeu_ps(st4[u][0], _mm_mul_ps(SPAN_LERP(v0->s[u], ds1[u], ds2[u]), rw));
-                    _mm_storeu_ps(st4[u][1], _mm_mul_ps(SPAN_LERP(v0->t[u], dt1[u], dt2[u]), rw));
-                }
-                _mm_storeu_ps(ez4, _mm_mul_ps(SPAN_LERP(v0->ez, de1, de2), rw));
-#undef SPAN_LERP
-                _mm_storeu_ps(d4, depth);
-                _MM_TRANSPOSE4_PS(cr, cg, cb, ca);   /* now one pixel's RGBA per register */
-                __m128 col[4] = { cr, cg, cb, ca };
-                for (; m; m &= m - 1) {
-                    int i = __builtin_ctz((unsigned)m);
-                    float st[UNITS][2];
-                    for (int u = 0; u < UNITS; u++) { st[u][0] = st4[u][0][i]; st[u][1] = st4[u][1][i]; }
-                    shade_fragment_sse(&fs, x + i, y, d4[i], col[i], st, ez4[i]);
-                }
-            }
-        }
+        TriSetup d = {e0dx, e0dy, e1dx, e1dy, e2dx, e2dy, tl0, tl1, tl2, inv_area, zbias,
+                      dz1, dz2, dw1, dw2, dr1, dr2, dg1, dg2, db1, db2, da1, da2, de1, de2, {0}, {0}, {0}, {0}};
+        memcpy(d.ds1, ds1, sizeof ds1); memcpy(d.ds2, ds2, sizeof ds2);
+        memcpy(d.dt1, dt1, sizeof dt1); memcpy(d.dt2, dt2, sizeof dt2);
+        raster_span4(&fs, v0, v1, v2, &d, x0, x1, y0, y1);
         return;
     }
 #endif
@@ -1216,7 +1417,7 @@ static void raster_tri(const RV *v0, const RV *v1, const RV *v2) {
                 st[u][0] = (v0->s[u] + b1 * ds1[u] + b2 * ds2[u]) * rw;
                 st[u][1] = (v0->t[u] + b1 * dt1[u] + b2 * dt2[u]) * rw;
             }
-            fragment(&fs, x, y, depth, color, st, (v0->ez + b1 * de1 + b2 * de2) * rw);
+            fragment(&fs, x, y, depth, color, (const float (*)[2])st, (v0->ez + b1 * de1 + b2 * de2) * rw);
         }
     }
 }
@@ -1300,7 +1501,7 @@ static void draw_line(const SV *a, const SV *b) {
         }
         float depth = p.z + (q.z - p.z) * f;
         if (depth < 0.0f || depth > 1.0f) continue;
-        fragment(&fs, x, y, depth, color, st, (p.ez + (q.ez - p.ez) * f) * rw);
+        fragment(&fs, x, y, depth, color, (const float (*)[2])st, (p.ez + (q.ez - p.ez) * f) * rw);
     }
 }
 
@@ -1318,7 +1519,7 @@ static void draw_point(const SV *a) {
     for (int u = 0; u < UNITS; u++) { st[u][0] = p.s[u] * rw; st[u][1] = p.t[u] * rw; }
     FragState fs;
     frag_setup(&fs);
-    fragment(&fs, x, y, p.z, color, st, p.ez * rw);
+    fragment(&fs, x, y, p.z, color, (const float (*)[2])st, p.ez * rw);
 }
 
 /* ================================================================= primitive assembly */
@@ -1462,14 +1663,8 @@ void APIENTRY glNewList(GLuint list, GLenum mode) {
 
 void APIENTRY glEndList(void) { g_compiling = 0; }
 
-/* forward declarations, so glCallList can replay through the real entry points */
-void APIENTRY glBegin(GLenum mode);
-void APIENTRY glEnd(void);
-void APIENTRY glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w);
-void APIENTRY glTexCoord2f(GLfloat s, GLfloat t);
-void APIENTRY glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
-void APIENTRY glNormal3f(GLfloat x, GLfloat y, GLfloat z);
-
+/* glCallList replays through the real entry points below (glBegin, glVertex4f, ...): src/soft/GL/gl.h, the only
+ * <GL/gl.h> this file is compiled against, declares them */
 void APIENTRY glCallList(GLuint list) {
     DList *l = list_slot(list);
     GLuint saved = g_compiling;
@@ -1663,6 +1858,36 @@ void APIENTRY glInterleavedArrays(GLenum format, GLsizei stride, const GLvoid *p
     g_na.on = 0;
 }
 
+/* The section meshes' layout - three float coordinates, four unsigned byte colours, two floats of texture coordinate
+ * on unit 0 and two shorts (the lightmap's) or floats on unit 1, no normals, any stride - is nearly every vertex the
+ * terrain draws; for it glDrawArrays and glDrawElements read the fields directly instead of through array_get's
+ * per-component switch: the same values into the same calls (the colour bytes divided by 255, the missing
+ * components 0 and 1). Worked out once a draw call (array_fast). */
+static int array_fast(void) {
+    if (g_fetch28 < 0) g_fetch28 = env_on("SC_SOFT_FETCH");
+    if (!g_fetch28 || !g_va.on || !g_va.ptr || g_va.size != 3 || g_va.type != GL_FLOAT) return 0;
+    if (!g_ca.on || !g_ca.ptr || g_ca.size != 4 || g_ca.type != GL_UNSIGNED_BYTE || (g_na.on && g_na.ptr)) return 0;
+    for (int u = 0; u < UNITS; u++)
+        if (g_ta[u].on && g_ta[u].ptr && (g_ta[u].size != 2 || (g_ta[u].type != GL_FLOAT && g_ta[u].type != GL_SHORT))) return 0;
+    return 1;
+}
+
+static void array_vertex_fast(int i) {
+    const uint8_t *c = g_ca.ptr + (size_t)array_stride(&g_ca) * (size_t)i;
+    glColor4f((float)c[0] / 255.0f, (float)c[1] / 255.0f, (float)c[2] / 255.0f, (float)c[3] / 255.0f);
+    for (int u = 0; u < UNITS; u++) {
+        const Array *a = &g_ta[u];
+        if (!a->on || !a->ptr) continue;
+        const uint8_t *p = a->ptr + (size_t)array_stride(a) * (size_t)i;
+        if (a->type == GL_FLOAT) { float t[2]; memcpy(t, p, sizeof t); g_cur_tc[u][0] = t[0]; g_cur_tc[u][1] = t[1]; }
+        else { short t[2]; memcpy(t, p, sizeof t); g_cur_tc[u][0] = (float)t[0]; g_cur_tc[u][1] = (float)t[1]; }
+        g_cur_tc[u][2] = 0.0f; g_cur_tc[u][3] = 1.0f;
+    }
+    float v[3];
+    memcpy(v, g_va.ptr + (size_t)array_stride(&g_va) * (size_t)i, sizeof v);
+    glVertex4f(v[0], v[1], v[2], 1.0f);
+}
+
 static void array_vertex(int i) {
     float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     if (g_ca.on && g_ca.ptr) { float c[4]; array_get(&g_ca, i, c, 4, 1); glColor4f(c[0], c[1], c[2], g_ca.size >= 4 ? c[3] : 1.0f); }
@@ -1683,12 +1908,14 @@ void APIENTRY glArrayElement(GLint i) { array_vertex(i); }
 void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (!g_va.on || !g_va.ptr || count <= 0) return;
     glBegin(mode);
-    for (GLsizei i = 0; i < count; i++) array_vertex(first + (int)i);
+    if (array_fast()) for (GLsizei i = 0; i < count; i++) array_vertex_fast(first + (int)i);
+    else for (GLsizei i = 0; i < count; i++) array_vertex(first + (int)i);
     glEnd();
 }
 
 void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
     if (!g_va.on || !g_va.ptr || !indices || count <= 0) return;
+    int fast = array_fast();
     glBegin(mode);
     for (GLsizei i = 0; i < count; i++) {
         int idx;
@@ -1698,7 +1925,8 @@ void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvo
         case GL_UNSIGNED_INT:   idx = (int)((const GLuint *)indices)[i]; break;
         default: glEnd(); return;
         }
-        array_vertex(idx);
+        if (fast) array_vertex_fast(idx);
+        else array_vertex(idx);
     }
     glEnd();
 }
@@ -1724,7 +1952,7 @@ static void APIENTRY soft_multi_draw_arrays(GLenum mode, const GLint *first, con
 
 /* the GL 1.1 entry points this file implements, by name: a caller that looks GL up by name (the Forge layer's
  * LWJGL classes, a mod's own GL calls) finds them as it would in a GL library */
-#define GL1(n) {#n, (void *)n}
+#define GL1(n) {#n, (void *)(uintptr_t)n}
 static const struct { const char *name; void *fn; } SOFT_GL11[] = {
     GL1(glAlphaFunc), GL1(glArrayElement), GL1(glBegin), GL1(glBindTexture), GL1(glBlendFunc), GL1(glCallList),
     GL1(glCallLists), GL1(glClear), GL1(glClearColor), GL1(glClearDepth), GL1(glColor3d), GL1(glColor3f),
@@ -1754,10 +1982,10 @@ static const struct { const char *name; void *fn; } SOFT_GL11[] = {
 
 void *glfb_proc(const char *name) {
     if (!name) return NULL;
-    if (!strcmp(name, "glActiveTexture") || !strcmp(name, "glActiveTextureARB")) return (void *)soft_active_texture;
+    if (!strcmp(name, "glActiveTexture") || !strcmp(name, "glActiveTextureARB")) return (void *)(uintptr_t)soft_active_texture;
     if (!strcmp(name, "glClientActiveTexture") || !strcmp(name, "glClientActiveTextureARB"))
-        return (void *)soft_client_active_texture;
-    if (!strcmp(name, "glMultiDrawArrays") || !strcmp(name, "glMultiDrawArraysEXT")) return (void *)soft_multi_draw_arrays;
+        return (void *)(uintptr_t)soft_client_active_texture;
+    if (!strcmp(name, "glMultiDrawArrays") || !strcmp(name, "glMultiDrawArraysEXT")) return (void *)(uintptr_t)soft_multi_draw_arrays;
     for (size_t i = 0; i < sizeof SOFT_GL11 / sizeof SOFT_GL11[0]; i++)
         if (!strcmp(name, SOFT_GL11[i].name)) return SOFT_GL11[i].fn;
     return NULL;   /* no vertex buffer objects: the chunk renderer keeps its geometry in client memory */
@@ -1839,8 +2067,6 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
 
 /* ================================================================= queries */
 
-GLenum APIENTRY glGetError(void) { return GL_NO_ERROR; }
-
 const GLubyte *APIENTRY glGetString(GLenum name) {
     switch (name) {
     case GL_VENDOR:     return (const GLubyte *)"SlopCraft";
@@ -1851,68 +2077,23 @@ const GLubyte *APIENTRY glGetString(GLenum name) {
     }
 }
 
+/* The answers that are this GL's own; the rest are gl_fixed_state.inc's. */
 static int query_float(GLenum pname, float *out) {
     switch (pname) {
-    case GL_MODELVIEW_MATRIX:  memcpy(out, mat_of(0), 16 * sizeof *out); return 16;
-    case GL_PROJECTION_MATRIX: memcpy(out, mat_of(1), 16 * sizeof *out); return 16;
-    case GL_TEXTURE_MATRIX:    memcpy(out, mat_of(2 + g_active_unit), 16 * sizeof *out); return 16;
-    case GL_FOG_COLOR:         memcpy(out, S.fog_color, 4 * sizeof *out); return 4;
-    case GL_COLOR_CLEAR_VALUE: memcpy(out, S.clear, 4 * sizeof *out); return 4;
     case GL_CURRENT_COLOR:     memcpy(out, g_cur_color, 4 * sizeof *out); return 4;
-    case GL_FOG_START:         out[0] = S.fog_start; return 1;
-    case GL_FOG_END:           out[0] = S.fog_end; return 1;
-    case GL_FOG_DENSITY:       out[0] = S.fog_density; return 1;
-    case GL_FOG_MODE:          out[0] = (float)S.fog_mode; return 1;
-    case GL_SHADE_MODEL:       out[0] = (float)S.shade; return 1;
-    case GL_MATRIX_MODE:       out[0] = (float)g_matrix_mode; return 1;
     case GL_DEPTH_FUNC:        out[0] = (float)S.depth_func; return 1;
     case GL_DEPTH_WRITEMASK:   out[0] = (float)S.depth_mask; return 1;
     case GL_BLEND_SRC:         out[0] = (float)S.blend_s; return 1;
     case GL_BLEND_DST:         out[0] = (float)S.blend_d; return 1;
     case GL_CULL_FACE_MODE:    out[0] = (float)S.cull_face; return 1;
-    case GL_VIEWPORT:          for (int i = 0; i < 4; i++) out[i] = (float)S.viewport[i]; return 4;
     case GL_SCISSOR_BOX:       for (int i = 0; i < 4; i++) out[i] = (float)S.scissor[i]; return 4;
-    case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS: out[0] = 8.0f; return 1;
-    case GL_DEPTH_BITS:   out[0] = 24.0f; return 1;
     /* No stencil buffer, and saying so is what keeps render_mobs off its stencil path rather than having it draw
      * through a stencil test this file does not implement. */
     case GL_STENCIL_BITS: out[0] = 0.0f; return 1;
-    case GL_MAX_TEXTURE_SIZE: out[0] = 16384.0f; return 1;
     case SC_MAX_TEXTURE_UNITS: out[0] = (float)UNITS; return 1;
-    case GL_MAX_MODELVIEW_STACK_DEPTH: case GL_MAX_PROJECTION_STACK_DEPTH:
-    case GL_MAX_TEXTURE_STACK_DEPTH: out[0] = (float)MAT_STACK; return 1;
     case GL_TEXTURE_BINDING_2D: out[0] = (float)S.bound[g_active_unit]; return 1;
     case GL_UNPACK_ALIGNMENT: out[0] = (float)g_unpack_align; return 1;
     case GL_PACK_ALIGNMENT: out[0] = (float)g_pack_align; return 1;
-    default: return 0;
+    default: return fixed_query_float(pname, out);
     }
-}
-
-void APIENTRY glGetFloatv(GLenum pname, GLfloat *params) {
-    if (!params) return;
-    if (!query_float(pname, params)) params[0] = 0.0f;
-}
-
-void APIENTRY glGetDoublev(GLenum pname, GLdouble *params) {
-    float v[16];
-    int n = params ? query_float(pname, v) : 0;
-    if (!params) return;
-    if (!n) { params[0] = 0.0; return; }
-    for (int i = 0; i < n; i++) params[i] = (GLdouble)v[i];
-}
-
-void APIENTRY glGetIntegerv(GLenum pname, GLint *params) {
-    float v[16];
-    int n = params ? query_float(pname, v) : 0;
-    if (!params) return;
-    if (!n) { params[0] = 0; return; }
-    for (int i = 0; i < n; i++) params[i] = (GLint)v[i];
-}
-
-void APIENTRY glGetBooleanv(GLenum pname, GLboolean *params) {
-    float v[16];
-    int n = params ? query_float(pname, v) : 0;
-    if (!params) return;
-    if (!n) { params[0] = (GLboolean)GL_FALSE; return; }
-    for (int i = 0; i < n; i++) params[i] = (GLboolean)(v[i] != 0.0f ? GL_TRUE : GL_FALSE);
 }

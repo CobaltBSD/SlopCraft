@@ -9,44 +9,13 @@
 #include "server.h"
 #include <float.h>
 
-int nbt_has(const Nbt *c, const char *name);
-
 #define DRD(e) DATA(e, DragonData)
 
 #define MONSTER (ETF_LIVING | ETF_AI | ETF_MONSTER)
 
 static JRandom *R(Entity *e) { return &e->rand; }
 
-static AITask *watch(Entity *e, int pri, const char *type, float dist) {
-    AITask *t = ai_add(e, pri, &AI_WATCH_CLOSEST);
-    t->type_name = type;
-    t->f1 = dist;
-    return t;
-}
-static AITask *nat(Entity *e, int pri, const char *type, int sight) {
-    AITask *t = ai_add_target(e, pri, &AI_NEAREST_ATTACKABLE_TARGET);
-    t->type_name = type;
-    t->b1 = sight;
-    return t;
-}
-static AITask *hurt_by(Entity *e, int pri, int help, const char *excluded) {
-    AITask *t = ai_add_target(e, pri, &AI_HURT_BY_TARGET);
-    t->i1 = help;
-    t->type_name2 = excluded;
-    return t;
-}
-static float limit_angle(float cur, float target, float max) {
-    float f = wrapf(target - cur);
-    if (f > max) f = max;
-    if (f < -max) f = -max;
-    float r = cur + f;
-    if (r < 0.0f) r += 360.0f;
-    else if (r > 360.0f) r -= 360.0f;
-    return r;
-}
-static void no_fall(Entity *e, float d, float m) { (void)e; (void)d; (void)m; }
 static int illager_attr(const Entity *e) { (void)e; return CREATURE_ILLAGER; }
-static int undead_attr(const Entity *e) { (void)e; return CREATURE_UNDEAD; }
 /* audit: World.isBlockNormalCube(pos, default) = material.isOpaque() && isFullCube(), `def` for unloaded chunks (not
  * Block.isNormalCube, which also rejects power sources, nor isBlockNormalCube, which accepts glass) */
 static int w_normal_cube(World *w, int x, int y, int z, int def) {
@@ -134,10 +103,10 @@ static void guardian_construct(Entity *e) {
     /* audit: EntityElderGuardian constructor: wander.setExecutionChance(400) */
     AITask *w = ai_add(e, 7, &AI_WANDER); w->speed = 1.0; w->i1 = elder ? 400 : 80; w->mutex = 3;
     GD(e)->wander = w;
-    watch(e, 8, "player", 8.0f);
-    AITask *t = watch(e, 8, "guardian|elder_guardian", 12.0f); t->f2 = 0.01f;   /* audit: EntityGuardian.class includes elders */
+    ai_watch_closest(e, 8, "player", 8.0f);
+    AITask *t = ai_watch_closest(e, 8, "guardian|elder_guardian", 12.0f); t->f2 = 0.01f;   /* audit: EntityGuardian.class includes elders */
     ai_add(e, 9, &AI_LOOK_IDLE);
-    t = nat(e, 1, "*living", 1); t->i1 = 10; t->pred = guardian_target_pred;
+    t = ai_nearest_attackable_target(e, 1, "*living", 1); t->i1 = 10; t->pred = guardian_target_pred;
     /* audit: constructor tail: clientSideTailAnimationO = clientSideTailAnimation = rand.nextFloat() */
     GD(e)->tail = GD(e)->prev_tail = jr_next_float(R(e));
 }
@@ -408,7 +377,7 @@ static const int FACE_OFF[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1},
  * directly without touching the modifier. */
 static void shulker_set_peek(Entity *e, int peek) {
     int64_t m, l;
-    uuid_from_string("7E0292F2-9434-48D5-A29F-9583AF7DF27F", &m, &l);
+    uuid_parse_java("7E0292F2-9434-48D5-A29F-9583AF7DF27F", &m, &l);
     living_remove_modifier(e, ATTR_ARMOR, m, l);
     if (peek == 0) {
         living_add_modifier(e, ATTR_ARMOR, m, l, "Covered armor bonus", 20.0, 0, 0);
@@ -515,13 +484,13 @@ static void shulker_construct(Entity *e) {
     living_set_base(e, ATTR_MAX_HEALTH, 30.0);
     e->health = 30.0f;
     e->prevRenderYawOffset = e->renderYawOffset = 180.0f;
-    watch(e, 1, "player", 8.0f);
+    ai_watch_closest(e, 1, "player", 8.0f);
     ai_add(e, 4, &AI_SHULKER_ATTACK)->mutex = 3;   /* audit: AIAttack.setMutexBits(3) */
     ai_add(e, 7, &AI_SHULKER_PEEK);
     ai_add(e, 8, &AI_LOOK_IDLE);
-    hurt_by(e, 1, 1, NULL);
-    AITask *t = nat(e, 2, "player", 1); t->exec_hook = shulker_not_peaceful;
-    t = nat(e, 3, "*living", 1); t->i1 = 10; t->pred = shulker_defense_pred; t->exec_hook = shulker_has_team;
+    ai_hurt_by_target(e, 1, 1, NULL);
+    AITask *t = ai_nearest_attackable_target(e, 2, "player", 1); t->exec_hook = shulker_not_peaceful;
+    t = ai_nearest_attackable_target(e, 3, "*living", 1); t->i1 = 10; t->pred = shulker_defense_pred; t->exec_hook = shulker_has_team;
 }
 
 /* EntityShulker.onUpdate, both sides: peekAmount moves 0.05 a tick toward the PEEK_TICK value (a client gets that from
@@ -755,7 +724,7 @@ const EntityVT SHULKER_VT = {
     .read_nbt = shulker_read, .write_nbt = shulker_write, .get_int = shulker_get_int, .get_float = shulker_get_float, .set_int = shulker_set_int,
     .ambient_sound = shulker_ambient, .hurt_sound = shulker_hurt, .death_sound = shulker_death, .loot_table = shulker_loot,
     .eye_height = shulker_eye, .vertical_face_speed = shulker_vface, .horizontal_face_speed = shulker_hface,
-    .can_despawn = shulker_can_despawn, .fall = no_fall,
+    .can_despawn = shulker_can_despawn, .fall = entity_no_fall,
 };
 
 /* ================================================================== vex */
@@ -878,11 +847,11 @@ static void vex_construct(Entity *e) {
     ai_add(e, 0, &AI_SWIMMING);
     ai_add(e, 4, &AI_VEX_CHARGE);
     ai_add(e, 8, &AI_VEX_MOVE_RANDOM);
-    AITask *t = watch(e, 9, "player", 3.0f); t->f2 = 1.0f;
-    watch(e, 10, "*entity_living", 8.0f);
-    hurt_by(e, 1, 1, "vex");   /* audit: EntityAIHurtByTarget(this, true, EntityVex.class) */
+    AITask *t = ai_watch_closest(e, 9, "player", 3.0f); t->f2 = 1.0f;
+    ai_watch_closest(e, 10, "*entity_living", 8.0f);
+    ai_hurt_by_target(e, 1, 1, "vex");   /* audit: EntityAIHurtByTarget(this, true, EntityVex.class) */
     ai_add_target(e, 2, &AI_VEX_COPY_OWNER_TARGET);
-    nat(e, 3, "player", 1);
+    ai_nearest_attackable_target(e, 3, "player", 1);
 }
 
 static void vex_tick(Entity *e) {
@@ -1150,12 +1119,12 @@ static void illager_construct(Entity *e) {
         add_spell(e, 5, 2, 20, 40, 100);
         add_spell(e, 6, 3, 40, 60, 140);
         ai_add(e, 8, &AI_WANDER)->speed = 0.6;
-        t = watch(e, 9, "player", 3.0f); t->f2 = 1.0f;
-        watch(e, 10, "*entity_living", 8.0f);
-        hurt_by(e, 1, 1, "*illager");
-        t = nat(e, 2, "player", 1); t->unseen_memory = 300;
-        nat(e, 3, "villager", 0)->unseen_memory = 300;
-        nat(e, 3, "villager_golem", 0);
+        t = ai_watch_closest(e, 9, "player", 3.0f); t->f2 = 1.0f;
+        ai_watch_closest(e, 10, "*entity_living", 8.0f);
+        ai_hurt_by_target(e, 1, 1, "*illager");
+        t = ai_nearest_attackable_target(e, 2, "player", 1); t->unseen_memory = 300;
+        ai_nearest_attackable_target(e, 3, "villager", 0)->unseen_memory = 300;
+        ai_nearest_attackable_target(e, 3, "villager_golem", 0);
     } else if (is_vindicator(e)) {
         e->lv->experience_value = 5;
         living_set_base(e, ATTR_MOVEMENT_SPEED, (double)0.35f);
@@ -1165,13 +1134,13 @@ static void illager_construct(Entity *e) {
         e->health = 24.0f;
         ai_add(e, 4, &AI_ATTACK_MELEE)->speed = 1.0;
         ai_add(e, 8, &AI_WANDER)->speed = 0.6;
-        AITask *t = watch(e, 9, "player", 3.0f); t->f2 = 1.0f;
-        watch(e, 10, "*entity_living", 8.0f);
-        hurt_by(e, 1, 1, "vindication_illager");
-        nat(e, 2, "player", 1);
-        nat(e, 3, "villager", 1);
-        nat(e, 3, "villager_golem", 1);
-        t = nat(e, 4, "*living", 1); t->i1 = -1; t->b2 = 1; t->exec_hook = johnny_exec; t->pred = johnny_pred;
+        AITask *t = ai_watch_closest(e, 9, "player", 3.0f); t->f2 = 1.0f;
+        ai_watch_closest(e, 10, "*entity_living", 8.0f);
+        ai_hurt_by_target(e, 1, 1, "vindication_illager");
+        ai_nearest_attackable_target(e, 2, "player", 1);
+        ai_nearest_attackable_target(e, 3, "villager", 1);
+        ai_nearest_attackable_target(e, 3, "villager_golem", 1);
+        t = ai_nearest_attackable_target(e, 4, "*living", 1); t->i1 = -1; t->b2 = 1; t->exec_hook = johnny_exec; t->pred = johnny_pred;
     } else {   /* illusioner */
         e->lv->experience_value = 5;
         living_set_base(e, ATTR_MOVEMENT_SPEED, 0.5);
@@ -1183,12 +1152,12 @@ static void illager_construct(Entity *e) {
         add_spell(e, 5, 5, 20, 20, 180);   /* AIBlindnessSpell */
         AITask *t = ai_add(e, 6, &AI_ATTACK_RANGED_BOW); t->speed = 0.5; t->i1 = 20; t->f1 = 15.0f; t->timer = -1; t->timer3 = -1; t->state = 1;
         ai_add(e, 8, &AI_WANDER)->speed = 0.6;
-        t = watch(e, 9, "player", 3.0f); t->f2 = 1.0f;
-        watch(e, 10, "*entity_living", 8.0f);
-        hurt_by(e, 1, 1, "*illager");
-        nat(e, 2, "player", 1)->unseen_memory = 300;
-        nat(e, 3, "villager", 0)->unseen_memory = 300;
-        nat(e, 3, "villager_golem", 0)->unseen_memory = 300;
+        t = ai_watch_closest(e, 9, "player", 3.0f); t->f2 = 1.0f;
+        ai_watch_closest(e, 10, "*entity_living", 8.0f);
+        ai_hurt_by_target(e, 1, 1, "*illager");
+        ai_nearest_attackable_target(e, 2, "player", 1)->unseen_memory = 300;
+        ai_nearest_attackable_target(e, 3, "villager", 0)->unseen_memory = 300;
+        ai_nearest_attackable_target(e, 3, "villager_golem", 0)->unseen_memory = 300;
     }
 }
 
@@ -1300,7 +1269,7 @@ static int illager_same_team(Entity *e, Entity *other) {
             /* the owner left the world but the vex still holds it: isOnSameTeam(that evoker) - the same scoreboard
              * team (the entry is its UUID and outlives it), else two illagers both on no team */
             char u[40];
-            uuid_to_string(VXD(other)->owner_most, VXD(other)->owner_least, u);
+            uuid_format(VXD(other)->owner_most, VXD(other)->owner_least, u);
             SbTeam *mine = sb_entity_team(e), *theirs = sb_team_of(u);
             if (mine && mine == theirs) return 1;
             return !mine && !theirs;
@@ -1523,11 +1492,11 @@ static void wither_construct(Entity *e) {
     ai_add(e, 0, &AI_WITHER_DO_NOTHING);
     ai_add(e, 1, &AI_SWIMMING);   /* audit: was missing */
     AITask *t = ai_add(e, 2, &AI_ATTACK_RANGED); t->speed = 1.0; t->i1 = 40; t->i2 = 40; t->f1 = 20.0f;
-    t = ai_add(e, 5, &AI_WANDER); t->speed = 1.0; t->b1 = 1;
-    watch(e, 6, "player", 8.0f);
+    ai_wander_avoid_water(e, 5, 1.0);
+    ai_watch_closest(e, 6, "player", 8.0f);
     ai_add(e, 7, &AI_LOOK_IDLE);
-    hurt_by(e, 1, 0, NULL);
-    t = nat(e, 2, "*living", 0); t->i1 = -1; t->pred = wither_nat_pred;
+    ai_hurt_by_target(e, 1, 0, NULL);
+    t = ai_nearest_attackable_target(e, 2, "*living", 0); t->i1 = -1; t->pred = wither_nat_pred;
 }
 
 static double wither_head_x(Entity *e, int head) {
@@ -1787,7 +1756,7 @@ const EntityVT WITHER_VT = {
     .ranged_attack = wither_ranged, .attack_from = wither_attack_from, .drop_few_items = wither_drop_few,
     .can_despawn = wither_can_despawn, .is_potion_applicable = wither_potion_ok, .read_nbt = wither_read, .write_nbt = wither_write,
     .get_int = wither_get_int, .get_float = wither_get_float, .set_int = wither_set_int, .ambient_sound = wither_ambient, .hurt_sound = wither_hurt,
-    .death_sound = wither_death, .creature_attribute = undead_attr, .eye_height = wither_eye, .fall = no_fall,
+    .death_sound = wither_death, .creature_attribute = living_undead_attribute, .eye_height = wither_eye, .fall = entity_no_fall,
 };
 
 /* ================================================================== ender dragon
@@ -1857,7 +1826,7 @@ const EntityVT DRAGON_VT = {
     .is_potion_applicable = dragon_potion_ok, .read_nbt = dragon_read, .write_nbt = dragon_write, .get_int = dragon_get_int,
     .get_float = dragon_get_float, .set_int = dragon_set_int, .ambient_sound = dragon_ambient, .hurt_sound = dragon_hurt, .sound_volume = dragon_volume,
     .death_sound = dragon_death_sound, .travel = dragon_travel, .can_be_pushed = dragon_can_be_pushed,
-    .can_be_collided_with = dragon_can_be_collided, .fall = no_fall,
+    .can_be_collided_with = dragon_can_be_collided, .fall = entity_no_fall,
 };
 
 /* ================================================================== boss bars */

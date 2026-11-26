@@ -141,9 +141,9 @@ const GlCaps *gl_caps(void) {
     g_caps.blit_framebuffer = v >= 30 || gl_has_extension("GL_ARB_framebuffer_object") || gl_has_extension("GL_EXT_framebuffer_blit");
     g_caps.timer_query = v >= 33 || gl_has_extension("GL_ARB_timer_query");
 
-    G.active_texture = (PFNActiveTexture)gl_proc_checked(v >= 13, "glActiveTexture", g_caps.multitexture, "glActiveTextureARB");
-    G.blend_equation = (PFNBlendEquation)gl_proc_checked(v >= 14, "glBlendEquation", g_caps.blend_equation, "glBlendEquationEXT");
-    G.blend_func_separate = (PFNBlendFuncSeparate)gl_proc_checked(v >= 14, "glBlendFuncSeparate", g_caps.blend_func_separate,
+    G.active_texture = (PFNActiveTexture)(uintptr_t)gl_proc_checked(v >= 13, "glActiveTexture", g_caps.multitexture, "glActiveTextureARB");
+    G.blend_equation = (PFNBlendEquation)(uintptr_t)gl_proc_checked(v >= 14, "glBlendEquation", g_caps.blend_equation, "glBlendEquationEXT");
+    G.blend_func_separate = (PFNBlendFuncSeparate)(uintptr_t)gl_proc_checked(v >= 14, "glBlendFuncSeparate", g_caps.blend_func_separate,
                                                                   "glBlendFuncSeparateEXT");
 
     /* framebufferSupported: OpenGL 1.4 (or EXT_blend_func_separate) and one of the three framebuffer flavours */
@@ -153,7 +153,7 @@ const GlCaps *gl_caps(void) {
     if (gl14 && (core_fb || ext_fb)) {
         const char *s = core_fb ? "" : "EXT";
         char n[64];
-#define FBPROC(field, type, name) do { snprintf(n, sizeof n, "%s%s", name, s); G.field = (type)plat_gl_proc(n); } while (0)
+#define FBPROC(field, type, name) do { snprintf(n, sizeof n, "%s%s", name, s); G.field = (type)(uintptr_t)plat_gl_proc(n); } while (0)
         FBPROC(gen_fb, PFNGenFramebuffers, "glGenFramebuffers");
         FBPROC(del_fb, PFNGenFramebuffers, "glDeleteFramebuffers");
         FBPROC(bind_fb, PFNBindFramebuffer, "glBindFramebuffer");
@@ -173,22 +173,22 @@ const GlCaps *gl_caps(void) {
                                      gl_has_extension("GL_ARB_fragment_shader");
     if (core_sh || arb_sh) {
         int a = !core_sh;
-        G.create_shader = (PFNCreateShader)plat_gl_proc(a ? "glCreateShaderObjectARB" : "glCreateShader");
-        G.shader_source = (PFNShaderSource)plat_gl_proc(a ? "glShaderSourceARB" : "glShaderSource");
-        G.compile_shader = (PFNCompileShader)plat_gl_proc(a ? "glCompileShaderARB" : "glCompileShader");
-        G.get_shader_iv = (PFNGetiv)plat_gl_proc(a ? "glGetObjectParameterivARB" : "glGetShaderiv");
-        G.get_program_iv = (PFNGetiv)plat_gl_proc(a ? "glGetObjectParameterivARB" : "glGetProgramiv");
-        G.shader_log = (PFNGetInfoLog)plat_gl_proc(a ? "glGetInfoLogARB" : "glGetShaderInfoLog");
-        G.program_log = (PFNGetInfoLog)plat_gl_proc(a ? "glGetInfoLogARB" : "glGetProgramInfoLog");
-        G.create_program = (PFNCreateProgram)plat_gl_proc(a ? "glCreateProgramObjectARB" : "glCreateProgram");
-        G.attach = (PFNAttachShader)plat_gl_proc(a ? "glAttachObjectARB" : "glAttachShader");
-        G.link = (PFNLinkProgram)plat_gl_proc(a ? "glLinkProgramARB" : "glLinkProgram");
-        G.use = (PFNUseProgram)plat_gl_proc(a ? "glUseProgramObjectARB" : "glUseProgram");
-        G.del_shader = (PFNDeleteObject)plat_gl_proc(a ? "glDeleteObjectARB" : "glDeleteShader");
-        G.del_program = (PFNDeleteObject)plat_gl_proc(a ? "glDeleteObjectARB" : "glDeleteProgram");
-        G.uniform_location = (PFNGetUniformLocation)plat_gl_proc(a ? "glGetUniformLocationARB" : "glGetUniformLocation");
-        G.bind_attrib = (PFNBindAttribLocation)plat_gl_proc(a ? "glBindAttribLocationARB" : "glBindAttribLocation");
-        G.uniform1i = (PFNUniform1i)plat_gl_proc(a ? "glUniform1iARB" : "glUniform1i");
+        G.create_shader = (PFNCreateShader)(uintptr_t)plat_gl_proc(a ? "glCreateShaderObjectARB" : "glCreateShader");
+        G.shader_source = (PFNShaderSource)(uintptr_t)plat_gl_proc(a ? "glShaderSourceARB" : "glShaderSource");
+        G.compile_shader = (PFNCompileShader)(uintptr_t)plat_gl_proc(a ? "glCompileShaderARB" : "glCompileShader");
+        G.get_shader_iv = (PFNGetiv)(uintptr_t)plat_gl_proc(a ? "glGetObjectParameterivARB" : "glGetShaderiv");
+        G.get_program_iv = (PFNGetiv)(uintptr_t)plat_gl_proc(a ? "glGetObjectParameterivARB" : "glGetProgramiv");
+        G.shader_log = (PFNGetInfoLog)(uintptr_t)plat_gl_proc(a ? "glGetInfoLogARB" : "glGetShaderInfoLog");
+        G.program_log = (PFNGetInfoLog)(uintptr_t)plat_gl_proc(a ? "glGetInfoLogARB" : "glGetProgramInfoLog");
+        G.create_program = (PFNCreateProgram)(uintptr_t)plat_gl_proc(a ? "glCreateProgramObjectARB" : "glCreateProgram");
+        G.attach = (PFNAttachShader)(uintptr_t)plat_gl_proc(a ? "glAttachObjectARB" : "glAttachShader");
+        G.link = (PFNLinkProgram)(uintptr_t)plat_gl_proc(a ? "glLinkProgramARB" : "glLinkProgram");
+        G.use = (PFNUseProgram)(uintptr_t)plat_gl_proc(a ? "glUseProgramObjectARB" : "glUseProgram");
+        G.del_shader = (PFNDeleteObject)(uintptr_t)plat_gl_proc(a ? "glDeleteObjectARB" : "glDeleteShader");
+        G.del_program = (PFNDeleteObject)(uintptr_t)plat_gl_proc(a ? "glDeleteObjectARB" : "glDeleteProgram");
+        G.uniform_location = (PFNGetUniformLocation)(uintptr_t)plat_gl_proc(a ? "glGetUniformLocationARB" : "glGetUniformLocation");
+        G.bind_attrib = (PFNBindAttribLocation)(uintptr_t)plat_gl_proc(a ? "glBindAttribLocationARB" : "glBindAttribLocation");
+        G.uniform1i = (PFNUniform1i)(uintptr_t)plat_gl_proc(a ? "glUniform1iARB" : "glUniform1i");
         static const char *const FV[4] = {"glUniform1fv", "glUniform2fv", "glUniform3fv", "glUniform4fv"};
         static const char *const IV[4] = {"glUniform1iv", "glUniform2iv", "glUniform3iv", "glUniform4iv"};
         static const char *const MV[3] = {"glUniformMatrix2fv", "glUniformMatrix3fv", "glUniformMatrix4fv"};
@@ -196,17 +196,17 @@ const GlCaps *gl_caps(void) {
         int ok = 1;
         for (int i = 0; i < 4; i++) {
             snprintf(n, sizeof n, "%s%s", FV[i], a ? "ARB" : "");
-            G.uniformfv[i] = (PFNUniformfv)plat_gl_proc(n);
+            G.uniformfv[i] = (PFNUniformfv)(uintptr_t)plat_gl_proc(n);
             snprintf(n, sizeof n, "%s%s", IV[i], a ? "ARB" : "");
-            G.uniformiv[i] = (PFNUniformiv)plat_gl_proc(n);
+            G.uniformiv[i] = (PFNUniformiv)(uintptr_t)plat_gl_proc(n);
             ok = ok && G.uniformfv[i] && G.uniformiv[i];
         }
         for (int i = 0; i < 3; i++) {
             snprintf(n, sizeof n, "%s%s", MV[i], a ? "ARB" : "");
-            G.uniform_matrix[i] = (PFNUniformMatrixfv)plat_gl_proc(n);
+            G.uniform_matrix[i] = (PFNUniformMatrixfv)(uintptr_t)plat_gl_proc(n);
             ok = ok && G.uniform_matrix[i];
         }
-        G.vertex_attrib4f = (PFNVertexAttrib4f)plat_gl_proc(a ? "glVertexAttrib4fARB" : "glVertexAttrib4f");
+        G.vertex_attrib4f = (PFNVertexAttrib4f)(uintptr_t)plat_gl_proc(a ? "glVertexAttrib4fARB" : "glVertexAttrib4f");
         g_caps.shaders = g_caps.framebuffer && ok && G.create_shader && G.shader_source && G.compile_shader &&
                          G.get_shader_iv && G.get_program_iv && G.shader_log && G.program_log && G.create_program &&
                          G.attach && G.link && G.use && G.del_shader && G.del_program && G.uniform_location &&
@@ -218,7 +218,10 @@ const GlCaps *gl_caps(void) {
 }
 
 int sg_supported(void) {
-    if (getenv("SC_NO_SHADERS")) return 0;
+    /* read once: called a few times a frame, and the C library's getenv takes 4-5 microseconds here */
+    static int no_shaders = -1;
+    if (no_shaders < 0) no_shaders = getenv("SC_NO_SHADERS") != NULL;
+    if (no_shaders) return 0;
     return gl_caps()->shaders && g_options.fbo_enable;
 }
 

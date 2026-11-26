@@ -1,9 +1,9 @@
 /* forge.h - the optional Forge compatibility layer, as the rest of the client sees it.
  *
- * The layer is a compile-time option: only a build that defines FORGE (make forge) contains any of it, and such a
- * build still starts, and plays, on a machine with no Java at all - the JVM is looked for at run time and the game
- * says one line and carries on when there is none. Without FORGE these are empty inline functions, so the calls in
- * game.c cost nothing and nothing new is linked in.
+ * The layer is a compile-time option: only a build that defines FORGE (a build that found a JDK, or make FORGE=yes)
+ * contains any of it, and such a build still starts, and plays, on a machine with no Java at all - the JVM is looked
+ * for at run time and the game says one line and carries on when there is none. Without FORGE these are empty inline
+ * functions, so the calls in game.c cost nothing and nothing new is linked in.
  *
  * What the layer does today is load Forge mods and run FML's lifecycle on them; what it does NOT do is give those
  * mods a working net.minecraft API, so a mod that registers blocks or items or draws anything finds its
@@ -18,7 +18,8 @@
  *   forge_shim_jar         the shim jar it found, "" when none (FML's anvil, assets/fml/textures/gui/forge.png, is in it)
  *   forge_memory           the JVM's Runtime.maxMemory / totalMemory / freeMemory (the splash's memory bar), from
  *                          any thread: one that is not the JVM's yet is attached to it
- *   forge_thread_detach    a thread other than the game's that called forge_memory leaves the JVM (before it ends)
+ *   forge_thread_detach    a thread other than the game's that called forge_memory (or ran a mod's Java code: the
+ *                          integrated server's) leaves the JVM before it ends
  *   forge_set_splash_hooks ProgressManager.push / step / pop from the Java side (op 0 / 1 / 2: the push returns the
  *                          bar's handle), and a chance to redraw at every Java log line
  *   forge_loading_complete Loader.loadingComplete, once the engine has baked the models: FMLLoadCompleteEvent, and
@@ -89,7 +90,7 @@ static inline const char *forge_mod_line(int i) { (void)i; return 0; }
 static inline int forge_mod_config(const char *modid, int open) { (void)modid; (void)open; return 0; }
 static inline int forge_halt_report(const char *const **lines) { (void)lines; return 0; }
 static inline const char *forge_status(void) {
-    return "this build has no Forge layer, so .jar mods are ignored - rebuild with \"make forge\" (needs a JDK)";
+    return "this build has no Forge layer, so .jar mods are ignored - rebuild with \"make FORGE=yes\" (needs a JDK)";
 }
 
 #endif /* FORGE */

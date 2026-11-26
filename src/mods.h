@@ -62,6 +62,7 @@ struct Game;
 struct Item;
 struct Block;
 struct DamageSource;
+struct JVal;
 
 /* ---- lifecycle ---------------------------------------------------------------------------------------------
  * The order matters and is fixed by the engine's own startup, which is why these are five calls and not one:
@@ -107,6 +108,9 @@ const char *mods_info_at(int i, int field);
 uint8_t *mods_logo_at(int i, size_t *len);
 uint8_t *mods_forge_jar_file(const char *modid, const char *name, size_t *len);
 /* the mods that were found but refused to load, with why - the mod list screen and the log use this */
+/* the Lua mods config/fmlModState.properties switched off (modid=false): FML's ModState.DISABLED, never loaded */
+int  mods_off_count(void);
+const char *mods_off_at(int i, const char **name, const char **version);
 int  mods_failed_count(void);
 const char *mods_failed_at(int i, const char **reason);
 /* A registry the engine could not add to: a block, item, entity or dimension refused because its table or its id
@@ -440,6 +444,9 @@ enum {
     MOD_EV_FLUID_FILLING,     /* FluidEvent.FluidFillingEvent */
     MOD_EV_FLUID_DRAINING,    /* FluidEvent.FluidDrainingEvent */
     MOD_EV_FLUID_SPILLED,     /* FluidEvent.FluidSpilledEvent */
+    /* portal.h (SlopCraft's own, no Forge event): an entity went through a seamless portal, on the server - entity,
+     * w, i0 = the portal's id, d0..d2 = where its eye (a player's) or centre was before. Not cancellable. */
+    MOD_EV_PORTAL_CROSS,
     MOD_EV_COUNT
 };
 /* the first of the events above that reach the Forge layer only while it listens for them */
@@ -762,6 +769,9 @@ extern int (*g_mods_provider_fn_hook)(struct World *w, int what, float partial, 
 /* render_world.c: EntityViewRenderEvent.CameraSetup (yaw / pitch / roll in and out) and FOVModifier (the fov) */
 extern void  (*g_rw_camera_hook)(float partial, float *yaw, float *pitch, float *roll);
 extern float (*g_rw_fov_hook)(float partial, float fov);
+/* [bodies] render_world.c: a rider's camera - yaw, pitch, roll and the third person distance - set by the body it rides
+ * (mod_lua_body.c); 1 when it set them */
+extern int (*g_rw_rider_camera_hook)(struct Entity *view, float partial, float *yaw, float *pitch, float *roll, double *dist);
 /* [luagui] their Forge-layer half (forge_ext.c: Sky.cameraSetup / fovModifier), which mods.c asks before the Lua mods */
 extern void  (*g_mods_forge_camera)(float partial, float *yaw, float *pitch, float *roll);
 extern float (*g_mods_forge_fov)(float partial, float fov);
@@ -1494,6 +1504,13 @@ typedef struct ModEntityDef {
     int lua_flags;                                /* [luaevents] which of collidable / pushable / solid a Lua type
                                                    * gave (1, 2, 4): those are its canBeCollidedWith, canBePushed and
                                                    * getCollisionBoundingBox over its base's */
+    /* a type of a front end's own making with no vanilla base (a Lua body, mod_lua_body.c): its virtual table, the
+     * size of its per-entity data and its type flags; NULL for every other kind. own_track is its
+     * addTrackingPlayer / removeTrackingPlayer, on the server. */
+    const struct EntityVT *own_vt;
+    size_t own_data_size;
+    int own_flags;
+    void (*own_track)(struct Entity *e, struct Entity *player, int added);
 } ModEntityDef;
 
 /* ---- dimensions ----------------------------------------------------------------------------------------------
@@ -1758,6 +1775,8 @@ const char *mods_jar_at(int i);
 
 /* --no-mods, for a player recovering from a bad mod and for the test that proves vanilla is untouched */
 void mods_disable(void);
+/* whether --no-mods was given: the Forge layer then stays off as well (game.c) */
+int mods_disabled(void);
 
 /* item.c asks these for the two things it cannot do itself for a mod item */
 int  mods_item_use_on_block(const struct Item *it, struct Entity *player, struct World *w,
@@ -1774,6 +1793,7 @@ const char *mods_item_model_name(int item_id, int damage);
  */
 int  modlua_available(void);
 int  modlua_open(void);                                   /* creates the state; 0 on failure */
+long modlua_memory_kb(void);                              /* the state's heap (collectgarbage "count"); 0 without one */
 void modlua_close(void);
 /* Runs one mod's entry chunk. src is the Lua text, chunkname is what errors are reported against
  * ("@examplemod/init.lua"). Returns 0 and fills err (a static buffer) with "file:line: message". */

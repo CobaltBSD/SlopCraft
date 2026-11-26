@@ -9,7 +9,7 @@
  *   6. ItemEnderEye.onItemRightClick: the stronghold lookup and the EntityEnderEye that flies towards it.
  *
  * World: dragontest (tests/testworlds.h), generated here from a pinned seed and the only test world that is
- * written to. Never 1.12.2/saves. tools/testworlds.sh makes it too, so build/testgame is reproducible as a whole.
+ * written to. Never the user's saves. tests/testworlds.sh makes it too, so build/testgame is reproducible as a whole.
  *
  * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
@@ -353,6 +353,28 @@ static void test_phases(World *end) {
           dest[0] == DP_SITTING_SCANNING && dest[1] == DP_SITTING_SCANNING && dest[2] == DP_SITTING_SCANNING,
           "%d %d %d", dest[0], dest[1], dest[2]);
     CHECK("the fourth flame cycle takes off", dest[3] == DP_TAKEOFF, "phase %d", dest[3]);
+
+    /* World.getNearestAttackablePlayer compares the height with maxY squared: PhaseSittingScanning's (dragon, 20, 10)
+     * finds a player 15 blocks straight above the dragon (15 < 100), and after 25 ticks of scanning attacks. An
+     * invisible player in full armour is seen at 0.7 * 4/4 of the range: 13 blocks away still counts (< 14). */
+    entity_set_location_and_angles(d, 0.0, (double)podium, 0.0, 0.0f, 0.0f);
+    d->motionX = d->motionY = d->motionZ = 0.0;
+    Player *pl = player_create(end);
+    player_set_game_type(pl, 0);
+    entity_set_location_and_angles(&pl->e, 0.0, (double)podium + 15.0, 0.0, 0.0f, 0.0f);
+    dragon_fight_set_phase(d, DP_SITTING_SCANNING);
+    n = tick_until_phase_change(d, 120);
+    CHECK("a player 15 above is in a sitting dragon's 10 squared", n <= 26 && phase_of(d) == DP_SITTING_ATTACKING,
+          "%d ticks -> phase %d", n, phase_of(d));
+    entity_set_location_and_angles(&pl->e, 13.0, (double)podium, 0.0, 0.0f, 0.0f);
+    pl->e.invisible = 1;
+    for (int i = 0; i < INV_ARMOR; i++) pl->armor[i] = stack_make(306 + 3 - i, 1, 0);   /* iron boots .. helmet */
+    dragon_fight_set_phase(d, DP_SITTING_SCANNING);
+    n = tick_until_phase_change(d, 120);
+    CHECK("an invisible player's armour shows it to the dragon", n <= 26 && phase_of(d) == DP_SITTING_ATTACKING,
+          "%d ticks -> phase %d", n, phase_of(d));
+    world_remove_entity_ptr(end, &pl->e);
+    player_free(pl);
 
     /* holding pattern: flies a ring around the podium and picks new phases over time */
     entity_set_location_and_angles(d, 0.0, 128.0, 0.0, 0.0f, 0.0f);

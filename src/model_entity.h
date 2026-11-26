@@ -26,11 +26,16 @@ typedef struct MPart {
     float tex_w, tex_h;           /* textureWidth/Height */
     int tex_u, tex_v;             /* textureOffsetX/Y */
     unsigned char mirror, show, hidden, compiled;
+    unsigned char scale_set;      /* UltraFPS Batched Models: list_scale holds the first render's scale */
+    float list_scale;             /* the scale the display list was (or, batched, would have been) compiled with */
     int box_count;
     float *box_bounds;            /* 6 floats per box: posX1, posY1, posZ1, posX2, posY2, posZ2 (ModelBox, without delta) */
     MQuad *quads; int quad_count, quad_cap;
     struct MPart **children; int child_count, child_cap;
     unsigned int list;
+    int pv_first, pv_count, pv_cap;   /* the quads' vertices in the shared part buffer (model_entity.c, "partvbo") */
+    float *vnormals;              /* [bodies] a normal per vertex (12 floats a quad) in place of each quad's own, for a
+                                   * mesh shaded smooth (mod_lua_body.c); NULL for every vanilla part */
 } MPart;
 
 typedef struct Model Model;
@@ -63,6 +68,24 @@ void   mp_render(MPart *p, float scale);                              /* ModelRe
 void   mp_render_with_rotation(MPart *p, float scale);                /* renderWithRotation */
 void   mp_post_render(MPart *p, float scale);                         /* postRender */
 void   mp_copy_angles(const MPart *src, MPart *dst);                  /* ModelBase.copyModelAngles */
+/* Around a run of mp_render calls with nothing but matrix calls between them (a block entity's parts, the first
+ * person arm and its sleeve): the parts' shared buffer ("partvbo", model_entity.c) is set up once for the run, as
+ * model_render does for a model's own parts. Nests; only parts may be drawn inside. */
+void   mp_group_begin(void);
+void   mp_group_end(void);
+
+/* UltraFPS "Batched Models" (ultrafps.h). Without it (and always in normal mode) a part is vanilla's ModelRenderer: a
+ * display list compiled on first use, drawn with glCallList under the matrix calls render() makes. With it, every
+ * part a model's render draws - and the parts of an mp_render called on its own - is transformed on the CPU by the
+ * same matrices and collected into one array, drawn with a single glDrawArrays when the render returns (or before any
+ * other GL call made in the middle of one). The model files therefore make their matrix calls through these, which are
+ * the GL calls themselves unless a batch is collecting; mb_flush goes before any other GL call inside a render. */
+void mb_push(void);
+void mb_pop(void);
+void mb_translate(float x, float y, float z);
+void mb_rotate(float deg, float x, float y, float z);
+void mb_scale(float x, float y, float z);
+void mb_flush(void);
 void   model_copy_attributes(Model *dst, const Model *src);          /* setModelAttributes (incl. ModelBiped fields) */
 void   model_render(Model *m, Entity *e, float f, float f2, float f3, float f4, float f5, float scale);
 void   model_set_angles(Model *m, float f, float f2, float f3, float f4, float f5, float scale, Entity *e);

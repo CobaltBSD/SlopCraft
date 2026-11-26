@@ -16,7 +16,6 @@
 #include <ctype.h>
 #include <time.h>
 
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
 extern int (*g_structure_block_action)(World *w, int x, int y, int z, int action);   /* gui_command.c (gui.h) */
 
 enum { SM_SAVE, SM_LOAD, SM_CORNER, SM_DATA };

@@ -136,8 +136,6 @@ void lan_detector_stop(void) {
     g_sock = LAN_BAD;
 }
 
-int lan_detector_running(void) { return g_sock != LAN_BAD; }
-
 /* the body of ThreadLanServerFind.run: drains every datagram that arrived since the last call */
 void lan_detector_poll(void) {
     if (g_sock == LAN_BAD) return;

@@ -55,6 +55,7 @@ void rm_lightmap_end(void);
 void rm_light_rgb_at(World *w, int x, int y, int z, float rgb[3]);
 void rm_fullbright(void);                                     /* = rm_set_light_packed(0xF000F0) */
 void rm_bind(const char *path);                               /* textures/entity/... */
+void rm_begin(GLenum mode);   /* glBegin of an entity-pass block drawn through rb_* and rb_end ("entbatch") */
 void rm_lighting(int on);                                     /* RenderHelper.enable/disableStandardItemLighting */
 void rm_lighting_off(void);                                   /* = rm_lighting(0) */
 float rm_interp_rot(float prev, float cur, float partial);    /* RenderLivingBase.interpolateRotation */
@@ -162,6 +163,9 @@ int  rm_main_hand_left(Entity *e);
 const char *render_player_elytra_texture(Entity *e);
 /* render_player.c: RenderPlayer.renderRightArm / renderLeftArm with the player's skin (ItemRenderer) */
 void render_player_first_person_arm(Player *p, int right, const float light[3]);
+/* render_misc.c: BlockRendererDispatcher.renderBlockBrightness of a state (the minecart's block, a mod's draw list);
+ * packed_light as blockrender_model_immediate takes it (-1 full bright) */
+void render_block_brightness_state(BState st, int packed_light, float alpha);
 /* RenderGlobal.renderEntityOutlineFramebuffer: the glowing outlines over the finished world (GLSL path only) */
 void render_entity_outline_overlay(int width, int height);
 
@@ -171,6 +175,10 @@ void render_tile_skull(float x, float y, float z, int facing, float rotation, in
 
 /* defined in render_mobs.c and used elsewhere (they had no prototype) */
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
+/* render_portal.c: set while a portal's view draws (the local player is drawn there), and an entity drawn again
+ * through a portal's transform xf (column-major, camera-relative: see render_mobs.c) */
+extern int g_rm_portal_view;
+void render_world_entity_xf(Entity *e, const double xf[16], float partial);
 
 /* render_entities.c */
 void render_entities(World *w, Player *p, float partial, const Frustum *f);

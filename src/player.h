@@ -21,15 +21,11 @@ typedef struct {
     int prev_food_level;
 } FoodStats;
 
-/* Entity.inPortal / portalCounter / timeUntilPortal plus Entity.setPortal's record of where the player entered
- * (lastPortalPos, lastPortalVec, teleportDirection), which Teleporter.placeInExistingPortal reads back to line the
- * player up inside the portal on the far side. One per player: the host has one, and so does every EntityPlayerMP
- * on the server, which is why this lives here rather than in dimension.c's statics. */
+/* Entity.inPortal / portalCounter / timeUntilPortal of a player. One per player: the host has one, and so does every
+ * EntityPlayerMP on the server, which is why this lives here rather than in dimension.c's statics. Entity.setPortal's
+ * record of where it went in (lastPortalPos, lastPortalVec, teleportDirection) is on the Entity, as every entity's. */
 typedef struct PortalState {
     int in_portal, portal_counter, time_until_portal;
-    int last_x, last_y, last_z, have_last;
-    double vec_x, vec_y;          /* lastPortalVec */
-    int teleport_direction;       /* Facing: the pattern's "forwards" */
 } PortalState;
 
 typedef struct Player {
@@ -99,6 +95,7 @@ typedef struct Player {
     int last_xp_sound;
     int xp_orb_cooldown;
     struct Entity *fishing_hook;
+    int xp_seed;                /* EntityPlayer.xpSeed (NBT XpSeed): the enchanting table's offers; 0 for a new player */
     int is_mp;                  /* an EntityPlayerMP the server serves (server_players.c): its updateFallState is a no-op */
 } Player;
 
@@ -148,11 +145,7 @@ void    player_jump(Player *p);
 void    player_swing_arm(Player *p);
 void    player_swing_hand(Player *p, int hand);               /* EntityPlayerSP.swingArm(EnumHand) */
 void    player_item_use_finished(Player *p);                  /* entity status 9: EntityLivingBase.onItemUseFinish */
-void    player_respawn(Player *p);
-/* PlayerList.recreatePlayerEntity: moves the player back to dimension 0 first, then respawns. Use this rather than
- * player_respawn from the death screen, or a player who died in the Nether or the End respawns there. */
-struct Game;
-void    game_respawn_player(struct Game *g);
+void    player_respawn(Player *p);                            /* the server's half of recreatePlayerEntity (sv_respawn) */
 float   player_get_eye_height(const Player *p);
 
 /* EntityPlayer.sendStatusMessage(ITextComponent, actionBar): the component is spelled out, never guessed from a
@@ -197,6 +190,9 @@ void player_open_sign_editor(Entity *e, int x, int y, int z);
 Entity *world_player_in_bed(World *w, int x, int y, int z);   /* sleeping player whose bedLocation == pos */
 int player_can_use_command_block(Entity *player);   /* creative + permission level 2 */
 int player_try_sleep(Entity *e, int x, int y, int z);   /* EntityPlayer.SleepResult ordinal */
+/* the same with the bed's facing given (Forge's Block.getBedDirection; -1 reads the vanilla bed there), and post_event
+ * 0 when the caller has posted PlayerSleepInBedEvent itself */
+int player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event);
 void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* EntityPlayer.wakeUpPlayer */
 void player_wake_up(Player *p);
 

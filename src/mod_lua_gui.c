@@ -28,18 +28,11 @@
 #include <lauxlib.h>
 #include <lua.h>
 #include "mod_lua_internal.h"
+#include "server_internal.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-void modlua_gui_sys(lua_State *ls);
-void modlua_gui_close(void);
-/* a screen's layer as its glue draws it, recorded into out (what c_draw replays; test_luasys.c reads it) */
-void modlua_gui_record(int handle, int layer, int mx, int my, float partial, int width, int height, ModDrawList *out);
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c */
-void sound_play_ui(const char *name, float pitch);               /* game.c */
-void sv_window_close(ServerPlayer *sp, int send);                /* server_window.c */
 
 /* ================================================================== the server's windows */
 #define MAX_LUA_WINDOWS 256
@@ -609,7 +602,7 @@ void modlua_gui_sys(lua_State *ls) {
         {"gui_send_data", l_gui_send_data}, {"gui_hook", l_gui_hook}, {"gui_show", l_gui_show}, {"gui_hide", l_gui_hide},
         {"gui_button_press", l_gui_button_press}, {"gui_text_width", l_gui_text_width},
         {"gui_click_sound", l_gui_click_sound}, {NULL, NULL}};
-    for (const luaL_Reg *r = F; r->name; r++) { lua_pushcfunction(ls, r->func); lua_setfield(ls, -2, r->name); }
+    set_fns(ls, F);
 }
 
 void modlua_gui_close(void) {

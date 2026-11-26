@@ -51,4 +51,7 @@
 280 mouse 580 238
 281 down 0
 282 up 0
-300 quit
+290 cmd screentestgui
+295 wait 3
+310 key 1
+320 quit

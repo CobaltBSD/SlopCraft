@@ -94,14 +94,31 @@ static const Texture *missing(void) {
     return &t;
 }
 
+/* a location as the engine names it: "textures/x.png" is minecraft's, "realms:textures/x.png" another domain's
+ * (ResourceLocation's "domain:path"); a colon after a slash is part of the path */
+static const char *tex_ns(const char *path, char *ns, size_t n) {
+    const char *c = strchr(path, ':'), *sl = strchr(path, '/');
+    if (!c || (sl && sl < c) || (size_t)(c - path) >= n) { snprintf(ns, n, "minecraft"); return path; }
+    snprintf(ns, n, "%.*s", (int)(c - path), path);
+    return c + 1;
+}
+
+static uint8_t *tex_load_png(const char *path, int *w, int *h) {
+    char ns[64];
+    const char *p = tex_ns(path, ns, sizeof ns);
+    return assets_load_png(ns, p, w, h);
+}
+
 /* SimpleTexture.loadTexture: the "texture" section of <path>.mcmeta (TextureMetadataSection: blur, clamp) */
 static void tex_meta(const char *path, int *blur, int *clamp) {
     *blur = *clamp = 0;
+    char ns[64];
+    path = tex_ns(path, ns, sizeof ns);
     size_t n = strlen(path) + sizeof ".mcmeta";
     char *meta = xmalloc(n);
     snprintf(meta, n, "%s.mcmeta", path);
     size_t len;
-    uint8_t *data = assets_load("minecraft", meta, &len);
+    uint8_t *data = assets_load(ns, meta, &len);
     free(meta);
     if (!data) return;
     JVal *root = json_parse((const char *)data);
@@ -143,7 +160,7 @@ const Texture *tex_get(const char *path) {
     TexEntry *hit = tex_lookup(path);
     if (hit) return &hit->tex;
     int w, h;
-    uint8_t *px = assets_load_png("minecraft", path, &w, &h);
+    uint8_t *px = tex_load_png(path, &w, &h);
     if (!px) {   /* TextureManager.loadTexture: MISSING_TEXTURE stored under the location */
         log_warn("missing texture %s", path);
         TexEntry *e = tex_add(path, *missing());
@@ -184,7 +201,7 @@ void tex_reload_all(void) {
         Texture *t = &entries[i]->tex;
         if (entries[i]->dynamic) continue;             /* a DynamicTexture is no resource: it stays as its owner set it */
         int w, h;
-        uint8_t *px = assets_load_png("minecraft", entries[i]->path, &w, &h);
+        uint8_t *px = tex_load_png(entries[i]->path, &w, &h);
         uint8_t checker[16 * 16 * 4];
         if (entries[i]->missing) {
             /* the MISSING_TEXTURE entry is dropped and the next bind loads the location afresh: here at once, into
@@ -211,7 +228,7 @@ void tex_reload_all(void) {
     }
 }
 
-uint8_t *tex_pixels(const char *path, int *w, int *h) { return assets_load_png("minecraft", path, w, h); }
+uint8_t *tex_pixels(const char *path, int *w, int *h) { return tex_load_png(path, w, h); }
 
 GLuint tex_dynamic_name(const char *path) {
     TexEntry *e = tex_lookup(path);

@@ -7,6 +7,10 @@
 #include "stats.h"          /* stat.damageTaken */
 #include "scoreboard.h"     /* scoreboard teams and criteria (commands agent) */
 #include "server.h"
+#include "enchant.h"
+#include "particles.h"
+#include "render_world.h"
+#include "ultrafps.h"        /* Far Mob AI */
 #include <time.h>
 
 
@@ -29,7 +33,6 @@ static const struct { const char *name; double def, lo, hi; } ATTRS[ATTR_COUNT] 
 };
 
 const char *attribute_name(int a) { return a >= 0 && a < ATTR_COUNT ? ATTRS[a].name : ""; }
-double attribute_default(int a) { return a >= 0 && a < ATTR_COUNT ? ATTRS[a].def : 0.0; }
 int attribute_by_name(const char *n) {
     if (!n) return -1;
     for (int i = 0; i < ATTR_COUNT; i++) if (!strcmp(ATTRS[i].name, n)) return i;
@@ -113,6 +116,12 @@ static int equipment_mods(const Entity *e, int a, ItemAttrMod *out, int max) {
 static int mod_replaced(const AttrMod *m, const ItemAttrMod *im, int n) {
     for (int i = 0; i < n; i++) if (im[i].most == m->uuid_most && im[i].least == m->uuid_least) return 1;
     return 0;
+}
+
+/* EntityLivingBase.getAIMoveSpeed is the landMovementFactor setAIMoveSpeed left; EntityPlayer's override reads
+ * MOVEMENT_SPEED live, so a sprint started (or a potion run out) this tick counts in this tick's travel already */
+float entity_ai_move_speed(const Entity *e) {
+    return e->kind == ENT_PLAYER ? (float)entity_attribute(e, ATTR_MOVEMENT_SPEED) : e->landMovementFactor;
 }
 
 double entity_attribute(const Entity *e, int a) {
@@ -256,7 +265,6 @@ void living_construct(Entity *e) {
 }
 
 /* ------------------------------------------------------------------ health */
-float living_health(const Entity *e) { return e->health; }
 
 void living_set_health(Entity *e, float h) {
     e->health = clampf(h, 0.0f, entity_max_health(e));
@@ -311,7 +319,7 @@ int living_is_valid_light_level(Entity *e) {
     int x = floor_i(e->posX), y = floor_i(e->bb.minY), z = floor_i(e->posZ);
     if (world_get_light_for(w, LIGHT_SKY, x, y, z) > jr_next_int_n(&e->rand, 32)) return 0;
     int n = world_get_light(w, x, y, z, 1);
-    if (w->info.thundering && w->thunder_strength > 0.9f) {
+    if ((double)(w->thunder_strength * w->rain_strength) > 0.9) {   /* World.isThundering, the strengths only */
         int old = w->skylight_subtracted;
         w->skylight_subtracted = 10;
         n = world_get_light(w, x, y, z, 1);
@@ -637,9 +645,6 @@ void living_set_equipment_based_on_difficulty(Entity *e, float clamped) {
     }
 }
 
-/* EnchantmentHelper.addRandomEnchantment (gui_enchant.c); takes ownership of the stack and returns the result */
-ItemStack ench_add_random(JRandom *r, ItemStack st, int level, int allow_treasure);
-
 /* ------------------------------------------------------------------ Frost Walker
  * EnchantmentFrostWalker.freezeNearby: turns source water within min(16, 2 + level) blocks of the entity, one layer
  * below it and with air above, into frosted ice that melts again after 60..120 ticks. */
@@ -717,8 +722,8 @@ void living_render_broken_item(Entity *e, const ItemStack *st) {
 /* AttributeModifier(name, amount, op) takes its UUID from MathHelper.getRandomUUID(ThreadLocalRandom.current()), NOT
  * from the entity's Random: drawing it from e->rand would shift every later roll on the mob off vanilla's sequence. */
 void living_random_uuid(int64_t *most, int64_t *least) {
-    static __thread JRandom r;   /* ThreadLocalRandom */
-    static __thread int seeded;
+    static SC_THREAD_LOCAL JRandom r;   /* ThreadLocalRandom */
+    static SC_THREAD_LOCAL int seeded;
     if (!seeded) { jr_seed(&r, (int64_t)time(NULL) ^ 0x3C6EF372FE94F82ALL); seeded = 1; }
     *most = (jr_next_long(&r) & ~(int64_t)0xF000) | 0x4000;
     *least = (int64_t)(((uint64_t)jr_next_long(&r) & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL);
@@ -748,7 +753,6 @@ static int item_slot_armor(const ItemStack *st, int slot) {
 
 /* EntityLivingBase.onUpdate's equipment pass, server side: a slot whose stack is no longer ItemStack.areItemStacksEqual
  * to the one it held is Forge's LivingEquipmentChangeEvent. Kept only while somebody listens. */
-int nbt_equal(const Nbt *a, const Nbt *b);   /* item.c */
 void living_equipment_change_check(Entity *e) {
     if (!mods_listened(MOD_EV_EQUIPMENT_CHANGE) || !e->world || e->world->is_remote) return;
     Living *lv = entity_living(e);
@@ -839,7 +843,6 @@ void living_update_arm_swing(Entity *e) {
     e->swingProgress = (float)e->swingProgressInt / (float)n;
 }
 
-int item_use_duration(const ItemStack *s);
 /* the stack's identity as activeItemStack holds it: ItemStack.EMPTY is 0 */
 static unsigned stack_identity(const ItemStack *st) { return stack_empty(st) ? 0u : st->uid; }
 
@@ -993,16 +996,6 @@ void living_strafe(Entity *e, float forward, float strafe) {
 }
 
 void living_set_jumping(Entity *e) { entity_living(e)->jump_flag = 1; }
-
-static float limit_angle(float cur, float target, float max) {
-    float d = wrapf(target - cur);
-    if (d > max) d = max;
-    if (d < -max) d = -max;
-    float r = cur + d;
-    if (r < 0.0f) r += 360.0f;
-    else if (r > 360.0f) r -= 360.0f;
-    return r;
-}
 
 static void set_ai_move_speed(Entity *e, float f) {
     e->landMovementFactor = f;
@@ -1259,7 +1252,7 @@ void ai_tasks_update(Entity *e, int target_list) {
     Living *lv = entity_living(e);
     AITask *list = task_list(e, target_list, &count, &cap, &tick, &disabled);
     int n = *count;
-    static __thread int order_counter;
+    static SC_THREAD_LOCAL int order_counter;
     if ((*tick)++ % 3 == 0) {
         for (int i = 0; i < n; i++) {
             AITask *t = &list[i];
@@ -1337,6 +1330,20 @@ static void despawn_entity(Entity *e) {
     else if (d < 1024.0) lv->idle_time = 0;
 }
 
+/* UltraFPS "Far Mob AI" (ultrafps.h; the integrated server only, off by default): a mob farther than "Far Mob Range"
+ * from every player runs its two task lists - target selection (the target searches), goal selection and the
+ * running goals' updates, which is where paths are asked for - only every Nth tick, the ticks spread over the mobs by
+ * entity id. On the other ticks it keeps everything else: despawning, path following (the navigator), its own
+ * updateAITasks, the move, look and jump helpers and all of onLivingUpdate's physics, so it walks on along its path
+ * and only notices a new target, starts a new goal or re-plans later. */
+static int far_mob_ai_skips(Entity *e) {
+    int rate = ultra_sim_mob_ai_rate();
+    if (rate <= 1 || e->world->is_remote) return 0;
+    if ((unsigned)(e->ticksExisted + e->id) % (unsigned)rate == 0) return 0;
+    Entity *p = world_closest_player(e->world, e->posX, e->posY, e->posZ, -1.0, 0);
+    return !p || entity_dist_sq(p, e) > ultra_sim_mob_ai_distance_sq();
+}
+
 void living_update_entity_action_state(Entity *e) {
     Living *lv = e->lv;
     const EntityVT *vt = entity_vt(e);
@@ -1344,10 +1351,12 @@ void living_update_entity_action_state(Entity *e) {
     despawn_entity(e);
     if (e->isDead) return;
     lv->seen_count = lv->unseen_count = 0;
-    ai_tasks_update(e, 1);
-    if (e->isDead) return;
-    ai_tasks_update(e, 0);
-    if (e->isDead) return;
+    if (!far_mob_ai_skips(e)) {
+        ai_tasks_update(e, 1);
+        if (e->isDead) return;
+        ai_tasks_update(e, 0);
+        if (e->isDead) return;
+    }
     nav_update(e);
     if (vt->update_ai_tasks) vt->update_ai_tasks(e);
     if (e->isDead) return;
@@ -1512,6 +1521,7 @@ void living_jump(Entity *e) {
     e->motionY = vt->jump_motion ? vt->jump_motion(e) : 0.42f;
     int jb = entity_potion_amplifier(e, EFF_JUMP_BOOST);
     if (jb >= 0) e->motionY += (double)((float)(jb + 1) * 0.1f);
+    if (g_portal_gravity_hook && g_portal_gravity_hook(e) < 0.0) e->motionY = -e->motionY;   /* portal.h: gravity upwards */
     if (e->sprinting) {
         float f = e->rotationYaw * RAD;
         e->motionX -= (double)(mh_sin(f) * 0.2f);
@@ -1578,15 +1588,17 @@ void entity_count_elytra_ticks(Entity *e) {
     if (lv) lv->ticks_elytra_flying = lv->fall_flying ? lv->ticks_elytra_flying + 1 : 0;
 }
 
-/* EntityPlayer.updateSize, the gliding half: a player with flag 7 on is 0.6 x 0.6, and 1.8 tall again once it is off,
- * each only when the new box is clear of blocks (World.collidesWithAnyBlock). The sleeping 0.2 is EntityPlayer.trySleep
- * and wakeUpPlayer's (set where they are); the sneaking 1.65 is not modelled, so it is left to stay 1.8. */
+/* EntityPlayer.updateSize: gliding (flag 7) 0.6 x 0.6, sleeping 0.2 x 0.2, sneaking 0.6 x 1.65, otherwise 0.6 x 1.8,
+ * each only when the new box, grown from the old one's minimum corner, is clear of blocks
+ * (World.collidesWithAnyBlock) - so a player who stops sneaking under a low ceiling stays 1.65 tall, and keeps the
+ * lower eye height getEyeHeight gives that height */
 void entity_player_update_size(Entity *e) {
     if (!e || e->kind != ENT_PLAYER || !e->world) return;
-    float w = 0.6f, h;
-    if (living_is_elytra_flying(e)) h = 0.6f;
-    else if (e->height == 0.6f) h = 1.8f;
-    else return;
+    float w, h;
+    if (living_is_elytra_flying(e)) { w = 0.6f; h = 0.6f; }
+    else if (e->player && e->player->sleeping) { w = 0.2f; h = 0.2f; }
+    else if (entity_is_sneaking(e)) { w = 0.6f; h = 1.65f; }
+    else { w = 0.6f; h = 1.8f; }
     if (w == e->width && h == e->height) return;
     AABB b = aabb(e->bb.minX, e->bb.minY, e->bb.minZ, e->bb.minX + (double)w, e->bb.minY + (double)h, e->bb.minZ + (double)w);
     if (!world_collides_with_any(e->world, NULL, b)) entity_set_size(e, w, h);
@@ -1740,6 +1752,40 @@ void living_elytra_sound_tick(Entity *e) {
     lv->was_fall_flying = lv->fall_flying;
 }
 
+/* EntityLivingBase.onUpdate after onLivingUpdate: the body turned toward the way the entity moved this tick (the
+ * opposite way when it walks backwards), or to the look while an arm swings - updateDistance, which keeps it within 75
+ * degrees of rotationYaw, or an EntityLiving's EntityBodyHelper - then onGroundSpeedFactor, the previous rotations
+ * brought to within 180 degrees of the new ones and movedDistance. The local player's tick (player.c) runs it too:
+ * without it the player's body never turned in the third-person views. */
+void living_update_body(Entity *e) {
+    Living *lv = entity_living(e);
+    double dx = e->posX - e->prevPosX, dz = e->posZ - e->prevPosZ;
+    float f = (float)(dx * dx + dz * dz);
+    float f2 = e->renderYawOffset, f3 = 0.0f, f4 = 0.0f;
+    lv->prev_on_ground_speed_factor = lv->on_ground_speed_factor;
+    if (f > 0.0025000002f) {
+        f4 = 1.0f;
+        f3 = (float)sqrt(f) * 3.0f;
+        float f5 = (float)mh_atan2(dz, dx) * 57.295776f - 90.0f;
+        float f6 = absf(wrapf(e->rotationYaw) - f5);
+        f2 = 95.0f < f6 && f6 < 265.0f ? f5 - 180.0f : f5;
+    }
+    if (e->swingProgress > 0.0f) f2 = e->rotationYaw;
+    if (!e->onGround) f4 = 0.0f;
+    lv->on_ground_speed_factor += (f4 - lv->on_ground_speed_factor) * 0.3f;
+    if (lv->is_mob) entity_vt(e)->body_helper(e);
+    else f3 = update_distance_base(e, f2, f3);
+    while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
+    while (e->rotationYaw - e->prevRotationYaw >= 180.0f) e->prevRotationYaw += 360.0f;
+    while (e->renderYawOffset - e->prevRenderYawOffset < -180.0f) e->prevRenderYawOffset -= 360.0f;
+    while (e->renderYawOffset - e->prevRenderYawOffset >= 180.0f) e->prevRenderYawOffset += 360.0f;
+    while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
+    while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
+    while (e->rotationYawHead - e->prevRotationYawHead < -180.0f) e->prevRotationYawHead -= 360.0f;
+    while (e->rotationYawHead - e->prevRotationYawHead >= 180.0f) e->prevRotationYawHead += 360.0f;
+    lv->moved_distance += f3;
+}
+
 void living_tick(Entity *e) {
     Living *lv = e->lv;
     const EntityVT *vt = entity_vt(e);
@@ -1761,31 +1807,7 @@ void living_tick(Entity *e) {
     }
     vt->living_update(e);
     if (e->isDead) return;
-    double dx = e->posX - e->prevPosX, dz = e->posZ - e->prevPosZ;
-    float f = (float)(dx * dx + dz * dz);
-    float f2 = e->renderYawOffset, f3 = 0.0f, f4 = 0.0f;
-    lv->prev_on_ground_speed_factor = lv->on_ground_speed_factor;
-    if (f > 0.0025000002f) {
-        f4 = 1.0f;
-        f3 = (float)sqrt(f) * 3.0f;
-        float f5 = (float)mh_atan2(dz, dx) * 57.295776f - 90.0f;
-        float f6 = absf(wrapf(e->rotationYaw) - f5);
-        f2 = 95.0f < f6 && f6 < 265.0f ? f5 - 180.0f : f5;
-    }
-    if (e->swingProgress > 0.0f) f2 = e->rotationYaw;
-    if (!e->onGround) f4 = 0.0f;
-    lv->on_ground_speed_factor += (f4 - lv->on_ground_speed_factor) * 0.3f;
-    if (lv->is_mob) vt->body_helper(e);
-    else f3 = update_distance_base(e, f2, f3);
-    while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
-    while (e->rotationYaw - e->prevRotationYaw >= 180.0f) e->prevRotationYaw += 360.0f;
-    while (e->renderYawOffset - e->prevRenderYawOffset < -180.0f) e->prevRenderYawOffset -= 360.0f;
-    while (e->renderYawOffset - e->prevRenderYawOffset >= 180.0f) e->prevRenderYawOffset += 360.0f;
-    while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
-    while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
-    while (e->rotationYawHead - e->prevRotationYawHead < -180.0f) e->prevRotationYawHead -= 360.0f;
-    while (e->rotationYawHead - e->prevRotationYawHead >= 180.0f) e->prevRotationYawHead += 360.0f;
-    lv->moved_distance += f3;
+    living_update_body(e);
     lv->ticks_elytra_flying = lv->fall_flying ? lv->ticks_elytra_flying + 1 : 0;
     if (lv->is_mob) leash_update_state(e);
     if (lv->is_mob && e->ticksExisted % 5 == 0) {
@@ -1942,8 +1964,6 @@ void world_set_entity_state(Entity *e, int state) {
         /* NetHandlerPlayClient.handleEntityStatus 35: a 30-tick TOTEM emitter, the sound, and for the local player
          * EntityRenderer.displayItemActivation(totem) (rendering: particles.c / render_world.c) */
         {
-            void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);
-            void rw_totem_activation(Entity *e);
             particles_emit_at_entity(w, e, PT_TOTEM, 30);
             world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "item.totem.use", living_sound_category(e), 1.0f, 1.0f);
             rw_totem_activation(e);
@@ -2061,7 +2081,7 @@ static void explosion_poof(Entity *e) {
 
 int entity_attack_from(Entity *e, const DamageSource *s, float amount) {
     /* the entity whose mod's attackEntityFrom is running: its super.attackEntityFrom comes back here, to vanilla's */
-    static __thread Entity *in_mod;
+    static SC_THREAD_LOCAL Entity *in_mod;
     if (!e) return 0;
     if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_attack_from_hook && e != in_mod) {
         Entity *outer = in_mod;
@@ -2085,6 +2105,8 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
      * from changeDimension until the client confirms where it arrived, and through the End exit's credits until the
      * respawn. Nothing hurts the player then, /kill included, and EntityPlayer's Forge hook below never runs. */
     if (p && e->world && !e->world->is_remote && server_player_changing_dimension(e)) return 0;
+    /* then respawnInvulnerabilityTicks: the first 60 ticks after a login or a respawn */
+    if (p && e->world && !e->world->is_remote && server_player_respawn_invulnerable(e, s->type)) return 0;
     /* ForgeHooks.onLivingAttack / onPlayerAttack, the first thing attackEntityFrom does on the server: a mod may
      * refuse the hit outright (Twilight Forest's fortification shields each take one) */
     if (e->world && !e->world->is_remote && mods_active() &&
@@ -2301,7 +2323,7 @@ int living_attack_entity_as_mob(Entity *e, Entity *target) {
                 float f2 = 0.25f + (float)ench_max_level_held(e, 32) * 0.05f;
                 if (jr_next_float(&e->rand) < f2) {
                     player_cooldown_set(target, 442, 100);
-                    entity_play_sound(target, "item.shield.break", 0.8f, 0.8f + jr_next_float(&e->world->rand) * 0.4f);
+                    entity_status_broadcast(target, 30);   /* the clients' sound, from their own Random */
                 }
             }
         }
@@ -2635,7 +2657,7 @@ void living_write_nbt(Entity *e, Nbt *t) {
     }
     if (is_type_flag(e, ETF_TAMEABLE)) {
         char buf[40] = "";
-        if (lv->has_owner) uuid_to_string(lv->owner_most, lv->owner_least, buf);
+        if (lv->has_owner) uuid_format(lv->owner_most, lv->owner_least, buf);
         nbt_set_string(t, "OwnerUUID", buf);
         nbt_set_int(t, TAG_BYTE, "Sitting", lv->sitting);
     }
@@ -2727,7 +2749,7 @@ void living_read_nbt(Entity *e, const Nbt *t) {
         const char *owner = nbt_string(t, "OwnerUUID", NULL);
         if (!owner) owner = nbt_string(t, "Owner", "");
         if (owner && owner[0]) {
-            if (uuid_from_string(owner, &lv->owner_most, &lv->owner_least)) { lv->has_owner = 1; lv->tamed = 1; }
+            if (uuid_parse_java(owner, &lv->owner_most, &lv->owner_least)) { lv->has_owner = 1; lv->tamed = 1; }
             else lv->tamed = 0;
         }
         lv->ai_sit_flag = nbt_int(t, "Sitting", 0) != 0;

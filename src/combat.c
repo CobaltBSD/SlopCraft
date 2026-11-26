@@ -11,9 +11,8 @@
 #include "scoreboard.h"   /* team-formatted display names (commands agent) */
 #include "server.h"       /* server_player_name: a served player is not the local one */
 #include "commands.h"     /* commands_nbt_to_string: the SNBT of a hover event */
+#include "particles.h"
 #include <float.h>
-
-void stack_hit_entity(ItemStack *s, Entity *attacker);
 
 /* ------------------------------------------------------------------ damage sources */
 static const struct { int type; const char *name; unsigned flags; float hunger; } SOURCES[] = {
@@ -222,7 +221,8 @@ double ench_blast_reduction(Entity *e, double amount) {
 static void thorns_roll(Entity *victim, Entity *attacker, int level) {
     JRandom *r = &victim->rand;
     int armour[4], n = 0;
-    for (int slot = EQ_FEET; slot <= EQ_HEAD; slot++) if (ench_level(living_slot(victim, slot), 7) > 0) armour[n++] = slot;
+    /* in thorns' applicableEquipmentTypes order, HEAD, CHEST, LEGS, FEET: the index drawn picks from that list */
+    for (int slot = EQ_HEAD; slot >= EQ_FEET; slot--) if (ench_level(living_slot(victim, slot), 7) > 0) armour[n++] = slot;
     ItemStack *pick = n > 0 ? living_slot(victim, armour[jr_next_int_n(r, n)]) : NULL;
     if (jr_next_float(r) < 0.15f * (float)level) {
         if (attacker) {
@@ -433,7 +433,7 @@ static void jhover(Buf *b, const char *action, const Nbt *t) {
 static char *entity_json(Entity *e) {
     Buf b = {0};
     char uuid[40], plain[96], shown[192];
-    uuid_to_string(e->uuid_most, e->uuid_least, uuid);
+    uuid_format(e->uuid_most, e->uuid_least, uuid);
     entity_plain_name(e, plain, sizeof plain);
     const char *career = NULL;
     if (e->kind != ENT_PLAYER && !(e->custom_name && e->custom_name[0]) && entity_is_type(e, "villager"))
@@ -858,7 +858,9 @@ void player_disable_shield(Entity *player, int forced) {
     extern void player_stop_active_hand(Player *p);
     player_cooldown_set(player, 442, 100);
     player_stop_active_hand(p);
-    entity_play_sound(player, "item.shield.break", 0.8f, 0.8f + jr_next_float(&player->world->rand) * 0.4f);   /* state 30 */
+    /* world.setEntityState(this, 30): the break sound is each client's, from its own world's Random (entity_net.c) -
+     * the server's World.rand is not drawn, and on a client's world (World.setEntityState) nothing happens */
+    entity_status_broadcast(player, 30);
 }
 
 /* ------------------------------------------------------------------ adventure mode (CanDestroy / CanPlaceOn) */
@@ -973,8 +975,6 @@ float player_attack_strength(Player *p, float partial) {
 
 void player_reset_attack_cooldown(Player *p) { p->ticks_since_last_swing = 0; }
 
-void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);   /* particles.c */
-
 /* EntityPlayer.onCriticalHit / onEnchantmentCritical -> SPacketAnimation(4 / 5) -> ParticleManager.emitParticleAtEntity:
  * a 3-tick ParticleEmitter on the client (its own random, not the world's) (rendering) */
 /* EntityPlayer.onCriticalHit / onEnchantmentCritical: EntityPlayerSP emits the particles itself, EntityPlayerMP
@@ -997,10 +997,12 @@ void player_attack_entity(Player *p, Entity *target) {
     Entity *e = &p->e;
     World *w = e->world;
     if (!target || p->game_type == 3) return;
-    if (!can_be_attacked_with_item(target)) { player_reset_attack_cooldown(p); return; }
+    /* a refused hit returns before resetCooldown; only the client's PlayerControllerMP.attackEntity resets it
+     * after the call whatever happened (the server's processUseEntity does not) */
+    if (!can_be_attacked_with_item(target)) { if (w && w->is_remote) player_reset_attack_cooldown(p); return; }
     if (target->type) {
         const EntityVT *tvt = entity_vt(target);
-        if (tvt->hit_by_entity && tvt->hit_by_entity(target, e)) { player_reset_attack_cooldown(p); return; }
+        if (tvt->hit_by_entity && tvt->hit_by_entity(target, e)) { if (w && w->is_remote) player_reset_attack_cooldown(p); return; }
     }
     float f = (float)entity_attribute(e, ATTR_ATTACK_DAMAGE);
     int tattr = CREATURE_UNDEFINED;
@@ -1035,7 +1037,7 @@ void player_attack_entity(Player *p, Entity *target) {
         int sweep = 0;
         double walked = (double)(e->distanceWalkedModified - e->prevDistanceWalkedModified);
         const Item *hi = stack_empty(held) ? NULL : item_by_id(held->id);
-        if (strong && !crit && !sprint_kb && e->onGround && walked < (double)e->landMovementFactor && hi && hi->name && strstr(hi->name, "_sword")) sweep = 1;
+        if (strong && !crit && !sprint_kb && e->onGround && walked < (double)entity_ai_move_speed(e) && hi && hi->name && strstr(hi->name, "_sword")) sweep = 1;
         float before = 0.0f;
         int fire_aspect = ench_level(held, 20), lit = 0;
         if (entity_is_living(target)) {
@@ -1043,6 +1045,7 @@ void player_attack_entity(Player *p, Entity *target) {
             if (fire_aspect > 0 && !entity_is_burning(target)) { lit = 1; entity_set_fire(target, 1); }
         }
         DamageSource s = ds_player(e);
+        double tmx = target->motionX, tmy = target->motionY, tmz = target->motionZ;
         int ok = entity_attack_from(target, &s, f);
         if (ok) {
             float yaw = e->rotationYaw * RAD;
@@ -1084,6 +1087,12 @@ void player_attack_entity(Player *p, Entity *target) {
                  * (d, 0, d2), speed 0 - a still particle); the attacking client's own copy of the swing shows none */
                 double dx = -mh_sin(yaw), dz = mh_cos(yaw);
                 world_server_particles(w, PT_SWEEP_ATTACK, e->posX + dx, e->posY + (double)e->height * 0.5, e->posZ + dz, 0, dx, 0.0, dz, 0.0, 0);
+            }
+            /* an EntityPlayerMP victim is sent its new velocity itself, and the server's copy of it keeps the motion it
+             * had before the hit (velocityChanged cleared: the tracker sends none) */
+            if (!w->is_remote && target->kind == ENT_PLAYER && target->velocity_changed && server_send_own_velocity(target)) {
+                target->velocity_changed = 0;
+                target->motionX = tmx; target->motionY = tmy; target->motionZ = tmz;
             }
             if (crit) {
                 if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.crit", SC_PLAYERS, 1.0f, 1.0f);
@@ -1217,11 +1226,31 @@ static int collide_filter(Entity *o, void *ctx) { (void)ctx; return !o->isDead &
 /* getTeamCollisionPredicate(player) (commands agent: scoreboard team collisionRule) */
 static int push_filter(Entity *o, void *ctx) { return o->kind != ENT_PLAYER && entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
 
+/* EntityPlayer.onUpdate, on both sides: ++ticksSinceLastSwing, and the attack cooldown reset when the main hand's
+ * stack changes to another item (ItemStack.areItemsEqualIgnoreDurability: the damage counts unless the previous
+ * stack is damageable) */
+static void held_item_cooldown(Player *p) {
+    const ItemStack *held = &p->main[p->current_item];
+    int hid = stack_empty(held) ? 0 : held->id, hdmg = stack_empty(held) ? 0 : held->damage;
+    ItemStack prev = {0};
+    prev.id = p->last_held_id;
+    prev.damage = p->last_held_damage;
+    prev.count = 1;
+    int same = hid == p->last_held_id && (hid == 0 || hdmg == p->last_held_damage || stack_is_damageable(&prev));
+    p->ticks_since_last_swing++;
+    if (!same) player_reset_attack_cooldown(p);
+    p->last_held_id = hid;
+    p->last_held_damage = hdmg;
+}
+
 /* EntityPlayer.onUpdate for the client's own player (EntityPlayerSP, on a WorldClient): what it keeps a copy of and
  * counts down by itself between the server's packets - the item cooldowns (SPacketCooldown) and the effects'
- * durations (SPacketEntityEffect). The rest of onUpdate is the server's. */
+ * durations (SPacketEntityEffect) - and its own attack cooldown (getCooledAttackStrength: the attack indicator and
+ * ItemRenderer's equip progress, which without the count stayed at 0 and kept the main hand, empty or not, lowered
+ * out of view). The rest of onUpdate is the server's. */
 void entity_player_tick_client(Player *p) {
     if (!p || p->dead) return;
+    held_item_cooldown(p);
     cooldown_tick(&p->e);
     potion_tick_effects(&p->e);
 }
@@ -1234,15 +1263,10 @@ void entity_player_tick_extras(Player *p) {
     /* Forge's LivingUpdateEvent, which EntityLivingBase.onUpdate posts for a player too (its cancellation, which
      * would skip the living part of the player's tick, is not honoured here: the player's tick is the engine's) */
     mods_event_living_update(e);
-    /* EntityPlayer.onUpdate: cooldown reset when the main hand item changes */
-    ItemStack *held = &p->main[p->current_item];
-    int hid = stack_empty(held) ? 0 : held->id, hdmg = stack_empty(held) ? 0 : held->damage;
-    if (hid != p->last_held_id) player_reset_attack_cooldown(p);
-    p->last_held_id = hid;
-    p->last_held_damage = hdmg;
+    /* EntityPlayer.onUpdate: ++ticksSinceLastSwing, then the cooldown reset when the main hand item changes */
+    held_item_cooldown(p);
     player_tick_shoulder_entities(e);   /* EntityPlayer.onUpdate shoulder part (ambient sound + auto dismount) */
     if (p->xp_orb_cooldown > 0) p->xp_orb_cooldown--;
-    p->ticks_since_last_swing++;
     cooldown_tick(e);
     combat_tracker_tick(e);
     living_equipment_change_check(e);   /* EntityLivingBase.onUpdate: LivingEquipmentChangeEvent */

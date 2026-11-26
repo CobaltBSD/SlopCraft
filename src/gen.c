@@ -5,15 +5,12 @@
 #include "world.h"
 #include "util.h"
 #include "mods.h"   /* ModDimensionDef: types only, reached through the hook below */
+#include "datafix.h"
+#include "entity.h"
+#include "tile_tick.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-void section_recalc_refs(ChunkSection *s);
-/* entity.h hooks (declared here so the generator does not depend on the entity headers) */
-struct Entity *entity_spawn_structure_mob(World *w, const char *name, double x, double y, double z, int profession);
-struct Entity *entity_create_from_nbt(World *w, const Nbt *tag, int add_to_world);
-int entity_spawn_template(World *w, const Nbt *tag, float yaw);
 
 /* ------------------------------------------------------------------ creation */
 /* Everything the generator initialises lazily, forced now, on the thread that creates the generator. A worker must
@@ -21,7 +18,6 @@ int entity_spawn_template(World *w, const Nbt *tag, float yaw);
  * shape that two threads corrupt. gen_create is the natural place, since it runs on the game thread and every
  * generator - including a worker's own instance - is made there. */
 static void light_luts_init(void);
-void datafix_prewarm(void);       /* datafix.c */
 
 void gen_prewarm(void) {
     gen_biomes_init();      /* the biome registry (gen_biome.c) */
@@ -475,8 +471,6 @@ static PopulateEntry *g_populate_deferred;
 static int g_populate_deferred_count, g_populate_deferred_cap;
 void (*g_gen_cascade_hook)(struct World *w, int cx, int cz, int populating_cx, int populating_cz);
 
-int gen_populate_depth(void) { return g_populating_depth; }
-
 int gen_chunk_populating(struct World *w, int cx, int cz) {
     for (int i = 0; i < g_populating_depth; i++)
         if (g_populating[i].w == w && g_populating[i].cx == cx && g_populating[i].cz == cz) return 1;
@@ -698,16 +692,6 @@ static Nbt *gw_tile(World *w, int x, int y, int z, const char *te_id) {
     return t;
 }
 
-/* deep copy through the serializer (nbt_clone lives in item.c, which the generator does not link against) */
-Nbt *gw_nbt_clone(const Nbt *t) {
-    size_t len = 0;
-    uint8_t *raw = nbt_serialize(t, &len);
-    if (!raw) return NULL;
-    Nbt *c = nbt_parse(raw, len);
-    free(raw);
-    return c;
-}
-
 int gw_has_tile(World *w, int x, int y, int z) {
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (!c || !c->tile_entities_nbt) return 0;
@@ -723,7 +707,7 @@ int gw_has_tile(World *w, int x, int y, int z) {
 void gw_set_tile_nbt(World *w, int x, int y, int z, const Nbt *data) {
     Chunk *c = world_get_chunk(w, x >> 4, z >> 4);
     if (!c || !data) return;
-    Nbt *t = gw_nbt_clone(data);
+    Nbt *t = nbt_clone(data);
     if (!t) return;
     free(t->name);
     t->name = NULL;
@@ -765,7 +749,6 @@ void gw_set_loot_table(World *w, int x, int y, int z, const char *table, int64_t
 }
 
 /* MobSpawnerBaseLogic.setEntityId(name) on a freshly generated spawner: SpawnData {id:name}, everything else default. */
-void tile_spawner_mark_new(Nbt *t);   /* tileentity.c: [adv] its potentialSpawns is empty until it is read from NBT */
 void gw_set_spawner_entity(World *w, int x, int y, int z, const char *entity) {
     if (gw_id(w, x, y, z) != B_MOB_SPAWNER) return;
     Nbt *t = gw_tile(w, x, y, z, "minecraft:mob_spawner");
@@ -900,8 +883,6 @@ int gw_biome(World *w, int x, int z) {
  * generator's layer height) */
 int gen_sea_level(const ChunkGenerator *g) { return g ? g->sea_level : 63; }
 
-int gw_is_chunk_loaded(World *w, int cx, int cz) { return world_get_chunk_if_loaded(w, cx, cz) != NULL; }
-
 int gw_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z1) {
     if (y1 < 0 || y0 > 255) return 0;
     for (int cx = x0 >> 4; cx <= x1 >> 4; cx++)
@@ -939,4 +920,19 @@ int gw_can_snow_at(World *w, int x, int y, int z, int check_light) {
     if (gen_face_up_solid(id, LEG_META(below))) return 1;
     if (gen_material(id) == M_LEAVES) return 1;
     return id == B_SNOW_LAYER && LEG_META(below) == 7;
+}
+
+/* render_lod.c: the generator's heights and top blocks at points (see gen.h). 0 for a generator that cannot answer
+ * without generating chunks (the Nether's, the End's, a mod's, the debug world's). */
+int gen_lod_heights(ChunkGenerator *g, const int *xs, const int *zs, int count, int *heights, uint16_t *tops, int *biomes) {
+    if (!g) return 0;
+    if (g->kind == GEN_OVERWORLD) { overworld_lod_heights(g, xs, zs, count, heights, tops, biomes); return 1; }
+    if (g->kind == GEN_FLAT) {
+        int h;
+        uint16_t t;
+        if (!flat_lod_column(g, &h, &t)) return 0;
+        for (int i = 0; i < count; i++) { heights[i] = h; tops[i] = t; biomes[i] = g->single_biome >= 0 ? g->single_biome : BIOME_PLAINS; }
+        return 1;
+    }
+    return 0;
 }

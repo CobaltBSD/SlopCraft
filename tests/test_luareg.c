@@ -8,7 +8,7 @@
  * The mod it loads is written into build/tmp/luaregtest by the test itself. The objects are the client's own, built
  * with LuaJIT; this file needs SC_HAVE_LUA only for itself.
  *
- * Usage: test_luareg [root]   (sh ../runtests.sh luareg, which runs it from build/ with root "..")
+ * Usage: test_luareg [root]   (sh tests/run.sh luareg, which runs it from build/ with root "..")
  * Build (Git Bash, project root, after make):
  *   clang -std=c99 -O2 -Isrc -Itools/deps/include -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain_t.o && \
  *     clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Itools/deps/include tests/test_luareg.c \

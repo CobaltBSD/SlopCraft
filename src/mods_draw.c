@@ -753,7 +753,6 @@ static void replay_ops(DrawReplay *st, const ModDrawList *l) {
             /* BlockRendererDispatcher.renderBlockBrightness(state, brightness): the engine's model of the state */
             int id = l->ops[++i], meta = l->ops[++i];
             float br = l->f[fi++];
-            void render_block_brightness_state(BState st, int packed_light, float alpha);
             glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_TEXTURE_BIT | GL_CURRENT_BIT);
             glEnable(GL_TEXTURE_2D);
             glColor4f(br, br, br, 1.0f);

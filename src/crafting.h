@@ -28,7 +28,7 @@ int  furnace_burn_time(const ItemStack *s);
 int  furnace_is_fuel(const ItemStack *s);
 /* Item.getContainerItem id (bucket for water/lava/milk bucket, glass bottle for dragon breath) or 0 */
 int  item_container_item(int item_id);
-/* BrewingRecipeRegistry.isValidIngredient (approximate item list) */
+/* BrewingRecipeRegistry.isValidIngredient: PotionHelper's reagents (and a mod's brewing recipes) */
 int  brewing_is_ingredient(const ItemStack *s);
 
 /* TileEntityFurnace.update of the furnace at x,y,z; tile_entities_tick (tile_tick.c) calls it in its place in

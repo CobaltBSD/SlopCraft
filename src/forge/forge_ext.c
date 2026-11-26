@@ -3,7 +3,9 @@
  * generators. Each block registers its natives on its own Java class (slopcraft.forge.Net, slopcraft.forge.Engine)
  * and sets that class's "wired" flag, so a shim built without the class simply goes without the feature. */
 #include "forge_internal.h"
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>   /* wglGetProcAddress and the WGL halves of the GL natives */
+#else
 #include <dlfcn.h>   /* r4: the GLX half of NV_video_capture, where the context is GLX's */
 #endif
 #include "../mods.h"
@@ -11,6 +13,7 @@
 #include "../net.h"
 #include "../options.h"
 #include "../render_shader.h"   /* gl_caps / gl_proc_checked */
+#include "../render_gl.h"       /* gl_debug_check: SC_GLDEBUG */
 #include "../block.h"
 #include "../game.h"
 #include "../world.h"
@@ -45,6 +48,8 @@
 #include "../advancements.h"
 #include "../assets.h"
 #include "../textures.h"
+#include "../particles.h"
+#include "../render_world.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,7 +67,7 @@ static int register_on(JNIEnv *env, const char *cls, const JNINativeMethod *m, i
             if (missing++ < 4) log_warn("forge: %s.%s%s is not in the shim", cls, m[i].name, m[i].signature);
         }
         if (missing == n) { (*env)->DeleteLocalRef(env, c); return 0; }
-        log_warn("forge: the shim jar is older than the game (%d native(s) of %s missing): rebuild it (make forge)", missing, cls);
+        log_warn("forge: the shim jar is older than the game (%d native(s) of %s missing): rebuild it (remove build/.forge-java and run make)", missing, cls);
     }
     jfieldID f = (*env)->GetStaticFieldID(env, c, "wired", "Z");
     if (f) (*env)->SetStaticBooleanField(env, c, f, JNI_TRUE);
@@ -72,9 +77,7 @@ static int register_on(JNIEnv *env, const char *cls, const JNINativeMethod *m, i
     return 1;
 }
 
-#define NM(n, s, f) {(char *)(n), (char *)(s), (void *)(void (*)(void))(f)}
-
-int gw_biome(World *w, int x, int z);                     /* gen_biome.h: World.getBiome over the generator */
+#define NM(n, s, f) {(char *)(n), (char *)(s), (void *)(uintptr_t)(void (*)(void))(f)}
 
 /* the integrated server's thread (or the only one): where a server world may load and generate chunks */
 static int ext_server_thread(void) { return !g_server.thread || net_thread_is_current(g_server.thread); }
@@ -192,9 +195,6 @@ static jintArray JNICALL n_player_by_name(JNIEnv *env, jclass c, jstring name) {
     return a;
 }
 
-void sound_play_at(const char *event, int category, float x, float y, float z, float volume, float pitch);   /* sound.h */
-void sound_play_ui(const char *name, float pitch);                                                             /* game.c */
-
 /* SoundHandler.playSound, on the client's thread (the mixer's other callers are there too) */
 static void JNICALL n_play_sound(JNIEnv *env, jclass c, jstring event, jfloat x, jfloat y, jfloat z, jfloat volume,
                                  jfloat pitch, jint category, jboolean ui) {
@@ -206,9 +206,6 @@ static void JNICALL n_play_sound(JNIEnv *env, jclass c, jstring event, jfloat x,
     if (ui) sound_play_ui(e, pitch);
     else sound_play_at(e, category < 0 || category > 9 ? 0 : category, x, y, z, volume, pitch);
 }
-
-void chunks_mark_dirty(int x0, int y0, int z0, int x1, int y1, int z1);   /* render.h */
-void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* blocks_containers.c */
 
 /* World.neighborChanged / notifyNeighborsOfStateChange / markBlockRangeForRenderUpdate */
 static void JNICALL n_world(JNIEnv *env, jclass c, jint dim, jboolean remote, jint what, jint x, jint y, jint z, jint block,
@@ -261,9 +258,6 @@ static void JNICALL n_world(JNIEnv *env, jclass c, jint dim, jboolean remote, ji
 /* ------------------------------------------------------------------ the world and its entities, for the Java views
  * (net.minecraft.world.World, Entity, EntityLivingBase, EntityPlayer): what vanilla's code does to them, done by the
  * engine's own code */
-
-void particles_spawn(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param);
-Nbt *nbt_parse(const uint8_t *data, size_t len);
 
 static Entity *ext_entity(World *w, int id) { return w && id >= 0 ? world_entity_by_id(w, id) : NULL; }
 
@@ -1255,7 +1249,6 @@ static jobjectArray JNICALL n_sb(JNIEnv *env, jclass c, jint op, jboolean remote
 }
 
 /* EntityItem.onCollideWithPlayer: the engine's pickup (player.c), on the server's item and player */
-void player_try_pickup(Player *p, Entity *item);                   /* player.c */
 static void JNICALL n_item_pickup(JNIEnv *env, jclass c, jint dim, jint item, jint player) {
     World *w = ext_world_of(dim, 0);
     Entity *it = ext_entity(w, item), *p = ext_entity(w, player);
@@ -1592,8 +1585,6 @@ static void JNICALL n_lang_inject(JNIEnv *env, jclass c, jstring key, jstring va
 }
 
 /* ---- the engine's own screens and vanilla's classes for them (slopcraft.forge.Guis) */
-Screen *screen_video_settings(Screen *parent);   /* gui_options.c */
-Screen *screen_controls(Screen *parent);
 extern const ScreenClass MAIN_MENU_CLASS, PAUSE_CLASS, WORLD_SELECT_CLASS, CREATE_WORLD_CLASS, GAME_OVER_CLASS,
                          MOD_LIST_CLASS, OPTIONS_CLASS;
 
@@ -2687,7 +2678,7 @@ static jboolean JNICALL n_can_send_commands(JNIEnv *env, jclass c, jstring name,
     uint8_t uuid[16];
     (void)c;
     if (!server_is_running()) return JNI_FALSE;
-    for (int i = 0; i < 8; i++) { uuid[i] = (uint8_t)((uint64_t)most >> (56 - 8 * i)); uuid[8 + i] = (uint8_t)((uint64_t)least >> (56 - 8 * i)); }
+    uuid_to_bytes(most, least, uuid);
     return sv_can_send_commands(fj_cstr(env, name, n, sizeof n), uuid) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -2723,7 +2714,14 @@ static jintArray JNICALL n_explosion_blocks(JNIEnv *env, jclass c, jint dim, jbo
     if (!w) return NULL;
     n = explosion_affected_blocks(w, ext_entity(w, exploder), x, y, z, size, &xyz);
     a = (*env)->NewIntArray(env, n * 3);
-    if (a && n) (*env)->SetIntArrayRegion(env, a, 0, n * 3, xyz);
+    if (a && n) {
+        jint *j = malloc(sizeof(jint) * (size_t)n * 3);   /* jint is long in Java 8's win32 jni_md.h */
+        if (j) {
+            for (int i = 0; i < n * 3; i++) j[i] = xyz[i];
+            (*env)->SetIntArrayRegion(env, a, 0, n * 3, j);
+            free(j);
+        }
+    }
     free(xyz);
     return a;
 }
@@ -2868,10 +2866,6 @@ static jfloat JNICALL n_sound_level(JNIEnv *env, jclass c, jint category, jboole
 /* ---- ParticleManager's vanilla effects on the client's world (particles.c): op 0 addBlockDestroyEffects (a is the
  * state's legacy id << 4 | meta), 1 addBlockHitEffects (a is the side), 2 emitParticleAtEntity (a the entity, b the
  * EnumParticleTypes id, c the lifetime) */
-void particles_add_block_destroy(World *w, int x, int y, int z, BState s);
-void particles_add_block_hit(World *w, int x, int y, int z, Facing face);
-void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);
-
 static void JNICALL n_particle_op(JNIEnv *env, jclass c, jint op, jint dim, jint x, jint y, jint z, jint a, jint b, jint cc) {
     World *w = ext_world_of(dim, 1);
     (void)env; (void)c;
@@ -3042,7 +3036,12 @@ static void net_receive(void *ctx, const char *channel, int to_server, int eid, 
     }
     jstring jc = fj_str(env, channel);
     jbyteArray a = (*env)->NewByteArray(env, (jsize)len);
-    if (!jc || !a) { fj_check(env, "Net.receive"); return; }
+    if (!jc || !a) {   /* the one that was made is still a local reference of a thread that never returns to Java */
+        fj_check(env, "Net.receive");
+        if (a) (*env)->DeleteLocalRef(env, a);
+        if (jc) (*env)->DeleteLocalRef(env, jc);
+        return;
+    }
     if (len) (*env)->SetByteArrayRegion(env, a, 0, (jsize)len, (const jbyte *)data);
     (*env)->CallStaticVoidMethod(env, g_net_cls, m_net_receive, jc, to_server ? JNI_TRUE : JNI_FALSE, eid, dim, a);
     fj_check(env, "Net.receive");
@@ -3983,6 +3982,20 @@ static int item_builtin(const ItemStack *st, int slot) {
     return 1;
 }
 
+/* Boolean.booleanValue of a recording's flag, which the draw pass and the render hooks read every frame: the method
+ * is looked up once (java.lang.Boolean is never unloaded, so its jmethodID stays valid) rather than with a FindClass
+ * per call */
+static jboolean jboolean_value(JNIEnv *env, jobject b) {
+    static jmethodID bv;
+    if (!bv) {
+        jclass bc = (*env)->FindClass(env, "java/lang/Boolean");
+        bv = bc ? (*env)->GetMethodID(env, bc, "booleanValue", "()Z") : NULL;
+        if (bc) (*env)->DeleteLocalRef(env, bc);
+        if (!bv) { (*env)->ExceptionClear(env); return JNI_FALSE; }
+    }
+    return (*env)->CallBooleanMethod(env, b, bv);
+}
+
 static void draw_pass(void *ctx, int pass, float partial, int width, int height, ModDrawList *out) {
     JNIEnv *env = fj_get_env();
     (void)ctx;
@@ -4002,10 +4015,7 @@ static void draw_pass(void *ctx, int pass, float partial, int width, int height,
     jobject gui = (*env)->GetObjectArrayElement(env, res, 3);
     jboolean is_gui = JNI_FALSE;
     if (gui) {
-        jclass bc = (*env)->FindClass(env, "java/lang/Boolean");
-        jmethodID bv = bc ? (*env)->GetMethodID(env, bc, "booleanValue", "()Z") : NULL;
-        if (bv) is_gui = (*env)->CallBooleanMethod(env, gui, bv);
-        if (bc) (*env)->DeleteLocalRef(env, bc);
+        is_gui = jboolean_value(env, gui);
         (*env)->DeleteLocalRef(env, gui);
     }
     if (is_gui) {
@@ -4037,16 +4047,16 @@ static void draw_pass(void *ctx, int pass, float partial, int width, int height,
         jintArray a = (jintArray)(*env)->CallStaticObjectMethod(env, g_draw_cls, m_draw_boss_answers);
         if (!fj_check(env, "Draw.bossAnswers") && a) {
             jint v[32];
+            int iv[32];   /* jint is long in Java 8's win32 jni_md.h */
             int n = (*env)->GetArrayLength(env, a) / 2;
             if (n > 16) n = 16;
             if (n) (*env)->GetIntArrayRegion(env, a, 0, n * 2, v);
-            mods_boss_answers(v, n);
+            for (int i = 0; i < n * 2; i++) iv[i] = (int)v[i];
+            mods_boss_answers(iv, n);
         }
         if (a) (*env)->DeleteLocalRef(env, a);
     }
 }
-
-void rw_view_pos(Player *p, float partial, double *x, double *y, double *z);   /* render_world.c */
 
 static jdoubleArray JNICALL n_view_pos(JNIEnv *env, jclass c, jfloat partial) {
     double v[3];
@@ -4065,11 +4075,11 @@ static const JNINativeMethod g_draw_natives[] = {
 
 /* ------------------------------------------------------------------ slopcraft.forge.client.GLBridge: a mod's own GL
  * LWJGL 2's GL classes - GL11 to GL45 and every extension's - are LWJGL's own Java in the shim, over natives this
- * file implements (forge_gl_natives.inc, generated by java/tools/GenGlNatives.java): each casts the function pointer
+ * file implements (forge_gl_natives.inc, generated by tools/gen/GenGlNatives.java): each casts the function pointer
  * LWJGL's ContextCapabilities looked up (org.lwjgl.opengl.GLContext.getFunctionAddress, which asks n_glb_address:
  * plat_gl_proc, the driver's entry point as the chunk renderer resolves its own) and calls the driver on the engine's
  * context. What GL11 - GL14 do that the engine's replay must see in order - the matrix stack, the state
- * GlStateManager has calls for, immediate mode, texture objects - is recorded instead (java/tools/gen_gl11.py); the
+ * GlStateManager has calls for, immediate mode, texture objects - is recorded instead (tools/gen/gen_gl11.py); the
  * rest - framebuffers, buffer objects, shaders, queries, the scissor and stencil tests, client arrays drawn with
  * glDrawArrays, glReadPixels, a texture's parameters ... - is the real call. They are registered the first time a
  * mod's GL is used once the context exists, on the game's thread (GLBridge.init). A 64-bit build only: LWJGL's long
@@ -4160,6 +4170,7 @@ static void JNICALL n_glb_raw_begin(JNIEnv *env, jclass c) {
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glMatrixMode((GLenum)g_raw_mode);
+    gl_debug_check("the engine's GL before a Forge mod's raw GL");   /* SC_GLDEBUG: what the drain would hide */
     while (glGetError() != GL_NO_ERROR) {}
 }
 
@@ -4190,6 +4201,7 @@ void forge_gl_settle(void) {
     glMatrixMode(GL_TEXTURE);
     glLoadMatrixf(g_raw_tex);
     glMatrixMode((GLenum)g_raw_mode);
+    gl_debug_check("a Forge mod's raw GL");
     while (glGetError() != GL_NO_ERROR) {}
 }
 
@@ -4390,7 +4402,17 @@ static jobject JNICALL n_gl_allocate_memory_nv(JNIEnv *env, jclass c, jint size,
  * context, GLX_NV_video_capture on its display. A context whose window system has none of it answers false and 0;
  * the extension's own check (LWJGL's IllegalStateException "NV_video_capture is not supported") comes first in Java. */
 #ifdef _WIN32
-static void *vc_target(void) { return (void *)wglGetCurrentDC(); }
+/* wglGetCurrentDC looked up in opengl32.dll rather than linked, as the GLX half below looks up its function: only where
+ * the program has loaded opengl32 (the WGL front end links it; the tty's gl_soft.c build, which has no WGL context and
+ * no -lopengl32, answers NULL here and so has no NV_video_capture) */
+static void *vc_target(void) {
+    static HDC (WINAPI *cur)(void);
+    if (!cur) {
+        HMODULE gl = GetModuleHandleA("opengl32.dll");
+        if (gl) { FARPROC p_ = GetProcAddress(gl, "wglGetCurrentDC"); memcpy(&cur, &p_, sizeof p_); }
+    }
+    return cur ? (void *)cur() : NULL;
+}
 #else
 /* the program's own symbols (dlopen(NULL): POSIX's way to the libraries it was linked with) */
 static void *vc_symbol(const char *name) {
@@ -4410,10 +4432,10 @@ static jboolean JNICALL n_vc_bind(JNIEnv *env, jclass c, jobject peer, jint slot
     void *t = vc_target(), *f;
 #ifdef _WIN32
     if (!t || !(f = plat_gl_proc("wglBindVideoCaptureDeviceNV"))) return JNI_FALSE;
-    return ((BOOL (WINAPI *)(UINT, HANDLE))f)((UINT)slot, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
+    return ((BOOL (WINAPI *)(UINT, HANDLE))(uintptr_t)f)((UINT)slot, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
 #else
     if (!t || !(f = plat_gl_proc("glXBindVideoCaptureDeviceNV"))) return JNI_FALSE;
-    return ((int (*)(void *, unsigned int, unsigned long))f)(t, (unsigned int)slot, (unsigned long)device) == 0 ? JNI_TRUE : JNI_FALSE;
+    return ((int (*)(void *, unsigned int, unsigned long))(uintptr_t)f)(t, (unsigned int)slot, (unsigned long)device) == 0 ? JNI_TRUE : JNI_FALSE;
 #endif
 }
 
@@ -4424,10 +4446,10 @@ static jint JNICALL n_vc_enumerate(JNIEnv *env, jclass c, jobject peer, jobject 
     if (out) out += pos;
 #ifdef _WIN32
     if (!t || !(f = plat_gl_proc("wglEnumerateVideoCaptureDevicesNV"))) return 0;
-    UINT n = ((UINT (WINAPI *)(HDC, HANDLE *))f)((HDC)t, NULL);
+    UINT n = ((UINT (WINAPI *)(HDC, HANDLE *))(uintptr_t)f)((HDC)t, NULL);
     if (!out || !n) return (jint)n;
     HANDLE *list = xcalloc(n, sizeof *list);
-    n = ((UINT (WINAPI *)(HDC, HANDLE *))f)((HDC)t, list);
+    n = ((UINT (WINAPI *)(HDC, HANDLE *))(uintptr_t)f)((HDC)t, list);
     for (UINT i = 0; i < n; i++) out[i] = (jlong)(intptr_t)list[i];
     free(list);
     return (jint)n;
@@ -4435,9 +4457,9 @@ static jint JNICALL n_vc_enumerate(JNIEnv *env, jclass c, jobject peer, jobject 
     void *xfree = vc_symbol("XFree");
     if (!t || !(f = plat_gl_proc("glXEnumerateVideoCaptureDevicesNV"))) return 0;
     int n = 0;
-    unsigned long *list = ((unsigned long *(*)(void *, int, int *))f)(t, 0, &n);
+    unsigned long *list = ((unsigned long *(*)(void *, int, int *))(uintptr_t)f)(t, 0, &n);
     for (int i = 0; out && list && i < n; i++) out[i] = (jlong)list[i];
-    if (list && xfree) ((int (*)(void *))xfree)(list);
+    if (list && xfree) ((int (*)(void *))(uintptr_t)xfree)(list);
     return (jint)n;
 #endif
 }
@@ -4447,10 +4469,10 @@ static jboolean JNICALL n_vc_lock(JNIEnv *env, jclass c, jobject peer, jlong dev
     void *t = vc_target(), *f;
 #ifdef _WIN32
     if (!t || !(f = plat_gl_proc("wglLockVideoCaptureDeviceNV"))) return JNI_FALSE;
-    return ((BOOL (WINAPI *)(HDC, HANDLE))f)((HDC)t, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
+    return ((BOOL (WINAPI *)(HDC, HANDLE))(uintptr_t)f)((HDC)t, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
 #else
     if (!t || !(f = plat_gl_proc("glXLockVideoCaptureDeviceNV"))) return JNI_FALSE;
-    ((void (*)(void *, unsigned long))f)(t, (unsigned long)device);
+    ((void (*)(void *, unsigned long))(uintptr_t)f)(t, (unsigned long)device);
     return JNI_TRUE;
 #endif
 }
@@ -4463,10 +4485,10 @@ static jboolean JNICALL n_vc_query(JNIEnv *env, jclass c, jobject peer, jlong de
     out += pos;
 #ifdef _WIN32
     if (!t || !(f = plat_gl_proc("wglQueryVideoCaptureDeviceNV"))) return JNI_FALSE;
-    return ((BOOL (WINAPI *)(HDC, HANDLE, int, int *))f)((HDC)t, (HANDLE)(intptr_t)device, (int)attribute, out) ? JNI_TRUE : JNI_FALSE;
+    return ((BOOL (WINAPI *)(HDC, HANDLE, int, int *))(uintptr_t)f)((HDC)t, (HANDLE)(intptr_t)device, (int)attribute, out) ? JNI_TRUE : JNI_FALSE;
 #else
     if (!t || !(f = plat_gl_proc("glXQueryVideoCaptureDeviceNV"))) return JNI_FALSE;
-    return ((int (*)(void *, unsigned long, int, int *))f)(t, (unsigned long)device, (int)attribute, out) == 0 ? JNI_TRUE : JNI_FALSE;
+    return ((int (*)(void *, unsigned long, int, int *))(uintptr_t)f)(t, (unsigned long)device, (int)attribute, out) == 0 ? JNI_TRUE : JNI_FALSE;
 #endif
 }
 
@@ -4475,43 +4497,118 @@ static jboolean JNICALL n_vc_release(JNIEnv *env, jclass c, jobject peer, jlong 
     void *t = vc_target(), *f;
 #ifdef _WIN32
     if (!t || !(f = plat_gl_proc("wglReleaseVideoCaptureDeviceNV"))) return JNI_FALSE;
-    return ((BOOL (WINAPI *)(HDC, HANDLE))f)((HDC)t, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
+    return ((BOOL (WINAPI *)(HDC, HANDLE))(uintptr_t)f)((HDC)t, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
 #else
     if (!t || !(f = plat_gl_proc("glXReleaseVideoCaptureDeviceNV"))) return JNI_FALSE;
-    ((void (*)(void *, unsigned long))f)(t, (unsigned long)device);
+    ((void (*)(void *, unsigned long))(uintptr_t)f)(t, (unsigned long)device);
     return JNI_TRUE;
 #endif
 }
 
+/* The block atlas written by a mod's own GL: the animated sprites keep a CPU copy of the atlas and send it a
+ * rectangle per mip level (model.c), which would undo texels a mod put there. Every way the layer lets a mod write
+ * texels of the engine's atlas tells model.c (models_atlas_foreign), which goes back to the per-sprite uploads until
+ * the next atlas upload: a call that writes the texture bound on the active unit (the natives below, registered over
+ * the generated ones) while the atlas is bound there; a DSA call on another unit's target; and any call that names
+ * the atlas's GL texture, which a mod can only have from GLBridge.nTextureName (a framebuffer attachment, a copy). */
+static void atlas_note_name(const char *n) {
+    if (!strcmp(n, "minecraft:textures/atlas/blocks.png") || !strcmp(n, "textures/atlas/blocks.png") || !strcmp(n, "*blocks"))
+        models_atlas_foreign();
+}
+static void atlas_note_bound(jint target) {
+    GLint t = 0;
+    if (target != GL_TEXTURE_2D || !g_block_atlas.gl_texture) return;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &t);
+    if ((GLuint)t == g_block_atlas.gl_texture) models_atlas_foreign();
+}
+static void JNICALL n_atlas_w92(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jint a5, jint a6, jint a7, jlong a8, jlong a9) {
+    atlas_note_bound(a0); gln_92(env, c, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+static void JNICALL n_atlas_w77(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jint a5, jint a6, jlong a7, jlong a8) {
+    atlas_note_bound(a0); gln_77(env, c, a0, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+static void JNICALL n_atlas_w20(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jint a5, jint a6, jint a7, jlong a8) {
+    atlas_note_bound(a0); gln_20(env, c, a0, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+static void JNICALL n_atlas_w18(JNIEnv *env, jclass c, jint a0, jlong a1) { atlas_note_bound(a0); gln_18(env, c, a0, a1); }
+static void JNICALL n_atlas_w5(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jlong a5) {
+    atlas_note_bound(a0); gln_5(env, c, a0, a1, a2, a3, a4, a5);
+}
+/* EXT_direct_state_access's MultiTex calls (texture unit, target, ...): the unit's binding is not looked up */
+static void JNICALL n_atlas_m117(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jint a5, jint a6, jint a7, jint a8, jlong a9, jlong a10) {
+    if (a1 == GL_TEXTURE_2D) models_atlas_foreign();
+    gln_117(env, c, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+}
+static void JNICALL n_atlas_m107(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jint a5, jint a6, jint a7, jint a8, jlong a9) {
+    if (a1 == GL_TEXTURE_2D) models_atlas_foreign();
+    gln_107(env, c, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+static void JNICALL n_atlas_m92(JNIEnv *env, jclass c, jint a0, jint a1, jint a2, jint a3, jint a4, jint a5, jint a6, jint a7, jlong a8, jlong a9) {
+    if (a1 == GL_TEXTURE_2D) models_atlas_foreign();
+    gln_92(env, c, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+static void JNICALL n_atlas_m6(JNIEnv *env, jclass c, jint a0, jint a1, jlong a2) {
+    if (a1 == GL_TEXTURE_2D) models_atlas_foreign();
+    gln_6(env, c, a0, a1, a2);
+}
+
 static const ForgeGlNative FORGE_GL_NATIVES_BY_HAND[] = {
-    {"org/lwjgl/opengl/INTELMapTexture", "nglMapTexture2DINTEL", "(IIJIJJLjava/nio/ByteBuffer;J)Ljava/nio/ByteBuffer;", (void *)n_gl_map_texture_intel},
-    {"org/lwjgl/opengl/NVVertexArrayRange", "nglAllocateMemoryNV", "(IFFFJJ)Ljava/nio/ByteBuffer;", (void *)n_gl_allocate_memory_nv},
-    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglBindVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;IJ)Z", (void *)n_vc_bind},
-    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglEnumerateVideoCaptureDevicesNV", "(Ljava/nio/ByteBuffer;Ljava/nio/LongBuffer;I)I", (void *)n_vc_enumerate},
-    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglLockVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;J)Z", (void *)n_vc_lock},
-    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglQueryVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;JILjava/nio/IntBuffer;I)Z", (void *)n_vc_query},
-    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglReleaseVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;J)Z", (void *)n_vc_release},
-    {"org/lwjgl/opengl/GL20", "nglShaderSource", "(IIJIJ)V", (void *)n_gl_shader_source},
-    {"org/lwjgl/opengl/GL20", "nglShaderSource3", "(IIJJJ)V", (void *)n_gl_shader_source3},
-    {"org/lwjgl/opengl/ARBShaderObjects", "nglShaderSourceARB", "(IIJIJ)V", (void *)n_gl_shader_source},
-    {"org/lwjgl/opengl/ARBShaderObjects", "nglShaderSourceARB3", "(IIJJJ)V", (void *)n_gl_shader_source3},
-    {"org/lwjgl/opengl/GL30", "nglTransformFeedbackVaryings", "(IIJIJ)V", (void *)n_gl_transform_feedback_varyings},
-    {"org/lwjgl/opengl/EXTTransformFeedback", "nglTransformFeedbackVaryingsEXT", "(IIJIJ)V", (void *)n_gl_transform_feedback_varyings},
-    {"org/lwjgl/opengl/GL31", "nglGetUniformIndices", "(IIJJJ)V", (void *)n_gl_get_uniform_indices},
-    {"org/lwjgl/opengl/ARBUniformBufferObject", "nglGetUniformIndices", "(IIJJJ)V", (void *)n_gl_get_uniform_indices},
-    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv", "(IIJJ)I", (void *)n_gl_create_shader_programv},
-    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv2", "(IIJJ)I", (void *)n_gl_create_shader_programv2},
-    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv3", "(II[Ljava/nio/ByteBuffer;J)I", (void *)n_gl_create_shader_programv3},
-    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv", "(IIJJ)I", (void *)n_gl_create_shader_programv},
-    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv2", "(IIJJ)I", (void *)n_gl_create_shader_programv2},
-    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv3", "(II[Ljava/nio/ByteBuffer;J)I", (void *)n_gl_create_shader_programv3},
-    {"org/lwjgl/opengl/ARBShadingLanguageInclude", "nglCompileShaderIncludeARB", "(IIJJJ)V", (void *)n_gl_compile_shader_include},
-    {"org/lwjgl/opengl/ARBShadingLanguageInclude", "nglCompileShaderIncludeARB2", "(IIJJJ)V", (void *)n_gl_compile_shader_include},
-    {"org/lwjgl/opengl/CallbackUtil", "ncreateGlobalRef", "(Ljava/lang/Object;)J", (void *)n_cb_create_global_ref},
-    {"org/lwjgl/opengl/CallbackUtil", "deleteGlobalRef", "(J)V", (void *)n_cb_delete_global_ref},
-    {"org/lwjgl/opengl/CallbackUtil", "getDebugOutputCallbackARB", "()J", (void *)n_cb_arb},
-    {"org/lwjgl/opengl/CallbackUtil", "getDebugOutputCallbackAMD", "()J", (void *)n_cb_amd},
-    {"org/lwjgl/opengl/CallbackUtil", "getDebugCallbackKHR", "()J", (void *)n_cb_khr},
+    {"org/lwjgl/opengl/GL11", "nglTexImage2D", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/GL11", "nglTexImage2DBO", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/GL11", "nglTexSubImage2D", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/GL11", "nglTexSubImage2DBO", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/GL11", "nglCopyTexSubImage2D", "(IIIIIIIIJ)V", (void *)(uintptr_t)n_atlas_w20},
+    {"org/lwjgl/opengl/GL11", "nglCopyTexImage2D", "(IIIIIIIIJ)V", (void *)(uintptr_t)n_atlas_w20},
+    {"org/lwjgl/opengl/GL13", "nglCompressedTexImage2D", "(IIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w77},
+    {"org/lwjgl/opengl/GL13", "nglCompressedTexImage2DBO", "(IIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w77},
+    {"org/lwjgl/opengl/GL13", "nglCompressedTexSubImage2D", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/GL13", "nglCompressedTexSubImage2DBO", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/ARBTextureCompression", "nglCompressedTexImage2DARB", "(IIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w77},
+    {"org/lwjgl/opengl/ARBTextureCompression", "nglCompressedTexImage2DARBBO", "(IIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w77},
+    {"org/lwjgl/opengl/ARBTextureCompression", "nglCompressedTexSubImage2DARB", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/ARBTextureCompression", "nglCompressedTexSubImage2DARBBO", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_w92},
+    {"org/lwjgl/opengl/GL30", "nglGenerateMipmap", "(IJ)V", (void *)(uintptr_t)n_atlas_w18},
+    {"org/lwjgl/opengl/EXTFramebufferObject", "nglGenerateMipmapEXT", "(IJ)V", (void *)(uintptr_t)n_atlas_w18},
+    {"org/lwjgl/opengl/GL42", "nglTexStorage2D", "(IIIIIJ)V", (void *)(uintptr_t)n_atlas_w5},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglMultiTexImage2DEXT", "(IIIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m117},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglMultiTexImage2DEXTBO", "(IIIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m117},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglMultiTexSubImage2DEXT", "(IIIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m117},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglMultiTexSubImage2DEXTBO", "(IIIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m117},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglCopyMultiTexImage2DEXT", "(IIIIIIIIIJ)V", (void *)(uintptr_t)n_atlas_m107},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglCopyMultiTexSubImage2DEXT", "(IIIIIIIIIJ)V", (void *)(uintptr_t)n_atlas_m107},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglCompressedMultiTexImage2DEXT", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m92},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglCompressedMultiTexImage2DEXTBO", "(IIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m92},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglCompressedMultiTexSubImage2DEXT", "(IIIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m117},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglCompressedMultiTexSubImage2DEXTBO", "(IIIIIIIIIJJ)V", (void *)(uintptr_t)n_atlas_m117},
+    {"org/lwjgl/opengl/EXTDirectStateAccess", "nglGenerateMultiTexMipmapEXT", "(IIJ)V", (void *)(uintptr_t)n_atlas_m6},
+    {"org/lwjgl/opengl/INTELMapTexture", "nglMapTexture2DINTEL", "(IIJIJJLjava/nio/ByteBuffer;J)Ljava/nio/ByteBuffer;", (void *)(uintptr_t)n_gl_map_texture_intel},
+    {"org/lwjgl/opengl/NVVertexArrayRange", "nglAllocateMemoryNV", "(IFFFJJ)Ljava/nio/ByteBuffer;", (void *)(uintptr_t)n_gl_allocate_memory_nv},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglBindVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;IJ)Z", (void *)(uintptr_t)n_vc_bind},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglEnumerateVideoCaptureDevicesNV", "(Ljava/nio/ByteBuffer;Ljava/nio/LongBuffer;I)I", (void *)(uintptr_t)n_vc_enumerate},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglLockVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;J)Z", (void *)(uintptr_t)n_vc_lock},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglQueryVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;JILjava/nio/IntBuffer;I)Z", (void *)(uintptr_t)n_vc_query},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglReleaseVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;J)Z", (void *)(uintptr_t)n_vc_release},
+    {"org/lwjgl/opengl/GL20", "nglShaderSource", "(IIJIJ)V", (void *)(uintptr_t)n_gl_shader_source},
+    {"org/lwjgl/opengl/GL20", "nglShaderSource3", "(IIJJJ)V", (void *)(uintptr_t)n_gl_shader_source3},
+    {"org/lwjgl/opengl/ARBShaderObjects", "nglShaderSourceARB", "(IIJIJ)V", (void *)(uintptr_t)n_gl_shader_source},
+    {"org/lwjgl/opengl/ARBShaderObjects", "nglShaderSourceARB3", "(IIJJJ)V", (void *)(uintptr_t)n_gl_shader_source3},
+    {"org/lwjgl/opengl/GL30", "nglTransformFeedbackVaryings", "(IIJIJ)V", (void *)(uintptr_t)n_gl_transform_feedback_varyings},
+    {"org/lwjgl/opengl/EXTTransformFeedback", "nglTransformFeedbackVaryingsEXT", "(IIJIJ)V", (void *)(uintptr_t)n_gl_transform_feedback_varyings},
+    {"org/lwjgl/opengl/GL31", "nglGetUniformIndices", "(IIJJJ)V", (void *)(uintptr_t)n_gl_get_uniform_indices},
+    {"org/lwjgl/opengl/ARBUniformBufferObject", "nglGetUniformIndices", "(IIJJJ)V", (void *)(uintptr_t)n_gl_get_uniform_indices},
+    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv", "(IIJJ)I", (void *)(uintptr_t)n_gl_create_shader_programv},
+    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv2", "(IIJJ)I", (void *)(uintptr_t)n_gl_create_shader_programv2},
+    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv3", "(II[Ljava/nio/ByteBuffer;J)I", (void *)(uintptr_t)n_gl_create_shader_programv3},
+    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv", "(IIJJ)I", (void *)(uintptr_t)n_gl_create_shader_programv},
+    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv2", "(IIJJ)I", (void *)(uintptr_t)n_gl_create_shader_programv2},
+    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv3", "(II[Ljava/nio/ByteBuffer;J)I", (void *)(uintptr_t)n_gl_create_shader_programv3},
+    {"org/lwjgl/opengl/ARBShadingLanguageInclude", "nglCompileShaderIncludeARB", "(IIJJJ)V", (void *)(uintptr_t)n_gl_compile_shader_include},
+    {"org/lwjgl/opengl/ARBShadingLanguageInclude", "nglCompileShaderIncludeARB2", "(IIJJJ)V", (void *)(uintptr_t)n_gl_compile_shader_include},
+    {"org/lwjgl/opengl/CallbackUtil", "ncreateGlobalRef", "(Ljava/lang/Object;)J", (void *)(uintptr_t)n_cb_create_global_ref},
+    {"org/lwjgl/opengl/CallbackUtil", "deleteGlobalRef", "(J)V", (void *)(uintptr_t)n_cb_delete_global_ref},
+    {"org/lwjgl/opengl/CallbackUtil", "getDebugOutputCallbackARB", "()J", (void *)(uintptr_t)n_cb_arb},
+    {"org/lwjgl/opengl/CallbackUtil", "getDebugOutputCallbackAMD", "()J", (void *)(uintptr_t)n_cb_amd},
+    {"org/lwjgl/opengl/CallbackUtil", "getDebugCallbackKHR", "()J", (void *)(uintptr_t)n_cb_khr},
 };
 
 /* each run of natives of one class registered on it: the classes LWJGL's jar has (a class missing from the shim is
@@ -4615,6 +4712,7 @@ static jint JNICALL n_glb_texture_name(JNIEnv *env, jclass c, jstring name) {
     (void)c;
     if (!name || !gl_client_thread()) return 0;
     fj_cstr(env, name, n, sizeof n);
+    if (n[0]) atlas_note_name(n);
     return n[0] ? (jint)mods_texture_gl(n) : 0;
 }
 
@@ -4664,10 +4762,7 @@ static int rh_replay(JNIEnv *env, jobjectArray res) {
         list_from_java(env, res, &l);
         jobject b = (*env)->GetObjectArrayElement(env, res, 3);
         if (b) {
-            jclass bc = (*env)->FindClass(env, "java/lang/Boolean");
-            jmethodID bv = bc ? (*env)->GetMethodID(env, bc, "booleanValue", "()Z") : NULL;
-            if (bv) cancelled = (*env)->CallBooleanMethod(env, b, bv) != JNI_FALSE;
-            if (bc) (*env)->DeleteLocalRef(env, bc);
+            cancelled = jboolean_value(env, b) != JNI_FALSE;
             (*env)->DeleteLocalRef(env, b);
         }
         (*env)->DeleteLocalRef(env, res);
@@ -4939,10 +5034,6 @@ static int sky_fog_render(void *ctx, int mode, float far_dist, float partial, fl
     for (int i = 0; i < 5; i++) out[i] = v[i];
     return 1;
 }
-
-Vec3d rw_sky_color_body(World *w, Entity *e, float partial);   /* render_world.c */
-Vec3d rw_cloud_color_body(World *w, float partial);
-Entity *rw_view_entity(Player *p);
 
 static jdoubleArray vec3_array(JNIEnv *env, Vec3d c) {
     double v[3] = {c.x, c.y, c.z};
@@ -5268,7 +5359,13 @@ static int wg_potential_spawns(World *w, int cat, int x, int y, int z, ModSpawnE
     jclass sc = (*env)->FindClass(env, "java/lang/String");
     jobjectArray names = sc ? (*env)->NewObjectArray(env, n, sc, NULL) : NULL;
     jintArray data = (*env)->NewIntArray(env, n * 5);
-    if (!names || !data) { (*env)->ExceptionClear(env); return n; }
+    if (!names || !data) {   /* the references that were made go: this thread never returns to Java */
+        (*env)->ExceptionClear(env);
+        if (data) (*env)->DeleteLocalRef(env, data);
+        if (names) (*env)->DeleteLocalRef(env, names);
+        if (sc) (*env)->DeleteLocalRef(env, sc);
+        return n;
+    }
     for (int i = 0; i < n; i++) {
         jint d[5] = {e[i].weight, e[i].min, e[i].max, e[i].placement, orig[i]};
         jstring s = fj_str(env, e[i].name);

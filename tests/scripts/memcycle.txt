@@ -1,0 +1,60 @@
+# memcycle.txt - ten Save and Quit / Play cycles of one world, with the process's memory after each (manual ch. 16,
+# "Memory"). Open the world named memw first (--world memw, or --new-world memw 12345), headless:
+#   slopcraft --gamedir DIR --world memw --script tests/scripts/memcycle.txt --no-show
+# With a -DSC_MEMTRACK build every "mem" line also appends the live allocations by call stack to DIR/memtrack.txt:
+#   python tools/memtrack.py slopcraft.exe DIR/memtrack.txt c2 c10
+# lists what grew between the second and the last cycle; a stack that grows with every cycle is a leak.
+1 settle 150 20000
+2 wait 3
+3 mem c0
+4 leave
+9 join memw
+10 settle 150 20000
+11 wait 3
+12 mem c1
+14 leave
+19 join memw
+20 settle 150 20000
+21 wait 3
+22 mem c2
+24 leave
+29 join memw
+30 settle 150 20000
+31 wait 3
+32 mem c3
+34 leave
+39 join memw
+40 settle 150 20000
+41 wait 3
+42 mem c4
+44 leave
+49 join memw
+50 settle 150 20000
+51 wait 3
+52 mem c5
+54 leave
+59 join memw
+60 settle 150 20000
+61 wait 3
+62 mem c6
+64 leave
+69 join memw
+70 settle 150 20000
+71 wait 3
+72 mem c7
+74 leave
+79 join memw
+80 settle 150 20000
+81 wait 3
+82 mem c8
+84 leave
+89 join memw
+90 settle 150 20000
+91 wait 3
+92 mem c9
+94 leave
+99 join memw
+100 settle 150 20000
+101 wait 3
+102 mem c10
+104 quit

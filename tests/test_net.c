@@ -6,8 +6,8 @@
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -Itools/deps/include tests/test_net.c \
  *     src/net_protocol.c src/net_crypto.c \
- *     src/net_socket.c src/net_dns.c src/net_client.c src/net_play.c src/world.c src/region.c src/block.c src/tileentity.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c src/net_fml.c \
+ *     src/net_socket.c src/net_dns.c src/net_client.c src/net_play.c src/world.c src/region.c src/memprofile.c src/block.c \
+ *     src/tileentity.c src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c src/net_fml.c \
  *     -o build/test_net.exe \
  *     -lws2_32 -Ltools/deps/lib -lcrypto -lbcrypt -lcrypt32 -lz \
  *     && ./build/test_net.exe
@@ -27,6 +27,7 @@
 #include <stdarg.h>
 
 static int fails, checks;
+static void pw_path_point(Buf *b, int x, int y, int z, float malus, int type);   /* MC|DebugPath, below */
 #define CHECK(cond) do { checks++; if (!(cond)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 #define CHECK_STR(got, want) do { checks++; const char *g_ = (got), *w_ = (want); \
     if (!g_ || strcmp(g_, w_)) { fails++; printf("FAIL %s:%d: got \"%s\" want \"%s\"\n", __FILE__, __LINE__, g_ ? g_ : "(null)", w_); } } while (0)
@@ -807,7 +808,8 @@ static void test_block_states(void) {
     buf_free(&b);
 }
 
-/* The codec's SIMD paths (net_protocol.c: the 4-bit loops, SSE2 / SSSE3) against BlockStateContainer.write / read
+/* The codec's SIMD paths (net_protocol.c on src/simd.c's kernels: SSE2 / SSSE3, NEON, RVV) against
+ * BlockStateContainer.write / read
  * as the general loop does them, written out here as they were before those paths existed. Every CPU level this
  * machine has (cpu_force_mask), over sections of every palette size with runs and noise, ids up to 0xFFFF, FML's
  * remap on and off, and short, padded and garbled arrays: the same bytes written and the same blocks (and return
@@ -895,7 +897,8 @@ static uint32_t simd_rng = 12345;
 static uint32_t simd_next(void) { simd_rng = simd_rng * 1103515245u + 12345u; return simd_rng >> 8; }
 
 static void test_block_states_simd(void) {
-    static const unsigned levels[] = {0, CPU_SSE2, CPU_SSE2 | CPU_SSSE3 | CPU_SSE41 | CPU_SSE42, ~0u};
+    /* on arm64 and riscv64 the x86 levels are the portable C, and CPU_SIMD_BASE is NEON or RVV */
+    static const unsigned levels[] = {0, CPU_SIMD_BASE, CPU_SSE2 | CPU_SSSE3 | CPU_SSE41 | CPU_SSE42, ~0u};
     static uint16_t blocks[4096], a[4096], b2[4096];
     int cases = 0, bad = 0;
     for (int t = 0; t < 1500; t++) {
@@ -1176,7 +1179,7 @@ void tutorial_handle_set_slot(const ItemStack *st) { (void)st; }   /* tutorial.c
 void sound_stop_all(void) {}                                        /* sound.c: Minecraft.loadWorld's stopSounds */
 /* net_client.c's SPacketResourcePackSend handler reaches into assets.c, which is not linked here (it would pull in
  * the zip and PNG readers and the whole resource stack); the test never exercises a server resource pack. */
-const char *assets_game_dir(void) { return "1.12.2"; }
+const char *assets_game_dir(void) { return "."; }
 int assets_set_server_pack(const char *path) { (void)path; return 0; }
 void *assets_server_pack(void) { return NULL; }
 void assets_clear_server_pack(void) {}
@@ -1308,6 +1311,7 @@ const EntityVT *entity_vt(const Entity *e) { return &STUB_VT; }
 const char *entity_type_name(const Entity *e) { return e->type ? e->type->name : e->kind == ENT_PLAYER ? "minecraft:player" : ""; }
 const char *entity_type_base_name(const EntityType *t) { (void)t; return NULL; }   /* no mod entity types here */
 void (*g_mods_entity_tick_hook)(Entity *e);
+double (*g_portal_gravity_hook)(Entity *e);   /* entity.c: portal.h's gravity regions (none here) */
 int (entity_is_type)(const Entity *e, const char *name) {
     const char *n = entity_type_name(e);
     if (!strncmp(n, "minecraft:", 10)) n += 10;
@@ -1383,14 +1387,6 @@ void player_set_game_type(Player *p, int t) { p->game_type = t; p->is_creative =
 float player_get_eye_height(const Player *p) { return 1.62f; }
 void stack_free(ItemStack *s) { if (s) { nbt_free(s->tag); memset(s, 0, sizeof *s); } }
 ItemStack stack_copy(const ItemStack *s) { ItemStack c = *s; c.tag = NULL; return c; }
-Nbt *nbt_clone(const Nbt *t) {
-    if (!t) return NULL;
-    size_t n;
-    uint8_t *raw = nbt_serialize(t, &n);
-    Nbt *c = nbt_parse(raw, n);
-    free(raw);
-    return c;
-}
 static int sounds_played, events_played, particles_spawned, wither_sound_ok, anvil_sound_ok;
 static char last_sound[128];
 void world_play_sound(World *w, Entity *except, double x, double y, double z, const char *sound, int category, float volume, float pitch) {
@@ -2002,6 +1998,23 @@ static void serve_login(FakeServer *fs, NetConn *c) {
     b = (Buf){0};
     pw_string(&b, "SomeMod|Hello"); pw_bytes(&b, (const uint8_t *)"\1\2\3\4", 4);   /* unknown: ignored safely */
     srv_send(c, SP_CUSTOM_PAYLOAD, &b);
+    /* MC|DebugPath: entity 42, half-size 0.4, Path.read (index 1, the target, two points, one open, none closed) */
+    b = (Buf){0};
+    pw_string(&b, "MC|DebugPath");
+    pw_i32(&b, 42); pw_f32(&b, 0.4f);
+    pw_i32(&b, 1);
+    pw_path_point(&b, 5, 64, 5, 0.0f, 2);
+    pw_i32(&b, 2); pw_path_point(&b, 1, 64, 1, 0.0f, 2); pw_path_point(&b, 2, 64, 1, 8.0f, 6);
+    pw_i32(&b, 1); pw_path_point(&b, 3, 64, 3, 0.0f, 1);
+    pw_i32(&b, 0);
+    srv_send(c, SP_CUSTOM_PAYLOAD, &b);
+    b = (Buf){0};                                            /* a node type past PathNodeType: not added */
+    pw_string(&b, "MC|DebugPath");
+    pw_i32(&b, 43); pw_f32(&b, 0.4f); pw_i32(&b, 0); pw_path_point(&b, 5, 64, 5, 0.0f, 99);
+    pw_i32(&b, 0); pw_i32(&b, 0); pw_i32(&b, 0);
+    srv_send(c, SP_CUSTOM_PAYLOAD, &b);
+    /* (MC|DebugNeighborsUpdate is 23 characters, over the 20 SPacketCustomPayload reads: it can never arrive - the
+     * decoder fails and the client disconnects, as vanilla's does - so it is not sent here) */
 
     /* ---- statistics / advancements / map / passengers / cooldown / camera ---- */
     b = (Buf){0};
@@ -2529,6 +2542,28 @@ static void hook_display_title(Game *g, const char *title, const char *subtitle,
 }
 static void hook_overlay_message(Game *g, const char *text) { snprintf(obs.overlay_seen, sizeof obs.overlay_seen, "%s", text); }
 static int ghost_calls, ghost_recipe = -1, stats_updates;
+/* MC|DebugPath / MC|DebugNeighborsUpdate as DebugRendererPathfinding.addPath and DebugRendererNeighborsUpdate.addUpdate
+ * receive them */
+static int dbg_paths, dbg_path_entity, dbg_path_index, dbg_path_n, dbg_path_open, dbg_path_closed, dbg_path_x1, dbg_path_type1;
+static float dbg_path_maxd, dbg_path_malus1;
+static int dbg_updates, dbg_update_x, dbg_update_y, dbg_update_z;
+static int64_t dbg_update_time;
+static void hook_debug_path(Game *g, int entity, float maxd, const NetDebugPath *p) {
+    (void)g;
+    dbg_paths++;
+    dbg_path_entity = entity; dbg_path_maxd = maxd; dbg_path_index = p->index; dbg_path_n = p->npts;
+    dbg_path_open = p->nopen; dbg_path_closed = p->nclosed;
+    if (p->npts > 1) { dbg_path_x1 = p->pts[1].x; dbg_path_type1 = p->pts[1].node_type; dbg_path_malus1 = p->pts[1].cost_malus; }
+}
+static void hook_debug_neighbor(Game *g, int64_t t, int x, int y, int z) {
+    (void)g;
+    dbg_updates++; dbg_update_time = t; dbg_update_x = x; dbg_update_y = y; dbg_update_z = z;
+}
+/* PathPoint's buffer form: x, y, z, distanceFromOrigin, cost, costMalus, visited, nodeType, distanceToTarget */
+static void pw_path_point(Buf *b, int x, int y, int z, float malus, int type) {
+    pw_i32(b, x); pw_i32(b, y); pw_i32(b, z);
+    pw_f32(b, 1.0f); pw_f32(b, 2.0f); pw_f32(b, malus); pw_bool(b, 1); pw_i32(b, type); pw_f32(b, 3.0f);
+}
 static void hook_ghost(Game *g, int recipe) { (void)g; ghost_calls++; ghost_recipe = recipe; }
 static void hook_stats_updated(Game *g) { (void)g; stats_updates++; }
 static void hook_disconnected(Game *g, const char *reason) { obs.disconnected++; snprintf(obs.reason, sizeof obs.reason, "%s", reason); }
@@ -2720,6 +2755,8 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     g_net_hooks.disconnected = hook_disconnected;
     g_net_hooks.place_ghost_recipe = hook_ghost;
     g_net_hooks.stats_updated = hook_stats_updated;
+    g_net_hooks.debug_path = hook_debug_path;
+    g_net_hooks.debug_neighbor_update = hook_debug_neighbor;
     CHECK(net_client_start(g, "127.0.0.1", fs.port, "Tester"));
     CHECK(net_active());
     int sent_chat = 0, ready_ticks = 0, sent_window_actions = 0;
@@ -2937,6 +2974,9 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(stub_book_rw == 0);                                        /* [adv] a first advancement sync leaves it be */
     CHECK(ghost_calls == 1 && ghost_recipe == 14 && g_net.ghost_recipes == 2);
     CHECK(stats_updates == 1);                                       /* IProgressMeter.onStatsUpdated */
+    CHECK(dbg_paths == 1 && dbg_path_entity == 42 && dbg_path_maxd == 0.4f && dbg_path_index == 1 && dbg_path_n == 2 &&
+          dbg_path_open == 1 && dbg_path_closed == 0 && dbg_path_x1 == 2 && dbg_path_type1 == 6 && dbg_path_malus1 == 8.0f);
+    CHECK(dbg_updates == 0);
     CHECK(obs.exploded_ok);
     CHECK(wither_sound_ok);
     CHECK(obs.fancy_score == 3);

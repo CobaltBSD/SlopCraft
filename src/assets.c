@@ -73,7 +73,7 @@ int assets_init(const char *root) {
     snprintf(A.root, sizeof A.root, "%s", root && *root ? root : ".");
     size_t rl = strlen(A.root);
     while (rl > 1 && (A.root[rl - 1] == '/' || A.root[rl - 1] == '\\')) A.root[--rl] = 0;
-    snprintf(A.game_dir, sizeof A.game_dir, "%s/1.12.2", A.root);
+    snprintf(A.game_dir, sizeof A.game_dir, ".");   /* Minecraft.gameDir: the current directory until --gamedir */
     int ok = load_resource_list();
     if (!ok) log_warn("assets: no default resources under %s/resources (run once with --import-jar <client jar>)", A.root);
     else {
@@ -82,6 +82,15 @@ int assets_init(const char *root) {
         snprintf(pp, sizeof pp, "%s/resources/pack.png", A.root);
         if (!file_exists(pp))
             log_warn("assets: %s is missing, so the Default resource pack has no icon (re-run --import-jar)", pp);
+        /* resources imported before the realms library was: its assets once, from the launcher's copy */
+        if (!strmap_get(&A.file_set, "assets/realms/lang/en_us.lang") && assets_import_realms_jar(A.root)) {
+            for (int i = 0; i < A.file_count; i++) free(A.files[i]);
+            free(A.files);
+            A.files = NULL;
+            A.file_count = 0;
+            strmap_free(&A.file_set);
+            ok = load_resource_list();
+        }
     }
     load_index();
     A.inited = 1;
@@ -894,7 +903,9 @@ void assets_list(const char *ns, const char *dir_prefix, AssetVisitor fn, void *
 static int make_parent_dirs(const char *file) {
     char buf[1900];
     snprintf(buf, sizeof buf, "%s", file);
-    for (char *p = buf + 1; *p; p++) {
+    char *from = buf + 1;
+    if (isalpha((unsigned char)buf[0]) && buf[1] == ':' && buf[2]) from = buf + 3;   /* "C:/...": the drive is no directory to make */
+    for (char *p = from; *p; p++) {
         if (*p != '/' && *p != '\\') continue;
         char c = *p;
         *p = 0;
@@ -904,34 +915,78 @@ static int make_parent_dirs(const char *file) {
     return 1;
 }
 
-int assets_import_jar(const char *jar_path, const char *root) {
+/* the jar's assets/ (and its root pack.png) into <root>/resources; index.txt rewritten with them (append 0), or with
+ * the entries already listed first and these after them (append 1: a second jar of the class path) */
+static int import_jar_files(const char *jar_path, const char *root, int append, int *got_pack_png) {
     Zip *z = zip_open(jar_path);
     if (!z) { log_warn("import: cannot open %s", jar_path); return 0; }
     char out[1900];
     Buf index = {0};
-    int files = 0, failed = 0, got_pack_png = 0;
+    StrMap listed = {0};   /* append: the names index.txt has already, which stay where they are */
+    snprintf(out, sizeof out, "%s/resources/index.txt", root);
+    if (append) {
+        size_t n;
+        char *old = (char *)file_read(out, &n);
+        if (old) {
+            buf_push(&index, old, n);
+            if (n && old[n - 1] != '\n') buf_push(&index, "\n", 1);
+            for (char *line = strtok(old, "\r\n"); line; line = strtok(NULL, "\r\n"))
+                if (line[0]) strmap_put(&listed, line, (void *)1);
+            free(old);
+        }
+    }
+    int files = 0, failed = 0;
     for (int i = 0; i < z->count; i++) {
         const char *nm = z->entries[i].name;
         size_t l = strlen(nm);
         if (l == 0 || nm[l - 1] == '/' || (strncmp(nm, "assets/", 7) != 0 && strcmp(nm, "pack.png") != 0)) continue;   /* resources only, no classes */
+        if (append && !strcmp(nm, "pack.png")) continue;   /* the client jar's is the Default pack's icon */
+        int relisted = append && strmap_get(&listed, nm) != NULL;   /* written again, not listed twice */
         if (strstr(nm, "..") || strchr(nm, '\\') || strchr(nm, ':')) { failed++; continue; }
         size_t n;
         uint8_t *d = zip_read(z, nm, &n);
         snprintf(out, sizeof out, "%s/resources/%s", root, nm);
-        if (!d || !make_parent_dirs(out) || !file_write(out, d, n)) { failed++; free(d); continue; }
+        if (!d || !make_parent_dirs(out) || !file_write(out, d, n)) {
+            if (failed++ < 3) log_warn("import: %s: %s", nm, d ? "cannot be written" : "cannot be read from the jar");
+            free(d);
+            continue;
+        }
         free(d);
-        if (!strcmp(nm, "pack.png")) got_pack_png = 1;
-        buf_push(&index, nm, l);
-        buf_push(&index, "\n", 1);
+        if (!strcmp(nm, "pack.png") && got_pack_png) *got_pack_png = 1;
+        if (!relisted) {
+            buf_push(&index, nm, l);
+            buf_push(&index, "\n", 1);
+        }
         files++;
     }
     zip_close(z);
     snprintf(out, sizeof out, "%s/resources/index.txt", root);
     int ok = files > 0 && make_parent_dirs(out) && file_write(out, index.data, index.len);
     buf_free(&index);
-    log_info("import: %d resource files written to %s/resources (%d failed)", files, root, failed);
+    strmap_free(&listed);
+    log_info("import: %d resource files of %s written to %s/resources (%d failed)", files, jar_path, root, failed);
+    return ok && failed == 0;
+}
+
+/* The realms library the 1.12.2 version JSON names (com.mojang:realms:1.10.22), where the launcher keeps it. Its
+ * assets/realms/ are on vanilla's class path, so DefaultResourcePack serves them under the "realms" domain: the one
+ * language file the asset index lacks (realms/lang/en_us.lang - every other language is an index object) and the
+ * Realms screens' textures. */
+#define REALMS_JAR "libraries/com/mojang/realms/1.10.22/realms-1.10.22.jar"
+
+int assets_import_realms_jar(const char *root) {
+    char jar[1400];
+    snprintf(jar, sizeof jar, "%s/" REALMS_JAR, root && *root ? root : ".");
+    if (!file_exists(jar)) return 0;
+    return import_jar_files(jar, root && *root ? root : ".", 1, NULL);
+}
+
+int assets_import_jar(const char *jar_path, const char *root) {
+    int got_pack_png = 0;
+    int ok = import_jar_files(jar_path, root, 0, &got_pack_png);
     /* DefaultResourcePack.getPackImage reads /pack.png straight out of the jar; without it the Default entry in
      * the resource pack screen falls back to TextureUtil.MISSING_TEXTURE. */
     if (!got_pack_png) log_warn("import: no pack.png at the jar root; the Default resource pack will have no icon");
-    return ok && failed == 0;
+    if (ok) assets_import_realms_jar(root);   /* the class path's other resources, when the launcher's copy is there */
+    return ok;
 }

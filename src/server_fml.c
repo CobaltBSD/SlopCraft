@@ -200,8 +200,6 @@ void fml_server_packet(ServerConn *c, int id, PRead *r) {
     }
 }
 
-int fml_server_handshaking(const ServerConn *c) { return c->fml && c->fml->state != SS_DONE && !c->player; }
-
 void fml_server_tick(ServerConn *c) {
     FmlConn *f = c->fml;
     if (!f || f->state == SS_DONE || f->state == SS_ERROR || c->conn.closed) return;

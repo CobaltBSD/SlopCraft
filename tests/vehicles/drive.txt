@@ -1,0 +1,57 @@
+# The vehicles mod in the game (sh tests/run.sh vehicles, after test_vehicles): a stone platform 17 blocks wide and
+# 460 long in the sky, the sedan spawned, entered with a right-click and driven with the movement keys (W, then S to
+# brake), left with sneak; then the plane spawned at one end, entered with /vehicles enter, its throttle opened with
+# the mod's own key (R) and flown off with the stick held back (S). Each /vehicles state answer is a chat line in
+# the log, which tests/run.sh reads.
+20 cheats 1
+22 cmd gamemode 3
+23 cmd time set 6000
+24 cmd weather clear
+25 cmd tp @p 0.5 150 -120.5 0 10
+26 wait 4
+27 cmd fill -8 149 -230 8 149 -10 minecraft:stone
+200 cmd tp @p 0.5 150 100.5 0 10
+201 wait 4
+202 cmd fill -8 149 -10 8 149 230 minecraft:stone
+228 cmd gamemode 1
+229 cmd tp @p 0.5 150 0.5 0 10
+230 wait 2
+240 cmd vehicles spawn car
+241 wait 1
+243 look 0 25
+244 down 1
+245 wait 1
+246 up 1
+250 wait 1
+251 cmd vehicles state
+252 key 17
+253 wait 5
+254 cmd vehicles state
+255 keyup 17
+256 key 31
+257 wait 3
+258 keyup 31
+259 cmd vehicles state
+260 key 42
+261 wait 1
+262 keyup 42
+263 cmd vehicles state
+264 cmd vehicles clear
+265 cmd tp @p 0.5 150 -205.5 0 10
+266 wait 2
+267 cmd vehicles spawn plane 0.5 150 -200 0
+268 wait 1
+269 cmd vehicles enter
+270 wait 1
+271 key 19
+272 wait 2
+273 keyup 19
+274 wait 11
+275 cmd vehicles state
+276 key 31
+277 wait 2
+278 keyup 31
+279 cmd vehicles state
+280 wait 4
+281 cmd vehicles state
+290 quit

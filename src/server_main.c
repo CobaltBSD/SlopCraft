@@ -19,6 +19,7 @@
  * The audio, window and GL stand-ins this build links instead of a front end are in server_headless.c. */
 #ifdef SC_SERVER
 
+#include "portal.h"
 #include "server_internal.h"
 #include "commands.h"
 #include "game.h"
@@ -29,14 +30,10 @@
 #include "mods.h"   /* [luaent] the Lua mods */
 #include "sandbox.h"
 #include <signal.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-void blocks_init(void);            /* block.c */
-void item_init(void);              /* item.c */
-void i18n_load(const char *lang);  /* gui.c */
-void game_find_root(char *out, size_t n, const char *argv0);   /* game.c */
 
 /* ------------------------------------------------------------------ the console thread
  * One producer (the reader thread) and one consumer (the tick loop), so a ring with a volatile write index and a
@@ -137,7 +134,8 @@ static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n\n", prog);
     printf("  -d, --dir <dir>     the server directory: server.properties, eula.txt, ops.json, the world\n");
     printf("                      and the rest live here (default: the current directory)\n");
-    printf("      --root <dir>    where resources/ and assets/ are (default: beside the executable)\n");
+    printf("      --root <dir>    where resources/ and assets/ are (default: the first of ., .., ../..,\n");
+    printf("                      the executable's directory and its parent that has them)\n");
     printf("  -p, --port <n>      listen on this port instead of the one in server.properties\n");
     printf("  -w, --world <name>  use this level-name instead of the one in server.properties\n");
     printf("      --nogui         accepted and ignored; there is no server GUI\n");
@@ -160,6 +158,10 @@ int main(int argc, char **argv) {
     Game *g = &g_game;
     /* the dedicated server has one thread and this is it (util.h: SC_THREADGUARD) */
     thread_guard_set_client();
+    thread_priority_main();        /* util.h: above the workers (Windows) */
+    /* Math.random's new Random(): seedUniquifier ^ System.nanoTime */
+    java_math_random_seed((int64_t)(UINT64_C(8682522807148012) * UINT64_C(1181783497276652981)) ^ (int64_t)clock() ^
+                          (int64_t)time(NULL) * 1000000007LL);
     memset(g, 0, sizeof *g);
     const char *dir_arg = NULL, *root_arg = NULL, *world_arg = NULL;
     int port_arg = -1;
@@ -199,12 +201,14 @@ int main(int argc, char **argv) {
     mods_init(g->game_dir);
     blocks_init();
     item_init();
+    portal_init();          /* portal.h: a save's portals are read as its worlds open */
     /* the server needs the loot tables, the recipes and the language file, which all live in resources/ */
     if (!assets_init(g->root)) {
         fprintf(stderr, "%s: no default resources under %s/resources - import them once with\n", prog, g->root);
         fprintf(stderr, "    slopcraft --import-jar <minecraft-1.12.2-client.jar>\n");
         return 1;
     }
+    assets_set_game_dir(g->game_dir);   /* as the client: the assets' game directory is the server directory */
     i18n_load("en_us");
     commands_init();
     sv_commands_register();

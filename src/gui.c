@@ -17,16 +17,17 @@
 #include "profiler.h"
 #include "ultrafps.h"   /* the F3 line in UltraFPS mode */
 #include "tile_tick.h"
+#include "enchant.h"
+#include "gen_biome.h"
+#include "entity_internal.h"
+#include <ctype.h>
+#include "server.h"         /* the integrated server's Local Difficulty */
+#include "render_shader.h"  /* sg_supported: isShaderActive */
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
-void sound_play_ui(const char *name, float pitch);
-const char *item_translation_key(const ItemStack *s);
-float ench_modifier_for_creature(const ItemStack *s, int creature_attribute);   /* combat.c: EnchantmentHelper */
-int   entity_is_inside_of_material(Entity *e, const Material *m);                 /* entity.c: Entity.isInsideOfMaterial */
 extern int g_rm_entities_rendered, g_rm_entities_total;                           /* render_mobs.c */
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
 static uint32_t hsv_to_rgb(float h, float s, float v);         /* MathHelper.hsvToRGB (below) */
 
 /* ------------------------------------------------------------------ UTF-8 */
@@ -199,6 +200,21 @@ static void font_batch_end(void) {
     font_batch_tex = NULL;
 }
 
+/* font_keep_run(1): the strings drawn from here on leave their run open, for the next string's glyphs to join
+ * while they are on the same page; font_keep_run(0) before the last of them, whose end closes it. For a shadowed
+ * string's two passes, and for strings a caller draws one after the other with nothing between them but
+ * font_draw's own glEnable(GL_ALPHA_TEST), which the first string has already made. The glyphs, their order and
+ * their colours (a per-vertex array) are the same, in one glDrawArrays instead of two - and on the driver of the
+ * manual's measurements (ch. 16, "The HUD, the frame's edges and the animated sprites") a draw costs the drawing
+ * thread some microseconds even when nothing changed before it. Only with render_gl.h's batches (with glBegin open,
+ * a GL call between the strings would be an error). "fontjoin" (SC_GLOFF=fontjoin) closes every run with its
+ * string. */
+static int font_keep, font_join_on = -1;
+void font_keep_run(int on) {
+    if (font_join_on < 0) glx_register("fontjoin", &font_join_on);
+    font_keep = on && font_join_on && rb_enabled();
+}
+
 static void font_batch_use(const char *path) {
     if (font_batch_tex == path && font_batching()) return;   /* page literals are unique pointers: font_page_path */
     font_batch_end();
@@ -279,7 +295,10 @@ static const char *font_bidi(const char *s) {
 }
 
 static int render_string(const char *s, float x, float y, uint32_t color, int shadow) {
-    if (!s) return 0;
+    if (!s) {
+        if (!font_keep) font_batch_end();   /* the last of a joined run (font_keep_run) closes it all the same */
+        return 0;
+    }
     if (bidi_flag) s = font_bidi(s);   /* FontRenderer.renderString: the reordered text is what is drawn */
     if ((color & 0xFC000000u) == 0) color |= 0xFF000000u;
     if (shadow) color = (color & 0xFCFCFC) >> 2 | (color & 0xFF000000u);
@@ -344,7 +363,7 @@ static int render_string(const char *s, float x, float y, uint32_t color, int sh
         if (st.underline) draw_line_quad(st.x - 1.0f, st.y + (float)FONT_HEIGHT - 1.0f, st.x + adv, st.y + (float)FONT_HEIGHT);
         st.x += (float)(int)adv;
     }
-    font_batch_end();
+    if (!font_keep) font_batch_end();
     return (int)st.x;
 }
 
@@ -355,7 +374,10 @@ int font_draw(const char *s, float x, float y, uint32_t color) {
 
 int font_draw_shadow(const char *s, float x, float y, uint32_t color) {
     glEnable(GL_ALPHA_TEST);
+    int keep = font_keep;
+    font_keep_run(1);   /* the shadow's run goes on into the string's (font_keep_run) */
     int a = render_string(s, x + 1.0f, y + 1.0f, color, 1);
+    font_keep_run(keep);
     int b = render_string(s, x, y, color, 0);
     return a > b ? a : b;
 }
@@ -630,8 +652,9 @@ const char *i18n(const char *key) {
 }
 
 const char *i18n_fmt(const char *key, ...) {
-    static char bufs[8][512];
-    static int slot;
+    /* per thread: the server thread formats command replies with it while the client formats chat and the GUI */
+    static SC_THREAD_LOCAL char bufs[8][512];
+    static SC_THREAD_LOCAL int slot;
     char *out = bufs[slot++ & 7];
     const char *fmt = i18n(key);
     const char *args[8] = {0};
@@ -678,8 +701,15 @@ const char *i18n_fmt(const char *key, ...) {
 }
 
 /* ------------------------------------------------------------------ drawing helpers */
-void gui_begin_2d(Game *g) {
-    glClear(GL_DEPTH_BUFFER_BIT);
+/* EntityRenderer.setupOverlayRendering, its GlStateManager.clear(256) included - which on the test GPU's Windows driver
+ * costs 32 microseconds of the calling thread each time (it asks the window manager for the foreground window on
+ * every clear). gui_begin_2d_keep_depth is the same set-up without it, for the callers where vanilla makes no clear
+ * or where the clear cannot change a pixel (each says why: the HUD, a screen, the toasts). GL path "guiclear"
+ * (SC_GLOFF=guiclear clears every time, as before). */
+static int g_gui_skip_clear = -1;
+static void gui_setup_2d(Game *g, int clear_depth) {
+    if (g_gui_skip_clear < 0) glx_register("guiclear", &g_gui_skip_clear);
+    if (clear_depth || !g_gui_skip_clear) glx_clear(GL_DEPTH_BUFFER_BIT);   /* render_gl.h: the depth as a quad */
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     glOrtho(0.0, (double)g->display_width / g->scale_factor, (double)g->display_height / g->scale_factor, 0.0, 1000.0, 3000.0);
@@ -694,6 +724,8 @@ void gui_begin_2d(Game *g) {
     glAlphaFunc(GL_GREATER, 0.1f);
     glColor4f(1, 1, 1, 1);
 }
+void gui_begin_2d(Game *g) { gui_setup_2d(g, 1); }
+void gui_begin_2d_keep_depth(Game *g) { gui_setup_2d(g, 0); }
 
 void gui_draw_rect(int x0, int y0, int x1, int y1, uint32_t c) {
     if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
@@ -930,8 +962,6 @@ void gui_draw_tooltip(Game *g, const char *const *lines, int count, int x, int y
         ty += 10;
     }
 }
-
-void  ench_translated_name(int id, int level, char *out, int len);   /* gui_enchant.c */
 
 /* DecimalFormat("#.##") */
 static void fmt_decimal(double d, char *out, size_t n) {
@@ -1191,11 +1221,6 @@ void slider_draw(Slider *s, int mx, int my) {
     gui_draw_tex(kx, b->y, 0, 66, 4, 20);
     gui_draw_tex(kx + 4, b->y, 196, 66, 4, 20);
     font_draw_centered(b->label, b->x + b->w / 2, b->y + (b->h - 8) / 2, hovered ? 0xFFFFA0 : 0xE0E0E0);
-}
-
-void slider_drag(Slider *s, int mx) {
-    if (!s->dragging) return;
-    s->value = clampf((float)(mx - (s->b.x + 4)) / (float)(s->b.w - 8), 0.0f, 1.0f);
 }
 
 /* ------------------------------------------------------------------ GuiTextField
@@ -1957,7 +1982,7 @@ void gui_profiler_frame(Game *g) {
 static void draw_debug(Game *g) {
     Player *p = g->player;
     World *w = g->world;
-    Entity *e = &p->e;
+    Entity *e = rw_view_entity(p);   /* Minecraft.getRenderViewEntity: the spectated entity's place and facing */
     char lines[32][256];
     int n = 0;
     ChunkStats cs;
@@ -1967,7 +1992,7 @@ static void draw_debug(Game *g) {
     int ents = world_entity_count(w);
     /* "Minecraft 1.12.2 (" + getVersion() + "/" + ClientBrandRetriever.getClientModName() + ")": the launched version
      * and the brand MC|Brand sends, "vanilla" */
-    snprintf(lines[n++], 256, "Minecraft 1.12.2 (1.12.2/vanilla)");
+    snprintf(lines[n++], 256, "Minecraft 1.12.2 (%s/%s)", "1.12.2", "vanilla");
     /* UltraFPS (ultrafps.h): SlopCraft's own line, with the two settings that change the picture most */
     if (g_ultrafps)
         snprintf(lines[n++], 256, "%s: scale %d%%, particles %d", ULTRAFPS_LABEL, ultra_render_scale(), g_ultra.particle_limit);
@@ -2005,32 +2030,25 @@ static void draw_debug(Game *g) {
         static const char *const dirs[4] = {"south (Towards positive Z)", "west (Towards negative X)", "north (Towards negative Z)", "east (Towards positive X)"};
         int hd = floor_i((double)(e->rotationYaw * 4.0f / 360.0f) + 0.5) & 3;
         snprintf(lines[n++], 256, "Facing: %s (%.1f / %.1f)", dirs[hd], wrap_degrees(e->rotationYaw), wrap_degrees(e->rotationPitch));
-        if (!world_is_chunk_loaded(w, bx >> 4, bz >> 4) || by < 0 || by >= 256) {
+        /* WorldClient.isChunkLoaded(x, z, allowEmpty = true) is always true, so only the height is "Outside of
+         * world"; a column the client has no chunk for is ChunkProviderClient's EmptyChunk, "Waiting for chunk" */
+        if (by < 0 || by >= 256) {
             snprintf(lines[n++], 256, "Outside of world...");
+        } else if (!world_is_chunk_loaded(w, bx >> 4, bz >> 4)) {
+            snprintf(lines[n++], 256, "Waiting for chunk...");
         } else {
-            const char *gen_biome_name(int id);
             snprintf(lines[n++], 256, "Biome: %s", gen_biome_name(world_get_biome(w, bx, bz)));
             snprintf(lines[n++], 256, "Light: %d (%d sky, %d block)", world_get_light(w, bx, by, bz, 0),
                      world_get_light_for(w, LIGHT_SKY, bx, by, bz), world_get_light_for(w, LIGHT_BLOCK, bx, by, bz));
-            /* World.getDifficultyForLocation -> DifficultyInstance */
-            static const float MOON[8] = {1.0f, 0.75f, 0.5f, 0.25f, 0.0f, 0.25f, 0.5f, 0.75f};
-            Chunk *ch = world_get_chunk_if_loaded(w, bx >> 4, bz >> 4);
-            int diff = w->info.difficulty;
-            float add = 0.0f;
-            if (diff != 0) {
-                int hard = diff == 3;
-                float f1 = 0.75f;
-                float f2 = clampf(((float)w->info.world_time - 72000.0f) / 1440000.0f, 0.0f, 1.0f) * 0.25f;
-                f1 += f2;
-                float f3 = clampf((float)(ch ? ch->inhabited_time : 0) / 3600000.0f, 0.0f, 1.0f) * (hard ? 1.0f : 0.75f);
-                f3 += clampf(MOON[world_get_moon_phase(w) & 7] * 0.25f, 0.0f, f2);
-                if (diff == 1) f3 *= 0.5f;
-                f1 += f3;
-                add = (float)diff * f1;
-            }
+            /* World.getDifficultyForLocation -> DifficultyInstance: the client world's at the block, or - with the
+             * integrated server running and the player in its list - the server's at its EntityPlayerMP */
+            float add = difficulty_additional_at(w, bx, by, bz);
+            if (server_is_split() && g_sv_owner_difficulty_set) add = g_sv_owner_difficulty;
             float clamped = add < 2.0f ? 0.0f : add > 4.0f ? 1.0f : (add - 2.0f) / 2.0f;
             snprintf(lines[n++], 256, "Local Difficulty: %.2f // %.2f (Day %lld)", add, clamped, (long long)(w->info.world_time / 24000));
         }
+        /* EntityRenderer.isShaderActive: "Shader: " + the group's name (a spectated mob's view, or a mod's group) */
+        if (sg_supported() && post_shader_name()) snprintf(lines[n++], 256, "Shader: %s", post_shader_name());
         if (g->hit.type == HIT_BLOCK) snprintf(lines[n++], 256, "Looking at: %d %d %d", g->hit.x, g->hit.y, g->hit.z);
     }
     lines[n++][0] = 0;
@@ -2438,7 +2456,6 @@ static size_t chat_piece_json(char *out, size_t n, size_t at, const char *style,
 }
 
 unsigned hud_chat_version(void) { return g_chat_version; }
-int hud_chat_drawn_count(void) { return g_drawn_count; }
 int hud_chat_scroll_state(int *scrolled) { if (scrolled) *scrolled = g_chat_scrolled; return g_chat_scroll; }
 
 /* drawnChatLines.get(k) (0 the newest): its updateCounter, its id and its component; 0 past the end */
@@ -2593,127 +2610,142 @@ int (*g_hud_overlay_hook)(int element, int phase, float partial, int width, int 
 #define HUD_PRE(el)  (!g_hud_overlay_hook || g_hud_overlay_hook((el), 0, partial, sw, sh))
 #define HUD_POST(el) do { if (g_hud_overlay_hook) g_hud_overlay_hook((el), 1, partial, sw, sh); } while (0)
 
-void hud_draw(Game *g, float partial) {
-    Player *p = g->player;
-    if (!p) return;
-    int sw = g->scaled_width, sh = g->scaled_height;
-    gui_begin_2d(g);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    /* vignette (fancy graphics) - GuiIngame.renderVignette(player.getBrightness()) */
-    if (g_options.fancy_graphics && HUD_PRE(HUD_EL_VIGNETTE)) {
-        float bright = clampf(1.0f - entity_brightness(&p->e), 0.0f, 1.0f);
-        /* the world border warning: within warningDistance blocks of the border - or of where a shrinking border
-         * will be warningTime seconds from now - the vignette turns red, deeper the closer the border is */
-        WorldBorder *wb = world_border(g->world);
-        float warn = (float)wb_closest_distance(wb, p->e.posX, p->e.posZ);
-        double ahead = fmin(wb_resize_speed(wb) * (double)wb->warning_time * 1000.0, fabs(wb_target_size(wb) - wb_diameter(wb)));
-        double reach = fmax((double)wb->warning_distance, ahead);
-        warn = (double)warn < reach ? 1.0f - (float)((double)warn / reach) : 0.0f;
-        static float vignette = 1.0f;
-        vignette = (float)((double)vignette + (double)(bright - vignette) * 0.01);
-        /* UltraFPS "Vignette: OFF" leaves the darkening out but not the world border's warning */
-        if (warn > 0.0f || UF_ON(vignette)) {
+/* The parts of GuiIngame.renderGameOverlay, one function each, named after GuiIngame's (and GuiIngameForge's) methods
+ * and called by hud_draw in vanilla's order. Each takes the scaled size and the partial tick under the names the
+ * HUD_PRE / HUD_POST macros use. */
+
+/* GuiIngame.renderVignette(player.getBrightness()), fancy graphics only */
+static void hud_render_vignette(Game *g, Player *p, int sw, int sh, float partial) {
+    if (!g_options.fancy_graphics || !HUD_PRE(HUD_EL_VIGNETTE)) return;
+    float bright = clampf(1.0f - entity_brightness(&p->e), 0.0f, 1.0f);
+    /* the world border warning: within warningDistance blocks of the border - or of where a shrinking border
+     * will be warningTime seconds from now - the vignette turns red, deeper the closer the border is */
+    WorldBorder *wb = world_border(g->world);
+    float warn = (float)wb_closest_distance(wb, p->e.posX, p->e.posZ);
+    double ahead = fmin(wb_resize_speed(wb) * (double)wb->warning_time * 1000.0, fabs(wb_target_size(wb) - wb_diameter(wb)));
+    double reach = fmax((double)wb->warning_distance, ahead);
+    warn = (double)warn < reach ? 1.0f - (float)((double)warn / reach) : 0.0f;
+    static float vignette = 1.0f;
+    vignette = (float)((double)vignette + (double)(bright - vignette) * 0.01);
+    /* UltraFPS "Vignette: OFF" leaves the darkening out but not the world border's warning */
+    if (warn > 0.0f || UF_ON(vignette)) {
+        /* In full light the darkening eases towards 0 and soon holds no more than a rounding error: under
+         * (GL_ZERO, GL_ONE_MINUS_SRC_COLOR) a source colour below 2^-25 leaves 1 - src exactly 1.0 even in single
+         * precision, so the quad multiplies every pixel's colour by one (and writes no depth). It is not drawn then
+         * ("vignettenoop"; SC_GLOFF=vignettenoop draws it): what it would still change is the destination's alpha
+         * (times 1 - the texture's), which nothing reads after it - the window is shown and read back opaque and no
+         * GUI draw blends with the destination's alpha - unless a mod draws over the HUD, when it is drawn. Same
+         * state either way, the texture bound included. */
+        static int noop_on = -1;
+        if (noop_on < 0) glx_register("vignettenoop", &noop_on);
+        int noop = noop_on && warn <= 0.0f && vignette < 1.0e-9f && !g_hud_overlay_hook && !g_mods_draw_pass_hook;
         glDepthMask(GL_FALSE);
         glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR);
         if (warn > 0.0f) glColor4f(0.0f, warn, warn, 1.0f);
         else glColor4f(vignette, vignette, vignette, 1.0f);
         tex_bind("textures/misc/vignette.png");
-        glBegin(GL_QUADS);
-        glTexCoord2f(0, 1); glVertex2f(0, (float)sh);
-        glTexCoord2f(1, 1); glVertex2f((float)sw, (float)sh);
-        glTexCoord2f(1, 0); glVertex2f((float)sw, 0);
-        glTexCoord2f(0, 0); glVertex2f(0, 0);
-        glEnd();
+        if (!noop) {
+            glBegin(GL_QUADS);
+            glTexCoord2f(0, 1); glVertex2f(0, (float)sh);
+            glTexCoord2f(1, 1); glVertex2f((float)sw, (float)sh);
+            glTexCoord2f(1, 0); glVertex2f((float)sw, 0);
+            glTexCoord2f(0, 0); glVertex2f(0, 0);
+            glEnd();
+        }
         glDepthMask(GL_TRUE);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glColor4f(1, 1, 1, 1);
-        }
-        HUD_POST(HUD_EL_VIGNETTE);
     }
-    /* GuiIngame.renderPumpkinOverlay: a carved pumpkin worn on the head, first person only */
-    if (g_options.third_person_view == 0 && p->armor[3].id == 86 && HUD_PRE(HUD_EL_HELMET)) {
-        glDepthMask(GL_FALSE);
+    HUD_POST(HUD_EL_VIGNETTE);
+}
+
+/* GuiIngame.renderPumpkinOverlay: a carved pumpkin worn on the head, first person only */
+static void hud_render_pumpkin_overlay(Player *p, int sw, int sh, float partial) {
+    if (g_options.third_person_view != 0 || p->armor[3].id != 86 || !HUD_PRE(HUD_EL_HELMET)) return;
+    glDepthMask(GL_FALSE);
+    glDisable(GL_ALPHA_TEST);
+    glColor4f(1, 1, 1, 1);
+    tex_bind("textures/misc/pumpkinblur.png");
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 1); glVertex2f(0, (float)sh);
+    glTexCoord2f(1, 1); glVertex2f((float)sw, (float)sh);
+    glTexCoord2f(1, 0); glVertex2f((float)sw, 0);
+    glTexCoord2f(0, 0); glVertex2f(0, 0);
+    glEnd();
+    glDepthMask(GL_TRUE);
+    glEnable(GL_ALPHA_TEST);
+    HUD_POST(HUD_EL_HELMET);
+}
+
+/* GuiIngame.renderPortal: the nether portal swirl while standing in a portal (suppressed by nausea) */
+static void hud_render_portal(Player *p, int sw, int sh, float partial) {
+    float tp = p->prev_time_in_portal + (p->time_in_portal - p->prev_time_in_portal) * partial;
+    if (tp <= 0.0f || entity_potion_duration(&p->e, EFF_NAUSEA) > 0 || !HUD_PRE(HUD_EL_PORTAL)) return;
+    if (tp < 1.0f) { tp *= tp; tp *= tp; tp = tp * 0.8f + 0.2f; }
+    int idx = models_find_sprite("blocks/portal");
+    const Sprite *sp = idx >= 0 ? models_sprite(idx) : NULL;
+    if (sp) {
         glDisable(GL_ALPHA_TEST);
-        glColor4f(1, 1, 1, 1);
-        tex_bind("textures/misc/pumpkinblur.png");
+        glDepthMask(GL_FALSE);
+        glColor4f(1, 1, 1, tp);
+        glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
         glBegin(GL_QUADS);
-        glTexCoord2f(0, 1); glVertex2f(0, (float)sh);
-        glTexCoord2f(1, 1); glVertex2f((float)sw, (float)sh);
-        glTexCoord2f(1, 0); glVertex2f((float)sw, 0);
-        glTexCoord2f(0, 0); glVertex2f(0, 0);
+        glTexCoord2f(sp->u0, sp->v1); glVertex2f(0, (float)sh);
+        glTexCoord2f(sp->u1, sp->v1); glVertex2f((float)sw, (float)sh);
+        glTexCoord2f(sp->u1, sp->v0); glVertex2f((float)sw, 0);
+        glTexCoord2f(sp->u0, sp->v0); glVertex2f(0, 0);
         glEnd();
         glDepthMask(GL_TRUE);
         glEnable(GL_ALPHA_TEST);
-        HUD_POST(HUD_EL_HELMET);
-    }
-    /* GuiIngame.renderPortal: the nether portal swirl while standing in a portal (suppressed by nausea) */
-    {
-        float tp = p->prev_time_in_portal + (p->time_in_portal - p->prev_time_in_portal) * partial;
-        if (tp > 0.0f && entity_potion_duration(&p->e, EFF_NAUSEA) <= 0 && HUD_PRE(HUD_EL_PORTAL)) {
-            if (tp < 1.0f) { tp *= tp; tp *= tp; tp = tp * 0.8f + 0.2f; }
-            int idx = models_find_sprite("blocks/portal");
-            const Sprite *sp = idx >= 0 ? models_sprite(idx) : NULL;
-            if (sp) {
-                glDisable(GL_ALPHA_TEST);
-                glDepthMask(GL_FALSE);
-                glColor4f(1, 1, 1, tp);
-                glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
-                glBegin(GL_QUADS);
-                glTexCoord2f(sp->u0, sp->v1); glVertex2f(0, (float)sh);
-                glTexCoord2f(sp->u1, sp->v1); glVertex2f((float)sw, (float)sh);
-                glTexCoord2f(sp->u1, sp->v0); glVertex2f((float)sw, 0);
-                glTexCoord2f(sp->u0, sp->v0); glVertex2f(0, 0);
-                glEnd();
-                glDepthMask(GL_TRUE);
-                glEnable(GL_ALPHA_TEST);
-                glColor4f(1, 1, 1, 1);
-            }
-            HUD_POST(HUD_EL_PORTAL);
-        }
-    }
-    /* No hide_gui test here. GuiIngame.renderGameOverlay has none: its caller skips the whole method when the
-     * HUD is hidden (EntityRenderer.updateCameraAndRender, and game.c's render path does the same), and when a
-     * screen is open it runs in full even with F1 down - so the hotbar is still drawn behind the inventory. */
-    int spectator = p->game_type == 3;
-    int off_left = g_options.main_hand_right;    /* getPrimaryHand().opposite() == LEFT */
-    int hotbar = HUD_PRE(HUD_EL_HOTBAR);
-    if (!hotbar) {
-    } else if (!spectator) {
-        /* hotbar */
-        tex_bind("textures/gui/widgets.png");
         glColor4f(1, 1, 1, 1);
-        gui_draw_tex(sw / 2 - 91, sh - 22, 0, 0, 182, 22);
-        gui_draw_tex(sw / 2 - 91 - 1 + p->current_item * 20, sh - 22 - 1, 0, 22, 24, 22);
-        if (!stack_empty(&p->offhand)) {
-            if (off_left) gui_draw_tex(sw / 2 - 91 - 29, sh - 23, 24, 22, 29, 24);
-            else          gui_draw_tex(sw / 2 + 91, sh - 23, 53, 22, 29, 24);
-        }
-        for (int i = 0; i < 9; i++) hud_hotbar_item(&p->main[i], sw / 2 - 90 + i * 20 + 2, sh - 16 - 3, partial);
-        if (!stack_empty(&p->offhand))
-            hud_hotbar_item(&p->offhand, off_left ? sw / 2 - 91 - 26 : sw / 2 + 91 + 10, sh - 16 - 3, partial);
-        /* attackIndicator == 2 ("hotbar"): the cooldown clock beside the hotbar */
-        if (g_options.attack_indicator == 2) {
-            float f = player_attack_strength(p, 0.0f);
-            if (f < 1.0f) {
-                int y = sh - 20, x = off_left ? sw / 2 + 91 + 6 : sw / 2 - 91 - 22;
-                int fill = (int)(f * 19.0f);
-                tex_bind("textures/gui/icons.png");
-                glColor4f(1, 1, 1, 1);
-                gui_draw_tex(x, y, 0, 94, 18, 18);
-                gui_draw_tex(x, y + 18 - fill, 18, 112 - fill, 18, fill);
-            }
-        }
-    } else {
-        gui_spectator_draw_hotbar(g, partial);   /* GuiSpectator.renderTooltip replaces the hotbar */
     }
-    if (hotbar) HUD_POST(HUD_EL_HOTBAR);
-    /* crosshair (GuiIngame.renderAttackIndicator): a spectator gets one only over an entity or a block with an
-     * inventory; with the debug screen up it is the camera's axes instead */
+    HUD_POST(HUD_EL_PORTAL);
+}
+
+/* GuiIngame.renderHotbar, with the attack indicator's "hotbar" clock beside it; a spectator's is
+ * GuiSpectator.renderTooltip */
+static void hud_render_hotbar(Game *g, Player *p, int sw, int sh, float partial) {
+    if (!HUD_PRE(HUD_EL_HOTBAR)) return;
+    if (p->game_type == 3) {
+        gui_spectator_draw_hotbar(g, partial);
+        HUD_POST(HUD_EL_HOTBAR);
+        return;
+    }
+    int off_left = g_options.main_hand_right;    /* getPrimaryHand().opposite() == LEFT */
+    tex_bind("textures/gui/widgets.png");
+    glColor4f(1, 1, 1, 1);
+    gui_draw_tex(sw / 2 - 91, sh - 22, 0, 0, 182, 22);
+    gui_draw_tex(sw / 2 - 91 - 1 + p->current_item * 20, sh - 22 - 1, 0, 22, 24, 22);
+    if (!stack_empty(&p->offhand)) {
+        if (off_left) gui_draw_tex(sw / 2 - 91 - 29, sh - 23, 24, 22, 29, 24);
+        else          gui_draw_tex(sw / 2 + 91, sh - 23, 53, 22, 29, 24);
+    }
+    for (int i = 0; i < 9; i++) hud_hotbar_item(&p->main[i], sw / 2 - 90 + i * 20 + 2, sh - 16 - 3, partial);
+    if (!stack_empty(&p->offhand))
+        hud_hotbar_item(&p->offhand, off_left ? sw / 2 - 91 - 26 : sw / 2 + 91 + 10, sh - 16 - 3, partial);
+    /* attackIndicator == 2 ("hotbar"): the cooldown clock beside the hotbar */
+    if (g_options.attack_indicator == 2) {
+        float f = player_attack_strength(p, 0.0f);
+        if (f < 1.0f) {
+            int y = sh - 20, x = off_left ? sw / 2 + 91 + 6 : sw / 2 - 91 - 22;
+            int fill = (int)(f * 19.0f);
+            tex_bind("textures/gui/icons.png");
+            glColor4f(1, 1, 1, 1);
+            gui_draw_tex(x, y, 0, 94, 18, 18);
+            gui_draw_tex(x, y + 18 - fill, 18, 112 - fill, 18, fill);
+        }
+    }
+    HUD_POST(HUD_EL_HOTBAR);
+}
+
+/* GuiIngame.renderAttackIndicator: the crosshair, and the attack cooldown under it. A spectator gets one only over
+ * an entity or a block with an inventory; with the debug screen up it is the camera's axes instead. Leaves the
+ * icons bound, as the parts after it expect. */
+static void hud_render_attack_indicator(Game *g, Player *p, int sw, int sh, float partial) {
     glEnable(GL_BLEND);
     tex_bind("textures/gui/icons.png");
     int crosshair = g_options.third_person_view == 0;
-    if (crosshair && spectator && g->hit.type != HIT_ENTITY)
+    if (crosshair && p->game_type == 3 && g->hit.type != HIT_ENTITY)
         crosshair = g->hit.type == HIT_BLOCK && hud_block_has_inventory(g->world, g->hit.x, g->hit.y, g->hit.z);
     int crosshair_ev = crosshair && g_hud_overlay_hook;
     if (crosshair) crosshair = HUD_PRE(HUD_EL_CROSSHAIRS);
@@ -2748,363 +2780,421 @@ void hud_draw(Game *g, float partial) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
     if (crosshair_ev && crosshair) HUD_POST(HUD_EL_CROSSHAIRS);
-    /* GuiBossOverlay.renderBossHealth, between the attack indicator and the player's stats: a client of a server
-     * (single player included) draws the server's bars (net_gui.c) */
-    int bosses = HUD_PRE(HUD_EL_BOSSHEALTH);
-    if (!bosses) {
-    } else if (net_in_play()) {
+}
+
+/* GuiBossOverlay.renderBossHealth, between the attack indicator and the player's stats: a client of a server
+ * (single player included) draws the server's bars (net_gui.c) */
+static void hud_render_boss_health(Game *g, Player *p, int sw, int sh, float partial) {
+    if (!HUD_PRE(HUD_EL_BOSSHEALTH)) return;
+    if (net_in_play()) {
         net_boss_overlay_draw(g);   /* (renderGameOverlay runs at all only without F1 or with a screen open) */
-    } else {
-        BossBarInfo bar = entity_boss_bar(g->world, &p->e);
-        ModHudInfo bi;
-        memset(&bi, 0, sizeof bi);
-        bi.boss_name = bar.name ? bar.name : "";
-        bi.boss_percent = bar.percent;
-        bi.boss_color = bar.color;
-        bi.boss_overlay = bar.overlay;
-        bi.boss_x = sw / 2 - 91;
-        bi.boss_y = 12;
-        bi.boss_increment = 10 + FONT_HEIGHT;
-        /* [luagui] GuiBossOverlay: ForgeHooksClient.bossBarRenderPre (RenderGameOverlayEvent.BossInfo) per bar */
-        if (bar.visible && g_hud_overlay_hook && !mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, partial, sw, sh, &bi))
-            bar.visible = -1;
-        if (bar.visible == -1) {
-        } else if (bar.visible) {
-            int x = sw / 2 - 91, y = 12;
-            tex_bind("textures/gui/bars.png");
-            glColor4f(1, 1, 1, 1);
-            gui_draw_tex(x, y, 0, bar.color * 5 * 2, 182, 5);
-            if (bar.overlay > 0) gui_draw_tex(x, y, 0, 80 + (bar.overlay - 1) * 5 * 2, 182, 5);
-            int w = (int)(bar.percent * 183.0f);
-            if (w > 0) {
-                gui_draw_tex(x, y, 0, bar.color * 5 * 2 + 5, w, 5);
-                if (bar.overlay > 0) gui_draw_tex(x, y, 0, 80 + (bar.overlay - 1) * 5 * 2 + 5, w, 5);
-            }
-            const char *name = bar.name ? bar.name : "";
-            font_draw_shadow(name, (float)(sw / 2 - font_width(name) / 2), (float)(y - 9), 0xFFFFFF);
-            tex_bind("textures/gui/icons.png");
-        }
-        if (bar.visible && g_hud_overlay_hook) mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 1, partial, sw, sh, NULL);
+        HUD_POST(HUD_EL_BOSSHEALTH);
+        return;
     }
-    if (bosses) HUD_POST(HUD_EL_BOSSHEALTH);
+    BossBarInfo bar = entity_boss_bar(g->world, &p->e);
+    ModHudInfo bi;
+    memset(&bi, 0, sizeof bi);
+    bi.boss_name = bar.name ? bar.name : "";
+    bi.boss_percent = bar.percent;
+    bi.boss_color = bar.color;
+    bi.boss_overlay = bar.overlay;
+    bi.boss_x = sw / 2 - 91;
+    bi.boss_y = 12;
+    bi.boss_increment = 10 + FONT_HEIGHT;
+    /* [luagui] GuiBossOverlay: ForgeHooksClient.bossBarRenderPre (RenderGameOverlayEvent.BossInfo) per bar */
+    if (bar.visible && g_hud_overlay_hook && !mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 0, partial, sw, sh, &bi))
+        bar.visible = -1;
+    if (bar.visible == -1) {
+    } else if (bar.visible) {
+        int x = sw / 2 - 91, y = 12;
+        tex_bind("textures/gui/bars.png");
+        glColor4f(1, 1, 1, 1);
+        gui_draw_tex(x, y, 0, bar.color * 5 * 2, 182, 5);
+        if (bar.overlay > 0) gui_draw_tex(x, y, 0, 80 + (bar.overlay - 1) * 5 * 2, 182, 5);
+        int w = (int)(bar.percent * 183.0f);
+        if (w > 0) {
+            gui_draw_tex(x, y, 0, bar.color * 5 * 2 + 5, w, 5);
+            if (bar.overlay > 0) gui_draw_tex(x, y, 0, 80 + (bar.overlay - 1) * 5 * 2 + 5, w, 5);
+        }
+        const char *name = bar.name ? bar.name : "";
+        font_draw_shadow(name, (float)(sw / 2 - font_width(name) / 2), (float)(y - 9), 0xFFFFFF);
+        tex_bind("textures/gui/icons.png");
+    }
+    if (bar.visible && g_hud_overlay_hook) mods_event_render_overlay_ex(HUD_EL_BOSSINFO, 1, partial, sw, sh, NULL);
+    HUD_POST(HUD_EL_BOSSHEALTH);
+}
+
+/* GuiIngame.renderPlayerStats (GuiIngameForge's renderArmor, renderHealth, renderFood and renderAir): survival and
+ * adventure only. One function because the hearts and the food bar draw from one Random, in that order. */
+static void hud_render_player_stats(Game *g, Player *p, int sw, int sh, float partial) {
+    tex_bind("textures/gui/icons.png");
+    glColor4f(1, 1, 1, 1);
+    int health = (int)ceil(p->e.health);
+    int blink = hud_health_counter > hud_update_counter && (hud_health_counter - hud_update_counter) / 3 % 2 == 1;
+    double now = plat_time();
+    if (health < hud_player_health && p->e.hurtResistantTime > 0) { hud_last_time = now; hud_health_counter = hud_update_counter + 20; }
+    else if (health > hud_player_health && p->e.hurtResistantTime > 0) { hud_last_time = now; hud_health_counter = hud_update_counter + 10; }
+    if (now - hud_last_time > 1.0) { hud_player_health = health; hud_last_health = health; hud_last_time = now; }
+    hud_player_health = health;
+    int last = hud_last_health;
+    JRandom r;
+    jr_seed(&r, (int64_t)hud_update_counter * 312871);
+    int left = sw / 2 - 91, right = sw / 2 + 91, top = sh - 39;
+    float max_health = entity_max_health(&p->e);
+    int absorb = (int)ceil(gui_player_absorption(g));
+    int rows = (int)ceil((max_health + (float)absorb) / 2.0f / 10.0f);
+    int row_h = 10 - (rows - 2) > 3 ? 10 - (rows - 2) : 3;
+    int armor_y = top - (rows - 1) * row_h - 10;
+    int air_y = top - 10;
+    int absorb_left = absorb;
+    /* EntityPlayer.getTotalArmorValue: the generic.armor attribute, every slot's modifiers in (an ItemArmor's
+     * damageReduceAmount, a mod's armour's own, an NBT AttributeModifiers list's) */
+    int armor = (int)floor(entity_attribute(&p->e, ATTR_ARMOR));
+    /* the heart that bobs up as regeneration ticks round the bar */
+    int regen_heart = -1;
+    if (entity_potion_duration(&p->e, EFF_REGENERATION) > 0)
+        regen_heart = hud_update_counter % (int)ceil(max_health + 5.0f);
+    /* poison tints the hearts yellow-green, wither black */
+    int heart_u = 16;
+    if (entity_potion_duration(&p->e, EFF_POISON) > 0) heart_u += 36;
+    else if (entity_potion_duration(&p->e, EFF_WITHER) > 0) heart_u += 72;
+    int el_armor = HUD_PRE(HUD_EL_ARMOR);
+    for (int i = 0; el_armor && i < 10 && armor > 0; i++) {
+        int x = left + i * 8;
+        if (i * 2 + 1 < armor) gui_draw_tex(x, armor_y, 34, 9, 9, 9);
+        if (i * 2 + 1 == armor) gui_draw_tex(x, armor_y, 25, 9, 9, 9);
+        if (i * 2 + 1 > armor) gui_draw_tex(x, armor_y, 16, 9, 9, 9);
+    }
+    if (el_armor) HUD_POST(HUD_EL_ARMOR);
+    int hardcore = g->world->info.hardcore ? 5 : 0;
+    int el_health = HUD_PRE(HUD_EL_HEALTH);
+    for (int i = el_health ? (int)ceil((max_health + (float)absorb) / 2.0f) - 1 : -1; i >= 0; i--) {
+        int row = (int)ceil((float)(i + 1) / 10.0f) - 1;
+        int x = left + i % 10 * 8, y = top - row * row_h;
+        if (health <= 4) y += jr_next_int_n(&r, 2);
+        if (absorb_left <= 0 && i == regen_heart) y -= 2;
+        gui_draw_tex(x, y, 16 + blink * 9, 9 * hardcore, 9, 9);
+        if (blink) {
+            if (i * 2 + 1 < last) gui_draw_tex(x, y, heart_u + 54, 9 * hardcore, 9, 9);
+            if (i * 2 + 1 == last) gui_draw_tex(x, y, heart_u + 63, 9 * hardcore, 9, 9);
+        }
+        if (absorb_left > 0) {
+            /* golden absorption hearts are drawn over the normal row, highest first */
+            if (absorb_left == absorb && absorb % 2 == 1) { gui_draw_tex(x, y, heart_u + 153, 9 * hardcore, 9, 9); absorb_left--; }
+            else { gui_draw_tex(x, y, heart_u + 144, 9 * hardcore, 9, 9); absorb_left -= 2; }
+            continue;
+        }
+        if (i * 2 + 1 < health) gui_draw_tex(x, y, heart_u + 36, 9 * hardcore, 9, 9);
+        if (i * 2 + 1 == health) gui_draw_tex(x, y, heart_u + 45, 9 * hardcore, 9, 9);
+    }
+    if (el_health) HUD_POST(HUD_EL_HEALTH);
+    /* the food bar is replaced by the mount's health while riding a living entity */
+    int riding_living = p->e.riding && p->e.riding->lv;
+    if (!riding_living && HUD_PRE(HUD_EL_FOOD)) {
+        int food = p->food.food_level;
+        int hunger_icon = entity_potion_duration(&p->e, EFF_HUNGER) > 0 ? 13 : 0;
+        int food_u = 16 + (hunger_icon ? 36 : 0);
+        for (int i = 0; i < 10; i++) {
+            int y = top;
+            if (p->food.saturation <= 0.0f && hud_update_counter % (food * 3 + 1) == 0) y += jr_next_int_n(&r, 3) - 1;
+            int x = right - i * 8 - 9;
+            gui_draw_tex(x, y, 16 + hunger_icon * 9, 27, 9, 9);
+            if (i * 2 + 1 < food) gui_draw_tex(x, y, food_u + 36, 27, 9, 9);
+            if (i * 2 + 1 == food) gui_draw_tex(x, y, food_u + 45, 27, 9, 9);
+        }
+        HUD_POST(HUD_EL_FOOD);
+    }
+    /* air bubbles: only while the eyes are under the water's surface (Entity.isInsideOfMaterial(WATER)) */
+    if (HUD_PRE(HUD_EL_AIR)) {
+        if (entity_is_inside_of_material(&p->e, &MAT_WATER)) {
+            int air = p->e.air;
+            int full = (int)ceil((double)(air - 2) * 10.0 / 300.0), partial_b = (int)ceil((double)air * 10.0 / 300.0) - full;
+            for (int i = 0; i < full + partial_b; i++) {
+                if (i < full) gui_draw_tex(right - i * 8 - 9, air_y, 16, 18, 9, 9);
+                else gui_draw_tex(right - i * 8 - 9, air_y, 25, 18, 9, 9);
+            }
+        }
+        HUD_POST(HUD_EL_AIR);
+    }
+}
+
+/* GuiIngame.renderMountHealth: the ridden mob's hearts in place of the food bar */
+static void hud_render_mount_health(Player *p, int sw, int sh, float partial) {
+    if (!p->e.riding || !p->e.riding->lv || !HUD_PRE(HUD_EL_HEALTHMOUNT)) return;
+    Entity *m = p->e.riding;
+    tex_bind("textures/gui/icons.png");
+    glColor4f(1, 1, 1, 1);
+    int mh = (int)ceil(m->health);
+    int hearts = (int)(entity_max_health(m) + 0.5f) / 2;
+    if (hearts > 30) hearts = 30;
+    int y = sh - 39, rx = sw / 2 + 91, base = 0;
+    while (hearts > 0) {
+        int n = hearts < 10 ? hearts : 10;
+        hearts -= n;
+        for (int i = 0; i < n; i++) {
+            int x = rx - i * 8 - 9;
+            gui_draw_tex(x, y, 52, 9, 9, 9);
+            if (i * 2 + 1 + base < mh) gui_draw_tex(x, y, 88, 9, 9, 9);
+            if (i * 2 + 1 + base == mh) gui_draw_tex(x, y, 97, 9, 9, 9);
+        }
+        y -= 10;
+        base += 20;
+    }
+    HUD_POST(HUD_EL_HEALTHMOUNT);
+}
+
+/* the sleep fade (renderGameOverlay's own, drawn under the experience bar and the item name) */
+static void hud_render_sleep_fade(const Player *p, int sw, int sh) {
+    if (p->sleep_timer <= 0) return;
+    float f = (float)p->sleep_timer / 100.0f;
+    if (f > 1.0f) f = 1.0f - (float)(p->sleep_timer - 100) / 10.0f;
+    glDisable(GL_ALPHA_TEST);
+    gui_draw_rect(0, 0, sw, sh, (uint32_t)((int)(220.0f * f) << 24) | 0x101020);
+    glEnable(GL_ALPHA_TEST);
+}
+
+/* GuiIngame.renderHorseJumpBar, or renderExpBar: riding a horse replaces the experience bar with the jump charge */
+static void hud_render_jump_or_exp_bar(Player *p, int sw, int sh, float partial) {
     int survival = p->game_type == 0 || p->game_type == 2;
-    if (survival) {
-        tex_bind("textures/gui/icons.png");
+    if (!survival && !hud_riding_horse(p)) return;
+    tex_bind("textures/gui/icons.png");
+    glColor4f(1, 1, 1, 1);
+    int bar_x = sw / 2 - 91;
+    float jump = hud_riding_horse(p) ? hud_horse_jump_power(p) : -1.0f;
+    if (jump >= 0.0f) {
+        if (HUD_PRE(HUD_EL_JUMPBAR)) {
+            int filled = (int)(jump * 183.0f), y = sh - 32 + 3;
+            gui_draw_tex(bar_x, y, 0, 84, 182, 5);
+            if (filled > 0) gui_draw_tex(bar_x, y, 0, 89, filled, 5);
+            HUD_POST(HUD_EL_JUMPBAR);
+        }
+    } else if (survival && HUD_PRE(HUD_EL_EXPERIENCE)) {
+        int cap = p->xp_level >= 30 ? 112 + (p->xp_level - 30) * 9 : p->xp_level >= 15 ? 37 + (p->xp_level - 15) * 5 : 7 + p->xp_level * 2;
+        if (cap > 0) {
+            int filled = (int)(p->xp * 183.0f);
+            int y = sh - 32 + 3;
+            gui_draw_tex(bar_x, y, 0, 64, 182, 5);
+            if (filled > 0) gui_draw_tex(bar_x, y, 0, 69, filled, 5);
+        }
+        if (p->xp_level > 0) {
+            char lvl[16];
+            snprintf(lvl, sizeof lvl, "%d", p->xp_level);
+            int x = (sw - font_width(lvl)) / 2, y = sh - 31 - 4;
+            font_keep_run(1);   /* the five passes in one glyph run */
+            font_draw(lvl, (float)(x + 1), (float)y, 0);
+            font_draw(lvl, (float)(x - 1), (float)y, 0);
+            font_draw(lvl, (float)x, (float)(y + 1), 0);
+            font_draw(lvl, (float)x, (float)(y - 1), 0);
+            font_keep_run(0);
+            font_draw(lvl, (float)x, (float)y, 8453920);
+        }
+        HUD_POST(HUD_EL_EXPERIENCE);
+    }
+}
+
+/* GuiIngame.renderSelectedItem (GuiSpectator.renderSelectedItem for spectators) */
+static void hud_render_selected_item(Game *g, Player *p, int sw, int sh) {
+    if (p->game_type == 3) { gui_spectator_draw_selected(g); return; }
+    if (!g_options.held_item_tooltips || highlight_ticks <= 0 || stack_empty(player_held(p))) return;
+    int alpha = (int)((float)highlight_ticks * 256.0f / 10.0f);
+    if (alpha > 255) alpha = 255;
+    if (alpha > 0) {
+        int x = (sw - font_width(highlight_name)) / 2, y = sh - 59;
+        if (p->game_type != 0 && p->game_type != 2) y += 14;
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        font_draw_shadow(highlight_name, (float)x, (float)y, 0xFFFFFF | (uint32_t)(alpha << 24));
+    }
+}
+
+/* GuiIngame.renderDemo: the time left (StringUtils.ticksToElapsedTime) or that it is over, top right */
+static void hud_render_demo(Game *g, int sw, int sh, float partial) {
+    if (!game_is_demo() || !g->world || !HUD_PRE(HUD_EL_TEXT)) return;
+    int64_t t = g->world->info.total_time;
+    char line[256];
+    if (t >= 120500) {
+        snprintf(line, sizeof line, "%s", i18n("demo.demoExpired"));
+    } else {
+        int s = (int)(120500 - t) / 20;
+        char el[32];
+        snprintf(el, sizeof el, "%d:%02d", s / 60, s % 60);
+        snprintf(line, sizeof line, "%s", i18n_fmt("demo.remainingTime", el));
+    }
+    font_draw_shadow(line, (float)(sw - font_width(line) - 10), 5.0f, 0xFFFFFF);
+    HUD_POST(HUD_EL_TEXT);
+}
+
+/* GuiIngame.renderPotionEffects: beneficial icons along the top right, harmful ones on a second row */
+static void hud_render_potion_effects(Game *g, Player *p, int sw, int sh, float partial) {
+    if (!HUD_PRE(HUD_EL_POTION_ICONS)) return;
+    GuiEffect eff[GUI_MAX_EFFECTS];
+    int n = gui_player_effects(g, eff, GUI_MAX_EFFECTS);
+    int good = 0, bad = 0;
+    if (n > 0) {
+        tex_bind("textures/gui/container/inventory.png");
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    for (int k = n - 1; k >= 0; k--) {          /* Ordering.natural().reverse() */
+        const GuiEffect *ef = &eff[k];
+        int icon = gui_potion_icon_index(ef->potion);
+        int mod = potion_is_mod(ef->potion);     /* Forge: a potion with no icon of vanilla's draws its own */
+        if ((icon < 0 && !mod) || !ef->particles) continue;
+        int x = sw, y = 1;
+        if (game_is_demo()) y += 15;   /* under the demo's remaining-time line */
+        if (gui_potion_beneficial(ef->potion)) x -= 25 * ++good;
+        else { x -= 25 * ++bad; y += 26; }
         glColor4f(1, 1, 1, 1);
-        int health = (int)ceil(p->e.health);
-        int blink = hud_health_counter > hud_update_counter && (hud_health_counter - hud_update_counter) / 3 % 2 == 1;
-        double now = plat_time();
-        if (health < hud_player_health && p->e.hurtResistantTime > 0) { hud_last_time = now; hud_health_counter = hud_update_counter + 20; }
-        else if (health > hud_player_health && p->e.hurtResistantTime > 0) { hud_last_time = now; hud_health_counter = hud_update_counter + 10; }
-        if (now - hud_last_time > 1.0) { hud_player_health = health; hud_last_health = health; hud_last_time = now; }
-        hud_player_health = health;
-        int last = hud_last_health;
-        JRandom r;
-        jr_seed(&r, (int64_t)hud_update_counter * 312871);
-        int left = sw / 2 - 91, right = sw / 2 + 91, top = sh - 39;
-        float max_health = entity_max_health(&p->e);
-        int absorb = (int)ceil(gui_player_absorption(g));
-        int rows = (int)ceil((max_health + (float)absorb) / 2.0f / 10.0f);
-        int row_h = 10 - (rows - 2) > 3 ? 10 - (rows - 2) : 3;
-        int armor_y = top - (rows - 1) * row_h - 10;
-        int air_y = top - 10;
-        int absorb_left = absorb;
-        /* EntityPlayer.getTotalArmorValue: the generic.armor attribute, every slot's modifiers in (an ItemArmor's
-         * damageReduceAmount, a mod's armour's own, an NBT AttributeModifiers list's) */
-        int armor = (int)floor(entity_attribute(&p->e, ATTR_ARMOR));
-        /* the heart that bobs up as regeneration ticks round the bar */
-        int regen_heart = -1;
-        if (entity_potion_duration(&p->e, EFF_REGENERATION) > 0)
-            regen_heart = hud_update_counter % (int)ceil(max_health + 5.0f);
-        /* poison tints the hearts yellow-green, wither black */
-        int heart_u = 16;
-        if (entity_potion_duration(&p->e, EFF_POISON) > 0) heart_u += 36;
-        else if (entity_potion_duration(&p->e, EFF_WITHER) > 0) heart_u += 72;
-        int el_armor = HUD_PRE(HUD_EL_ARMOR);
-        for (int i = 0; el_armor && i < 10 && armor > 0; i++) {
-            int x = left + i * 8;
-            if (i * 2 + 1 < armor) gui_draw_tex(x, armor_y, 34, 9, 9, 9);
-            if (i * 2 + 1 == armor) gui_draw_tex(x, armor_y, 25, 9, 9, 9);
-            if (i * 2 + 1 > armor) gui_draw_tex(x, armor_y, 16, 9, 9, 9);
-        }
-        if (el_armor) HUD_POST(HUD_EL_ARMOR);
-        int hardcore = g->world->info.hardcore ? 5 : 0;
-        int el_health = HUD_PRE(HUD_EL_HEALTH);
-        for (int i = el_health ? (int)ceil((max_health + (float)absorb) / 2.0f) - 1 : -1; i >= 0; i--) {
-            int row = (int)ceil((float)(i + 1) / 10.0f) - 1;
-            int x = left + i % 10 * 8, y = top - row * row_h;
-            if (health <= 4) y += jr_next_int_n(&r, 2);
-            if (absorb_left <= 0 && i == regen_heart) y -= 2;
-            gui_draw_tex(x, y, 16 + blink * 9, 9 * hardcore, 9, 9);
-            if (blink) {
-                if (i * 2 + 1 < last) gui_draw_tex(x, y, heart_u + 54, 9 * hardcore, 9, 9);
-                if (i * 2 + 1 == last) gui_draw_tex(x, y, heart_u + 63, 9 * hardcore, 9, 9);
+        float a = 1.0f;
+        /* PotionEffect.getIsAmbient (beacon effects) picks the ambient frame */
+        if (entity_potion_ambient(&p->e, ef->potion) > 0) gui_draw_tex(x, y, 165, 166, 24, 24);
+        else {
+            gui_draw_tex(x, y, 141, 166, 24, 24);
+            if (ef->duration <= 200) {
+                int left_s = 10 - ef->duration / 20;
+                a = clampf((float)ef->duration / 10.0f / 5.0f * 0.5f, 0.0f, 0.5f) +
+                    cosf((float)ef->duration * (float)M_PI / 5.0f) * clampf((float)left_s / 10.0f * 0.25f, 0.0f, 0.25f);
             }
-            if (absorb_left > 0) {
-                /* golden absorption hearts are drawn over the normal row, highest first */
-                if (absorb_left == absorb && absorb % 2 == 1) { gui_draw_tex(x, y, heart_u + 153, 9 * hardcore, 9, 9); absorb_left--; }
-                else { gui_draw_tex(x, y, heart_u + 144, 9 * hardcore, 9, 9); absorb_left -= 2; }
-                continue;
-            }
-            if (i * 2 + 1 < health) gui_draw_tex(x, y, heart_u + 36, 9 * hardcore, 9, 9);
-            if (i * 2 + 1 == health) gui_draw_tex(x, y, heart_u + 45, 9 * hardcore, 9, 9);
         }
-        if (el_health) HUD_POST(HUD_EL_HEALTH);
-        /* the food bar is replaced by the mount's health while riding a living entity */
-        int riding_living = p->e.riding && p->e.riding->lv;
-        if (!riding_living && HUD_PRE(HUD_EL_FOOD)) {
-            int food = p->food.food_level;
-            int hunger_icon = entity_potion_duration(&p->e, EFF_HUNGER) > 0 ? 13 : 0;
-            int food_u = 16 + (hunger_icon ? 36 : 0);
-            for (int i = 0; i < 10; i++) {
-                int y = top;
-                if (p->food.saturation <= 0.0f && hud_update_counter % (food * 3 + 1) == 0) y += jr_next_int_n(&r, 3) - 1;
-                int x = right - i * 8 - 9;
-                gui_draw_tex(x, y, 16 + hunger_icon * 9, 27, 9, 9);
-                if (i * 2 + 1 < food) gui_draw_tex(x, y, food_u + 36, 27, 9, 9);
-                if (i * 2 + 1 == food) gui_draw_tex(x, y, food_u + 45, 27, 9, 9);
-            }
-            HUD_POST(HUD_EL_FOOD);
-        }
-        /* air bubbles: only while the eyes are under the water's surface (Entity.isInsideOfMaterial(WATER)) */
-        if (HUD_PRE(HUD_EL_AIR)) {
-            if (entity_is_inside_of_material(&p->e, &MAT_WATER)) {
-                int air = p->e.air;
-                int full = (int)ceil((double)(air - 2) * 10.0 / 300.0), partial_b = (int)ceil((double)air * 10.0 / 300.0) - full;
-                for (int i = 0; i < full + partial_b; i++) {
-                    if (i < full) gui_draw_tex(right - i * 8 - 9, air_y, 16, 18, 9, 9);
-                    else gui_draw_tex(right - i * 8 - 9, air_y, 25, 18, 9, 9);
-                }
-            }
-            HUD_POST(HUD_EL_AIR);
-        }
-    }
-    /* GuiIngame.renderMountHealth: the ridden mob's hearts in place of the food bar */
-    if (p->e.riding && p->e.riding->lv && HUD_PRE(HUD_EL_HEALTHMOUNT)) {
-        Entity *m = p->e.riding;
-        tex_bind("textures/gui/icons.png");
-        glColor4f(1, 1, 1, 1);
-        int mh = (int)ceil(m->health);
-        int hearts = (int)(entity_max_health(m) + 0.5f) / 2;
-        if (hearts > 30) hearts = 30;
-        int y = sh - 39, rx = sw / 2 + 91, base = 0;
-        while (hearts > 0) {
-            int n = hearts < 10 ? hearts : 10;
-            hearts -= n;
-            for (int i = 0; i < n; i++) {
-                int x = rx - i * 8 - 9;
-                gui_draw_tex(x, y, 52, 9, 9, 9);
-                if (i * 2 + 1 + base < mh) gui_draw_tex(x, y, 88, 9, 9, 9);
-                if (i * 2 + 1 + base == mh) gui_draw_tex(x, y, 97, 9, 9, 9);
-            }
-            y -= 10;
-            base += 20;
-        }
-        HUD_POST(HUD_EL_HEALTHMOUNT);
-    }
-    /* sleep fade (drawn under the experience bar and item name, like GuiIngame) */
-    if (p->sleep_timer > 0) {
-        float f = (float)p->sleep_timer / 100.0f;
-        if (f > 1.0f) f = 1.0f - (float)(p->sleep_timer - 100) / 10.0f;
-        glDisable(GL_ALPHA_TEST);
-        gui_draw_rect(0, 0, sw, sh, (uint32_t)((int)(220.0f * f) << 24) | 0x101020);
-        glEnable(GL_ALPHA_TEST);
-    }
-    /* riding a horse replaces the experience bar with the jump charge bar */
-    if (survival || hud_riding_horse(p)) {
-        tex_bind("textures/gui/icons.png");
-        glColor4f(1, 1, 1, 1);
-        int bar_x = sw / 2 - 91;
-        float jump = hud_riding_horse(p) ? hud_horse_jump_power(p) : -1.0f;
-        if (jump >= 0.0f) {
-            if (HUD_PRE(HUD_EL_JUMPBAR)) {
-                int filled = (int)(jump * 183.0f), y = sh - 32 + 3;
-                gui_draw_tex(bar_x, y, 0, 84, 182, 5);
-                if (filled > 0) gui_draw_tex(bar_x, y, 0, 89, filled, 5);
-                HUD_POST(HUD_EL_JUMPBAR);
-            }
-        } else if (survival && HUD_PRE(HUD_EL_EXPERIENCE)) {
-            int cap = p->xp_level >= 30 ? 112 + (p->xp_level - 30) * 9 : p->xp_level >= 15 ? 37 + (p->xp_level - 15) * 5 : 7 + p->xp_level * 2;
-            if (cap > 0) {
-                int filled = (int)(p->xp * 183.0f);
-                int y = sh - 32 + 3;
-                gui_draw_tex(bar_x, y, 0, 64, 182, 5);
-                if (filled > 0) gui_draw_tex(bar_x, y, 0, 69, filled, 5);
-            }
-            if (p->xp_level > 0) {
-                char lvl[16];
-                snprintf(lvl, sizeof lvl, "%d", p->xp_level);
-                int x = (sw - font_width(lvl)) / 2, y = sh - 31 - 4;
-                font_draw(lvl, (float)(x + 1), (float)y, 0);
-                font_draw(lvl, (float)(x - 1), (float)y, 0);
-                font_draw(lvl, (float)x, (float)(y + 1), 0);
-                font_draw(lvl, (float)x, (float)(y - 1), 0);
-                font_draw(lvl, (float)x, (float)y, 8453920);
-            }
-            HUD_POST(HUD_EL_EXPERIENCE);
-        }
-    }
-    /* selected item name (GuiSpectator.renderSelectedItem for spectators) */
-    if (spectator) gui_spectator_draw_selected(g);
-    else if (g_options.held_item_tooltips && highlight_ticks > 0 && !stack_empty(player_held(p))) {
-        int alpha = (int)((float)highlight_ticks * 256.0f / 10.0f);
-        if (alpha > 255) alpha = 255;
-        if (alpha > 0) {
-            int x = (sw - font_width(highlight_name)) / 2, y = sh - 59;
-            if (!survival) y += 14;
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            font_draw_shadow(highlight_name, (float)x, (float)y, 0xFFFFFF | (uint32_t)(alpha << 24));
-        }
-    }
-    /* [luagui] with a mod listening for the HUD's events, its text is GuiIngameForge.renderHUDText's (below) */
-    int forge_text = g_hud_overlay_hook && (mods_listened(MOD_EV_RENDER_OVERLAY_PRE) || mods_listened(MOD_EV_RENDER_OVERLAY_POST));
-    /* GuiIngame.renderDemo: the time left (StringUtils.ticksToElapsedTime) or that it is over, top right */
-    if (!forge_text && game_is_demo() && g->world && HUD_PRE(HUD_EL_TEXT)) {
-        int64_t t = g->world->info.total_time;
-        char line[256];
-        if (t >= 120500) {
-            snprintf(line, sizeof line, "%s", i18n("demo.demoExpired"));
-        } else {
-            int s = (int)(120500 - t) / 20;
-            char el[32];
-            snprintf(el, sizeof el, "%d:%02d", s / 60, s % 60);
-            snprintf(line, sizeof line, "%s", i18n_fmt("demo.remainingTime", el));
-        }
-        font_draw_shadow(line, (float)(sw - font_width(line) - 10), 5.0f, 0xFFFFFF);
-        HUD_POST(HUD_EL_TEXT);
-    }
-    /* GuiIngame.renderPotionEffects: beneficial icons along the top right, harmful ones on a second row */
-    if (HUD_PRE(HUD_EL_POTION_ICONS)) {
-        GuiEffect eff[GUI_MAX_EFFECTS];
-        int n = gui_player_effects(g, eff, GUI_MAX_EFFECTS);
-        int good = 0, bad = 0;
-        if (n > 0) {
+        glColor4f(1, 1, 1, a);
+        if (icon >= 0) gui_draw_tex(x + 3, y + 3, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
+        if (mod) {
+            /* Potion.renderHUDEffect, then the effects' texture again (GuiIngameForge rebinds it) */
+            g_mod_potion_hooks->draw(ef->potion, ef->duration, ef->amplifier, ef->ambient, x, y, a, 0);
             tex_bind("textures/gui/container/inventory.png");
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
-        for (int k = n - 1; k >= 0; k--) {          /* Ordering.natural().reverse() */
-            const GuiEffect *ef = &eff[k];
-            int icon = gui_potion_icon_index(ef->potion);
-            int mod = potion_is_mod(ef->potion);     /* Forge: a potion with no icon of vanilla's draws its own */
-            if ((icon < 0 && !mod) || !ef->particles) continue;
-            int x = sw, y = 1;
-            if (game_is_demo()) y += 15;   /* under the demo's remaining-time line */
-            if (gui_potion_beneficial(ef->potion)) x -= 25 * ++good;
-            else { x -= 25 * ++bad; y += 26; }
-            glColor4f(1, 1, 1, 1);
-            float a = 1.0f;
-            /* PotionEffect.getIsAmbient (beacon effects) picks the ambient frame */
-            if (entity_potion_ambient(&p->e, ef->potion) > 0) gui_draw_tex(x, y, 165, 166, 24, 24);
-            else {
-                gui_draw_tex(x, y, 141, 166, 24, 24);
-                if (ef->duration <= 200) {
-                    int left_s = 10 - ef->duration / 20;
-                    a = clampf((float)ef->duration / 10.0f / 5.0f * 0.5f, 0.0f, 0.5f) +
-                        cosf((float)ef->duration * (float)M_PI / 5.0f) * clampf((float)left_s / 10.0f * 0.25f, 0.0f, 0.25f);
-                }
-            }
-            glColor4f(1, 1, 1, a);
-            if (icon >= 0) gui_draw_tex(x + 3, y + 3, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
-            if (mod) {
-                /* Potion.renderHUDEffect, then the effects' texture again (GuiIngameForge rebinds it) */
-                g_mod_potion_hooks->draw(ef->potion, ef->duration, ef->amplifier, ef->ambient, x, y, a, 0);
-                tex_bind("textures/gui/container/inventory.png");
-                glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            }
-        }
-        glColor4f(1, 1, 1, 1);
-        HUD_POST(HUD_EL_POTION_ICONS);
     }
-    if (forge_text) {
-        /* GuiIngameForge.renderHUDText: the demo's line and the debug screen's into the lists, the Text event (TEXT's
-         * Pre: a handler adds to them, or cancels), the lists drawn, Post(TEXT); then renderFPSGraph */
-        ModHudInfo ti;
-        memset(&ti, 0, sizeof ti);
-        if (game_is_demo() && g->world) {
-            int64_t t = g->world->info.total_time;
-            char line[256], el[32];
-            int sec = (int)(120500 - t) / 20;
-            snprintf(el, sizeof el, "%d:%02d", sec / 60, sec % 60);
-            snprintf(line, sizeof line, "%s", t >= 120500 ? i18n("demo.demoExpired") : i18n_fmt("demo.remainingTime", el));
-            hud_text_add(&ti.right, &ti.nright, line);
-        }
-        if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) {
-            debug_collect = &ti;
-            draw_debug(g);
-            debug_collect = NULL;
-            HUD_POST(HUD_EL_DEBUG);
-        }
-        if (mods_event_render_overlay_ex(HUD_EL_TEXT, 0, partial, sw, sh, &ti)) hud_text_draw(&ti, sw);
-        mods_hud_info_free(&ti);
-        HUD_POST(HUD_EL_TEXT);
-        if (g_options.show_debug_info && g_options.show_lagometer && HUD_PRE(HUD_EL_FPS_GRAPH)) {
-            render_lagometer(g);
-            HUD_POST(HUD_EL_FPS_GRAPH);
-        }
-    } else if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) { draw_debug(g); HUD_POST(HUD_EL_DEBUG); }
-    /* action bar / record "Now playing" (the latter cycles through hues) */
-    if (g->title_overlay_time > 0) {
-        float t = (float)g->title_overlay_time - partial;
-        int alpha = (int)(t * 255.0f / 20.0f);
-        if (alpha > 255) alpha = 255;
-        if (alpha > 8) {
-            uint32_t col = 0xFFFFFF;
-            if (hud_overlay_animate) col = hsv_to_rgb(t / 50.0f, 0.7f, 0.6f) & 0xFFFFFF;
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            font_draw(g->title_overlay, (float)(sw / 2 - font_width(g->title_overlay) / 2), (float)(sh - 68 - 4), col | (uint32_t)alpha << 24);
-        }
+    glColor4f(1, 1, 1, 1);
+    HUD_POST(HUD_EL_POTION_ICONS);
+}
+
+/* GuiIngameForge.renderHUDText: the demo's line and the debug screen's into the lists, the Text event (TEXT's Pre: a
+ * handler adds to them, or cancels), the lists drawn, Post(TEXT); then renderFPSGraph */
+static void hud_render_hud_text(Game *g, int sw, int sh, float partial) {
+    ModHudInfo ti;
+    memset(&ti, 0, sizeof ti);
+    if (game_is_demo() && g->world) {
+        int64_t t = g->world->info.total_time;
+        char line[256], el[32];
+        int sec = (int)(120500 - t) / 20;
+        snprintf(el, sizeof el, "%d:%02d", sec / 60, sec % 60);
+        snprintf(line, sizeof line, "%s", t >= 120500 ? i18n("demo.demoExpired") : i18n_fmt("demo.remainingTime", el));
+        hud_text_add(&ti.right, &ti.nright, line);
     }
+    if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) {
+        debug_collect = &ti;
+        draw_debug(g);
+        debug_collect = NULL;
+        HUD_POST(HUD_EL_DEBUG);
+    }
+    if (mods_event_render_overlay_ex(HUD_EL_TEXT, 0, partial, sw, sh, &ti)) hud_text_draw(&ti, sw);
+    mods_hud_info_free(&ti);
+    HUD_POST(HUD_EL_TEXT);
+    if (g_options.show_debug_info && g_options.show_lagometer && HUD_PRE(HUD_EL_FPS_GRAPH)) {
+        render_lagometer(g);
+        HUD_POST(HUD_EL_FPS_GRAPH);
+    }
+}
+
+/* the overlay message: the action bar, or a record's "Now playing" (which cycles through hues) */
+static void hud_render_overlay_message(Game *g, int sw, int sh, float partial) {
+    if (g->title_overlay_time <= 0) return;
+    float t = (float)g->title_overlay_time - partial;
+    int alpha = (int)(t * 255.0f / 20.0f);
+    if (alpha > 255) alpha = 255;
+    if (alpha > 8) {
+        uint32_t col = 0xFFFFFF;
+        if (hud_overlay_animate) col = hsv_to_rgb(t / 50.0f, 0.7f, 0.6f) & 0xFFFFFF;
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        font_draw(g->title_overlay, (float)(sw / 2 - font_width(g->title_overlay) / 2), (float)(sh - 68 - 4), col | (uint32_t)alpha << 24);
+    }
+}
+
+/* the title (4x) and subtitle (2x) centred on the screen */
+static void hud_render_titles(int sw, int sh, float partial) {
+    if (hud_titles_timer <= 0) return;
+    float t = (float)hud_titles_timer - partial;
+    int alpha = 255;
+    if (hud_titles_timer > hud_title_fade_out + hud_title_display) {
+        float in = (float)(hud_title_fade_in + hud_title_display + hud_title_fade_out) - t;
+        alpha = hud_title_fade_in > 0 ? (int)(in * 255.0f / (float)hud_title_fade_in) : 255;
+    }
+    if (hud_titles_timer <= hud_title_fade_out) alpha = hud_title_fade_out > 0 ? (int)(t * 255.0f / (float)hud_title_fade_out) : 0;
+    alpha = clampi(alpha, 0, 255);
+    if (alpha <= 8) return;
+    uint32_t a = (uint32_t)alpha << 24;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glPushMatrix();
+    glTranslatef((float)(sw / 2), (float)(sh / 2), 0.0f);
+    glPushMatrix();
+    glScalef(4.0f, 4.0f, 4.0f);
+    font_draw_shadow(hud_title, (float)(-font_width(hud_title) / 2), -10.0f, 0xFFFFFF | a);
+    glPopMatrix();
+    glPushMatrix();
+    glScalef(2.0f, 2.0f, 2.0f);
+    font_draw_shadow(hud_subtitle, (float)(-font_width(hud_subtitle) / 2), 5.0f, 0xFFFFFF | a);
+    glPopMatrix();
+    glPopMatrix();
+}
+
+/* GuiIngameForge.renderChat: RenderGameOverlayEvent.Chat (CHAT's Pre) at (0, height - 48), a corner a handler may
+ * move ([luagui]) */
+static void hud_render_chat(Game *g, int sw, int sh, float partial) {
+    ModHudInfo ci;
+    memset(&ci, 0, sizeof ci);
+    ci.pos_y = sh - 48;
+    if (!g_hud_overlay_hook || mods_event_render_overlay_ex(HUD_EL_CHAT, 0, partial, sw, sh, &ci)) {
+        hud_chat_x = ci.pos_x;
+        hud_chat_y = ci.pos_y;
+        hud_chat_set = 1;
+        draw_chat(g);
+        hud_chat_set = 0;
+        HUD_POST(HUD_EL_CHAT);
+    }
+}
+
+/* GuiIngame.renderGameOverlay. No hide_gui test here: GuiIngame.renderGameOverlay has none. Its caller skips the
+ * whole method when the HUD is hidden (EntityRenderer.updateCameraAndRender, and game.c's render path does the same),
+ * and when a screen is open it runs in full even with F1 down - so the hotbar is still drawn behind the inventory. */
+void hud_draw(Game *g, float partial) {
+    Player *p = g->player;
+    if (!p) return;
+    int sw = g->scaled_width, sh = g->scaled_height;
+    /* GuiIngame.renderGameOverlay clears nothing: its caller's setupOverlayRendering has, and only the totem's
+     * renderItemActivation can have drawn since - whose depth vanilla's HUD then draws over. GuiIngameForge's
+     * renderGameOverlay calls setupOverlayRendering again, so with mods the clear is made. */
+    if (g_hud_overlay_hook) gui_begin_2d(g);
+    else gui_begin_2d_keep_depth(g);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    hud_render_vignette(g, p, sw, sh, partial);
+    hud_render_pumpkin_overlay(p, sw, sh, partial);
+    hud_render_portal(p, sw, sh, partial);
+    hud_render_hotbar(g, p, sw, sh, partial);
+    hud_render_attack_indicator(g, p, sw, sh, partial);
+    hud_render_boss_health(g, p, sw, sh, partial);
+    if (p->game_type == 0 || p->game_type == 2) hud_render_player_stats(g, p, sw, sh, partial);
+    hud_render_mount_health(p, sw, sh, partial);
+    hud_render_sleep_fade(p, sw, sh);
+    hud_render_jump_or_exp_bar(p, sw, sh, partial);
+    hud_render_selected_item(g, p, sw, sh);
+    /* [luagui] with a mod listening for the HUD's events, its text is GuiIngameForge.renderHUDText's */
+    int forge_text = g_hud_overlay_hook && (mods_listened(MOD_EV_RENDER_OVERLAY_PRE) || mods_listened(MOD_EV_RENDER_OVERLAY_POST));
+    if (!forge_text) hud_render_demo(g, sw, sh, partial);
+    hud_render_potion_effects(g, p, sw, sh, partial);
+    if (forge_text) hud_render_hud_text(g, sw, sh, partial);
+    else if (g_options.show_debug_info && HUD_PRE(HUD_EL_DEBUG)) { draw_debug(g); HUD_POST(HUD_EL_DEBUG); }
+    hud_render_overlay_message(g, sw, sh, partial);
     if (HUD_PRE(HUD_EL_SUBTITLES)) { gui_subtitles_draw(g); HUD_POST(HUD_EL_SUBTITLES); }   /* GuiSubtitleOverlay.renderSubtitles */
-    /* title (4x) and subtitle (2x) centred on the screen */
-    if (hud_titles_timer > 0) {
-        float t = (float)hud_titles_timer - partial;
-        int alpha = 255;
-        if (hud_titles_timer > hud_title_fade_out + hud_title_display) {
-            float in = (float)(hud_title_fade_in + hud_title_display + hud_title_fade_out) - t;
-            alpha = hud_title_fade_in > 0 ? (int)(in * 255.0f / (float)hud_title_fade_in) : 255;
-        }
-        if (hud_titles_timer <= hud_title_fade_out) alpha = hud_title_fade_out > 0 ? (int)(t * 255.0f / (float)hud_title_fade_out) : 0;
-        alpha = clampi(alpha, 0, 255);
-        if (alpha > 8) {
-            uint32_t a = (uint32_t)alpha << 24;
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glPushMatrix();
-            glTranslatef((float)(sw / 2), (float)(sh / 2), 0.0f);
-            glPushMatrix();
-            glScalef(4.0f, 4.0f, 4.0f);
-            font_draw_shadow(hud_title, (float)(-font_width(hud_title) / 2), -10.0f, 0xFFFFFF | a);
-            glPopMatrix();
-            glPushMatrix();
-            glScalef(2.0f, 2.0f, 2.0f);
-            font_draw_shadow(hud_subtitle, (float)(-font_width(hud_subtitle) / 2), 5.0f, 0xFFFFFF | a);
-            glPopMatrix();
-            glPopMatrix();
-        }
-    }
-    /* GuiIngame.renderScoreboard: the sidebar objective after the titles and before the chat */
-    net_sidebar_draw(g);
+    hud_render_titles(sw, sh, partial);
+    net_sidebar_draw(g);   /* GuiIngame.renderScoreboard: the sidebar objective after the titles and before the chat */
     glDisable(GL_ALPHA_TEST);
     glEnable(GL_BLEND);
-    /* GuiIngameForge.renderChat: RenderGameOverlayEvent.Chat (CHAT's Pre) at (0, height - 48), a corner a handler may
-     * move ([luagui]) */
-    {
-        ModHudInfo ci;
-        memset(&ci, 0, sizeof ci);
-        ci.pos_y = sh - 48;
-        if (!g_hud_overlay_hook || mods_event_render_overlay_ex(HUD_EL_CHAT, 0, partial, sw, sh, &ci)) {
-            hud_chat_x = ci.pos_x;
-            hud_chat_y = ci.pos_y;
-            hud_chat_set = 1;
-            draw_chat(g);
-            hud_chat_set = 0;
-            HUD_POST(HUD_EL_CHAT);
-        }
-    }
+    hud_render_chat(g, sw, sh, partial);
     glEnable(GL_ALPHA_TEST);
     glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);

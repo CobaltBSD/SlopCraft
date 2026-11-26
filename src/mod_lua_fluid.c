@@ -39,19 +39,11 @@
 #include <lauxlib.h>
 #include <lua.h>
 #include "mod_lua_internal.h"
+#include "server_internal.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-World *sv_world(int dim);                  /* server_net.c */
-int server_is_running(void);
-void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s, int fortune);   /* blocks_terrain.c */
-int  block_is_exception_for_attaching(const Block *b);
-float liquid_height_percent(int level);    /* blocks_liquids.c: BlockLiquid.getLiquidHeightPercent */
-
-void modlua_fluid_sys(lua_State *ls);
-void modlua_fluid_close(void);
 
 enum { CAT_BLOCKS = 4, CAT_PLAYERS = 7 };
 enum { PARTICLE_SMOKE_LARGE = 12 };
@@ -126,7 +118,7 @@ static int causes_down(int id, World *w, int x, int y, int z, Facing face, int d
     BState s = world_get_state(w, x, y, z);
     const Block *b = bs_block(s);
     if (b->id == id) return 0;
-    if (face == (dir < 0 ? FACE_UP : FACE_DOWN)) return 1;
+    if (face == (Facing)(dir < 0 ? FACE_UP : FACE_DOWN)) return 1;
     if (b->material == &MAT_ICE) return 0;
     /* isExceptBlockForAttachWithPiston || BlockStairs */
     int flag = block_is_exception_for_attaching(b) || b->id == FL_PISTON || b->id == FL_STICKY_PISTON ||
@@ -200,7 +192,7 @@ static int fl_should_side_render(const Block *b, BState s, World *w, int x, int 
     const FluidBlk *f = fb_of(b);
     BState n = world_get_state(w, x + FACE_DX[side], y + FACE_DY[side], z + FACE_DZ[side]);
     if (blk_material(n) == blk_material(s)) return 0;
-    if (f && side == (f->dir < 0 ? FACE_UP : FACE_DOWN)) return 1;
+    if (f && side == (Facing)(f->dir < 0 ? FACE_UP : FACE_DOWN)) return 1;
     return f ? f->orig->should_side_render(b, s, w, x, y, z, side) : 1;
 }
 
@@ -1148,8 +1140,6 @@ static int l_fl_block_id(lua_State *ls) {
     return 1;
 }
 
-void nbt_remove(Nbt *c, const char *name);   /* entity.c */
-
 /* mods.h g_lua_fluids_hook: the Lua mods' fluids for the Forge layer's FluidRegistry, as the glue writes them */
 static char *lua_fluids_text(void) {
     char *t = NULL;
@@ -1221,7 +1211,7 @@ void modlua_fluid_sys(lua_State *ls) {
         {"fl_tile_root", l_fl_tile_root}, {"fl_event", l_fl_event},
         {"fl_dispense", l_fl_dispense}, {"fl_ubucket", l_fl_ubucket}, {"fl_fill_event", l_fl_fill_event},
         {"fl_ubucket_models", l_fl_ubucket_models}, {"fl_item_exists", l_fl_item_exists}, {NULL, NULL}};
-    for (const luaL_Reg *r = F; r->name; r++) { lua_pushcfunction(ls, r->func); lua_setfield(ls, -2, r->name); }
+    set_fns(ls, F);
     ub_models_hook();
     g_mods_forge_data_load_hook = fluid_defaults_load;
     g_lua_fluids_hook = lua_fluids_text;

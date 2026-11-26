@@ -15,10 +15,9 @@
 #include "textures.h"
 #include "sound.h"
 #include "player.h"
+#include "audio.h"
 #include <stdlib.h>
 #include <string.h>
-
-void sound_set_music_context(int credits_screen, int end_boss);   /* sound.c: Minecraft.getAmbientMusicType */
 
 #define SECT "\xC2\xA7"
 
@@ -280,8 +279,8 @@ static void win_closed(Screen *s, Game *g) {
     if (s->data) sound_set_music_context(0, 0);
 }
 
-static const ScreenClass WIN_GAME_CLASS = {"GuiWinGame", win_init, win_draw, win_tick, win_key, NULL, NULL, NULL, NULL,
-                                           win_close, 1, win_closed};
+static const ScreenClass WIN_GAME_CLASS = {.name = "GuiWinGame", .init = win_init, .draw = win_draw, .tick = win_tick,
+    .key = win_key, .close = win_close, .pauses_game = 1, .closed = win_closed};
 
 Screen *screen_win_game(int poem, void (*on_finished)(Game *g)) {
     WinGame *d = xcalloc(1, sizeof *d);

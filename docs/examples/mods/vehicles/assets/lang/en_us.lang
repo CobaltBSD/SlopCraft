@@ -1,0 +1,15 @@
+item.vehicles.car.name=Ferro Sedan
+item.vehicles.truck.name=Haulmark Pickup
+item.vehicles.kart.name=Pebble Kart
+item.vehicles.plane.name=Skylark Trainer
+entity.vehicles.car.name=Ferro Sedan
+entity.vehicles.truck.name=Haulmark Pickup
+entity.vehicles.kart.name=Pebble Kart
+entity.vehicles.plane.name=Skylark Trainer
+itemGroup.vehicles=Vehicles
+key.categories.vehicles=Vehicles
+key.vehicles.up=Throttle up / shift up
+key.vehicles.down=Throttle down / shift down
+key.vehicles.yaw_left=Rudder left
+key.vehicles.yaw_right=Rudder right
+key.vehicles.gearbox=Gearbox: automatic / manual

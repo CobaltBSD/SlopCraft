@@ -24,8 +24,6 @@
 enum { TREEGEN_OAK, TREEGEN_BIG_OAK, TREEGEN_BIRCH, TREEGEN_SPRUCE, TREEGEN_MEGA_PINE, TREEGEN_MEGA_JUNGLE,
        TREEGEN_SAVANNA, TREEGEN_CANOPY, TREEGEN_HUGE_MUSHROOM };
 
-int treegen_generate(World *w, JRandom *rand, int x, int y, int z, int kind, int wood_variant, int notify, int param1, int param2);
-
 typedef struct { World *w; JRandom *r; int flags; } Gen;
 
 static const Facing PLANE_H[4] = {FACE_NORTH, FACE_EAST, FACE_SOUTH, FACE_WEST};

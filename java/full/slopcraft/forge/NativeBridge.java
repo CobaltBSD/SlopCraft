@@ -70,6 +70,8 @@ public final class NativeBridge {
     static native int changeDimension(int dim, int id, int to, boolean portal);
     static native void teleport(int dim, int id, double x, double y, double z, float yaw, float pitch);
     static native void placeInPortal(int dim, int id, float yaw);
+    static native boolean placeInExistingPortal(int dim, int id, float yaw);
+    static native boolean makePortal(int dim, int id);
     /** [engine item id, count, damage] of the stack in a player's hand (0 main, 1 off) */
     static native int[] held(int dim, boolean remote, int id, int hand);
 

@@ -7,8 +7,9 @@
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  include <windows.h>
-#  include <process.h>
-#  include <intrin.h>
+#  if defined(__x86_64__) || defined(_M_X64)
+#    include <intrin.h>   /* __rdtsc */
+#  endif
 #else
 #  include <sys/types.h>
 #  include <sys/socket.h>
@@ -23,10 +24,10 @@
 #  include <unistd.h>
 #  include <fcntl.h>
 #  include <errno.h>
-#  include <pthread.h>
 #  include <time.h>
 #endif
 #include "net.h"
+#include "sc_thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -66,6 +67,18 @@ void net_sock_set_blocking(NetSocket s, int blocking) {
     int fl = fcntl(RAW(s), F_GETFL, 0);
     if (fl < 0) return;
     fcntl(RAW(s), F_SETFL, blocking ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK));
+#endif
+}
+
+void net_sock_set_recv_timeout(NetSocket s, int timeout_ms) {
+#ifdef _WIN32
+    DWORD ms = (DWORD)timeout_ms;
+    setsockopt(RAW(s), SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof ms);
+#else
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(RAW(s), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 #endif
 }
 
@@ -448,32 +461,10 @@ NetSocket net_sock_accept(NetSocket listener, int timeout_ms) {
     return (NetSocket)s;
 }
 
-/* ------------------------------------------------------------------ threads */
-struct NetThread {
-#ifdef _WIN32
-    HANDLE h;
-    DWORD id;
-#else
-    pthread_t t;
-#endif
-};
-
-typedef struct { void (*fn)(void *); void *arg; } ThreadStart;
-
-#ifdef _WIN32
-static unsigned __stdcall thread_main(void *p) {
-#else
-static void *thread_main(void *p) {
-#endif
-    ThreadStart st = *(ThreadStart *)p;
-    free(p);
-    st.fn(st.arg);
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
-}
+/* ------------------------------------------------------------------ threads
+ * Handles over sc_thread.h's primitives: the callers keep pointers (a NetThread in the server, a NetMutex in a dozen
+ * files), and this is where those come from. */
+struct NetThread { ScThread t; };
 
 /* The stack every thread started here gets. The integrated server's thread runs the whole game on it, and with
  * the Forge layer loaded it also runs Java: a mod's item use calls back into the engine (a dimension change that
@@ -484,132 +475,60 @@ static void *thread_main(void *p) {
 
 NetThread *net_thread_start(void (*fn)(void *), void *arg) {
     NetThread *t = xcalloc(1, sizeof *t);
-    ThreadStart *st = xmalloc(sizeof *st);
-    st->fn = fn;
-    st->arg = arg;
-#ifdef _WIN32
-    {
-        unsigned id = 0;
-        t->h = (HANDLE)_beginthreadex(NULL, NET_THREAD_STACK, thread_main, st, STACK_SIZE_PARAM_IS_A_RESERVATION, &id);
-        t->id = (DWORD)id;
-    }
-    if (!t->h) { free(st); free(t); return NULL; }
-#else
-    {
-        pthread_attr_t at;
-        int rc;
-        pthread_attr_init(&at);
-        pthread_attr_setstacksize(&at, NET_THREAD_STACK);
-        rc = pthread_create(&t->t, &at, thread_main, st);
-        pthread_attr_destroy(&at);
-        if (rc != 0) { free(st); free(t); return NULL; }
-    }
-#endif
+    if (!sc_thread_start_stack(&t->t, fn, arg, NET_THREAD_STACK)) { free(t); return NULL; }
     return t;
 }
 
 /* "am I that thread?" - so a caller can tell whether work handed to a thread has to be deferred or can just be
  * done, when the caller may be either that thread or another one (server_net.c's shareToLAN) */
-int net_thread_is_current(NetThread *t) {
-    if (!t) return 0;
-#ifdef _WIN32
-    return GetCurrentThreadId() == t->id;
-#else
-    return pthread_equal(pthread_self(), t->t) != 0;
-#endif
-}
+int net_thread_is_current(NetThread *t) { return t && sc_thread_is_current(&t->t); }
 
 void net_thread_join(NetThread *t) {
     if (!t) return;
-#ifdef _WIN32
-    WaitForSingleObject(t->h, INFINITE);
-    CloseHandle(t->h);
-#else
-    pthread_join(t->t, NULL);
-#endif
+    sc_thread_join(&t->t);
     free(t);
 }
 
 void net_thread_detach(NetThread *t) {
     if (!t) return;
-#ifdef _WIN32
-    CloseHandle(t->h);
-#else
-    pthread_detach(t->t);
-#endif
+    sc_thread_detach(&t->t);
     free(t);
 }
 
-struct NetMutex {
-#ifdef _WIN32
-    CRITICAL_SECTION cs;
-#else
-    pthread_mutex_t m;
-#endif
-};
+struct NetMutex { ScMutex m; };
 
 NetMutex *net_mutex_new(void) {
     NetMutex *m = xcalloc(1, sizeof *m);
-#ifdef _WIN32
-    InitializeCriticalSection(&m->cs);
-#else
-    pthread_mutex_init(&m->m, NULL);
-#endif
+    sc_mutex_init(&m->m);
     return m;
 }
-void net_mutex_lock(NetMutex *m) {
-#ifdef _WIN32
-    EnterCriticalSection(&m->cs);
-#else
-    pthread_mutex_lock(&m->m);
-#endif
-}
-void net_mutex_unlock(NetMutex *m) {
-#ifdef _WIN32
-    LeaveCriticalSection(&m->cs);
-#else
-    pthread_mutex_unlock(&m->m);
-#endif
-}
+void net_mutex_lock(NetMutex *m) { sc_mutex_lock(&m->m); }
+void net_mutex_unlock(NetMutex *m) { sc_mutex_unlock(&m->m); }
+int net_mutex_trylock(NetMutex *m) { return sc_mutex_trylock(&m->m); }
 void net_mutex_free(NetMutex *m) {
     if (!m) return;
-#ifdef _WIN32
-    DeleteCriticalSection(&m->cs);
-#else
-    pthread_mutex_destroy(&m->m);
-#endif
+    sc_mutex_free(&m->m);
     free(m);
 }
 
-void net_sleep_ms(int ms) {
-#ifdef _WIN32
-    Sleep((DWORD)ms);
-#else
-    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-#endif
-}
+void net_sleep_ms(int ms) { sc_sleep_ms(ms); }
 
-double net_time(void) {
-#ifdef _WIN32
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER now;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart / (double)freq.QuadPart;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-#endif
-}
+double net_time(void) { return sc_mono_time(); }
 
 /* The CPU time the calling thread has used, in seconds: what a measurement on a shared machine can rely on when the
- * wall clock also counts the time the thread spent waiting for a core. On Windows the thread's cycle count (exact,
- * where GetThreadTimes moves in 15.6 ms steps) over the TSC rate, which is measured against the performance counter
- * from the first call on. */
+ * wall clock also counts the time the thread spent waiting for a core. On Windows x86_64 the thread's cycle count
+ * (exact, where GetThreadTimes moves in 15.6 ms steps) over the TSC rate, which is measured against the performance
+ * counter from the first call on. Windows on arm64 has no TSC to measure the cycle count's rate by, so it takes
+ * GetThreadTimes' coarser kernel + user time. */
 double net_thread_cpu_seconds(void) {
-#ifdef _WIN32
+#if defined(_WIN32) && !(defined(__x86_64__) || defined(_M_X64))
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0.0;
+    ULARGE_INTEGER k, u;
+    k.LowPart = kernel.dwLowDateTime; k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime; u.HighPart = user.dwHighDateTime;
+    return (double)(k.QuadPart + u.QuadPart) * 1e-7;   /* 100 ns units */
+#elif defined(_WIN32)
     static double t0;
     static unsigned long long c0;
     static double rate;      /* TSC ticks per second */
@@ -624,14 +543,6 @@ double net_thread_cpu_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-#endif
-}
-
-int net_mutex_trylock(NetMutex *m) {
-#ifdef _WIN32
-    return TryEnterCriticalSection(&m->cs) != 0;
-#else
-    return pthread_mutex_trylock(&m->m) == 0;
 #endif
 }
 

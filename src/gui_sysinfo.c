@@ -4,6 +4,7 @@
  * process's resident memory (in use), its committed private memory (allocated) and the machine's physical memory
  * (the most it could have). The processor line is vanilla's: "<logical processors>x <name>", white space collapsed. */
 #include "gui.h"
+#include "util.h"
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
@@ -11,51 +12,24 @@
 #else
 #include <unistd.h>
 #endif
-#if defined(__x86_64__) || defined(__i386__)
-#include <cpuid.h>
-#endif
+#include "cpu.h"   /* cpu_name */
 
-/* resident / committed bytes of this process and the machine's physical memory; 0 when the system does not say */
+/* resident / committed bytes of this process (util_process_memory: the working set and private bytes on Windows,
+ * /proc/self/statm on Linux, the process's own kinfo_proc on OpenBSD) and the machine's physical memory; 0 when the
+ * system does not say */
 void sysinfo_memory(uint64_t *in_use, uint64_t *allocated, uint64_t *physical) {
-    *in_use = *allocated = *physical = 0;
+    int64_t resident, peak, committed;
+    util_process_memory(&resident, &peak, &committed);
+    *in_use = resident > 0 ? (uint64_t)resident : 0;
+    *allocated = committed > 0 ? (uint64_t)committed : 0;
+    *physical = 0;
 #ifdef _WIN32
-    typedef struct {
-        DWORD cb, PageFaultCount;
-        SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
-               QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
-    } PMCEX;   /* PROCESS_MEMORY_COUNTERS_EX, without psapi.h */
-    static BOOL (WINAPI *get_mem)(HANDLE, void *, DWORD);
-    static int looked;
-    if (!looked) {
-        looked = 1;
-        HMODULE k = GetModuleHandleA("kernel32.dll");
-        if (k) get_mem = (BOOL (WINAPI *)(HANDLE, void *, DWORD))(void (*)(void))GetProcAddress(k, "K32GetProcessMemoryInfo");
-    }
-    PMCEX pm;
-    memset(&pm, 0, sizeof pm);
-    pm.cb = sizeof pm;
-    if (get_mem && get_mem(GetCurrentProcess(), &pm, sizeof pm)) {
-        *in_use = pm.WorkingSetSize;
-        *allocated = pm.PrivateUsage;
-    }
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof ms;
     if (GlobalMemoryStatusEx(&ms)) *physical = ms.ullTotalPhys;
-#else
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f) {
-        unsigned long size = 0, resident = 0;
-        if (fscanf(f, "%lu %lu", &size, &resident) == 2) {
-            long page = sysconf(_SC_PAGESIZE);
-            *in_use = (uint64_t)resident * (uint64_t)page;
-            *allocated = (uint64_t)size * (uint64_t)page;
-        }
-        fclose(f);
-    }
-#ifdef _SC_PHYS_PAGES
+#elif defined(_SC_PHYS_PAGES)
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0) *physical = (uint64_t)pages * (uint64_t)page;
-#endif
 #endif
 }
 
@@ -76,28 +50,10 @@ static int logical_processors(void) {
 const char *sysinfo_cpu(void) {
     static char cpu[160];
     if (cpu[0]) return cpu;
-    char name[64] = "";
-#if defined(__x86_64__) || defined(__i386__)
-    unsigned int r[12], max_ext = __get_cpuid_max(0x80000000u, NULL);
-    if (max_ext >= 0x80000004u) {
-        for (unsigned int i = 0; i < 3; i++) __get_cpuid(0x80000002u + i, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2], &r[i * 4 + 3]);
-        memcpy(name, r, 48);
-        name[48] = 0;
-    }
-#else
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (f) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
-            char *c = strchr(line, ':');
-            if (c && (!strncmp(line, "model name", 10) || !strncmp(line, "Processor", 9) || !strncmp(line, "cpu model", 9))) {
-                snprintf(name, sizeof name, "%s", c + 1);
-                break;
-            }
-        }
-        fclose(f);
-    }
-#endif
+    char name[64];
+    /* CPUID's brand string on x86_64; the registry's name on Windows/arm64, hw.model on the BSDs, /proc/cpuinfo on
+     * Linux (src/cpu.c, which reads it at start-up, before OpenBSD's sandbox would refuse the sysctl) */
+    snprintf(name, sizeof name, "%s", cpu_name());
     if (!name[0]) snprintf(name, sizeof name, "<unknown>");
     char raw[160];
     snprintf(raw, sizeof raw, "%dx %s", logical_processors(), name);

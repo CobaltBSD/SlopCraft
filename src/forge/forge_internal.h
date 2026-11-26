@@ -15,11 +15,13 @@ extern JNIEnv *fj_env;
 
 /* --- forge_jvm.c: finding, loading and starting a JVM without linking against one ----------------------------- */
 
-/* Looks for a Java home holding a JVM library: setting (from slopcraft-forge.txt) first, then $JAVA_HOME, then
- * <root>/tools/jdk-*, then the usual system locations. Fills home and lib; returns 0 when there is no Java. */
+/* Looks for a Java 8 home holding a JVM library: setting (from slopcraft-forge.txt) first, then $JAVA_HOME, then
+ * <root>/tools/jdk*, then the usual system locations; a home of any other Java is passed over. Fills home and lib;
+ * returns 0 when there is no Java 8. */
 int fj_find_java(const char *setting, const char *root, char *home, size_t n, char *lib, size_t ln);
 
-/* dlopen/LoadLibrary the JVM library and JNI_CreateJavaVM. Returns 0 with a message in err on failure. game_dir
+/* dlopen/LoadLibrary the JVM library and JNI_CreateJavaVM. Returns 0 with a message in err on failure, and on a
+ * JVM that is not Java 8, which is refused before it is created. game_dir
  * (may be NULL) is the game directory: log4j's files go under <game_dir>/logs, as the launcher's working directory
  * puts vanilla's and Forge's (slopcraft.forge.LogConfig), not into whatever directory the game was started from. */
 int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts,
@@ -40,7 +42,7 @@ int forge_bridge_install(JNIEnv *env);
 extern int (*g_forge_bridge_install)(JNIEnv *env);
 /* --- forge_ext.c: the features shared with the Lua API (channels, the session, ...); called by the bridge install */
 void forge_ext_install(JNIEnv *env);
-/* --- forge_sim.c: the entities a Forge mod's classes simulate (slopcraft.forge.Sim); called by the bridge install */
+/* --- forge_sim.inc (included by forge_bridge.c): the entities a Forge mod's classes simulate (slopcraft.forge.Sim); called by the bridge install */
 void forge_sim_install(JNIEnv *env);
 /* and the state it keeps names by: forge_ext.c's Engine.entityInt / entityFloat ask it first (1 when it knew key) */
 struct Entity;

@@ -29,7 +29,7 @@ for f in -Wl,-z,wxneeded -Wl,-z,nobtcfi; do
 	if $cc "$src" -o "$bin" $f > /dev/null 2>&1; then
 		flags="$flags $f"
 	else
-		echo "make forge: this linker does not take $f; leaving it out" >&2
+		echo "make: this linker does not take $f; leaving it out" >&2
 	fi
 done
 rm -f "$src" "$bin"
@@ -41,10 +41,10 @@ case "$flags" in
 	mp=`df -P "$dir" 2>/dev/null | awk 'NR == 2 { print $NF }'`
 	if [ -n "$mp" ] && ! mount | awk -v mp="$mp" '$3 == mp' | grep -q wxallowed; then
 		{
-			echo "make forge: $exe is linked wxneeded for the JVM, and $dir is on $mp, which is not mounted wxallowed:"
+			echo "make: $exe is linked wxneeded for the JVM, and $dir is on $mp, which is not mounted wxallowed:"
 			echo "  OpenBSD will refuse to run it there (\"W^X binary outside wxallowed mountpoint\"). Either add"
 			echo "  wxallowed to $mp's options in /etc/fstab and remount it, or keep the SlopCraft folder on a file"
-			echo "  system that has it (/usr/local does by default). The build without the Forge layer (make) needs neither."
+			echo "  system that has it (/usr/local does by default). A build without the Forge layer (make FORGE=no) needs neither."
 		} >&2
 	fi
 	;;

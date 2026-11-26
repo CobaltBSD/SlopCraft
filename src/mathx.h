@@ -58,8 +58,34 @@ static inline int64_t floor_l(double v) { int64_t i = (int64_t)v; return v < (do
 static inline double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-float mh_sin(float v);  /* MathHelper.sin lookup table (matches vanilla precision) */
+/* MathHelper.ceil: (int)v, one up when v was above it. For every v in int range it is (int)ceil(v), without the libm
+ * call ceil is on baseline x86_64 (a few per cent of a mob tick: the collision walk and the material tests) */
+#ifndef SC_MATH_OUTOFLINE
+static inline int ceil_i(double v) { int i = (int)v; return v > i ? i + 1 : i; }
+#else
+#define ceil_i(v) ((int)ceil(v))
+#endif
+/* MathHelper.sin / cos: the 65536-entry table (matches vanilla precision). Inline - they are called per entity, per
+ * particle and per worldgen feature - over mathx.c's table, which is filled before main where the compiler can arrange
+ * it; the test stays for a compiler that cannot. The names are macros over the inline forms, so a call compiles to
+ * the table read and the address of mh_sin is still mathx.c's out-of-line function. */
+extern float g_mh_sin_table[65536];
+extern int g_mh_sin_ready;
+void mh_sin_init(void);
+static inline float mh_sin_inl(float v) {
+    if (!g_mh_sin_ready) mh_sin_init();
+    return g_mh_sin_table[(int)(v * 10430.378f) & 0xFFFF];
+}
+static inline float mh_cos_inl(float v) {
+    if (!g_mh_sin_ready) mh_sin_init();
+    return g_mh_sin_table[(int)(v * 10430.378f + 16384.0f) & 0xFFFF];
+}
+float mh_sin(float v);
 float mh_cos(float v);
+#ifndef SC_MATH_OUTOFLINE   /* (-DSC_MATH_OUTOFLINE: the calls as they were, for measuring; the same results) */
+#define mh_sin(v) mh_sin_inl(v)
+#define mh_cos(v) mh_cos_inl(v)
+#endif
 /* MathHelper.atan2 (y, x): the 257-entry arcsine table with fastInvSqrt and a cubic correction, which differs from
  * libm's atan2 in the low bits; the entity yaws and pitches vanilla computes go through this one */
 double mh_atan2(double y, double x);
@@ -82,5 +108,36 @@ double  jr_next_gaussian(JRandom *r);
 float   jr_float_diff(JRandom *r);
 double  jr_double_diff(JRandom *r);
 int32_t jr_int_diff(JRandom *r, int32_t bound);
+/* the draws every Random user makes, inline (one 48-bit LCG step each), under the same names as macros as mh_sin's
+ * are; mathx.c keeps the out-of-line functions, which are these */
+static inline int32_t jr_next_inl(JRandom *r, int bits) {
+    r->seed = (int64_t)(((uint64_t)r->seed * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1));
+    return (int32_t)((uint64_t)r->seed >> (48 - bits));
+}
+static inline int32_t jr_next_int_n_inl(JRandom *r, int32_t bound) {
+    if (bound <= 0) return 0;
+    if ((bound & -bound) == bound) return (int32_t)(((int64_t)bound * (int64_t)jr_next_inl(r, 31)) >> 31);
+    int32_t bits, val;
+    do {
+        bits = jr_next_inl(r, 31);
+        val = bits % bound;
+    } while ((int32_t)((uint32_t)bits - (uint32_t)val + (uint32_t)(bound - 1)) < 0);
+    return val;
+}
+static inline float jr_next_float_inl(JRandom *r) { return (float)jr_next_inl(r, 24) / (float)(1 << 24); }
+static inline double jr_next_double_inl(JRandom *r) {
+    /* Random.nextDouble: ((long)next(26) << 27) + next(27), the 26 bits first (C leaves the operands of + in either
+     * order, Java does not) */
+    int64_t hi = (int64_t)jr_next_inl(r, 26) << 27;
+    return (double)(hi + jr_next_inl(r, 27)) * (1.0 / (double)(1LL << 53));
+}
+#ifndef SC_MATH_OUTOFLINE
+#define jr_next(r, bits) jr_next_inl(r, bits)
+#define jr_next_int(r) jr_next_inl(r, 32)
+#define jr_next_int_n(r, bound) jr_next_int_n_inl(r, bound)
+#define jr_next_bool(r) (jr_next_inl(r, 1) != 0)
+#define jr_next_float(r) jr_next_float_inl(r)
+#define jr_next_double(r) jr_next_double_inl(r)
+#endif
 
 #endif

@@ -1,4 +1,4 @@
-/* Coppercraft - the Forge half of the pair of sample mods (the other is docs/examples/mods/coppercraft, in Lua).
+/* Coppercraft - the Forge half of the pair of example mods (the other is docs/examples/mods/coppercraft, in Lua).
  *
  * Unlike hellomod, which deliberately touches no net.minecraft class, this one is an ordinary Forge 1.12.2 mod:
  * it registers items, a block, an entity, a dimension and a GUI handler, through the same RegistryEvent.Register

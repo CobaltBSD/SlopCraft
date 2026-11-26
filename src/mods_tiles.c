@@ -32,7 +32,7 @@
 
 /* tileentity.c's World.tickableTileEntities order, in a tree that has it (weak: the order is the record list's
  * otherwise) */
-void tile_order_assign(World *w, Nbt *t, int x, int y, int z) __attribute__((weak));
+void tile_order_assign(World *w, Nbt *t, int x, int y, int z) SC_WEAK;
 
 static int tile_record_ticks(World *w, const Nbt *t);
 static void tile_tick_at(World *w, int x, int y, int z);
@@ -107,8 +107,6 @@ static int provider_of_id(const char *id) {
     for (int i = 0; i < g_id_count; i++) if (!strcmp(g_ids[i].id, id)) return g_ids[i].provider;
     return -1;
 }
-
-int mods_tile_state_provider(BState s);
 
 /* the provider of a record: by its id, or - for one made since the last save, which has none yet - by its block */
 static int provider_of_record(World *w, const Nbt *t) {

@@ -223,8 +223,6 @@ static double t_y_offset(Entity *e) {
     return isnan(r) ? (orig(e)->y_offset ? orig(e)->y_offset(e) : 0.0) : r;
 }
 
-void entity_update_passenger_default(Entity *vehicle, Entity *passenger);   /* entity.c */
-
 static void t_update_passenger(Entity *e, Entity *passenger) {
     if (isnan(sim_call(e, SV_UPDATE_PASSENGER, passenger ? passenger->id : -1, 0, 0, 0, 0, 0, NULL))) {
         if (orig(e)->update_passenger) orig(e)->update_passenger(e, passenger);

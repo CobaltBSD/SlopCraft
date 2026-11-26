@@ -8,23 +8,19 @@
  *   structure block (TileEntityStructure): name, author, metadata, posX/Y/Z (-32..32), sizeX/Y/Z (0..32), rotation,
  *     mirror, mode (also the block state), ignoreEntities, powered, showair, showboundingbox, integrity (0..1), seed.
  *     Done / SAVE / LOAD / DETECT = "MC|Struct" actions 1..4.
- * In single player the handlers run here directly against the world (EntityPlayer.canUseCommandBlock: creative +
- * commands allowed); on a server the vanilla payloads are sent. Structure template saving / loading / size detection
- * is delegated to g_structure_block_action (gui.h). */
+ * The screens always send the vanilla payloads, single player too (it runs over the loopback). The server's handlers
+ * for them are here as well (command_block_apply, command_minecart_apply, structure_block_apply, with
+ * EntityPlayer.canUseCommandBlock: creative + commands allowed) and run against the server's world. Structure
+ * template saving / loading / size detection is delegated to g_structure_block_action (gui.h). */
 #include "gui.h"
 #include "gui_screens.h"
 #include "net.h"
 #include "commands.h"
 #include "entity.h"
 #include "tile_tick.h"
-#include <ctype.h>
-#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-
-Nbt *nbt_clone(const Nbt *t);                              /* item.c */
-void nbt_remove(Nbt *c, const char *name);                 /* nbt.c */
 
 #ifndef KEY_NUMPADENTER
 #define KEY_NUMPADENTER 156                                /* LWJGL KEY_NUMPADENTER */
@@ -61,7 +57,6 @@ typedef struct {
     int mode, conditional, automatic;
     char last_output[1024];    /* unformatted LastOutput, "" = none */
     int loaded;                /* updateGui ran (the tile data arrived) */
-    int first_init;
 } CmdData;
 
 /* reads the tile / entity into the screen state (the client-side logic after the server's update packet) */
@@ -159,9 +154,9 @@ static void cmd_init(Screen *s, Game *g) {
     d->output.enabled = 0;
     textfield_set(&d->output, "-");
     for (int i = 0; i < d->buttons.n; i++) if (d->buttons.b[i].id != 1) d->buttons.b[i].enabled = 0;
-    /* updateGui runs when the server's SPacketUpdateTileEntity 2 arrives (gui_command_block_updated); a world
-     * nobody serves (a test's own) has its data already. A re-init after a resize starts empty again, like vanilla */
-    if (d->first_init) { d->first_init = 0; if (!net_active()) cmd_update_gui(d, g); }
+    /* updateGui runs when the server's SPacketUpdateTileEntity 2 arrives (gui_command_block_updated). A re-init
+     * after a resize starts empty again, like vanilla */
+    (void)g;
 }
 
 static void cmd_tick(Screen *s, Game *g) {
@@ -191,9 +186,6 @@ static void cmd_draw(Screen *s, Game *g, int mx, int my, float partial) {
     }
     bl_draw(&d->buttons, mx, my);
 }
-
-/* the chat line of a handler, for the local player of a world nobody serves */
-static void game_reply(void *ctx, const char *text) { game_chat((Game *)ctx, "%s", text); }
 
 /* EntityPlayer.canUseCommandBlock for a player of a world the caller owns: creative and permission level 2, which
  * the caller has already decided (a server's op level, single player's allowCommands) */
@@ -250,11 +242,6 @@ void command_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z, 
     if (command[0]) reply(ctx, i18n_fmt("advMode.setCommand.success", command));
 }
 
-static void cmd_apply_block(CmdData *d, Game *g) {
-    command_block_apply(g->world, g->player, g->world && g->world->info.allow_commands, d->x, d->y, d->z, d->command.text,
-                        d->track_output, d->mode, d->conditional, d->automatic, game_reply, g);
-}
-
 /* the vanilla server's MC|AdvCmd handler for a command block minecart: the cart's CommandBlockBaseLogic gets the new
  * command and trackOutput (and loses LastOutput when tracking is off), in place */
 void command_minecart_apply(World *w, Player *p, int perm_ok, int entity_id, const char *command, int track_output,
@@ -268,11 +255,6 @@ void command_minecart_apply(World *w, Player *p, int perm_ok, int entity_id, con
     nbt_set_int(t, TAG_BYTE, "TrackOutput", track_output);
     if (!track_output) nbt_remove(t, "LastOutput");
     reply(ctx, i18n_fmt("advMode.setCommand.success", command));
-}
-
-static void cmd_apply_minecart(CmdData *d, Game *g) {
-    command_minecart_apply(g->world, g->player, g->world && g->world->info.allow_commands, d->entity_id, d->command.text,
-                           d->track_output, game_reply, g);
 }
 
 static void cmd_send_block_payload(CmdData *d) {   /* CPacketCustomPayload "MC|AutoCmd" */
@@ -297,13 +279,9 @@ static void cmd_action(Screen *s, Game *g, int id) {
         game_display_screen(g, NULL);
         return;
     case 0:
-        if (d->minecart) {
-            if (net_active()) net_send_command_minecart(d->entity_id, d->command.text, d->track_output);
-            else cmd_apply_minecart(d, g);
-        } else {
-            if (net_active()) cmd_send_block_payload(d);
-            else cmd_apply_block(d, g);
-        }
+        /* to the server, single player's included: command_block_apply / command_minecart_apply are its handlers */
+        if (d->minecart) net_send_command_minecart(d->entity_id, d->command.text, d->track_output);
+        else cmd_send_block_payload(d);
         game_display_screen(g, NULL);
         return;
     case 4: d->track_output = !d->track_output; cmd_update_output(d); return;
@@ -343,10 +321,11 @@ static void cmd_mouse_down(Screen *s, Game *g, int x, int y, int button) {
 
 static void generic_free(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass COMMAND_BLOCK_CLASS = {"GuiCommandBlock", cmd_init, cmd_draw, cmd_tick, cmd_key, cmd_mouse_down,
-                                                NULL, NULL, NULL, generic_free, 1, NULL};
-static const ScreenClass COMMAND_MINECART_CLASS = {"GuiEditCommandBlockMinecart", cmd_init, cmd_draw, cmd_tick, cmd_key,
-                                                   cmd_mouse_down, NULL, NULL, NULL, generic_free, 1, NULL};
+static const ScreenClass COMMAND_BLOCK_CLASS = {.name = "GuiCommandBlock", .init = cmd_init, .draw = cmd_draw,
+    .tick = cmd_tick, .key = cmd_key, .mouse_down = cmd_mouse_down, .close = generic_free, .pauses_game = 1};
+static const ScreenClass COMMAND_MINECART_CLASS = {.name = "GuiEditCommandBlockMinecart", .init = cmd_init,
+    .draw = cmd_draw, .tick = cmd_tick, .key = cmd_key, .mouse_down = cmd_mouse_down, .close = generic_free,
+    .pauses_game = 1};
 
 /* NetHandlerPlayClient.handleUpdateTileEntity: a command block's packet with GuiCommandBlock open runs updateGui */
 void gui_command_block_updated(Game *g, int x, int y, int z) {
@@ -360,7 +339,6 @@ Screen *screen_command_block(int x, int y, int z) {
     CmdData *d = xcalloc(1, sizeof *d);
     d->x = x; d->y = y; d->z = z;
     d->mode = MODE_REDSTONE;
-    d->first_init = 1;
     d->tc.has_target_block = 1;
     return screen_new(&COMMAND_BLOCK_CLASS, d);
 }
@@ -474,7 +452,8 @@ static void struct_write(const StructTile *st, Nbt *t) {
 
 static void struct_read(StructTile *st, Game *g, int x, int y, int z) { struct_read_w(st, g->world, x, y, z); }
 
-/* TileEntityStructure.setMode: the block state follows the mode (flag 2) */
+/* TileEntityStructure.setMode: the block state follows the mode (flag 2). The server's, from MC|Struct: the screen's
+ * mode button and Cancel leave the client's copy of the block alone. */
 static void struct_set_block_mode_w(World *w, int x, int y, int z, int mode) {
     if (!w) return;
     int id;
@@ -497,11 +476,6 @@ static void struct_set_block_mode_w(World *w, int x, int y, int z, int mode) {
     }
 }
 
-static void struct_set_block_mode(Game *g, int x, int y, int z, int mode) {
-    if (net_active()) return;   /* on a server this only changes the client copy of the block */
-    struct_set_block_mode_w(g->world, x, y, z, mode);
-}
-
 /* DecimalFormat("0.0###") */
 static void format_integrity(float v, char *out, size_t n) {
     snprintf(out, n, "%.4f", (double)v);
@@ -509,28 +483,11 @@ static void format_integrity(float v, char *out, size_t n) {
     while (l > 0 && out[l - 1] == '0' && l >= 2 && out[l - 2] != '.') out[--l] = 0;
 }
 
-static int parse_java_int(const char *s, int *out) {   /* Integer.parseInt */
-    if (!*s) return 0;
-    const char *p = s;
-    if (*p == '-' || *p == '+') p++;
-    if (!*p) return 0;
-    for (const char *q = p; *q; q++) if (!isdigit((unsigned char)*q)) return 0;
-    errno = 0;
-    long long v = strtoll(s, NULL, 10);
-    if (errno || v < INT_MIN || v > INT_MAX) return 0;
-    *out = (int)v;
-    return 1;
-}
-static int parse_coordinate(const char *s) { int v; return parse_java_int(s, &v) ? v : 0; }
+static int parse_coordinate(const char *s) { int v; return java_parse_int(s, &v) ? v : 0; }   /* Integer.parseInt */
 
 static int64_t parse_seed(const char *s) {            /* Long.valueOf, 0 on error */
-    const char *p = s;
-    if (*p == '-' || *p == '+') p++;
-    if (!*p) return 0;
-    for (const char *q = p; *q; q++) if (!isdigit((unsigned char)*q)) return 0;
-    errno = 0;
-    long long v = strtoll(s, NULL, 10);
-    return errno ? 0 : (int64_t)v;
+    long long v;
+    return java_parse_long_range(s, LLONG_MIN, LLONG_MAX, &v) ? (int64_t)v : 0;
 }
 
 static float parse_integrity(const char *s) {         /* Float.valueOf, 1.0 on error */
@@ -654,8 +611,9 @@ static void struct_tick(Screen *s, Game *g) {
     for (int i = 0; i < F_COUNT; i++) textfield_tick(&d->f[i]);
 }
 
-/* sendToServer(action): the MC|Struct payload, or the integrated server's handler in single player */
-static int struct_send(StructData *d, Game *g, int action) {
+/* sendToServer(action): the MC|Struct payload (structure_block_apply is the server's handler, single player's
+ * included) */
+static int struct_send(StructData *d, int action) {
     int pos[3], size[3];
     for (int i = 0; i < 3; i++) {
         pos[i] = parse_coordinate(d->f[F_POSX + i].text);
@@ -663,30 +621,23 @@ static int struct_send(StructData *d, Game *g, int action) {
     }
     float integrity = parse_integrity(d->f[F_INTEGRITY].text);
     int64_t seed = parse_seed(d->f[F_SEED].text);
-    if (net_active()) {
-        Buf b = {0};
-        pw_i32(&b, d->x); pw_i32(&b, d->y); pw_i32(&b, d->z);   /* writeCoordinates */
-        pw_u8(&b, action);
-        pw_string(&b, MODE_NAMES[d->tile.mode]);
-        pw_string(&b, d->f[F_NAME].text);
-        for (int i = 0; i < 3; i++) pw_i32(&b, pos[i]);
-        for (int i = 0; i < 3; i++) pw_i32(&b, size[i]);
-        pw_string(&b, MIRROR_NAMES[d->tile.mirror]);
-        pw_string(&b, ROT_NAMES[d->tile.rotation]);
-        pw_string(&b, d->f[F_DATA].text);
-        pw_bool(&b, d->tile.ignore_entities);
-        pw_bool(&b, d->tile.show_air);
-        pw_bool(&b, d->tile.show_bb);
-        pw_f32(&b, integrity);
-        pw_varlong(&b, seed);
-        net_send_custom_payload("MC|Struct", b.data, b.len);
-        buf_free(&b);
-        return 1;
-    }
-    structure_block_apply(g->world, g->player, g->world && g->world->info.allow_commands, d->x, d->y, d->z, action,
-                          MODE_NAMES[d->tile.mode], d->f[F_NAME].text, pos, size, MIRROR_NAMES[d->tile.mirror],
-                          ROT_NAMES[d->tile.rotation], d->f[F_DATA].text, d->tile.ignore_entities, d->tile.show_air,
-                          d->tile.show_bb, integrity, seed, game_reply, g);
+    Buf b = {0};
+    pw_i32(&b, d->x); pw_i32(&b, d->y); pw_i32(&b, d->z);   /* writeCoordinates */
+    pw_u8(&b, action);
+    pw_string(&b, MODE_NAMES[d->tile.mode]);
+    pw_string(&b, d->f[F_NAME].text);
+    for (int i = 0; i < 3; i++) pw_i32(&b, pos[i]);
+    for (int i = 0; i < 3; i++) pw_i32(&b, size[i]);
+    pw_string(&b, MIRROR_NAMES[d->tile.mirror]);
+    pw_string(&b, ROT_NAMES[d->tile.rotation]);
+    pw_string(&b, d->f[F_DATA].text);
+    pw_bool(&b, d->tile.ignore_entities);
+    pw_bool(&b, d->tile.show_air);
+    pw_bool(&b, d->tile.show_bb);
+    pw_f32(&b, integrity);
+    pw_varlong(&b, seed);
+    net_send_custom_payload("MC|Struct", b.data, b.len);
+    buf_free(&b);
     return 1;
 }
 
@@ -729,8 +680,7 @@ void structure_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z
     mark_tile_dirty(w, x, z);
 }
 
-static void struct_restore(StructData *d, Game *g) {   /* Cancel: the tile gets its original live values back */
-    struct_set_block_mode(g, d->x, d->y, d->z, d->initial.mode);
+static void struct_restore(StructData *d) {   /* Cancel: the tile gets its original live values back */
     d->tile = d->initial;
 }
 
@@ -739,20 +689,19 @@ static void struct_action(Screen *s, Game *g, int id) {
     Button *b = bl_find(&d->buttons, id);
     if (!b || !b->enabled) return;
     switch (id) {
-    case 1: struct_restore(d, g); game_display_screen(g, NULL); return;
-    case 0: if (struct_send(d, g, 1)) game_display_screen(g, NULL); return;
-    case 9: if (d->tile.mode == SM_SAVE) { struct_send(d, g, 2); game_display_screen(g, NULL); } return;
-    case 10: if (d->tile.mode == SM_LOAD) { struct_send(d, g, 3); game_display_screen(g, NULL); } return;
+    case 1: struct_restore(d); game_display_screen(g, NULL); return;
+    case 0: if (struct_send(d, 1)) game_display_screen(g, NULL); return;
+    case 9: if (d->tile.mode == SM_SAVE) { struct_send(d, 2); game_display_screen(g, NULL); } return;
+    case 10: if (d->tile.mode == SM_LOAD) { struct_send(d, 3); game_display_screen(g, NULL); } return;
     case 11: case 12: case 13: case 14:
         d->tile.rotation = id == 11 ? 0 : id == 12 ? 1 : id == 13 ? 2 : 3;
         struct_update_rotation(d);
         return;
     case 18:   /* nextMode: SAVE -> LOAD -> CORNER -> DATA -> SAVE */
         d->tile.mode = (d->tile.mode + 1) % 4;
-        struct_set_block_mode(g, d->x, d->y, d->z, d->tile.mode);
         struct_update_mode(d);
         return;
-    case 19: if (d->tile.mode == SM_SAVE) { struct_send(d, g, 4); game_display_screen(g, NULL); } return;
+    case 19: if (d->tile.mode == SM_SAVE) { struct_send(d, 4); game_display_screen(g, NULL); } return;
     case 20: d->tile.ignore_entities = !d->tile.ignore_entities; struct_update_buttons(d); return;
     case 22: d->tile.show_air = !d->tile.show_air; struct_update_buttons(d); return;
     case 23: d->tile.show_bb = !d->tile.show_bb; struct_update_buttons(d); return;
@@ -838,8 +787,8 @@ static void struct_draw(Screen *s, Game *g, int mx, int my, float partial) {
 }
 
 /* doesGuiPauseGame = false */
-static const ScreenClass STRUCTURE_CLASS = {"GuiEditStructure", struct_init, struct_draw, struct_tick, struct_key,
-                                            struct_mouse_down, NULL, NULL, NULL, generic_free, 0, NULL};
+static const ScreenClass STRUCTURE_CLASS = {.name = "GuiEditStructure", .init = struct_init, .draw = struct_draw,
+    .tick = struct_tick, .key = struct_key, .mouse_down = struct_mouse_down, .close = generic_free, .pauses_game = 0};
 
 Screen *screen_structure_block(int x, int y, int z) {
     Game *g = &g_game;

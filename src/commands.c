@@ -30,10 +30,11 @@
 #include "events.h"
 #include "particles.h"
 #include "scoreboard.h"
+#include "container.h"
+#include "server_internal.h"
+#include "tile_tick.h"
+#include "entity_internal.h"
 #include <setjmp.h>
-void sv_send_title(ServerPlayer *sp, int action, const char *json, int fade_in, int stay, int fade_out);   /* server_send.c */
-const char *item_translation_key(const ItemStack *s);                                                     /* item.c */
-int sv_player_in_world(const ServerPlayer *sp, const World *w);                                           /* server_players.c */
 #include <math.h>
 #include <ctype.h>
 #include <stdarg.h>
@@ -46,54 +47,15 @@ int sv_player_in_world(const ServerPlayer *sp, const World *w);                 
 #include <dirent.h>
 #include <sys/stat.h>
 
-/* entry points of other modules that are not in their public headers (the project convention is a local
- * prototype, see crafting.c / dispense.c) */
-Nbt *tile_get(World *w, int x, int y, int z);            /* tileentity.c */
-Nbt *tile_get_or_create(World *w, int x, int y, int z);  /* tileentity.c */
-void tile_fill_loot(World *w, int x, int y, int z, Entity *player);   /* tileentity.c: TileEntityLockableLoot.fillWithLoot */
-Nbt *nbt_clone(const Nbt *t);                             /* item.c */
-void nbt_remove(Nbt *c, const char *name);                /* entity.c */
-int  potion_is_instant(int p);                            /* potion.c */
-int  potion_id_by_name(const char *n);                    /* potion.c */
-int  potion_lookup(const char *n, int *id);               /* potion.c */
-void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out); /* gui.c */
-void hud_set_default_title_times(void);                                                              /* gui.c */
-void hud_set_overlay_message(Game *g, const char *msg, int animate_color);                          /* gui.c */
-
 #define SECT "\xC2\xA7"
 #define MAX_ARGS 256
 #define MAX_SEL 4096
 
 /* ================================================================== 1. Java helpers */
+/* (Integer.parseInt / Long.parseLong, String.split counts and java.util.UUID are util.c's) */
 
-/* Integer.parseInt / Long.parseLong: optional sign, at least one digit, nothing else, in range */
-static int java_parse_long(const char *s, long long lo, long long hi, long long *out) {
-    const char *p = s;
-    int neg = 0;
-    if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
-    if (!*p) return 0;
-    unsigned long long v = 0;
-    for (; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
-        if (v > (ULLONG_MAX - 9) / 10) return 0;
-        v = v * 10 + (unsigned)(*p - '0');
-        if (v > (unsigned long long)LLONG_MAX + 1ULL) return 0;
-    }
-    long long r;
-    if (neg) { if (v > (unsigned long long)LLONG_MAX + 1ULL) return 0; r = v == (unsigned long long)LLONG_MAX + 1ULL ? LLONG_MIN : -(long long)v; }
-    else { if (v > (unsigned long long)LLONG_MAX) return 0; r = (long long)v; }
-    if (r < lo || r > hi) return 0;
-    *out = r;
-    return 1;
-}
-static int java_parse_int(const char *s, int *out) {
-    long long v;
-    if (!java_parse_long(s, INT_MIN, INT_MAX, &v)) return 0;
-    *out = (int)v;
-    return 1;
-}
 /* MathHelper.getInt(String, default) */
-static int mh_get_int(const char *s, int def) { int v; return s && java_parse_int(s, &v) ? v : def; }
+static int mh_get_int_str(const char *s, int def) { int v; return s && java_parse_int(s, &v) ? v : def; }
 
 /* Double.parseDouble: trims chars <= ' ', accepts NaN / Infinity, decimal with exponent and an f/F/d/D suffix */
 static int java_parse_double(const char *s, double *out) {
@@ -176,57 +138,6 @@ static char *java_fp_string(double d, int is_float, char *out, size_t n) {
     }
     snprintf(out, n, "%s", buf);
     return out;
-}
-
-/* UUID.toString */
-static void uuid_string(int64_t most, int64_t least, char *out, size_t n) {
-    uint64_t m = (uint64_t)most, l = (uint64_t)least;
-    snprintf(out, n, "%08x-%04x-%04x-%04x-%012llx", (unsigned)(m >> 32), (unsigned)(m >> 16 & 0xFFFF), (unsigned)(m & 0xFFFF),
-             (unsigned)(l >> 48), (unsigned long long)(l & 0xFFFFFFFFFFFFULL));
-}
-
-/* String.split("-") component count (trailing empty strings removed) */
-static int java_split_count(const char *s, char sep) {
-    if (!*s) return 1;
-    int n = 1;
-    for (const char *p = s; *p; p++) if (*p == sep) n++;
-    const char *p = s + strlen(s);        /* end of the last part */
-    while (n > 0) {
-        const char *q = p;
-        while (q > s && q[-1] != sep) q--;
-        if (q != p) break;                /* last part is not empty */
-        n--;
-        if (q == s) break;
-        p = q - 1;
-    }
-    return n;
-}
-
-/* UUID.fromString (Java 8): five '-' separated hex components, each Long.decode("0x" + c) */
-static int uuid_parse(const char *s, int64_t *most, int64_t *least) {
-    uint64_t c[5];
-    int n = 0;
-    const char *p = s;
-    while (n < 5) {
-        const char *q = strchr(p, '-');
-        size_t len = q ? (size_t)(q - p) : strlen(p);
-        if (len == 0 || len > 16) return 0;
-        uint64_t v = 0;
-        for (size_t i = 0; i < len; i++) {
-            int ch = tolower((unsigned char)p[i]);
-            int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1;
-            if (d < 0) return 0;
-            v = v << 4 | (uint64_t)d;
-        }
-        if (len == 16 && (v >> 63)) return 0;   /* Long.decode overflow */
-        c[n++] = v;
-        if (!q) break;
-        p = q + 1;
-    }
-    if (n != 5 || java_split_count(s, '-') != 5) return 0;
-    *most = (int64_t)((c[0] << 32) | ((c[1] & 0xFFFF) << 16) | (c[2] & 0xFFFF));
-    *least = (int64_t)(((c[3] & 0xFFFF) << 48) | (c[4] & 0xFFFFFFFFFFFFULL));
-    return 1;
 }
 
 /* MathHelper.wrapDegrees(int) / (double) */
@@ -352,11 +263,11 @@ static Nbt *sp_type(const char *s) {
     if (n > 1 && n < (int)sizeof body) { memcpy(body, s, (size_t)n - 1); body[n - 1] = 0; } else body[0] = 0;
     const char *b = body[0] == '+' ? body + 1 : body;
     if (last == 'f' && m_decimal(s, n - 1, 0)) { Nbt *t = nbt_of(TAG_FLOAT); t->v.d = (float)strtod(body, NULL); return t; }
-    if (last == 'b' && m_integer(s, n - 1) && java_parse_long(b, -128, 127, &v)) { Nbt *t = nbt_of(TAG_BYTE); t->v.i = v; return t; }
-    if (last == 'l' && m_integer(s, n - 1) && java_parse_long(b, LLONG_MIN, LLONG_MAX, &v)) { Nbt *t = nbt_of(TAG_LONG); t->v.i = v; return t; }
-    if (last == 's' && m_integer(s, n - 1) && java_parse_long(b, -32768, 32767, &v)) { Nbt *t = nbt_of(TAG_SHORT); t->v.i = v; return t; }
+    if (last == 'b' && m_integer(s, n - 1) && java_parse_long_range(b, -128, 127, &v)) { Nbt *t = nbt_of(TAG_BYTE); t->v.i = v; return t; }
+    if (last == 'l' && m_integer(s, n - 1) && java_parse_long_range(b, LLONG_MIN, LLONG_MAX, &v)) { Nbt *t = nbt_of(TAG_LONG); t->v.i = v; return t; }
+    if (last == 's' && m_integer(s, n - 1) && java_parse_long_range(b, -32768, 32767, &v)) { Nbt *t = nbt_of(TAG_SHORT); t->v.i = v; return t; }
     if (m_integer(s, n)) {
-        if (java_parse_long(s[0] == '+' ? s + 1 : s, INT_MIN, INT_MAX, &v)) { Nbt *t = nbt_of(TAG_INT); t->v.i = v; return t; }
+        if (java_parse_long_range(s[0] == '+' ? s + 1 : s, INT_MIN, INT_MAX, &v)) { Nbt *t = nbt_of(TAG_INT); t->v.i = v; return t; }
     } else if (last == 'd' && m_decimal(s, n - 1, 0)) { Nbt *t = nbt_of(TAG_DOUBLE); t->v.d = strtod(body, NULL); return t; }
     else if (m_decimal(s, n, 1)) { Nbt *t = nbt_of(TAG_DOUBLE); t->v.d = strtod(s, NULL); return t; }
     else if (str_ieq(s, "true")) { Nbt *t = nbt_of(TAG_BYTE); t->v.i = 1; return t; }
@@ -571,33 +482,6 @@ char *commands_nbt_to_string(const Nbt *t, char *out, int len) {
     return out;
 }
 
-/* ---- NBTBase.equals ---- */
-static int nbt_equal(const Nbt *a, const Nbt *b) {
-    if (!a || !b) return a == b;
-    if (a->type != b->type) return 0;
-    switch (a->type) {
-    case TAG_BYTE: case TAG_SHORT: case TAG_INT: case TAG_LONG: return a->v.i == b->v.i;
-    case TAG_FLOAT: return (float)a->v.d == (float)b->v.d;
-    case TAG_DOUBLE: return a->v.d == b->v.d;
-    case TAG_STRING: return !strcmp(a->str ? a->str : "", b->str ? b->str : "");
-    case TAG_BYTE_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->bytes, b->bytes, (size_t)a->count));
-    case TAG_INT_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->ints, b->ints, sizeof(int32_t) * (size_t)a->count));
-    case TAG_LONG_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->longs, b->longs, sizeof(int64_t) * (size_t)a->count));
-    case TAG_LIST:
-        if (a->count != b->count || (a->count && a->list_type != b->list_type)) return 0;
-        for (int i = 0; i < a->count; i++) if (!nbt_equal(a->children[i], b->children[i])) return 0;
-        return 1;
-    case TAG_COMPOUND:
-        if (a->count != b->count) return 0;
-        for (int i = 0; i < a->count; i++) {
-            const Nbt *o = a->children[i]->name ? nbt_get(b, a->children[i]->name) : NULL;
-            if (!o || !nbt_equal(a->children[i], o)) return 0;
-        }
-        return 1;
-    default: return 1;
-    }
-}
-
 /* ---- NBTTagCompound.merge ---- */
 static void nbt_merge_vanilla(Nbt *dst, const Nbt *src) {
     for (int i = 0; i < src->count; i++) {
@@ -686,16 +570,17 @@ static int g_last_stats[ST_COUNT];
 /* stands in for the fresh java.util.Random instances of CommandWeather, CommandSpreadPlayers and CommandHelp */
 static JRandom g_cmd_rand;
 
-/* rotating buffers for formatted arguments (Object... error / message arguments are strings here) */
-static char g_ring[96][128];
-static int g_ring_i;
+/* rotating buffers for formatted arguments (Object... error / message arguments are strings here); per thread, as
+ * commands run on the server thread while the client formats its own */
+static SC_THREAD_LOCAL char g_ring[96][128];
+static SC_THREAD_LOCAL unsigned g_ring_i;
 static char *ring(void) { return g_ring[g_ring_i++ % 96]; }
 static const char *S_int(long long v) { char *b = ring(); snprintf(b, 128, "%lld", v); return b; }
 static const char *S_dbl(double v) { return java_fp_string(v, 0, ring(), 128); }
 static const char *S_fmt(const char *fmt, double v) { char *b = ring(); snprintf(b, 128, fmt, v); return b; }
 
 #ifdef __GNUC__
-#define NORETURN __attribute__((noreturn))
+#define NORETURN SC_NORETURN
 #else
 #define NORETURN
 #endif
@@ -971,8 +856,10 @@ static const char *ent_name(const Entity *e) {
     snprintf(b, 128, "%s", v);
     return b;
 }
+/* Entity.getDisplayName as the message argument it becomes: the team-formatted name (entity_display_name) */
+static const char *ent_display(Entity *e) { char *b = ring(); entity_display_name(e, b, 128); return b; }
 /* Entity.getCachedUniqueIdString */
-static const char *ent_uuid(const Entity *e) { char *b = ring(); uuid_string(e->uuid_most, e->uuid_least, b, 128); return b; }
+static const char *ent_uuid(const Entity *e) { char *b = ring(); uuid_format(e->uuid_most, e->uuid_least, b); return b; }
 
 /* ItemStack.getTextComponent: "[" + getDisplayName() + "]" in the rarity colour (EnumRarity: white, yellow, aqua,
  * light purple), the name italic when the stack has a display name. A white, unnamed stack is written without codes
@@ -1010,8 +897,10 @@ static void notify(X *x, int flags, const char *key, int n, ...) {
     /* ServerCommandManager.notifyListener: every *other* operator connected to the server sees the same gray
      * italic chat.type.admin line. Nothing runs here in single player - g_server.running is only set once a world
      * is shared to LAN or the dedicated server is up. */
-    /* the sender's sendCommandFeedback(): MinecraftServer's is the rule, RConConsoleSource's is always true */
-    int op_feedback = s->rcon ? 1 : rule_bool(s->w, "sendCommandFeedback");
+    /* the sender's sendCommandFeedback(): a player's and MinecraftServer's are the rule, RConConsoleSource's is always
+     * true, and every other sender's its own - a command block's commandBlockOutput, an /execute wrapper's flag, a
+     * function's false (they used to tell the operators everything whenever the rule was on) */
+    int op_feedback = s->rcon ? 1 : s->is_player || s->is_console ? rule_bool(s->w, "sendCommandFeedback") : s->broadcast;
     if (g_server.running && op_feedback) {
         ServerPlayer *from = s->entity ? sv_player_of(s->entity) : NULL;
         char line[1200];
@@ -1081,7 +970,7 @@ static int p_int_b(X *x, const char *s, int lo, int hi) {
 }
 static long long p_long_b(X *x, const char *s, long long lo, long long hi) {
     long long v;
-    if (!java_parse_long(s, LLONG_MIN, LLONG_MAX, &v)) xfail(x, "commands.generic.num.invalid", 1, s);
+    if (!java_parse_long_range(s, LLONG_MIN, LLONG_MAX, &v)) xfail(x, "commands.generic.num.invalid", 1, s);
     if (v < lo) xfail(x, "commands.generic.num.tooSmall", 2, S_int(v), S_int(lo));
     if (v > hi) xfail(x, "commands.generic.num.tooBig", 2, S_int(v), S_int(hi));
     return v;
@@ -1379,7 +1268,7 @@ static const char *sm_get(const SelMap *m, const char *k) {
     return NULL;
 }
 static int sm_has(const SelMap *m, const char *k) { return sm_get(m, k) != NULL; }
-static int sm_int(const SelMap *m, const char *k, int def) { const char *v = sm_get(m, k); return v ? mh_get_int(v, def) : def; }
+static int sm_int(const SelMap *m, const char *k, int def) { const char *v = sm_get(m, k); return v ? mh_get_int_str(v, def) : def; }
 
 static const char *const SEL_ARGS[] = {"r", "rm", "l", "lm", "x", "y", "z", "dx", "dy", "dz", "rx", "rxm", "ry", "rym",
                                        "c", "m", "team", "name", "type", "tag", NULL};
@@ -1501,7 +1390,7 @@ static int sel_pred(const SelPred *p, Entity *e) {
         if (strncmp(k, "score_", 6) || strlen(k) <= 6) continue;
         char obj[64];
         snprintf(obj, sizeof obj, "%s", k + 6);
-        int want = mh_get_int(p->m->val[i], 1), is_min = 0;
+        int want = mh_get_int_str(p->m->val[i], 1), is_min = 0;
         size_t ol = strlen(obj);
         if (ol > 4 && !strcmp(obj + ol - 4, "_min")) { is_min = 1; obj[ol - 4] = 0; }
         SbObjective *o = sb_objective(obj);
@@ -1598,9 +1487,9 @@ static int sel_match(X *x, const char *str, int cls, Entity **out, int max) {
     World *w = s->w;
     int bp[3] = {sm_int(&m, "x", s->bx), sm_int(&m, "y", s->by), sm_int(&m, "z", s->bz)};
     Vec3d vec = s->pos;
-    if (sm_has(&m, "x")) vec.x = mh_get_int(sm_get(&m, "x"), floor_i(s->pos.x)) + 0.5;
-    if (sm_has(&m, "y")) vec.y = mh_get_int(sm_get(&m, "y"), floor_i(s->pos.y));
-    if (sm_has(&m, "z")) vec.z = mh_get_int(sm_get(&m, "z"), floor_i(s->pos.z)) + 0.5;
+    if (sm_has(&m, "x")) vec.x = mh_get_int_str(sm_get(&m, "x"), floor_i(s->pos.x)) + 0.5;
+    if (sm_has(&m, "y")) vec.y = mh_get_int_str(sm_get(&m, "y"), floor_i(s->pos.y));
+    if (sm_has(&m, "z")) vec.z = mh_get_int_str(sm_get(&m, "z"), floor_i(s->pos.z)) + 0.5;
 
     SelPred p;
     memset(&p, 0, sizeof p);
@@ -1752,28 +1641,29 @@ static Entity *player_by_name(Sender *s, const char *name) {
     return p && str_ieq(name, player_name()) ? &p->e : NULL;
 }
 
-/* server_send.c: the two one-player effect packets the commands below need (server_internal.h is the server's
- * own header, so the prototypes are repeated here, as the rest of this file repeats them) */
-void sv_send_particles(ServerPlayer *sp, int type, int long_distance, double x, double y, double z,
-                       float ox, float oy, float oz, float speed, int count, const int *args, int nargs);
-void sv_send_custom_sound(ServerPlayer *sp, const char *name, int category, double x, double y, double z,
-                          float vol, float pitch);
-void sv_player_set_game_type(ServerPlayer *sp, int gt);   /* EntityPlayerMP.setGameType */
-void sv_world_particles(World *w, ServerPlayer *only, int type, int long_distance, double x, double y, double z, int count,
-                        double dx, double dy, double dz, double speed, int param);   /* server_send.c */
-
 /* the connection to send a one-player effect over, or NULL for the local client (which plays it itself) */
 static ServerPlayer *served_player(Player *p) {
     if (!g_server.running || !p) return NULL;
     ServerPlayer *sp = sv_player_of(&p->e);
     return sp && sp->c ? sp : NULL;
 }
-static Entity *entity_by_uuid(World *w, int64_t most, int64_t least) {
-    for (int i = 0; i < world_entity_count(w); i++) {
+static Entity *entity_by_uuid_in(World *w, int64_t most, int64_t least) {
+    for (int i = 0; w && i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
         if (e->uuid_most == most && e->uuid_least == least && !e->isDead) return e;
     }
     return NULL;
+}
+/* MinecraftServer.getEntityFromUuid / PlayerList.getPlayerByUUID: every world the server has, in order (a username
+ * selector run_line swaps for each match's UUID may have matched in another dimension); without a server, the
+ * sender's world */
+static Entity *entity_by_uuid(World *w, int64_t most, int64_t least) {
+    if (g_server.running)
+        for (int i = 0; i < SV_MAX_WORLDS; i++) {
+            Entity *e = entity_by_uuid_in(g_server.worlds[i], most, least);
+            if (e) return e;
+        }
+    return entity_by_uuid_in(w, most, least);
 }
 
 /* getCommandSenderAsPlayer */
@@ -1786,7 +1676,7 @@ static Player *sender_player(X *x) {
 static Player *get_player(X *x, const char *s) {
     Entity *e = sel_one(x, s, CLS_PLAYER);
     int64_t mo, le;
-    if (!e && uuid_parse(s, &mo, &le)) { Entity *u = entity_by_uuid(x->s->w, mo, le); if (is_player(u)) e = u; }
+    if (!e && uuid_parse_java(s, &mo, &le)) { Entity *u = entity_by_uuid(x->s->w, mo, le); if (is_player(u)) e = u; }
     if (!e) e = player_by_name(x->s, s);
     if (!e) xfail(x, "commands.generic.player.notFound", 1, s);
     return e->player;
@@ -1798,7 +1688,7 @@ static Entity *get_entity(X *x, const char *s, int cls) {
     if (!e) e = player_by_name(x->s, s);
     if (!e) {
         int64_t mo, le;
-        if (uuid_parse(s, &mo, &le)) e = entity_by_uuid(x->s->w, mo, le);
+        if (uuid_parse_java(s, &mo, &le)) e = entity_by_uuid(x->s->w, mo, le);
         else if (java_split_count(s, '-') == 5) xfail(x, "commands.generic.entity.invalidUuid", 1, s);
     }
     if (!e || !cls_ok(e, cls)) xfail(x, "commands.generic.entity.notFound", 1, s);
@@ -1865,7 +1755,6 @@ static void mark_tile_dirty(World *w, int x, int z) {
     if (c) c->is_modified = 1;
 }
 /* TileEntity.readFromNBT: the compound's content becomes `src` (id kept, x/y/z forced) */
-void tile_spawner_mark_read(Nbt *t);   /* tileentity.c */
 static void tile_read_nbt(World *w, Nbt *te, const Nbt *src, int x, int y, int z) {
     char id[96];
     snprintf(id, sizeof id, "%s", nbt_string(te, "id", ""));
@@ -2370,7 +2259,7 @@ static void tc_entity_name(Entity *e, char *out, size_t n) {
 static TC *tc_entity_hover(Entity *e) {
     char name[256], uuid[64];
     tc_entity_name(e, name, sizeof name);
-    uuid_string(e->uuid_most, e->uuid_least, uuid, sizeof uuid);
+    uuid_format(e->uuid_most, e->uuid_least, uuid);
     SB b = {0};
     sb_put(&b, "{name:");
     tc_quote_nbt(&b, name);
@@ -2589,7 +2478,6 @@ static char *nb_component(const char *json, X *process_as) {
     return out;
 }
 
-Nbt *game_profile_normalize(const Nbt *o, const char *name);   /* tileentity.c: NBTUtil.readGameProfileFromNBT + write */
 static const int BEACON_EFFECTS[6] = {1, 3, 11, 8, 5, 10};    /* TileEntityBeacon.VALID_EFFECTS */
 
 /* returns a new compound; *known is 0 for a tile entity this does not model (copied as stored) */
@@ -3046,15 +2934,18 @@ static void c_clone(X *x, int argc, char **argv) {
         world_set_state(w, tes[i].x, tes[i].y, tes[i].z, tes[i].s, 2);
     }
     for (int i = total - 1; i >= 0; i--) world_notify_neighbors(w, all[i].x, all[i].y, all[i].z, bs_block(all[i].s), 0);
-    /* getPendingBlockUpdates(src) -> scheduleBlockUpdate at the destination */
-    int tc = w->tick_count;
-    ScheduledTick *ticks = tc ? xmalloc(sizeof(ScheduledTick) * (size_t)tc) : NULL;
-    if (tc) memcpy(ticks, w->ticks, sizeof(ScheduledTick) * (size_t)tc);
+    /* getPendingBlockUpdates(src) -> scheduleBlockUpdate at the destination, in the list's order: the TreeSet's
+     * (NextTickListEntry.compareTo), then this tick's batch - the order they get their new tickEntryIDs in, which
+     * decides the order of two that come due in the same tick with the same priority */
+    ScheduledTick *ticks;
+    /* getPendingBlockUpdates' own test is exclusive of maxX and maxZ (a vanilla quirk: the last column of the source
+     * box keeps its ticks to itself), then isVecInside */
+    int tc = world_pending_ticks_in(w, src.minX, src.minZ, src.maxX, src.maxZ, &ticks);
     for (int i = 0; i < tc; i++) {
         ScheduledTick *t = &ticks[i];
-        if (t->x < src.minX || t->x > src.maxX || t->y < src.minY || t->y > src.maxY || t->z < src.minZ || t->z > src.maxZ) continue;
-        world_schedule_update(w, t->x + off[0], t->y + off[1], t->z + off[2], block_by_id(t->block_id),
-                              (int)(t->time - w->info.total_time), t->priority);
+        if (t->y < src.minY || t->y > src.maxY) continue;
+        world_schedule_block_update(w, t->x + off[0], t->y + off[1], t->z + off[2], block_by_id(t->block_id),
+                                    (int)(t->time - w->info.total_time), t->priority);
     }
     free(ticks);
     for (int i = 0; i < nt; i++) nbt_free(tes[i].nbt);
@@ -3154,7 +3045,10 @@ void commands_profiler_end(void) {
     g_prof_section[g_prof_cut[g_prof_depth]] = 0;
 }
 
-void commands_profiler_end_start(const char *name) { commands_profiler_end(); commands_profiler_start(name); }
+long long commands_profiler_ns(const char *path) {
+    for (int i = 0; i < g_prof_n; i++) if (!strcmp(g_prof[i].path, path)) return (long long)g_prof[i].ns;
+    return -1;
+}
 
 typedef struct { char name[160]; double use, total; } ProfResult;
 static int64_t prof_get(const char *path) {
@@ -3439,15 +3333,15 @@ static Nbt *entity_nbt(Entity *e) { return commands_entity_to_nbt(e, 1); }
 static void c_entitydata(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.entitydata.usage");
     Entity *e = get_entity(x, argv[0], CLS_ENTITY);
-    if (is_player(e)) xfail(x, "commands.entitydata.noPlayers", 1, ent_name(e));
+    if (is_player(e)) xfail(x, "commands.entitydata.noPlayers", 1, ent_display(e));   /* getDisplayName */
     Nbt *cur = entity_nbt(e);
     char *text = build_string(argc, argv, 1);
     char err[256];
     Nbt *tag = commands_parse_snbt(text, err, sizeof err);
     free(text);
     if (!tag) { nbt_free(cur); xfail(x, "commands.entitydata.tagError", 1, err); }
-    nbt_remove(tag, "UUIDMost");   /* the entity keeps its UUID */
-    nbt_remove(tag, "UUIDLeast");
+    /* the tag is merged as it is: setUniqueId(old) only touches the field, and readFromNBT(merged) takes a UUIDMost /
+     * UUIDLeast the tag brought - /entitydata can change an entity's UUID */
     Nbt *merged = nbt_clone(cur);
     nbt_merge_vanilla(merged, tag);
     nbt_free(tag);
@@ -3483,6 +3377,7 @@ static void c_execute(X *x, int argc, char **argv) {
     char *cmd = build_string(argc, argv, n);
     Sender sub = *x->s;
     sub.entity = e;
+    if (e->world) sub.w = e->world;                /* CommandSenderWrapper.getEntityWorld: the entity's world */
     sub.is_player = 0;
     sub.pos.x = d; sub.pos.y = d2; sub.pos.z = d3;
     sub.bx = floor_i(d); sub.by = floor_i(d2); sub.bz = floor_i(d3);
@@ -3501,6 +3396,14 @@ static void c_execute(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandFill ---- */
+/* p_state_pred with its CommandException caught in *y (0), for a caller with things to free before rethrowing it */
+static int try_state_pred(X *x, X *y, const Block *b, const char *spec, StatePred *out) {
+    y->s = x->s; y->cmd = x->cmd; y->internal = 0; y->usage = 0;
+    if (setjmp(y->jb)) return 0;
+    p_state_pred(y, b, spec, out);
+    return 1;
+}
+
 static void c_fill(X *x, int argc, char **argv) {
     if (argc < 7) xusage(x, "commands.fill.usage");
     Sender *s = x->s;
@@ -3531,10 +3434,13 @@ static void c_fill(X *x, int argc, char **argv) {
     const char *mode = argc >= 9 ? argv[8] : NULL;
     const Block *rblk = NULL;
     StatePred rpred;
-    int has_rpred = 0;
+    /* the predicate is converted where vanilla's loop converts it: at the first block of the replaced kind (the ||
+     * after getBlock() != block), so a bad one fails only when the area holds such a block, and an area without one
+     * ends in commands.fill.failed ("No blocks filled"). 0 not converted yet, 1 converted, -1 none given. */
+    int has_rpred = -1;
     if (mode && !strcmp(mode, "replace") && !block_has_te(blk) && argc > 9) {
-        rblk = p_block(x, argv[9]);
-        if (argc > 10 && strcmp(argv[10], "-1") && strcmp(argv[10], "*")) { p_state_pred(x, rblk, argv[10], &rpred); has_rpred = 1; }
+        rblk = p_block(x, argv[9]);   /* the first thing the loop's first block does, before anything is changed */
+        if (argc > 10 && strcmp(argv[10], "-1") && strcmp(argv[10], "*")) has_rpred = 0;
     }
     int (*changed)[3] = xmalloc(sizeof(int[3]) * (size_t)vol);
     int nc = 0, n = 0;
@@ -3555,7 +3461,13 @@ static void c_fill(X *x, int argc, char **argv) {
                         if (!world_is_air(w, xx, y, z)) continue;
                     } else if (rblk) {
                         BState cur = world_get_state(w, xx, y, z);
-                        if (bs_block(cur) != rblk || (has_rpred && !state_pred_ok(&rpred, cur))) continue;
+                        if (bs_block(cur) != rblk) continue;
+                        if (has_rpred == 0) {
+                            X y2;
+                            if (!try_state_pred(x, &y2, rblk, argv[10], &rpred)) { free(changed); nbt_free(tag); xrethrow(x, &y2); }
+                            has_rpred = 1;
+                        }
+                        if (has_rpred == 1 && !state_pred_ok(&rpred, cur)) continue;
                     }
                 }
                 clear_inventory(w, xx, y, z);
@@ -3833,11 +3745,12 @@ static void c_gamerule(X *x, int argc, char **argv) {
 static Entity *drop_from_player(Player *p, ItemStack st, int no_delay) {
     Entity *e = &p->e;
     JRandom *r = &e->rand;
-    Entity *it = entity_spawn_item(e->world, e->posX, e->posY - 0.3 + (double)entity_get_eye_height(e), e->posZ, st);
+    Entity *it = entity_spawn_item(e->world, e->posX, e->posY - (double)0.3f + (double)entity_get_eye_height(e), e->posZ, st);
     if (!it) return NULL;
     float f = 0.3f;
-    float ys = sinf(e->rotationYaw * 0.017453292f), yc = cosf(e->rotationYaw * 0.017453292f);
-    float ps = sinf(e->rotationPitch * 0.017453292f), pc = cosf(e->rotationPitch * 0.017453292f);
+    /* MathHelper.sin / cos, the lookup table, as EntityPlayer.dropItem has them */
+    float ys = mh_sin(e->rotationYaw * 0.017453292f), yc = mh_cos(e->rotationYaw * 0.017453292f);
+    float ps = mh_sin(e->rotationPitch * 0.017453292f), pc = mh_cos(e->rotationPitch * 0.017453292f);
     it->motionX = -ys * pc * f;
     it->motionZ = yc * pc * f;
     it->motionY = -ps * f + 0.1f;
@@ -3945,8 +3858,12 @@ static void kill_entity(Entity *e) {                                  /* onKillC
 }
 static void c_kill(X *x, int argc, char **argv) {
     Entity *e = argc == 0 ? &sender_player(x)->e : get_entity(x, argv[0], CLS_ENTITY);
+    /* getDisplayName, not getName - read before the kill, which here takes a dead entity off its team at once
+     * (sb_entity_removed from entity_set_dead), where vanilla's Scoreboard.removeEntity waits until the entity leaves
+     * the world at the end of the tick and the message still has the team's colours */
+    const char *shown = ent_display(e);
     kill_entity(e);
-    notify(x, 0, "commands.kill.successful", 1, ent_name(e));
+    notify(x, 0, "commands.kill.successful", 1, shown);
 }
 
 /* ---- CommandLocate ---- */
@@ -4221,8 +4138,8 @@ static void c_recipe(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.recipe.usage");
     int give = str_ieq(argv[0], "give"), take = str_ieq(argv[0], "take");
     if (!give && !take) xusage(x, "commands.recipe.usage");
-    Entity *l[4];
-    int n = sel_match(x, argv[1], CLS_PLAYER, l, 4);
+    Entity *l[SERVER_MAX_PLAYERS + 1];   /* every player getPlayers matches (it was the first four) */
+    int n = sel_match(x, argv[1], CLS_PLAYER, l, SERVER_MAX_PLAYERS + 1);
     if (n <= 0) { l[0] = &get_player(x, argv[1])->e; n = 1; }
     if (argc < 3) xinternal(x);                                    /* stringArray[2]: ArrayIndexOutOfBounds */
     crafting_init();
@@ -4407,8 +4324,6 @@ static void c_replaceitem(X *x, int argc, char **argv) {
              * hand - and TileEntityFurnace.update's "cookTime == totalCookTime" then never comes true, so the
              * furnace burned fuel for ever and smelted nothing. */
             if (slot == 0 && !strcmp(nbt_string(te, "id", ""), "minecraft:furnace")) {
-                int st_item_equal(const ItemStack *a, const ItemStack *b);       /* gui_inventory.c */
-                int stack_tags_equal(const ItemStack *a, const ItemStack *b);    /* item.c */
                 ItemStack old[3] = {{0}};
                 tile_items_load(te, old, 3);
                 if (!(st_item_equal(&old[0], &st) && stack_tags_equal(&old[0], &st))) {
@@ -5453,9 +5368,17 @@ static void c_testforblock(X *x, int argc, char **argv) {
     notify(x, 0, "commands.testforblock.success", 3, S_int(p[0]), S_int(p[1]), S_int(p[2]));
 }
 
+/* the overworld's WorldInfo, which the other dimensions' DerivedWorldInfo read and whose setters they ignore:
+ * CommandTime's setWorldTime over every world, CommandWeather's and CommandToggleDownfall's worlds[0] */
+static WorldInfo *base_world_info(X *x) {
+    World *w = server_overworld();
+    if (!w) w = x->s->w->derived_from ? x->s->w->derived_from : x->s->w;
+    return &w->info;
+}
+
 /* ---- CommandTime ---- */
 static void c_time(X *x, int argc, char **argv) {
-    WorldInfo *in = &x->s->w->info;
+    WorldInfo *in = base_world_info(x);
     if (argc > 1) {
         if (!strcmp(argv[0], "set")) {
             int n = !strcmp(argv[1], "day") ? 1000 : !strcmp(argv[1], "night") ? 13000 : p_int_b(x, argv[1], 0, INT_MAX);
@@ -5543,16 +5466,15 @@ static void c_title(X *x, int argc, char **argv) {
 
 /* ---- CommandToggleDownfall / CommandWeather ---- */
 static void c_toggledownfall(X *x, int argc, char **argv) {
-    WorldInfo *in = &x->s->w->info;
+    WorldInfo *in = base_world_info(x);
     in->raining = !in->raining;
     notify(x, 0, "commands.downfall.success", 0);
 }
 static void c_weather(X *x, int argc, char **argv) {
     if (argc < 1 || argc > 2) xusage(x, "commands.weather.usage");
-    World *w = x->s->w;
     int n = (300 + jr_next_int_n(&g_cmd_rand, 600)) * 20;   /* (300 + new Random().nextInt(600)) * 20 */
     if (argc >= 2) n = p_int_b(x, argv[1], 1, 1000000) * 20;
-    WorldInfo *in = &w->info;
+    WorldInfo *in = base_world_info(x);
     if (str_ieq(argv[0], "clear")) {
         in->clear_weather_time = n; in->rain_time = 0; in->thunder_time = 0; in->raining = 0; in->thundering = 0;
         notify(x, 0, "commands.weather.clear", 0);
@@ -6339,9 +6261,6 @@ void cmdx_say(void *xp, const char *style, const char *key, int n, ...) {
     say_tr(x->s, style ? style : "", key, n, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
 }
 void cmdx_say_raw(void *xp, const char *text) { say_raw(((X *)xp)->s, text); }
-Game *cmdx_game(void *xp) { return ((X *)xp)->s->g; }
-World *cmdx_world(void *xp) { return ((X *)xp)->s->w; }
-int cmdx_perm(void *xp) { return ((X *)xp)->s->perm; }
 const char *cmdx_sender_name(void *xp) { return sender_name(((X *)xp)->s); }
 void cmdx_complete(void *cp, const char *const *v, int n) { comp_match(cp, v, n, 0); }
 
@@ -6411,7 +6330,7 @@ static int run_line(Sender *s, const char *line) {
         char *orig = args[uidx];
         char uuid[64];
         for (int i = 0; i < k; i++) {
-            uuid_string(list[i]->uuid_most, list[i]->uuid_least, uuid, sizeof uuid);
+            uuid_format(list[i]->uuid_most, list[i]->uuid_least, uuid);
             args[uidx] = uuid;
             if (try_exec(s, c, nargs, args)) n++;
         }

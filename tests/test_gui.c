@@ -31,7 +31,6 @@
 #include "../src/textures.h"
 #include "../src/platform.h"
 #include "../src/maps.h"         /* [forgegui5] screen_book */
-#include "../src/gui_enchant.h"  /* screen_anvil, AnvilLogic */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -649,7 +648,22 @@ static void test_options(const char *dir) {
     CHECK("resourcePacks written with Gson escapes", txt && strstr(txt, "resourcePacks:[\"Faithful.zip\",\"a\\u003db\"]\n"), "");
     CHECK("modelPart lines last", txt && strstr(txt, "soundCategory_voice") < strstr(txt, "modelPart_cape:true") &&
           strstr(txt, "modelPart_hat:false\n"), "");
+    /* memprofile.h: SlopCraft's own line is written only when it was chosen, after everything vanilla writes, and
+     * read back; untouched, the file is what vanilla's saveOptions makes */
+    CHECK("no memory profile line while balanced", txt && !strstr(txt, "slopcraftMemoryProfile") && o.memory_profile == 1, "");
     free(txt);
+    o.memory_profile = 2;
+    options_save(&o, path);
+    txt = (char *)file_read(path, &n);
+    CHECK("memory profile written last", txt && strstr(txt, "modelPart_hat:false") < strstr(txt, "\nslopcraftMemoryProfile:high"), "");
+    free(txt);
+    Options o2;
+    options_load(&o2, path);
+    CHECK("memory profile read back", o2.memory_profile == 2, "%d", o2.memory_profile);
+    CHECK("memory profile is not a vanilla key", !options_set(&o2, "slopcraftMemoryProfile", "low") && o2.memory_profile == 0,
+          "%d", o2.memory_profile);
+    options_set(&o2, "slopcraftMemoryProfile", "fast");   /* not a profile: balanced */
+    CHECK("an unknown memory profile is balanced", o2.memory_profile == 1, "%d", o2.memory_profile);
     remove(path);
 }
 
@@ -1058,6 +1072,33 @@ static int po_find(const ScreenButton *sb, int n, int id) {
     return -1;
 }
 
+/* GuiVideoSettings.initGui: in normal mode the bottom row is vanilla's one 200-wide Done at height - 27; SlopCraft's
+ * own settings are the Config of the Mods screen's "SlopCraft" entry, picked when that screen is come back to */
+static void test_video_settings_vanilla(void) {
+    Game *g = &g_game;
+    Screen *was = g->screen;
+    ScreenButton sb[MAX_SCREEN_BUTTONS];
+    Screen *s = screen_video_settings_back(NULL);
+    g->screen = s;
+    game_resize(g, 640, 480);
+    int n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    CHECK("video settings: Done alone, 200 wide, centred", n == 1 && sb[0].id == 200 && sb[0].w == 200 &&
+          sb[0].x == s->width / 2 - 100 && sb[0].y == s->height - 27, "%d buttons, first id %d at %d,%d %d wide", n,
+          n ? sb[0].id : -1, n ? sb[0].x : 0, n ? sb[0].y : 0, n ? sb[0].w : 0);
+    s->cls->close(s, g);
+    free(s);
+    s = screen_mod_list_back();
+    g->screen = s;
+    game_resize(g, 640, 480);
+    n = screen_buttons_get(s, sb, MAX_SCREEN_BUTTONS);
+    int config = po_find(sb, n, 20);
+    CHECK("mods screen: SlopCraft's entry picked, its Config enabled", config >= 0 && sb[config].visible && sb[config].enabled,
+          "config button %d", config);
+    s->cls->close(s, g);
+    free(s);
+    g->screen = was;
+}
+
 static void test_book_buttons(void) {
     Game *g = &g_game;
     Screen *was = g->screen;
@@ -1280,32 +1321,52 @@ static void test_press_over_field(void) {
     g->screen = was;
 }
 
-/* GuiRepair.mouseClicked: super.mouseClicked (GuiContainer's: the loop, the slots) before nameField.mouseClicked */
-typedef struct { int x, y, z; ItemStack slots[3]; AnvilLogic logic; TextField field; } AnvilPrefix;
-
+/* GuiRepair.mouseClicked: super.mouseClicked (GuiContainer's: the loop, the slots) before nameField.mouseClicked - on
+ * the GuiRepair net_gui.c opens over the server's anvil window (SPacketOpenWindow "minecraft:anvil"; single player
+ * is such a window too), with the connection in play over a pipe nobody answers */
 static void test_anvil_field_order(void) {
     Game *g = &g_game;
     Screen *was = g->screen;
     World *old_world = g->world, *w = calloc(1, sizeof *w);
     w->is_remote = 1;
     g->world = w;
-    Screen *s = screen_anvil(g, 0, 64, 0);
-    CHECK("anvil: the screen made", s != NULL, "%p", (void *)s);
-    if (!s) { g->world = old_world; free(w); return; }
-    g->screen = s;
-    game_resize(g, 640, 480);
-    ContainerScreen *cs = s->data;
-    AnvilPrefix *a = cs->ext;
-    a->field.focused = 0;
-    po_reset();
-    po_field = &a->field;
-    game_screen_mouse_down(g, a->field.x + 4, a->field.y + 4, MOUSE_LEFT);
-    CHECK("anvil: the loop ran before the name field took the press", po_mod_presses == 1 && po_focus_in_loop == 0 && a->field.focused,
-          "%d loops, focus in it %d, after %d", po_mod_presses, po_focus_in_loop, a->field.focused);
-    po_field = NULL;
-    g->screen = NULL;
-    s->cls->close(s, g);
-    free(s);
+    NetPipe *pipe = net_pipe_new();
+    NetConn srv;
+    memset(&srv, 0, sizeof srv);
+    net_conn_init_pipe(&g_net.conn, pipe, 0);
+    net_conn_init_pipe(&srv, pipe, 1);
+    NetState old_state = g_net.state;
+    Game *old_net_game = g_net.game;
+    int old_window = g_net.window_id;
+    g_net.state = NET_PLAY;
+    g_net.game = g;
+    g_net.window_id = 7;
+    if (!net_container_screen_factory) net_gui_init();
+    Screen *s = net_container_screen_factory(g, 7, "minecraft:anvil", "Repair & Name", 3);
+    CHECK("anvil: the server window's GuiRepair made", s != NULL && !strcmp(s->cls->name, "GuiRepair"), "%s",
+          s ? s->cls->name : "(none)");
+    if (s) {
+        g->screen = s;
+        game_resize(g, 640, 480);
+        TextField *field = net_gui_anvil_field();
+        field->focused = 0;
+        po_reset();
+        po_field = field;
+        game_screen_mouse_down(g, field->x + 4, field->y + 4, MOUSE_LEFT);
+        CHECK("anvil: the loop ran before the name field took the press", po_mod_presses == 1 && po_focus_in_loop == 0 && field->focused,
+              "%d loops, focus in it %d, after %d", po_mod_presses, po_focus_in_loop, field->focused);
+        po_field = NULL;
+        g->screen = NULL;
+        s->cls->close(s, g);   /* CPacketCloseWindow into the pipe */
+        free(s);
+    }
+    g_net.close_suppress = 0;
+    g_net.window_id = old_window;
+    g_net.game = old_net_game;
+    g_net.state = old_state;
+    net_conn_close(&g_net.conn);
+    net_conn_close(&srv);
+    memset(&g_net.conn, 0, sizeof g_net.conn);
     g->screen = was;
     g->world = old_world;
     free(w->entities);
@@ -1353,6 +1414,7 @@ int main(int argc, char **argv) {
         {
             int (*hook)(Game *, int, int, int, int, float) = g_forge_screen_event_hook;
             g_forge_screen_event_hook = press_order_hook;
+            test_video_settings_vanilla();
             test_book_buttons();
             test_book_components();
             test_press_over_field();

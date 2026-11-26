@@ -6,11 +6,13 @@
  * Every message goes through game_chat() with the vanilla translation keys; errors are red ("\xC2\xA7" "c"),
  * usage errors are wrapped in commands.generic.usage exactly like CommandHandler.tryExecute.
  *
- * Integration (game.c):
- *   startup (once, after i18n/blocks/items are ready)   : commands_init();
- *   game_run_command, after the net_active() branch     : commands_execute(g, line[0] == '/' ? line + 1 : line);
- *   run_tick, integrated server part (after world_tick) : commands_tick(g);      (gamerule gameLoopFunction)
- *   gui_chat.c tab completion (optional replacement)     : n = commands_tab_complete(g, text_up_to_cursor, out, max);
+ * Integration: commands_init() once at startup (game.c, server_main.c, server_commands.c). Every player's command,
+ * the host's included, reaches the server as a chat packet: commands_execute_remote (server_play.c, and
+ * server_players.c for --exec and the scripts' "cmd", run as the owner at level 4). The console's, RCON's and the
+ * mods' run through commands_execute_console_in / _rcon / _in; the gameLoopFunction runs from the server's tick
+ * (commands_tick_server, server_net.c); tab completion is commands_tab_complete_remote (server_play.c), or
+ * commands_tab_complete_at in gui_chat.c where there is no connection at all. commands_execute and commands_tick are
+ * the tests' way in.
  */
 #ifndef SC_COMMANDS_H
 #define SC_COMMANDS_H
@@ -109,9 +111,6 @@ void cmdx_usage(void *x, const char *key);                             /* throw 
 void cmdx_notify(void *x, const char *key, int n, ...);                /* notifyCommandListener */
 void cmdx_say(void *x, const char *style, const char *key, int n, ...);/* sender.sendMessage(translation) */
 void cmdx_say_raw(void *x, const char *text);
-Game *cmdx_game(void *x);
-World *cmdx_world(void *x);
-int  cmdx_perm(void *x);
 const char *cmdx_sender_name(void *x);
 void cmdx_complete(void *c, const char *const *v, int n);              /* getListOfStringsMatchingLastWord */
 
@@ -134,7 +133,7 @@ char *commands_nbt_to_string(const Nbt *t, char *out, int len);
 void commands_profiler_tick_start(void);
 void commands_profiler_start(const char *name);
 void commands_profiler_end(void);
-void commands_profiler_end_start(const char *name);
+long long commands_profiler_ns(const char *path);   /* a section's nanoseconds so far ("root.levels.<world>.tick"), -1: none */
 
 /* commands.c */
 char *commands_book_page(Entity *player, const char *page);   /* one page through processComponent */

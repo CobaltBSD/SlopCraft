@@ -9,54 +9,10 @@
 #include "crafting.h"
 #include "tile_tick.h"
 #include "sc_thread.h"
+#include "lang.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-Nbt *nbt_clone(const Nbt *t);  /* item.c */
-
-/* local copies of entity.c's nbt_remove / UUID helpers: test_net links this file without the entity system */
-static void te_nbt_remove(Nbt *c, const char *name) {
-    if (!c || c->type != TAG_COMPOUND) return;
-    for (int i = 0; i < c->count; i++) {
-        if (c->children[i]->name && !strcmp(c->children[i]->name, name)) {
-            nbt_free(c->children[i]);
-            memmove(&c->children[i], &c->children[i + 1], sizeof(Nbt *) * (size_t)(c->count - i - 1));
-            c->count--;
-            return;
-        }
-    }
-}
-#define nbt_remove te_nbt_remove
-/* java.util.UUID.fromString (Java 8: five '-'-separated hex fields, Long.parseLong(field, 16) each) */
-static int te_uuid_parse(const char *s, int64_t *most, int64_t *least) {
-    uint64_t f[5];
-    const char *p = s;
-    for (int i = 0; i < 5; i++) {
-        int neg = 0;
-        if (*p == '+' || (*p == '-' && i == 0)) { neg = *p == '-'; p++; }
-        uint64_t v = 0;
-        int n = 0;
-        for (; *p && *p != '-'; p++, n++) {
-            int c = *p, d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-            if (d < 0 || n >= 16) return 0;
-            v = v * 16 + (uint64_t)d;
-        }
-        if (n == 0) return 0;
-        f[i] = neg ? (uint64_t)0 - v : v;
-        if (i < 4) { if (*p != '-') return 0; p++; }
-        else if (*p) return 0;
-    }
-    *most = (int64_t)((f[0] & 0xFFFFFFFFULL) << 32 | (f[1] & 0xFFFFULL) << 16 | (f[2] & 0xFFFFULL));
-    *least = (int64_t)((f[3] & 0xFFFFULL) << 48 | (f[4] & 0xFFFFFFFFFFFFULL));
-    return 1;
-}
-/* UUID.toString */
-static void te_uuid_format(int64_t most, int64_t least, char *out) {
-    uint64_t m = (uint64_t)most, l = (uint64_t)least;
-    sprintf(out, "%08x-%04x-%04x-%04x-%012llx", (unsigned)(m >> 32), (unsigned)((m >> 16) & 0xFFFF), (unsigned)(m & 0xFFFF),
-            (unsigned)(l >> 48), (unsigned long long)(l & 0xFFFFFFFFFFFFULL));
-}
 
 static const struct { int block; const char *id; int slots; } TE_TYPES[] = {
     {54, "minecraft:chest", 27}, {146, "minecraft:chest", 27}, {61, "minecraft:furnace", 3}, {62, "minecraft:furnace", 3},
@@ -191,7 +147,7 @@ Nbt *tile_get(World *w, int x, int y, int z) {
  * placed). On a remote world those edits and those reads hold this lock; it is recursive, so an edit may call
  * another (update_tile_entity -> tile_get_or_create). The server's worlds are never meshed and never take it. */
 static ScMutex g_client_te_lock;
-__attribute__((constructor)) static void client_te_lock_init(void) { sc_rmutex_init(&g_client_te_lock); }
+SC_CONSTRUCTOR static void client_te_lock_init(void) { sc_rmutex_init(&g_client_te_lock); }
 void tile_client_lock(World *w) { if (w && w->is_remote) sc_mutex_lock(&g_client_te_lock); }
 void tile_client_unlock(World *w) { if (w && w->is_remote) sc_mutex_unlock(&g_client_te_lock); }
 
@@ -280,7 +236,7 @@ void tile_put_back(World *w, int x, int y, int z, Nbt *t) {
     mark_chunk_modified(w, x, z);
 }
 
-void tile_spawner_defaults(Nbt *t, const char *entity);
+static void tile_spawner_defaults(Nbt *t, const char *entity);
 
 static Nbt *tile_get_or_create_unlocked(World *w, int x, int y, int z);
 
@@ -343,7 +299,7 @@ static Nbt *tile_get_or_create_unlocked(World *w, int x, int y, int z) {
 void tile_spawner_mark_new(Nbt *t) { if (t) t->list_type = (TagType)SPAWNER_NEW; }
 void tile_spawner_mark_read(Nbt *t) { if (t) t->list_type = (TagType)SPAWNER_READ; }
 
-void tile_spawner_defaults(Nbt *t, const char *entity) {
+static void tile_spawner_defaults(Nbt *t, const char *entity) {
     tile_spawner_mark_new(t);
     nbt_set_int(t, TAG_SHORT, "Delay", 20);
     nbt_set_int(t, TAG_SHORT, "MinSpawnDelay", 200);
@@ -437,8 +393,6 @@ void tile_fill_loot(World *w, int x, int y, int z, Entity *player) {
     float luck = player ? (float)entity_attribute(player, ATTR_LUCK) : 0.0f;   /* LootContext.Builder.withLuck */
     if (loot_fill_tile(w, t, slots, luck)) mark_dirty(w, x, z);
 }
-
-const char *i18n(const char *key);   /* gui.c: returns the key if missing */
 
 /* TileEntityLockable.getName for the default (unnamed) containers */
 static const char *default_container_key(const char *id, int double_chest) {
@@ -576,10 +530,9 @@ int tile_comparator_output(World *w, int x, int y, int z) {
 /* InventoryHelper.spawnItemStack: InventoryHelper's own static Random (new Random(), so seeded from the clock - not the
  * world's, whose sequence a broken chest must not move): an offset of 0.1..0.9 in the block, parts of 10..30 items, a
  * small Gaussian velocity. Takes ownership of st. */
-Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);   /* entity.c */
 void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st) {
-    static __thread JRandom r;
-    static __thread int ready;
+    static SC_THREAD_LOCAL JRandom r;
+    static SC_THREAD_LOCAL int ready;
     if (!ready) { jr_seed(&r, (int64_t)time(NULL) * 1000000007LL ^ (int64_t)clock() ^ INT64_C(0x2545F4914F6CDD1D)); ready = 1; }
     float fx = jr_next_float(&r) * 0.8f + 0.1f, fy = jr_next_float(&r) * 0.8f + 0.1f, fz = jr_next_float(&r) * 0.8f + 0.1f;
     while (st.count > 0) {
@@ -744,13 +697,13 @@ Nbt *game_profile_normalize(const Nbt *o, const char *name) {
     const Nbt *n = nbt_get(o, "Name"), *id = nbt_get(o, "Id");
     const char *nm = n && n->type == TAG_STRING ? (n->str ? n->str : "") : NULL;
     int64_t most = 0, least = 0;
-    int has_id = id && id->type == TAG_STRING && id->str && te_uuid_parse(id->str, &most, &least);
+    int has_id = id && id->type == TAG_STRING && id->str && uuid_parse_java(id->str, &most, &least);
     if (!has_id && str_blank(nm)) return NULL;
     Nbt *out = nbt_new(TAG_COMPOUND, name);
     if (nm && nm[0]) nbt_set_string(out, "Name", nm);
     if (has_id) {
         char buf[40];
-        te_uuid_format(most, least, buf);
+        uuid_format(most, least, buf);
         nbt_set_string(out, "Id", buf);
     }
     const Nbt *props = nbt_get(o, "Properties");

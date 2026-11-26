@@ -7,7 +7,7 @@
  * it to the clients, collides it, damages it, and owns its health, fire, air, potions and equipment - but its tick is
  * the Java object's onUpdate, and the engine's calls that vanilla makes virtual (attackEntityFrom, onDeath,
  * onDeathUpdate, knockBack, the sounds, canDespawn, getCanSpawnHere, processInitialInteract, updatePassenger...) are
- * the Java object's methods: src/forge/forge_sim.c puts trampolines in the type's EntityVT that come here, and a
+ * the Java object's methods: src/forge/forge_sim.inc puts trampolines in the type's EntityVT that come here, and a
  * mod's override calling super comes back to the engine's own (Entity, EntityLivingBase, EntityLiving).
  *
  * The object and its engine entity are kept in step around every call: sc_pull before (what the engine changed
@@ -45,7 +45,7 @@ public final class Sim {
         });
     }
 
-    /* flags for SimNative.entitySim (src/forge/forge_sim.c): what the class is, which the engine's type says too */
+    /* flags for SimNative.entitySim (src/forge/forge_sim.inc): what the class is, which the engine's type says too */
     static final int F_SIM = 1, F_LIVING = 2, F_MONSTER = 4, F_ANIMAL = 8, F_FLYING = 16, F_BOSS = 32, F_WATER = 64, F_FIRE = 128,
                      F_MULTIPART = 256, F_AGEABLE = 512;
 
@@ -280,7 +280,7 @@ public final class Sim {
         }
     }
 
-    /* ---- the engine's calls into a sim: forge_sim.c's trampolines */
+    /* ---- the engine's calls into a sim: forge_sim.inc's trampolines */
 
     private static Entity sim(int handle, int id, int dim, boolean remote) {
         World w = Peers.world(dim, remote);
@@ -357,7 +357,7 @@ public final class Sim {
     }
 
     /* the virtual calls: an op, the entity, up to three ints (entity ids, a potion, a hand), three doubles and a string
-     * (a damage type). The ops are forge_sim.c's SV_*. */
+     * (a damage type). The ops are forge_sim.inc's SV_*. */
     public static final int V_CAN_DESPAWN = 1, V_CAN_COLLIDE = 2, V_CAN_PUSH = 3, V_EYE_HEIGHT = 4, V_POTION_OK = 5, V_ATTRIBUTE = 6,
                      V_BREATHE = 7, V_IS_CHILD = 8, V_VOLUME = 9, V_PITCH = 10, V_XP = 11, V_SPAWN_HERE = 12, V_NOT_COLLIDING = 13,
                      V_MAX_IN_CHUNK = 14, V_INITIAL_SPAWN = 15, V_INVULNERABLE = 16, V_KNOCKBACK = 17, V_FALL = 18, V_DEATH = 19,

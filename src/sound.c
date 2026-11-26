@@ -22,6 +22,8 @@
 #include "world.h"
 #include "mathx.h"
 #include "ultrafps.h"   /* UltraFPS: sound channel count, decoded sound cache cap */
+#include "memprofile.h" /* the memory profile: the decoded sound cache cap (low) */
+#include "simd.h"       /* the mixer's output conversion */
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -168,6 +170,15 @@ static struct {
     uint32_t rng;
     Delayed delayed[64];
     int64_t play_ticks;   /* SoundManager.playTime */
+
+    /* the high memory profile's decode-ahead (pcm_ahead): every sound file of the registry, in its order, and how far
+     * along it the loader has been given work; NULL until the first tick that wants it */
+    Pcm **ahead;
+    int ahead_n, ahead_pos;
+    /* sound_cache_stats: plays of a non-streamed sound, the ones that found it still to be decoded, and the loader's
+     * decodes with the wall time they took */
+    int plays, cold_plays, decodes;
+    double decode_seconds;
 } S;
 
 /* ------------------------------------------------------------------------------------------------ */
@@ -520,7 +531,7 @@ static void stop_all_locked(void) {
     memset(S.delayed, 0, sizeof S.delayed);
 }
 
-static Pcm *pcm_get(const char *ns, const char *path) {
+static Pcm *pcm_find(const char *ns, const char *path) {
     char key[200];
     snprintf(key, sizeof key, "%s:%s", ns, path);
     Pcm *p = strmap_get(&S.pcm, key);
@@ -530,6 +541,11 @@ static Pcm *pcm_get(const char *ns, const char *path) {
         snprintf(p->path, sizeof p->path, "%s", path);
         strmap_put(&S.pcm, key, p);
     }
+    return p;
+}
+
+static Pcm *pcm_get(const char *ns, const char *path) {
+    Pcm *p = pcm_find(ns, path);
     static uint64_t use_clock;
     p->last_use = ++use_clock;
     return p;
@@ -550,15 +566,26 @@ static void pcm_enqueue(Pcm *p) {
     p->state = PCM_QUEUED;
 }
 
-static void pcm_trim(void) {
-    long long cap = ultra_sound_cache_bytes();
-    if (cap <= 0) return;
+/* the cap in force: UltraFPS "Sound Cache" or the low memory profile's (memprofile.h), the smaller when both */
+static long long pcm_cache_cap(void) {
+    long long u = ultra_sound_cache_bytes(), m = memp_sound_cache_bytes();
+    return u <= 0 ? m : m <= 0 ? u : u < m ? u : m;
+}
+
+/* the decoded sounds' bytes (lock held) */
+static long long pcm_total(void) {
     long long total = 0;
     for (uint32_t i = 0; i < S.pcm.cap; i++) {
         if (!S.pcm.keys[i]) continue;
         Pcm *p = S.pcm.vals[i];
         if (p->state == PCM_READY && p->data) total += (long long)p->frames * p->channels * 2;
     }
+    return total;
+}
+
+/* drops the least recently started sounds until the decoded ones come to `cap` bytes at most (lock held) */
+static void pcm_trim_to(long long cap) {
+    long long total = pcm_total();
     while (total > cap) {
         Pcm *lru = NULL;
         for (uint32_t i = 0; i < S.pcm.cap; i++) {
@@ -576,6 +603,58 @@ static void pcm_trim(void) {
         lru->data = NULL;
         lru->frames = 0;
         lru->state = PCM_NEW;
+    }
+}
+
+static void pcm_trim(void) {
+    long long cap = pcm_cache_cap();
+    if (cap > 0) pcm_trim_to(cap);
+}
+
+/* The high memory profile (memprofile.h), each client tick with the lock held: every sound in the registry decoded
+ * ahead of its first play, so that no first play waits the 5-15 ms its Ogg takes to decode - vanilla's paulscode
+ * loads a sound on its first play, as the other profiles do. The work goes to the loader thread two files a tick,
+ * only while its queue is empty, so that a sound being played never waits behind more than two of these, and only
+ * on ticks when no section build is waiting (sound_decode_ahead_allow) - the meshes come first, and the
+ * loader runs at the game's priority, above the batcher threads. The whole vanilla set (about a thousand files,
+ * 12 MB of Ogg, some 100 MB decoded) takes the loader five seconds or so once the world is meshed. It stops
+ * while the machine has no memory to spare and, under pressure, gives back the sounds started least recently first
+ * (the ones decoded ahead and never played before any other). What is decoded is what a first play would have
+ * decoded, so nothing that is heard changes but when. Not under a cache cap (UltraFPS's Sound Cache), which would
+ * only drop again what this decodes. Streamed sounds (music, records) are not decoded ahead: they never are. */
+static int g_ahead_allowed;   /* sound_decode_ahead_allow: kept apart from S, which a restart clears */
+
+void sound_decode_ahead_allow(int allowed) { g_ahead_allowed = allowed; }
+
+static void pcm_ahead(void) {
+    if (!memp_sound_decode_ahead() || pcm_cache_cap() > 0) return;
+    long long total = pcm_total(), room = memp_cache_room(MEMP_CACHE_SOUNDS, total);
+    if (room < 0) { pcm_trim_to(total + room); return; }
+    if (!S.ahead) {
+        int cap = 0;
+        for (uint32_t i = 0; i < S.events.cap; i++) {
+            if (!S.events.keys[i]) continue;
+            const SoundEvt *ev = S.events.vals[i];
+            for (int k = 0; k < ev->count; k++) {
+                const SoundDef *d = &ev->defs[k];
+                if (d->is_event || d->stream) continue;
+                char ns[32], path[160];
+                split_sound_location(d->name, ns, sizeof ns, path, sizeof path);
+                Pcm *p = pcm_find(ns, path);
+                if (p->state != PCM_NEW) continue;
+                int dup = 0;   /* a file several events name is listed once */
+                for (int j = 0; j < S.ahead_n && !dup; j++) dup = S.ahead[j] == p;
+                if (dup) continue;
+                if (S.ahead_n == cap) { cap = cap ? cap * 2 : 1024; S.ahead = xrealloc(S.ahead, sizeof *S.ahead * (size_t)cap); }
+                S.ahead[S.ahead_n++] = p;
+            }
+        }
+        if (!S.ahead) S.ahead = xmalloc(sizeof *S.ahead);   /* an empty registry: asked once */
+    }
+    if (room == 0 || S.q_first || !g_ahead_allowed) return;
+    for (int queued = 0; queued < 2 && S.ahead_pos < S.ahead_n; ) {
+        Pcm *p = S.ahead[S.ahead_pos++];
+        if (p->state == PCM_NEW) { pcm_enqueue(p); queued++; }
     }
 }
 
@@ -597,11 +676,13 @@ static void loader_main(void *arg) {
         audio_mutex_unlock(S.lock);
         if (p) {
             size_t len;
+            double t0 = audio_time_seconds();
             uint8_t *data = assets_load(p->ns, p->path, &len);
             int ch = 0, rate = 0;
             int64_t frames = 0;
             int16_t *pcm = data ? vorbis_decode_s16(data, len, &ch, &rate, &frames) : NULL;
             free(data);
+            double took = audio_time_seconds() - t0;
             if (!pcm) log_warn("sound: unable to decode %s:%s", p->ns, p->path);
             audio_mutex_lock(S.lock);
             p->data = pcm;
@@ -609,6 +690,8 @@ static void loader_main(void *arg) {
             p->rate = rate;
             p->frames = frames;
             p->state = pcm && frames > 0 && rate > 0 && ch > 0 ? PCM_READY : PCM_FAILED;
+            S.decodes++;
+            S.decode_seconds += took;
             audio_mutex_unlock(S.lock);
             did = 1;
         }
@@ -817,11 +900,8 @@ static void mix_callback(void *user, int16_t *out, int frames) {
             if (!mix_channel(c, acc, n)) channel_release(c);
         }
         audio_mutex_unlock(S.lock);
-        for (int i = 0; i < n * 2; i++) {
-            float s = acc[i] * 32767.0f;
-            if (!(s == s)) s = 0;
-            out[i] = (int16_t)(s > 32767.0f ? 32767 : s < -32768.0f ? -32768 : (int)lrintf(s));
-        }
+        /* to 16 bits: nearest (ties to even), clamped, NaN to 0 - a vector kernel of src/simd.c */
+        simd_mix_s16(acc, out, n * 2);
         out += n * 2;
         frames -= n;
     }
@@ -849,7 +929,7 @@ static void opener_main(void *arg) {
         log_warn("sound: no audio output device available, sound disabled");
         return;
     }
-    __atomic_store_n(&S.device, 1, __ATOMIC_SEQ_CST);
+    sc_atomic_store_n(&S.device, 1, SC_ATOMIC_SEQ_CST);
     log_info("sound: engine started (%d Hz stereo)", AUDIO_RATE);
 }
 
@@ -926,6 +1006,20 @@ int sound_loader_pending(void) {
 
 int sound_available(void) { return S.inited && S.device == 1; }
 
+void sound_cache_stats(long long *bytes, int *plays, int *cold_plays, int *decodes, double *decode_seconds) {
+    *bytes = 0;
+    *plays = *cold_plays = *decodes = 0;
+    *decode_seconds = 0.0;
+    if (!S.inited || !S.lock) return;
+    audio_mutex_lock(S.lock);
+    *bytes = pcm_total();
+    *plays = S.plays;
+    *cold_plays = S.cold_plays;
+    *decodes = S.decodes;
+    *decode_seconds = S.decode_seconds;
+    audio_mutex_unlock(S.lock);
+}
+
 static void free_registry(void) {
     for (uint32_t i = 0; i < S.events.cap; i++) {
         if (!S.events.keys[i]) continue;
@@ -957,7 +1051,10 @@ void sound_reload(void) {
     stop_all_locked();
     listener_default();   /* SoundManager.reloadSoundSystem: a new SoundSystem */
     S.q_first = S.q_last = NULL;
-    free_registry();   /* MusicTicker notices on its next update that the current music stopped */
+    free_registry();
+    free(S.ahead);   /* its sounds went with the registry: listed again from the new one */
+    S.ahead = NULL;
+    S.ahead_n = S.ahead_pos = 0;   /* MusicTicker notices on its next update that the current music stopped */
     audio_mutex_unlock(S.lock);
     load_sounds_json();
     S.quit = 0;
@@ -975,6 +1072,7 @@ void sound_shutdown(void) {
     S.loader = NULL;
     for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
     free(S.entries);
+    free(S.ahead);
     free_registry();
     strmap_free(&S.warned);
     audio_mutex_destroy(S.lock);
@@ -1048,6 +1146,8 @@ static uint32_t play_sound(const char *event, int category, float x, float y, fl
     Pcm *pcm = NULL;
     if (!pk.stream) {
         pcm = pcm_get(ns, path);
+        S.plays++;
+        S.cold_plays += pcm->state == PCM_NEW || pcm->state == PCM_QUEUED;
         pcm_enqueue(pcm);   /* paulscode loads it on first play; the channel waits for it, never dropped */
         if (pcm->state == PCM_FAILED) { audio_mutex_unlock(S.lock); return 0; }
     }
@@ -1398,7 +1498,8 @@ void sound_tick(struct Entity *listener) {
     music_tick(ambient_music_type(listener));
     audio_mutex_lock(S.lock);
     S.play_ticks++;
-    if (g_ultrafps) pcm_trim();
+    if (g_ultrafps || memp_sound_cache_bytes() > 0) pcm_trim();
+    pcm_ahead();   /* the high memory profile */
     /* tickableSounds, in the order they started: update(), then a done one is stopped (it stays in the list until it
      * is removed below, and keeps being updated until then) and the others are moved. The update functions only
      * read the game's state; they never call back into the sound engine. */

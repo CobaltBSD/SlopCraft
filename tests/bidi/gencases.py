@@ -9,7 +9,7 @@
 #   java -cp "libraries/com/ibm/icu/icu4j-core-mojang/51.2/icu4j-core-mojang-51.2.jar;build/tmp" \
 #         GenBidi reorder tests/bidi/cases.txt tests/bidi/expected.txt
 #
-# (GenBidi "tables" src/gui_bidi_tables.h regenerates the class and mirror tables the same way.)
+# (tools/gen/GenBidiTables.java regenerates src/gui_bidi_tables.h, the class and mirror tables, from the same jar.)
 import random
 
 

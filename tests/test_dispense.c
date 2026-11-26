@@ -4,7 +4,7 @@
  * TNT / spawn egg / bucket fill + empty / boat behaviours, the dropper's "insert into the facing inventory else
  * eject" rule, BlockButton.checkPressed arrow detection and BlockFarmland.turnToDirt pushing entities out.
  * World: flat_test, the generated superflat world declared in tests/testworlds.h, opened read-only - never
- * 1.12.2/saves. It is created on demand; tools/testworlds.sh makes the whole of build/testgame.
+ * the user's saves. It is created on demand; tests/testworlds.sh makes the whole of build/testgame.
  *
  * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"

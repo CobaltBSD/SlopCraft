@@ -5,27 +5,35 @@
  * picture. The GL under it draws into an ordinary RGBA framebuffer rather than onto a surface - src/gl_egl.c,
  * which is a real OpenGL through EGL with no window system at all and what a build prefers, or src/gl_soft.c,
  * this tree's own rasteriser and what a build with no EGL (always Windows) falls back to; the contract between
- * the two is src/gl_fb.h and nothing in this file knows which one it got. This file prints that framebuffer to
- * stdout as ANSI colour, reads the keyboard and the mouse from the terminal, and puts the terminal back the way
- * it found it on the way out - including when the process is killed or crashes.
+ * the two is src/gl_fb.h and nothing in this file knows which one it got. This file puts that framebuffer on the
+ * terminal in colour, reads the keyboard and the mouse from the terminal, and puts the terminal back the way it
+ * found it on the way out - including when the process is killed or crashes.
  *
- * Why no curses and no libcaca. What this needs from a terminal is: the size, raw input, and colour runs written
- * to stdout. termios and TIOCGWINSZ give the first two in about eighty lines, and the third is a printf. curses
- * would help with neither the 24-bit colour (it models colour as a small palette of pairs, which is the wrong
- * shape for a per-pixel image) nor the half-block trick; libcaca would do the dithering, but the tree has no
- * third-party code in it at all, vendoring a library to emit escape sequences is a poor trade, and libcaca's own
- * output is a colour-quantised approximation of what is written directly here. Neither is installed on the
- * machine this was written on, so neither could have been tested either.
+ * Two ways to drive the terminal. On Unix it is curses (ncurses; "make tty" probes for it and links it): setup and
+ * teardown, the terminfo entry's own sequences for everything, the frame diffed by doupdate(), the keys and the
+ * mouse decoded from terminfo. All of that is src/tty_curses.c, because <curses.h> and platform.h both define
+ * KEY_UP and its kind and cannot meet in one file; its header comment says what curses does and does not do for
+ * the picture's colour. The other way is this file's own escape-sequence writer: SGR colour runs to stdout and a
+ * termios raw mode, which is what Windows uses (there is no curses there; the console has understood VT sequences
+ * since Windows 10), and what a Unix build falls back to when curses cannot start - $TERM unset or unknown to
+ * terminfo - or when stdout is not a terminal, which is how a run is captured to a file. Everything else - the
+ * scaler, the input tiers, the X11 key state - is the same code whichever drives the terminal.
  *
  * The picture. A terminal cell is about twice as tall as it is wide, so one cell carries two stacked pixels:
  * U+2580 UPPER HALF BLOCK painted with the upper pixel as the foreground colour and the lower pixel as the
- * background. That is the best a text terminal offers, and it makes the pixel grid square. Three modes:
+ * background. That is the best a text terminal offers, and it makes the pixel grid square. The modes:
  *
- *   truecolor  SGR 38;2;r;g;b and 48;2;r;g;b - exact colours. Chosen when COLORTERM says truecolor or 24bit,
- *              and on Windows, where the console has had 24-bit SGR since Windows 10 1703.
- *   256        the xterm 6x6x6 cube plus the 24-step grey ramp, nearest match. Chosen when TERM mentions 256color.
+ *   truecolor  exact colours. Through curses, where terminfo has a direct-colour entry for the terminal and the
+ *              curses is ncurses 6.1 or later (src/tty_curses.c); by hand, SGR 38;2;r;g;b and 48;2;r;g;b. Chosen
+ *              when COLORTERM says truecolor or 24bit, and on Windows, where the console has had 24-bit SGR since
+ *              Windows 10 1703.
+ *   256        the xterm 6x6x6 cube plus the 24-step grey ramp, nearest match. Through curses whenever the entry
+ *              has 256 colours (an "xterm" entry with 8 gives way to its -256color sibling, as every xterm has 256);
+ *              by hand, when TERM mentions 256color, xterm, screen or tmux.
+ *   16, 8      the nearest of the terminal's sixteen or eight ANSI colours: what curses finds on an entry with no
+ *              more, or --tty-mode 16 / 8.
  *   ascii      " .:-=+*#%@" by luminance, one character a cell, no colour at all. The fallback, and what you get
- *              with --tty-mode ascii or TERM=dumb.
+ *              with --tty-mode ascii or TERM=dumb, or through curses without a UTF-8 locale.
  *
  * Resolution. The frame is not rasterised at the terminal's size. Minecraft's GUI is laid out in pixels and its
  * scale factor cannot go below 1, so a screen smaller than 320x240 does not shrink the interface, it crops it: at
@@ -57,9 +65,12 @@
  * re-asked once a second, which is how the picture follows a window that has neither SIGWINCH nor a console
  * resize event.
  *
- * Only the cells that changed since the last frame are written, each run preceded by one cursor move, and a colour
- * is only re-stated when it differs from the last one emitted - a full 200x50 frame is 200 kB of escape sequences
- * and almost none of it changes between two frames.
+ * Only the cells that changed since the last frame are touched - a full 200x50 frame is 200 kB of escape sequences
+ * and almost none of it changes between two frames. By hand, each run of them is preceded by one cursor move and a
+ * colour is only re-stated when it differs from the last one emitted; through curses, they go into stdscr and
+ * doupdate() works out the cheapest way to send them, with whatever motion and repeat strings the entry has. Under
+ * curses the last row is drawn too: curses knows how to write the bottom-right cell without scrolling, where the
+ * writer by hand leaves that row empty.
  *
  * Logging. The client logs to stderr, and stderr is the same terminal the picture is on. So when stderr is a
  * terminal it is redirected to a file (SC_TTY_LOG, default slopcraft-tty.log in the working directory) before the
@@ -69,6 +80,11 @@
  * Input. On Unix the terminal is put in raw mode and stdin is parsed as VT sequences: the printable characters
  * (UTF-8 included), the control characters, the arrow / navigation / function keys with their xterm modifier
  * parameter, SGR 1006 mouse reports (any-motion tracking, so looking around works) and focus reports (DECSET 1004).
+ * Under curses the bytes come through wgetch with keypad mode on, so what the terminfo entry names as a key -
+ * the arrows, the function keys, their modifier forms (kUP5, kf13 ...), the focus reports where it has kxIN - is
+ * decoded by curses, and so is the mouse when curses can read the SGR form; the rest (the kitty protocol, the
+ * terminal's replies, anything the entry does not name) still reaches the VT parser below as bytes. Either way
+ * the same key events come out.
  * On Windows the console input records are read instead, which do carry key-up and the real modifier state, so
  * there the keyboard behaves exactly as it does in the windowed build. ENABLE_VIRTUAL_TERMINAL_INPUT would turn
  * those records back into the VT sequences the Unix path parses, i.e. throw that away, so only the output half of
@@ -133,7 +149,9 @@
  * has no system clipboard, so the clipboard is a buffer inside this process, as in the headless build. */
 
 #include "platform.h"
+#include "platform_input.h"
 #include "gl_fb.h"
+#include "tty_curses.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -151,6 +169,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
@@ -164,7 +183,12 @@
 #include <dlfcn.h>
 #endif
 
-enum { TTY_MODE_AUTO, TTY_MODE_TRUECOLOR, TTY_MODE_256, TTY_MODE_ASCII };
+/* curses (src/tty_curses.c) where the build found one; never in the unit test, which reads and writes bytes. */
+#if defined(SC_TTY_CURSES) && !defined(_WIN32) && !defined(SC_TTY_TEST)
+#define TTY_CURSES 1
+#endif
+
+enum { TTY_MODE_AUTO, TTY_MODE_TRUECOLOR, TTY_MODE_256, TTY_MODE_16, TTY_MODE_8, TTY_MODE_ASCII };
 /* Where a key's releases come from - the tiers of the "Input" comment above, best first. */
 enum { TTY_IN_NONE, TTY_IN_CONSOLE, TTY_IN_KITTY, TTY_IN_X11, TTY_IN_TIMING };
 enum { KSRC_NONE, KSRC_TIMER, KSRC_KITTY, KSRC_X11 };   /* which tier holds a key down, and so may let it go */
@@ -177,7 +201,6 @@ enum { TTY_QUERY_MS = 300 };             /* how long to wait for the terminal to
 enum { TTY_X11_POLL_MS = 4, TTY_X11_STALE_MS = 150 };
 #define TTY_EDGE_TURN 0.5                /* the edges' turning speed: this much of the logical width a second */
 #define TTY_FRESH_FRACTION 0.6           /* a report sooner than this much of the repeat delay is a new press */
-enum { EVQ_SIZE = 512 };
 enum { DEF_COLS = 100, DEF_ROWS = 30 };  /* when the size cannot be asked for at all */
 enum { TTY_MIN_W = 320, TTY_MIN_H = 240 };   /* the smallest screen the vanilla GUI is laid out for */
 enum { TTY_MAX_W = 3840, TTY_MAX_H = 2160 };
@@ -204,14 +227,19 @@ static struct {
     int prev_valid;
     char *buf;                  /* the escape sequences for one frame */
     size_t buf_len, buf_cap;
+    double bytes_out;           /* by hand: what the frames came to, for the log on the way out */
+    long frames;
+    int curses;                 /* the terminal is curses' (src/tty_curses.c), not this file's */
+#ifdef TTY_CURSES
+    TcInfo cinfo;
+#endif
     FILE *log_file;
     char log_path[512];
 
-    Event queue[EVQ_SIZE];
-    int q_head, q_count;
-    unsigned char keys[KEY_COUNT];          /* what the game has been told */
-    unsigned char buttons[MOUSE_BUTTONS];
-    int mouse_x, mouse_y, dx, dy, have_mouse;
+    /* The queue (512, a new event dropped when full), the keys and buttons the game has been told of and the
+     * pointer. Its events all say focused: the terminal's own focus (focused below) only stops the edges. */
+    PlatInput input;
+    int dx, dy, have_mouse;
     int mouse_col, mouse_row;               /* the cell of the last report, for the edges */
     int edge_armed;                         /* a report came in since the grab began */
     double edge_last, edge_acc_x, edge_acc_y;
@@ -315,10 +343,21 @@ static void tty_restore(void) {
     if (g_screen_active) {
         tty_puts("\x1b[?1004l");              /* focus reports off */
         tty_puts("\x1b[?1003l\x1b[?1006l");   /* mouse reporting off */
-        tty_puts("\x1b[0m\x1b[?25h\x1b[?7h"); /* attributes, cursor, auto-wrap */
-        tty_puts("\x1b[?1049l");              /* leave the alternate screen */
-        fflush(stdout);
-        g_screen_active = 0;
+#ifdef TTY_CURSES
+        if (T.curses) {
+            /* The rest is endwin's: attributes, the cursor, curses' own mouse mode, keypad transmit mode, the
+             * alternate screen and the termios modes, each with the terminfo entry's own string. */
+            fflush(stdout);
+            tc_end();
+            g_screen_active = 0;
+        }
+#endif
+        if (g_screen_active) {
+            tty_puts("\x1b[0m\x1b[?25h\x1b[?7h"); /* attributes, cursor, auto-wrap */
+            tty_puts("\x1b[?1049l");              /* leave the alternate screen */
+            fflush(stdout);
+            g_screen_active = 0;
+        }
     }
     if (g_raw_active) {
 #ifdef _WIN32
@@ -374,6 +413,7 @@ static int env_has(const char *name, const char *needle) {
 }
 #endif
 
+/* The escape-sequence writer's guess. Under curses, terminfo answers instead (tty_curses_open). */
 static int tty_detect_mode(void) {
     const char *term = getenv("TERM");
     if (T.forced_mode != TTY_MODE_AUTO) return T.forced_mode;
@@ -514,8 +554,15 @@ static int tty_raw_read(unsigned char *buf, int max) {
     if (!ReadFile(h, buf, avail, &got, NULL)) return 0;
     return (int)got;
 #else
+    /* poll first: the raw mode set here reads with VMIN 0 and returns at once anyway, but curses' raw() leaves
+     * VMIN at 1, where a read with nothing waiting would block until a key came (the start-up queries, the CPR). */
+    struct pollfd pfd;
     ssize_t got;
     if (max <= 0) return 0;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) return 0;
     got = read(STDIN_FILENO, buf, (size_t)max);
     return got > 0 ? (int)got : 0;
 #endif
@@ -661,12 +708,24 @@ static void tty_apply_logical(int w, int h) {
 
 /* How many cells there are, and what that is in grid pixels. Nothing is allocated and nothing is laid out here,
  * because the default logical size is derived from this and has to be known before either. Returns 1 when the
- * cell count changed. The last row is left alone: writing its rightmost cell scrolls some terminals even with
- * auto-wrap off. */
+ * cell count changed. By hand, the last row is left alone: writing its rightmost cell scrolls some terminals even
+ * with auto-wrap off. curses writes that cell safely, so under curses the grid is the whole window; and curses is
+ * told the size the terminal really has (resizeterm), which --tty-size does not change. */
 static int tty_measure_grid(void) {
     int cols, rows, source = SZ_DEFAULT;
     tty_query_size(&cols, &rows, &source);
-    if (rows > 1) rows--;
+#ifdef TTY_CURSES
+    if (T.curses) {
+        int rc = cols, rr = rows, cc, cr;
+        if (source == SZ_OPTION && !tty_query_native(&rc, &rr)) tc_size(&rc, &rr);
+        tc_size(&cc, &cr);
+        if (rc != cc || rr != cr) {
+            tc_resize(rc, rr);
+            T.prev_valid = 0;       /* curses' screen was cleared: every cell is drawn again */
+        }
+    }
+#endif
+    if (rows > 1 && source != SZ_OPTION && !T.curses) rows--;
     if (cols < 8) cols = 8;
     if (rows < 4) rows = 4;
     T.size_source = source;
@@ -697,6 +756,9 @@ static void tty_resized(void) {
     if (!tty_apply_grid()) return;
     log_info("platform: terminal now %dx%d cells (%s); picture %dx%d at (%d,%d) of %dx%d grid pixels",
              T.cols, T.rows, size_source_name(T.size_source), T.dst_w, T.dst_h, T.dst_x, T.dst_y, T.pix_w, T.pix_h);
+#ifdef TTY_CURSES
+    if (T.curses) { tc_redraw(); return; }
+#endif
     if (g_screen_active) { tty_puts("\x1b[2J"); fflush(stdout); }
 }
 
@@ -769,8 +831,30 @@ static int rgb256(const unsigned char c[3]) {
     return best;
 }
 
+/* xterm's default sixteen: what "red" and "bright blue" usually are, for picking the nearest in 16 and 8 colours.
+ * A themed terminal shows its own, which is the nature of these modes. */
+static const unsigned char ansi16[16][3] = {
+    { 0, 0, 0 }, { 205, 0, 0 }, { 0, 205, 0 }, { 205, 205, 0 }, { 0, 0, 238 }, { 205, 0, 205 }, { 0, 205, 205 },
+    { 229, 229, 229 }, { 127, 127, 127 }, { 255, 0, 0 }, { 0, 255, 0 }, { 255, 255, 0 }, { 92, 92, 255 },
+    { 255, 0, 255 }, { 0, 255, 255 }, { 255, 255, 255 },
+};
+
+static int rgb_ansi(const unsigned char c[3], int n) {
+    int best = 0, bestd = 1 << 30;
+    for (int i = 0; i < n; i++) {
+        int dr = ansi16[i][0] - c[0], dg = ansi16[i][1] - c[1], db = ansi16[i][2] - c[2];
+        int d = dr * dr + dg * dg + db * db;
+        if (d < bestd) { bestd = d; best = i; }
+    }
+    return best;
+}
+
 static void ob_color(const unsigned char c[3], int background) {
-    if (T.mode == TTY_MODE_256) {
+    if (T.mode == TTY_MODE_16 || T.mode == TTY_MODE_8) {
+        int i = rgb_ansi(c, T.mode == TTY_MODE_16 ? 16 : 8);
+        ob_put("\x1b[", 2);
+        ob_num(i < 8 ? (background ? 40 : 30) + i : (background ? 100 : 90) + i - 8);
+    } else if (T.mode == TTY_MODE_256) {
         ob_put(background ? "\x1b[48;5;" : "\x1b[38;5;", 7);
         ob_num(rgb256(c));
     } else {
@@ -826,6 +910,25 @@ static void grid_pixel(int x, int y_top, unsigned char out[3]) {
     out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
 }
 
+#ifdef TTY_CURSES
+/* A grid pixel's colour as a curses colour number: the cube or ANSI index, or 0xRRGGBB on a direct-colour entry -
+ * where 0 to 7 still mean the palette's eight (its setaf says "below 8, SGR 30+n"), so a blue of 0-7 in black is
+ * nudged to 8: one level of blue, which no eye will find. */
+static int curses_rgb_number(int rgb) { return rgb < 8 ? 8 : rgb; }
+
+static int curses_color(const unsigned char c[3]) {
+    static const int lv[6] = { 0, 95, 135, 175, 215, 255 };
+    int i;
+    if (T.mode == TTY_MODE_TRUECOLOR) return curses_rgb_number(c[0] << 16 | c[1] << 8 | c[2]);
+    i = T.mode == TTY_MODE_256 ? rgb256(c) : rgb_ansi(c, T.mode == TTY_MODE_16 ? 16 : 8);
+    if (!T.cinfo.rgb_numbers) return i;
+    if (i < 16) return curses_rgb_number(ansi16[i][0] << 16 | ansi16[i][1] << 8 | ansi16[i][2]);
+    if (i >= 232) return curses_rgb_number((8 + (i - 232) * 10) * 0x010101);
+    i -= 16;
+    return curses_rgb_number(lv[i / 36] << 16 | lv[i / 6 % 6] << 8 | lv[i % 6]);
+}
+#endif
+
 static void tty_present(void) {
     int fw, fh;
     const uint8_t *fb = glfb_pixels(&fw, &fh);
@@ -851,6 +954,13 @@ static void tty_present(void) {
             }
             if (T.prev_valid && !memcmp(prev, &cell, sizeof cell)) { need_move = 1; continue; }
             *prev = cell;
+#ifdef TTY_CURSES
+            if (T.curses) {             /* into stdscr; doupdate decides what reaches the terminal */
+                if (T.mode == TTY_MODE_ASCII) tc_char(c, r, cell.ch);
+                else tc_cell(c, r, curses_color(cell.top), curses_color(cell.bot));
+                continue;
+            }
+#endif
             if (need_move) {
                 ob_put("\x1b[", 2);
                 ob_num(r + 1); ob_put(";", 1); ob_num(c + 1); ob_put("H", 1);
@@ -869,67 +979,29 @@ static void tty_present(void) {
         }
     }
     T.prev_valid = 1;
+    T.frames++;
+#ifdef TTY_CURSES
+    if (T.curses) { tc_flush(); return; }
+#endif
     ob_put("\x1b[0m", 4);
+    T.bytes_out += (double)T.buf_len;
     tty_write(T.buf, T.buf_len);
     fflush(stdout);
 }
 
 /* ============================================================ the event queue */
 
-static void push_event(const Event *e) {
-    if (T.q_count >= EVQ_SIZE) return;
-    T.queue[(T.q_head + T.q_count) % EVQ_SIZE] = *e;
-    T.q_count++;
-}
-
-static void emit_key(int key, int down, int repeat) {
-    Event e;
-    if (key <= 0 || key >= KEY_COUNT) return;
-    T.keys[key] = (unsigned char)(down ? 1 : 0);
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_KEY_DOWN : EV_KEY_UP;
-    e.key = key;
-    e.repeat = down ? repeat : 0;
-    e.focused = 1;
-    push_event(&e);
-}
-
-static void emit_char(unsigned int cp) {
-    Event e;
-    memset(&e, 0, sizeof e);
-    e.type = EV_CHAR;
-    e.chr = cp;
-    e.focused = 1;
-    push_event(&e);
-}
-
-static void emit_button(int button, int down, int x, int y) {
-    Event e;
-    if (button < 0 || button >= MOUSE_BUTTONS) return;
-    T.buttons[button] = (unsigned char)(down ? 1 : 0);
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_MOUSE_DOWN : EV_MOUSE_UP;
-    e.key = button;
-    e.x = x;
-    e.y = y;
-    e.focused = 1;
-    push_event(&e);
-}
-
-static void emit_wheel(int notches) {
-    Event e;
-    memset(&e, 0, sizeof e);
-    e.type = EV_MOUSE_WHEEL;
-    e.wheel = notches;
-    e.focused = 1;
-    push_event(&e);
-}
+/* platform_input.h's emitters: a button and the wheel at the pointer, which every report moves first (mouse_moved) */
+static void emit_key(int key, int down, int repeat) { plat_input_key(&T.input, key, down, repeat); }
+static void emit_char(unsigned int cp) { plat_input_char(&T.input, cp); }
+static void emit_button(int button, int down) { plat_input_button(&T.input, button, down); }
+static void emit_wheel(int notches) { plat_input_wheel(&T.input, notches); }
 
 /* A report's position, in logical pixels. While the X pointer is kept centred, its moves are the warps' echoes. */
 static void mouse_moved(int px, int py) {
-    if (T.have_mouse && !T.x_pointer) { T.dx += px - T.mouse_x; T.dy += py - T.mouse_y; }
-    T.mouse_x = px;
-    T.mouse_y = py;
+    if (T.have_mouse && !T.x_pointer) { T.dx += px - T.input.mouse_x; T.dy += py - T.input.mouse_y; }
+    T.input.mouse_x = px;
+    T.input.mouse_y = py;
     T.have_mouse = 1;
 }
 
@@ -1074,7 +1146,7 @@ static int kitty_key(int cp, int base) {
  * key - which is what walking is made of - are not delayed at all. */
 
 static int key_wanted(int key) {
-    return T.key_qn[key] ? T.key_q[key][T.key_qn[key] - 1] : T.keys[key];
+    return T.key_qn[key] ? T.key_q[key][T.key_qn[key] - 1] : T.input.keys[key];
 }
 
 static void key_request(int key, int down, int repeat) {
@@ -1787,8 +1859,10 @@ static int parse_one(void) {
         if (b & 64) {                          /* wheel */
             if (down) emit_wheel((b & 3) == 0 ? 1 : -1);
         } else if (!(b & 32)) {                /* a press or a release, not motion */
+            /* SGR numbers the buttons left, middle, right; platform.h has right before middle */
+            static const int button_of[3] = { MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT };
             int btn = b & 3;
-            if (btn <= 2) emit_button(btn, down, px, py);
+            if (btn <= 2) emit_button(button_of[btn], down);
         }
         return 2 + len;
     }
@@ -1836,20 +1910,9 @@ static int parse_one(void) {
     return 2 + len;
 }
 
-static void read_input_vt(void) {
-    unsigned char tmp[256];
-    int got;
-    if (!T.in_is_tty) return;
-#ifdef TTY_HAVE_X11
-    /* The key state first: the reports read below are then of keys it has already seen go down. The pointer
-     * too, whichever tier the keyboard is. */
-    x11_poll();
-#endif
-    while ((got = tty_raw_read(tmp, (int)sizeof tmp)) > 0) {
-        tty_stash(tmp, got);
-        if (got == (int)sizeof tmp) continue;
-        break;
-    }
+/* The bytes stashed in T.in, parsed as far as they go. `last`: nothing more arrives in this poll, so an ESC left
+ * on its own is decided now. */
+static void parse_stash(int last) {
     for (;;) {
         int used;
         if (T.in_len <= 0) break;
@@ -1858,7 +1921,7 @@ static void read_input_vt(void) {
             /* An incomplete sequence: a bare ESC is only a bare ESC once nothing follows it. Under the kitty
              * protocol the Escape key is CSI 27 u, so a lone ESC there is far more likely the first byte of a
              * sequence split between two reads, and it is given until the next poll 50 ms on to be completed. */
-            if (T.in_len == 1 && T.in[0] == 0x1b) {
+            if (last && T.in_len == 1 && T.in[0] == 0x1b) {
                 if (T.input_tier != TTY_IN_KITTY) {
                     press(KEY_ESCAPE, 0, 0);
                     T.in_len = 0;
@@ -1878,6 +1941,99 @@ static void read_input_vt(void) {
         T.in_len -= used;
         memmove(T.in, T.in + used, (size_t)T.in_len);
     }
+}
+
+#ifdef TTY_CURSES
+/* The keys curses decoded from the terminfo entry, as platform.h's. */
+static int curses_key(int k) {
+    switch (k) {
+    case TC_K_UP: return KEY_UP;
+    case TC_K_DOWN: return KEY_DOWN;
+    case TC_K_LEFT: return KEY_LEFT;
+    case TC_K_RIGHT: return KEY_RIGHT;
+    case TC_K_HOME: return KEY_HOME;
+    case TC_K_END: return KEY_END;
+    case TC_K_PGUP: return KEY_PRIOR;
+    case TC_K_PGDN: return KEY_NEXT;
+    case TC_K_INS: return KEY_INSERT;
+    case TC_K_DEL: return KEY_DELETE;
+    case TC_K_BACKSPACE: return KEY_BACK;
+    case TC_K_ENTER: return KEY_RETURN;
+    case TC_K_TAB: return KEY_TAB;
+    default: return k >= TC_K_F1 && k < TC_K_F1 + 12 ? fkey(k - TC_K_F1 + 1) : 0;
+    }
+}
+
+/* One thing curses read, handled as the VT parser handles the same thing arriving as bytes. */
+static void curses_input(const TcInput *in) {
+    static const int button_of[3] = { MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT };
+    int key, px, py, b;
+    switch (in->type) {
+    case TC_IN_KEY:
+        if (in->value == TC_K_FOCUS_IN) { T.focused = 1; break; }
+        if (in->value == TC_K_FOCUS_OUT) { T.focused = 0; focus_lost(); break; }
+        key = curses_key(in->value);
+        if (!key) break;
+        /* Under the kitty protocol curses only ever matches a key's legacy form, which the protocol keeps for a
+         * press with no modifiers; its repeats and releases are CSI u forms no entry names, and come as bytes. */
+        if (T.input_tier == TTY_IN_KITTY) kitty_event(key, 1);
+        else press(key, (in->mods & TC_MOD_SHIFT) != 0, (in->mods & TC_MOD_CTRL) != 0);
+        break;
+    case TC_IN_MOUSE:
+        mouse_cell(in->x, in->y);
+        cell_to_logical(in->x, in->y, &px, &py);
+        mouse_moved(px, py);
+        /* Only changes: curses reports a drag (motion with a button held) as that button pressed again, which the
+         * game must not see as a second click. */
+        for (b = 0; b < 3; b++)
+            if ((in->down & (1 << b)) && !T.input.buttons[button_of[b]]) emit_button(button_of[b], 1);
+        for (b = 0; b < 3; b++)
+            if ((in->up & (1 << b)) && T.input.buttons[button_of[b]]) emit_button(button_of[b], 0);
+        if (in->wheel) emit_wheel(in->wheel);
+        break;
+    case TC_IN_RESIZE:
+        tty_resized();
+        break;
+    default:
+        break;
+    }
+}
+#endif
+
+static void read_input_vt(void) {
+    unsigned char tmp[256];
+    int got;
+    if (!T.in_is_tty) return;
+#ifdef TTY_HAVE_X11
+    /* The key state first: the reports read below are then of keys it has already seen go down. The pointer
+     * too, whichever tier the keyboard is. */
+    x11_poll();
+#endif
+#ifdef TTY_CURSES
+    if (T.curses) {
+        /* Bytes are stashed for the parser; a decoded key, a mouse event or a resize first lets the parser have
+         * the bytes that came before it, so that the order things were typed in is kept. */
+        TcInput in;
+        while (tc_read(&in)) {
+            if (in.type == TC_IN_BYTE) {
+                unsigned char byte = (unsigned char)in.value;
+                tty_stash(&byte, 1);
+                if (T.in_len >= (int)sizeof T.in - 16) parse_stash(0);
+                continue;
+            }
+            parse_stash(0);
+            curses_input(&in);
+        }
+        parse_stash(1);
+        return;
+    }
+#endif
+    while ((got = tty_raw_read(tmp, (int)sizeof tmp)) > 0) {
+        tty_stash(tmp, got);
+        if (got == (int)sizeof tmp) continue;
+        break;
+    }
+    parse_stash(1);
 }
 
 /* ============================================================ input: choosing the tier
@@ -1959,7 +2115,7 @@ static void tty_input_select(void) {
     if (!want || !strcmp(want, "kitty")) {
         int can_ask = T.out_is_tty;
 #if !defined(_WIN32) && !defined(SC_TTY_TEST)
-        can_ask = can_ask && g_raw_active;      /* outside raw mode (VMIN 0) a read would wait for a whole line */
+        can_ask = can_ask && (g_raw_active || T.curses);    /* outside raw mode an answer would wait for a line */
 #endif
         if (can_ask && tty_query_kitty() >= 0) {
             /* Pushed, then asked again: a terminal that took only some of the flags - no event types, say -
@@ -2009,6 +2165,8 @@ static void tty_input_select(void) {
 }
 
 static void tty_input_reset(void) {
+    plat_input_init(&T.input, 512, PLAT_EVQ_DROP_NEW, 0);
+    T.input.focused = 1;
     for (int k = 0; k < KEY_COUNT; k++) {
         T.key_edge[k] = -1.0;
         T.key_x_up[k] = -1.0;
@@ -2100,11 +2258,11 @@ static void read_input_console(void) {
                 } else if (!(m->dwEventFlags & MOUSE_MOVED)) {
                     DWORD b = m->dwButtonState, changed = b ^ last_buttons;
                     if (changed & FROM_LEFT_1ST_BUTTON_PRESSED)
-                        emit_button(MOUSE_LEFT, (b & FROM_LEFT_1ST_BUTTON_PRESSED) != 0, px, py);
+                        emit_button(MOUSE_LEFT, (b & FROM_LEFT_1ST_BUTTON_PRESSED) != 0);
                     if (changed & RIGHTMOST_BUTTON_PRESSED)
-                        emit_button(MOUSE_RIGHT, (b & RIGHTMOST_BUTTON_PRESSED) != 0, px, py);
+                        emit_button(MOUSE_RIGHT, (b & RIGHTMOST_BUTTON_PRESSED) != 0);
                     if (changed & FROM_LEFT_2ND_BUTTON_PRESSED)
-                        emit_button(MOUSE_MIDDLE, (b & FROM_LEFT_2ND_BUTTON_PRESSED) != 0, px, py);
+                        emit_button(MOUSE_MIDDLE, (b & FROM_LEFT_2ND_BUTTON_PRESSED) != 0);
                     last_buttons = b;
                 }
             } else if (rec[i].EventType == WINDOW_BUFFER_SIZE_EVENT) {
@@ -2144,9 +2302,11 @@ void tty_set_mode(const char *mode) {
     if (!mode) return;
     if (!strcmp(mode, "truecolor") || !strcmp(mode, "24bit")) g_want_mode = TTY_MODE_TRUECOLOR;
     else if (!strcmp(mode, "256")) g_want_mode = TTY_MODE_256;
+    else if (!strcmp(mode, "16")) g_want_mode = TTY_MODE_16;
+    else if (!strcmp(mode, "8")) g_want_mode = TTY_MODE_8;
     else if (!strcmp(mode, "ascii")) g_want_mode = TTY_MODE_ASCII;
     else if (!strcmp(mode, "auto")) g_want_mode = TTY_MODE_AUTO;
-    else log_warn("--tty-mode: '%s' is not one of auto, truecolor, 256, ascii", mode);
+    else log_warn("--tty-mode: '%s' is not one of auto, truecolor, 256, 16, 8, ascii", mode);
 }
 
 void tty_set_size(const char *spec) {
@@ -2156,7 +2316,7 @@ void tty_set_size(const char *spec) {
         return;
     }
     g_want_cols = c;
-    g_want_rows = r + 1;        /* tty_apply_grid keeps the last row clear, so ask for one more */
+    g_want_rows = r;            /* the grid itself: the last-row reservation does not apply to it */
 }
 
 /* The logical framebuffer the game renders into, which the cell grid no longer has anything to do with. */
@@ -2169,6 +2329,49 @@ void tty_set_render(const char *spec) {
     g_want_lw = w;
     g_want_lh = h;
 }
+
+#ifdef TTY_CURSES
+/* curses takes the terminal (src/tty_curses.c): the terminfo entry, the alternate screen, raw mode, keypad mode,
+ * colours and the mouse, and the mode from what the entry turned out to have. Not for TERM=dumb, which has no
+ * cursor addressing to draw with, and never for a stdout that is not a terminal (the caller checks): a capture is
+ * the escape-sequence writer's job. Returns 1 when curses has it; 0, logged, when the writer by hand takes over. */
+static int tty_curses_open(void) {
+    const char *term = getenv("TERM");
+    int want, colorterm = env_has("COLORTERM", "truecolor") || env_has("COLORTERM", "24bit");
+    if (term && !strcmp(term, "dumb")) return 0;
+    switch (T.forced_mode) {
+    case TTY_MODE_TRUECOLOR: want = TC_WANT_DIRECT; break;
+    case TTY_MODE_256:       want = TC_WANT_256; break;
+    case TTY_MODE_16:        want = TC_WANT_16; break;
+    case TTY_MODE_8:         want = TC_WANT_8; break;
+    case TTY_MODE_ASCII:     want = TC_WANT_NONE; break;
+    default:                 want = TC_WANT_AUTO; break;
+    }
+    if (!tc_open(want, colorterm, &T.cinfo)) {
+        log_warn("platform: curses: %s - writing escape sequences by hand instead", T.cinfo.note);
+        return 0;
+    }
+    T.curses = 1;
+    g_screen_active = 1;
+    switch (T.cinfo.color) {
+    case TC_COLOR_DIRECT: T.mode = TTY_MODE_TRUECOLOR; break;
+    case TC_COLOR_256:    T.mode = TTY_MODE_256; break;
+    case TC_COLOR_16:     T.mode = TTY_MODE_16; break;
+    case TC_COLOR_8:      T.mode = TTY_MODE_8; break;
+    default:              T.mode = TTY_MODE_ASCII; break;
+    }
+    log_info("platform: curses: %s, terminfo entry %s, %d colours and %d pairs; mouse %s", T.cinfo.version,
+             T.cinfo.term, T.cinfo.colors, T.cinfo.pairs,
+             T.cinfo.curses_mouse ? "decoded by curses (SGR 1006)" : "SGR 1006, decoded here");
+    log_info("platform: curses: locale %s", T.cinfo.locale);
+    if (T.cinfo.note[0]) log_info("platform: curses: %s", T.cinfo.note);
+    if (!T.cinfo.utf8) log_warn("platform: curses: without a UTF-8 locale U+2580 cannot be drawn - ASCII shading");
+    return 1;
+}
+#define TTY_CURSES_MOUSE (T.curses && T.cinfo.curses_mouse)
+#else
+#define TTY_CURSES_MOUSE 0
+#endif
 
 int plat_init(const char *title, int width, int height) {
     (void)title; (void)width; (void)height;   /* --width / --height are the window's; --tty-render is this one */
@@ -2194,8 +2397,13 @@ int plat_init(const char *title, int width, int height) {
     if (T.log_path[0]) printf("slopcraft: the terminal front end; log in %s\n", T.log_path);
     fflush(stdout);
     tty_install_handlers();
-    if (T.out_is_tty) tty_raw_on();
-    T.mode = tty_detect_mode();
+#ifdef TTY_CURSES
+    if (T.out_is_tty) tty_curses_open();
+#endif
+    if (!T.curses) {
+        if (T.out_is_tty) tty_raw_on();
+        T.mode = tty_detect_mode();
+    }
     /* The grid is measured first: with no --tty-render, the logical size is derived from the terminal's shape. */
     tty_measure_grid();
     if (g_want_lw > 0 && g_want_lh > 0) { lw = g_want_lw; lh = g_want_lh; }
@@ -2203,8 +2411,12 @@ int plat_init(const char *title, int width, int height) {
     tty_apply_logical(lw, lh);
     tty_apply_grid();
     if (T.out_is_tty) {
-        tty_puts("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");   /* alternate screen, no cursor, no auto-wrap, clear */
-        tty_puts("\x1b[?1003h\x1b[?1006h");                /* any-motion mouse tracking, SGR 1006 coordinates */
+        /* curses has already entered the alternate screen and hidden the cursor, each the entry's own way; the
+         * modes below are in no terminfo entry, so they are sent as they are either way. */
+        if (!T.curses) tty_puts("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");   /* alternate screen, no cursor, no
+                                                                          * auto-wrap, clear */
+        /* any-motion mouse tracking; and SGR 1006 coordinates unless curses asked for them itself (its XM) */
+        tty_puts(TTY_CURSES_MOUSE ? "\x1b[?1003h" : "\x1b[?1003h\x1b[?1006h");
         if (T.use_vt_input) tty_puts("\x1b[?1004h");      /* focus reports, CSI I / CSI O */
         g_screen_active = 1;
         fflush(stdout);
@@ -2212,15 +2424,19 @@ int plat_init(const char *title, int width, int height) {
     /* Here and not earlier: the kitty flags are pushed on the screen they are for, the alternate one. And not
      * later: game.c locks the OpenBSD sandbox once this returns, and the X11 tier needs its connection by then. */
     tty_input_select();
-    T.mouse_x = T.width / 2;
-    T.mouse_y = T.height / 2;
+    T.input.mouse_x = T.width / 2;
+    T.input.mouse_y = T.height / 2;
     T.size_checked = now_seconds();
     T.inited = 1;
-    log_info("platform: terminal - %dx%d cells from %s, %s, input %s", T.cols, T.rows,
+    log_info("platform: terminal - %dx%d cells from %s, %s, drawn %s, input %s", T.cols, T.rows,
              size_source_name(T.size_source),
              T.mode == TTY_MODE_TRUECOLOR ? "24-bit colour half-blocks" :
-             T.mode == TTY_MODE_256 ? "256-colour half-blocks" : "ASCII shading",
+             T.mode == TTY_MODE_256 ? "256-colour half-blocks" :
+             T.mode == TTY_MODE_16 ? "16-colour half-blocks" :
+             T.mode == TTY_MODE_8 ? "8-colour half-blocks" : "ASCII shading",
+             T.curses ? "through curses" : "by hand (escape sequences)",
              !T.in_is_tty ? "none (stdin is not a terminal)" :
+             T.curses ? "curses' keys and the VT parser" :
              T.use_vt_input ? "raw VT sequences from the terminal" : "Windows console records");
     log_info("platform: rendering %dx%d%s, box-filtered to %dx%d at (%d,%d) of the %dx%d grid pixels",
              T.width, T.height, g_want_lw > 0 ? " (--tty-render)" : "",
@@ -2237,6 +2453,18 @@ void plat_shutdown(void) {
         log_info("platform: keyboard: auto-repeat delay %d ms (%s), interval %d ms (%s)",
                  (int)(T.rep_delay * 1000.0 + 0.5), T.delay_measured ? "measured" : "assumed",
                  (int)(T.rep_interval * 1000.0 + 0.5), T.interval_measured ? "measured" : "assumed");
+#ifdef TTY_CURSES
+    if (T.curses) {
+        const TcPairs *p = tc_pairs();
+        log_info("platform: curses: %ld frames; colour pairs: %d of %d used, %ld defined, %ld found again, %ld "
+                 "recycled, %ld taken from cells still showing them", T.frames, p->fresh - 1, p->n, p->defined,
+                 p->hits, p->recycled, p->stolen);
+        tc_close();
+    }
+#endif
+    if (!T.curses && T.frames > 0)
+        log_info("platform: %ld frames, %.0f bytes of escape sequences, %.0f a frame", T.frames, T.bytes_out,
+                 T.bytes_out / (double)T.frames);
     if (T.log_path[0]) printf("slopcraft: terminal restored; the log is in %s\n", T.log_path);
     fflush(stdout);
     free(T.prev);
@@ -2251,22 +2479,22 @@ void plat_inject_event(const Event *e) {
     switch (e->type) {
     case EV_KEY_DOWN: emit_key(e->key, 1, e->repeat); break;
     case EV_KEY_UP:   emit_key(e->key, 0, 0); break;
-    case EV_MOUSE_DOWN: emit_button(e->key, 1, T.mouse_x, T.mouse_y); break;
-    case EV_MOUSE_UP:   emit_button(e->key, 0, T.mouse_x, T.mouse_y); break;
+    case EV_MOUSE_DOWN: emit_button(e->key, 1); break;   /* at the pointer plat_inject_mouse put */
+    case EV_MOUSE_UP:   emit_button(e->key, 0); break;
     case EV_RESIZE: log_warn("platform: --tty-render decides the framebuffer size; ignoring an injected resize"); break;
-    default: push_event(e); break;
+    default: plat_input_push(&T.input, e); break;
     }
 }
 
 void plat_inject_mouse(int x, int y, int dx, int dy) {
-    if (x >= 0) T.mouse_x = x;
-    if (y >= 0) T.mouse_y = y;
+    if (x >= 0) T.input.mouse_x = x;
+    if (y >= 0) T.input.mouse_y = y;
     T.dx += dx;
     T.dy += dy;
 }
 
 int plat_poll_event(Event *ev) {
-    if (T.q_count == 0) {
+    if (T.input.q_count == 0) {
         read_input();
         expire_keys();
 #ifndef _WIN32
@@ -2279,11 +2507,7 @@ int plat_poll_event(Event *ev) {
             tty_resized();
         }
     }
-    if (T.q_count == 0) return 0;
-    *ev = T.queue[T.q_head];
-    T.q_head = (T.q_head + 1) % EVQ_SIZE;
-    T.q_count--;
-    return 1;
+    return plat_input_pop(&T.input, ev);
 }
 
 /* Piped output gets the same escape sequences a terminal would, which is how a run is captured for inspection
@@ -2300,15 +2524,15 @@ void plat_set_fullscreen(int on) { (void)on; }
 
 void *plat_gl_proc(const char *name) { return glfb_proc(name); }
 
-int plat_key_down(int key) { return (key > 0 && key < KEY_COUNT) ? T.keys[key] : 0; }
-int plat_mouse_down(int button) { return (button >= 0 && button < MOUSE_BUTTONS) ? T.buttons[button] : 0; }
+int plat_key_down(int key) { return plat_input_key_down(&T.input, key); }
+int plat_mouse_down(int button) { return plat_input_button_down(&T.input, button); }
 
 void plat_get_mouse(int *x, int *y) {
-    if (x) *x = T.mouse_x;
-    if (y) *y = T.mouse_y;
+    if (x) *x = T.input.mouse_x;
+    if (y) *y = T.input.mouse_y;
 }
 
-void plat_set_mouse(int x, int y) { T.mouse_x = x; T.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
+void plat_set_mouse(int x, int y) { T.input.mouse_x = x; T.input.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
 
 /* A grab means "report relative motion from here": by the X pointer, or the reports and the edges. */
 void plat_grab_mouse(int grab) {
@@ -2336,36 +2560,10 @@ void plat_mouse_delta(int *dx, int *dy) {
 static double now_seconds(void) { return g_test_now; }      /* the unit test's clock; sleeping advances it */
 void plat_sleep_ms(int ms) { if (ms > 0) g_test_now += ms / 1000.0; }
 
-#elif defined(_WIN32)
-
-static double now_seconds(void) {
-    static LARGE_INTEGER freq, start;
-    LARGE_INTEGER now;
-    if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start); }
-    QueryPerformanceCounter(&now);
-    return (double)(now.QuadPart - start.QuadPart) / (double)freq.QuadPart;
-}
-
-void plat_sleep_ms(int ms) { if (ms > 0) Sleep((DWORD)ms); }
-
 #else
 
-static double now_seconds(void) {
-    static struct timespec start;
-    static int have_start;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (!have_start) { start = now; have_start = 1; }
-    return (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9;
-}
-
-void plat_sleep_ms(int ms) {
-    struct timespec ts;
-    if (ms <= 0) return;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-}
+static double now_seconds(void) { return plat_mono_seconds(); }
+void plat_sleep_ms(int ms) { if (ms > 0) sc_sleep_ms(ms); }
 
 #endif
 

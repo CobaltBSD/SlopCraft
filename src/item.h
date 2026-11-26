@@ -167,6 +167,7 @@ void item_init(void);
 /* mods.c: registers one mod item or one mod ItemBlock, from MOD_ITEM_ID_FIRST upwards. Returns the id or -1. */
 int  item_register_mod(const char *full_name, const char *translation_key, int block_id, int max_stack, int has_use);
 const Item *item_by_id(int id);                   /* NULL if unregistered */
+JRandom *item_rand(void);                         /* Item.itemRand: the items' shared Random, never a World's */
 /* [fgmisc] ForgeRegistry.addAlias for an item: item_by_name(from) answers to's item from now on (a mod's
  * RegistryEvent.MissingMappings remap of a renamed item, so stacks saved under the old name load as the new one) */
 void item_alias_add(const char *from, const char *to);
@@ -200,5 +201,20 @@ uint64_t nbt_content_hash(const Nbt *t);
 const char *equipment_slot_name(int slot);                           /* EntityEquipmentSlot.getName */
 Nbt *stack_to_nbt(const ItemStack *s, const char *name);
 ItemStack stack_from_nbt(const Nbt *c);
+
+/* ItemStack / Item queries the rest of the engine uses */
+const char *item_translation_key(const ItemStack *s);   /* Item.getUnlocalizedName(stack) */
+int   stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* ItemStack.areItemStackTagsEqual */
+int   stack_is_damageable(const ItemStack *s);
+int   stack_is_stackable(const ItemStack *s);
+int   stack_food_heal(const ItemStack *s);
+float stack_food_saturation(const ItemStack *s);
+int   item_enchantability(const Item *it);
+int   item_is_block_item(const Item *it);
+int   item_use_action(const ItemStack *s);     /* EnumAction: 0 none, 1 eat, 2 drink, 3 block, 4 bow */
+int   item_use_duration(const ItemStack *s);
+void  stack_on_block_destroyed(ItemStack *s, World *w, BState state, int x, int y, int z, Entity *entity);
+void  stack_damage_item(ItemStack *s, int amount, Entity *entity);   /* ItemStack.damageItem */
+void  stack_hit_entity(ItemStack *s, Entity *attacker);
 
 #endif

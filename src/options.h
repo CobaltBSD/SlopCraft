@@ -70,6 +70,9 @@ typedef struct Options {
     int resource_pack_count;
     char incompatible_packs[OPT_MAX_PACKS][256];
     int incompatible_pack_count;
+    /* SlopCraft's own (memprofile.h): 0 low, 1 balanced (the default), 2 high. Saved as slopcraftMemoryProfile after
+     * vanilla's lines, and only when it is not balanced; vanilla ignores the line and does not write it back. */
+    int memory_profile;
     int third_person_view;  /* not saved */
     int show_debug_info, hide_gui, smooth_camera;
     int show_debug_profiler_chart, show_lagometer;   /* Shift+F3 / Alt+F3; not saved */
@@ -78,6 +81,28 @@ typedef struct Options {
 } Options;
 
 extern Options g_options;
+
+/* The render distance's maximum, in chunks: vanilla's 32 (GameSettings.Options.RENDER_DISTANCE's valueMax on a 64-bit
+ * JVM) unless a mod has raised it (sc.view.set_max_distance, src/mod_lua_view.c) - up to OPT_VIEW_MAX_LIMIT, never
+ * below 32. It bounds the Video Settings slider, F3+F, options.txt's renderDistance and the view distance the
+ * integrated server takes from the client (server_net.c, server_chunks.c). g_view_wanted is renderDistance as the
+ * file had it (2..OPT_VIEW_MAX_LIMIT) until a raised maximum has let it in. options_set_view_max sets the maximum
+ * (n clamped to 32..OPT_VIEW_MAX_LIMIT) and moves o->render_distance into it: raised to what the file asked for,
+ * lowered to the maximum; 1 when the distance changed (the caller tells the renderer, on the client's thread). */
+#define OPT_VIEW_VANILLA_MAX 32
+#define OPT_VIEW_MAX_LIMIT 128
+extern int g_view_max;
+extern int g_view_wanted;
+int  options_set_view_max(struct Options *o, int n);
+/* sc.view.set_distance: the render distance itself, held to 2..g_view_max; 1 when it changed */
+int  options_set_view_distance(struct Options *o, int n);
+/* Set by the two above from whatever thread a mod's code runs on; the client's frame (game.c) takes it, tells the
+ * renderer the distance changed and clears it. */
+extern volatile int g_view_pending;
+/* The integrated server's simulation distance (sc.view.set_simulation_distance, 3..32, default 32): a chunk of a
+ * player's view farther than this from every player watching it is generated or read, sent, and let go again
+ * rather than held and ticked (server_chunks.c). Only a view past it - a maximum a mod raised - has such chunks. */
+extern int g_view_sim;
 
 void options_defaults(Options *o);
 void options_load(Options *o, const char *path);

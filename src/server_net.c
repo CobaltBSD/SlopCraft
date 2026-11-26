@@ -18,6 +18,7 @@
 #include "gen.h"
 #include "advancements.h"   /* [adv] the overworld's AdvancementManager */
 #include "options.h"
+#include "forge.h"           /* forge_thread_detach, as the thread ends */
 #include "util.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -1013,7 +1014,12 @@ static void sv_install_world(int idx, World *w, int owned);
 static void sv_uninstall_world(int idx);
 static void sv_tick_network_and_players(Game *g);
 static void sv_tick_worlds_and_trackers(Game *g);
+static double sv_chunk_budget(int world_index);
+
 static void sv_set_paused_now(int paused);
+volatile float g_sv_owner_difficulty;
+volatile int g_sv_owner_difficulty_set;
+float difficulty_additional_at(World *w, int x, int y, int z);   /* entity_living.c (entity_internal.h) */
 static void sv_drop_closed_conns(void);
 
 /* MinecraftServer.getWorld: the world of a dimension.
@@ -1046,8 +1052,9 @@ World *sv_world_open(int dim) {
         w->info.total_time = base->info.total_time;
         w->info.raining = base->info.raining;
         w->info.thundering = base->info.thundering;
-        w->rain_strength = w->prev_rain_strength = base->rain_strength;
-        w->thunder_strength = w->prev_thunder_strength = base->thunder_strength;
+        /* WorldServer's constructor: calculateInitialWeather through DerivedWorldInfo - the overworld's flags as they
+         * are now, not its strengths. The Nether and the End keep these (World.updateWeather does nothing there). */
+        world_initial_weather(w);
         w->info.difficulty = base->info.difficulty;
         w->info.allow_commands = base->info.allow_commands;
         w->session_lock_time = base->session_lock_time;   /* one SaveHandler, so one session.lock */
@@ -1401,7 +1408,7 @@ int server_start_split(Game *g, const char *world_dir, const char *level_name, c
     g_server.running = 1;                 /* running without a listener: server_accept_local is the only door */
     g_server.max_players = 8;
     /* IntegratedPlayerList's 10, immediately replaced by the client's render distance (sv_sync_view_distance) */
-    g_server.view_distance = g_options.render_distance < 3 ? 3 : g_options.render_distance > 32 ? 32 : g_options.render_distance;
+    g_server.view_distance = g_options.render_distance < 3 ? 3 : g_options.render_distance > g_view_max ? g_view_max : g_options.render_distance;
     g_server.compression_threshold = 256;
     g_server.build_limit = 256;
     g_server.op_level = 4;
@@ -1633,18 +1640,19 @@ void sv_tick_world(Game *g, World *w) {
     if (!w) return;
     mods_event_world_tick(w, 0);        /* FMLCommonHandler.onPreWorldTick */
     svt_mark(SVT_WORLDS);
-    /* DerivedWorldInfo: the clock and the weather belong to the overworld, so take them before ticking */
+    /* DerivedWorldInfo: the clock and the weather flags belong to the overworld, so take them before ticking. The
+     * strengths are the world's own (World.rainingStrength): World.updateWeather steps them from those flags where
+     * there is sky light, and leaves the Nether's and the End's as they were opened (world_initial_weather). */
     if (w->derived_from) {
         World *base = w->derived_from;
         w->info.world_time = base->info.world_time;
         w->info.total_time = base->info.total_time;
         w->info.raining = base->info.raining;
         w->info.thundering = base->info.thundering;
-        w->prev_rain_strength = w->rain_strength;
-        w->prev_thunder_strength = w->thunder_strength;
-        w->rain_strength = base->rain_strength;
-        w->thunder_strength = base->thunder_strength;
     }
+    /* WorldServer.tick's super.tick(): World.updateWeather comes first, ahead of the sleep check and the spawner */
+    world_update_weather(w);
+    sv_weather_broadcast(w);              /* WorldServer.updateWeather's packets (server_players.c) */
     /* WorldServer.tick: once every player in the world has slept its hundred ticks the night is over - morning
      * (when the daylight cycle runs) and everyone wakes. The clients get the new clock straight away. */
     if (!w->derived_from && server_all_players_asleep(w)) {
@@ -1661,8 +1669,7 @@ void sv_tick_world(Game *g, World *w) {
     /* WorldServer.tick: chunkProvider.tick() after the mob spawner, before the clock and the scheduled ticks - the
      * chunks queued since the last tick and not asked for since go, up to 100, unless saving is off */
     if (!g_server.saving_disabled) world_unload_queued(w);
-    world_tick(w);
-    sv_weather_broadcast(w);              /* WorldServer.updateWeather's packets (server_players.c) */
+    world_tick_after_weather(w);
     svt_mark(SVT_WTICK);
     /* WorldServer.updateBlocks: playerCheckLight at one of the world's players picked at random (World.
      * playerEntities, in the order they came into the world), then PlayerChunkMap.getChunkIterator's chunks */
@@ -1683,9 +1690,21 @@ void sv_tick_world(Game *g, World *w) {
         free(chunks);
     }
     svt_mark(SVT_RANDOM);
+    /* WorldServer.tick: playerChunkMap.tick() right after updateBlocks, before the villages and the entities - the
+     * chunks it loads (to its time budget, sv_chunk_budget) are in the world for this tick's entity pass */
+    commands_profiler_start("chunkMap");   /* the Profiler section vanilla gives it, inside the world's "tick" */
+    for (int i = 0; i < SV_MAX_WORLDS; i++) {
+        if (g_server.worlds[i] != w) continue;
+        sv_chunkmap_tick(w, sv_chunk_budget(i));
+        break;
+    }
+    commands_profiler_end();
+    svt_mark(SVT_CHUNKS);
     /* WorldServer.tick: villageCollection.tick and villageSiege.tick after updateBlocks and the chunk map, before
      * sendQueuedBlockEvents [mobs agent] */
     village_tick(w);
+    /* "portalForcer": worldTeleporter.removeStalePortalLocations(getTotalWorldTime()), every tick */
+    dimension_remove_stale_portals(w, w->derived_from ? w->derived_from->info.total_time : w->info.total_time);
     world_send_queued_block_events(w);
     /* WorldServer.updateEntities: a world nobody is in stops updating its entities and tile entities 300 ticks
      * after the last player left, until one comes back or something arrives through a portal
@@ -1787,8 +1806,20 @@ void server_dedicated_tick(Game *g) {
     if (!w) return;
     server_tick_pre(g);
     commands_tick_server(g, w);             /* gameLoopFunction */
-    sv_tick_world(g, w);
-    for (int i = 1; i < SV_MAX_WORLDS; i++) if (g_server.world_owned[i]) sv_tick_world(g, g_server.worlds[i]);
+    /* the Profiler's root.levels.<world>.tick, as sv_one_tick and sv_tick_extra_worlds give the integrated server */
+    commands_profiler_start("root");
+    commands_profiler_start("levels");
+    for (int i = 0; i < SV_MAX_WORLDS; i++) {
+        World *tw = i == 0 ? w : g_server.world_owned[i] ? g_server.worlds[i] : NULL;
+        if (!tw) continue;
+        commands_profiler_start(tw->info.level_name[0] ? tw->info.level_name : "world");
+        commands_profiler_start("tick");
+        sv_tick_world(g, tw);
+        commands_profiler_end();
+        commands_profiler_end();
+    }
+    commands_profiler_end();
+    commands_profiler_end();
     server_tick_post(g);
     /* MinecraftServer.tick: saveAllWorlds(true) every 900 ticks, spread over the ticks that follow */
     if (g_server.saving_disabled) g->saving = 0;
@@ -1842,36 +1873,25 @@ void server_stop(void) {
     dragon_fight_free(NULL);
     free(g_server.status_players_json);
     free(g_server.favicon);
+    sv_userlists_free();
     conns_release();                   /* no connection is left; the list goes with the rest */
     memset(&g_server, 0, sizeof g_server);
     sv_worlds_bind();
     net_local_endpoint = NULL;
 }
 
-/* dimension.c / game.c: this World is about to be freed. Everybody in it has to leave first, because their
- * EntityPlayerMP lives in its entity list. */
-void server_world_closing(World *w) {
-    if (!g_server.running || !w) return;
-    int idx = -1;
-    for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i] == w) idx = i;
-    if (idx < 0) return;
-    for (int i = g_server.conn_count - 1; i >= 0; i--)
-        if (g_server.conns[i]->state == SVC_PLAY) sv_disconnect_tr(g_server.conns[i], "multiplayer.disconnect.server_shutdown");
-    server_flush_all();
-    for (int i = g_server.conn_count - 1; i >= 0; i--)
-        if (g_server.conns[i]->conn.closed) { conn_free(g_server.conns[i]); g_server.conns[i] = g_server.conns[--g_server.conn_count]; }
-    /* Everybody has been kicked, so the dimensions the server opened for them can go too. They must: the host is
-     * about to load the world they are derived from (a client dimension change frees the overworld), and the one
-     * the host is moving into would then exist twice over the same region files. */
-    for (int i = 2; i >= 0; i--) if (g_server.world_owned[i]) sv_uninstall_world(i);
-    sv_uninstall_world(idx);
-}
-
 /* game.c, at the start of run_tick: accept and read everything waiting, then NetHandlerPlayServer.update */
 void server_tick_pre(Game *g) {
     if (!g_server.running || g_server.g != g || g_server.thread) return;   /* threaded: the thread owns the tick */
+    /* MinecraftServer.tick's Profiler, as sv_one_tick has it: /debug start takes effect here, and the sections are
+     * root.connection now and root.levels in server_tick_post (it was never switched on without the thread) */
+    commands_profiler_tick_start();
+    commands_profiler_start("root");
     sv_tick_event(0);
+    commands_profiler_start("connection");
     sv_tick_network_and_players(g);
+    commands_profiler_end();
+    commands_profiler_end();
 }
 
 /* NetworkSystem.networkTick + NetHandlerLoginServer.update + NetHandlerPlayServer.update for everybody: the half
@@ -1892,14 +1912,21 @@ static void sv_tick_network_and_players(Game *g) {
         return;
     }
     sv_players_tick();
+    if (g_portal_server_tick_hook) g_portal_server_tick_hook();   /* portal.h: the clients' copies of the portal sets */
     sv_drop_closed_conns();
 }
+
+void (*g_portal_server_tick_hook)(void);
 
 /* game.c, at the end of run_tick: EntityTracker.tick and PlayerChunkMap.tick, then flush */
 void server_tick_post(Game *g) {
     if (!g_server.running || g_server.g != g || g_server.thread) return;
+    commands_profiler_start("root");
+    commands_profiler_start("levels");
     sv_tick_worlds_and_trackers(g);
+    commands_profiler_end();
     sv_tick_event(1);
+    commands_profiler_end();
 }
 
 /* IntegratedServer.tick: "Changing view distance to N, from M" - the server sends what the client is drawing.
@@ -1908,7 +1935,7 @@ void server_tick_post(Game *g) {
 static void sv_sync_view_distance(void) {
     int want = g_options.render_distance;
     if (want < 3) want = 3;
-    if (want > 32) want = 32;
+    if (want > g_view_max) want = g_view_max;   /* PlayerChunkMap's 32, or what a mod raised it to (options.h) */
     if (want == g_server.view_distance) return;
     sv_log("Changing view distance to %d, from %d", want, g_server.view_distance);
     g_server.view_distance = want;
@@ -2011,6 +2038,13 @@ void server_set_difficulty_for_all_worlds(int difficulty) {
         if (!w) continue;
         w->info.difficulty = w->info.hardcore ? 3 : difficulty & 3;
     }
+    /* IntegratedServer.setDifficultyForAllWorlds: the client's WorldInfo too, there and then - without it the
+     * IntegratedServer.tick check right after a /difficulty's tick found the client's old difficulty and put it back */
+    if (!g_server.dedicated) {
+        g_server.client_difficulty = difficulty & 3;
+        Game *g = g_server.g;
+        if (g && g->world) g->world->info.difficulty = difficulty & 3;
+    }
     World *ow = g_server.worlds[0];
     if (!ow) return;
     Buf b = {0};
@@ -2019,6 +2053,8 @@ void server_set_difficulty_for_all_worlds(int difficulty) {
     sv_send_all(SP_SERVER_DIFFICULTY, &b);
     buf_free(&b);
 }
+
+int server_client_difficulty_known(void) { return g_server.client_difficulty_known; }
 
 void server_set_client_difficulty(int difficulty, int locked) {
     g_server.client_difficulty = difficulty & 3;
@@ -2059,7 +2095,9 @@ static void sv_tick_worlds_and_trackers(Game *g) {
         commands_profiler_end();
         commands_profiler_end();
         svt_mark(SVT_TRACK);
-        sv_chunkmap_tick(g_server.worlds[i], sv_chunk_budget(i));
+        /* the chunk map ran inside the world's own tick (sv_tick_world: every world the server owns, and the
+         * dedicated server's overworld); only a world nothing ticks - the tests drive one like that - gets it here */
+        if (!g_server.world_owned[i] && !(g_server.dedicated && i == 0)) sv_chunkmap_tick(tw, sv_chunk_budget(i));
         svt_mark(SVT_CHUNKS);
     }
     if (g_server.tick_counter % 20 == 0) sv_broadcast_time();
@@ -2070,6 +2108,20 @@ static void sv_tick_worlds_and_trackers(Game *g) {
             sv_refresh_status_players();
             g_server.status_refresh_ns = now_ns ? now_ns : 1;
         }
+    }
+    /* GuiOverlayDebug's "Local Difficulty" in single player is the integrated server's: its owner's
+     * EntityPlayerMP's world, at that player (getDifficultyForLocation(new BlockPos(entityPlayerMP))), whose chunk
+     * has the inhabited time a client chunk never gets. Published once a tick for the client's F3 screen. */
+    if (!g_server.dedicated) {
+        int found = 0;
+        for (int i = 0; i < g_server.player_count && !found; i++) {
+            ServerPlayer *sp = g_server.players[i];
+            if (!sp || !sp->p || !sp->p->e.world || strcmp(sp->name, g_server.owner)) continue;
+            Entity *pe = &sp->p->e;
+            g_sv_owner_difficulty = difficulty_additional_at(pe->world, floor_i(pe->posX), floor_i(pe->posY), floor_i(pe->posZ));
+            found = 1;
+        }
+        g_sv_owner_difficulty_set = found;
     }
     server_flush_all();
     sv_drop_closed_conns();
@@ -2130,6 +2182,7 @@ static void sv_thread_main(void *arg) {
     Game *g = arg;
     int64_t last = util_wall_millis(), carried = 0, last_warning = 0;
     sv_log("Server thread started");
+    thread_priority_main();        /* util.h: the tick, above the workers it may wait for (Windows) */
     while (!g_server.thread_stop) {
         if (g_sv_holds_bus) mods_tick_hold();
         /* the two things only this thread may do, asked for by the client between ticks */
@@ -2180,6 +2233,13 @@ static void sv_thread_main(void *arg) {
         int64_t sleep_ms = 50 - carried;
         net_sleep_ms((int)(sleep_ms < 1 ? 1 : sleep_ms));
     }
+    world_thread_exit();   /* this thread's scratch arrays (world.h): the next session's thread makes its own */
+    entity_thread_exit();
+    sv_chunk_packet_thread_exit();
+    blocks_redstone_thread_exit();
+    /* a Forge mod's Java code ran on this thread (fj_get_env attached it): it leaves the JVM before it ends, which
+     * frees the java.lang.Thread and every local reference the thread still held - a session's worth each time */
+    forge_thread_detach();
     sv_log("Server thread stopped");
 }
 

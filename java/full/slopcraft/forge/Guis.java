@@ -297,8 +297,10 @@ public final class Guis {
         return mc;
     }
 
-    /** FML's OpenGui arrived: the mod's client element. {handle, isContainer, xSize, ySize, n, (code, x, y) * n},
-     *  code as openWindow's layout; null when the mod has none. */
+    /** FML's OpenGui arrived: the mod's client element, after GuiOpenEvent. {handle, isContainer, xSize, ySize, n,
+     *  (code, x, y) * n}, code as openWindow's layout; isContainer 2 is vanilla's crafting table screen, 3 a vanilla
+     *  screen a GuiOpenEvent handler swapped in (already shown by the engine); null when the mod has none or a
+     *  handler cancelled the screen or asked for none. */
     public static int[] clientOpen(int windowId, String modId, int guiId, int x, int y, int z, int dim, int playerId,
                                    int width, int height) {
         ModContainer mc = ModLoader.byId(modId);
@@ -310,7 +312,22 @@ public final class Guis {
         try { gui = NetworkRegistry.INSTANCE.getLocalGuiContainer(mc, m.player, guiId, m.world, x, y, z); }
         catch (Throwable t) { Host.fail(modId, "opening screen " + guiId, t); return null; }
         if (!(gui instanceof GuiScreen)) return null;
-        GuiScreen s = (GuiScreen) gui;
+        // OpenGuiHandler.process -> EntityPlayer.openGui -> FMLNetworkHandler.openGui -> FMLClientHandler.showGuiScreen
+        // -> Minecraft.displayGuiScreen, which posts GuiOpenEvent first: a handler may cancel it, ask for no screen,
+        // or put a screen of its own up in place of the mod's (which then gets the window id, as OpenGuiHandler sets
+        // player.openContainer.windowId after the screen's initGui made its container the open one)
+        net.minecraftforge.client.event.GuiOpenEvent ev = new net.minecraftforge.client.event.GuiOpenEvent((GuiScreen) gui);
+        boolean cancelled = false;
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        try { cancelled = net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(ev); }
+        catch (Throwable t) { Host.log(1, "forge: a GuiOpenEvent handler failed: " + t); }
+        finally { Host.setLogicalServer(saved); }
+        if (cancelled || ev.getGui() == null) return null;
+        GuiScreen s = ev.getGui();
+        // a handler's screen that is one of vanilla's own is the engine's (as Minecraft.displayGuiScreen shows it):
+        // the engine has put it up already, so the C side shows nothing more
+        if (s != gui && openEngineScreen(s)) return new int[] {0, 3, 0, 0, 0};
         // vanilla's own crafting table screen over the mod's ContainerWorkbench: the engine's crafting table screen of
         // the window, as a vanilla client shows SPacketOpenWindow's "minecraft:crafting_table" [fgmisc]
         if (s.getClass() == net.minecraft.client.gui.inventory.GuiCrafting.class) return new int[] {0, 2, 0, 0, 0};

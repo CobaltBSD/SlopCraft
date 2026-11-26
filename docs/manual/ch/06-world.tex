@@ -160,3 +160,29 @@ portal) into the other world: at the scaled coordinates, into a portal that is a
 (nothing is built for them), at the End's spawn platform position, and on top of the overworld spawn when it leaves
 the End. A ridden or riding entity and the two bosses do not travel, as \java{BlockPortal} and \java{BlockEndPortal}
 decide.
+
+\subsection{The Teleporter}
+
+Each server world has its own \java{Teleporter} (\src{dimension.c}; \texttt{World.teleporter}): a \java{Random} seeded
+with the world seed, used only to pick the direction \java{makePortal} tries first, and the destination cache.
+\java{placeInExistingPortal} first looks the arrival up in the cache, which vanilla keys by \java{ChunkPos.asLong} of
+the entity's \emph{block} $x$ and $z$, so an entry serves one arrival column; a hit is used as it is, even when the
+portal has been broken since, and its last-use time refreshed. Otherwise it searches every column within 128 blocks
+($x$ outside, $z$ inside), each from \java{getActualHeight()}${}-1$ (127 in the Nether, 255 elsewhere) down; a portal
+block is followed to the bottom of its column, which is the candidate, and the first nearest one wins and is cached.
+Vanilla's \java{world.getBlockState} loads or generates every chunk the search touches, and so does the port: while a
+Teleporter runs, \texttt{world\_load\_on\_read} makes \texttt{world\_get\_state} load a missing chunk of that world
+instead of answering air. The search itself loads the chunks a strip of chunk columns at a time, in vanilla's order,
+with the terrain workers told the chunks ahead, and reads their sections directly, skipping every section without a
+portal block. (It used to skip unloaded chunks, which is how a player coming back from the Nether got a new portal
+built next to the one it had come through.)
+
+The entity is then placed by the portal's \java{BlockPortal.createPatternHelper}: the portal faces whichever side has
+fewer non-air blocks in the layer in front of it (south or east on a tie), and the entity comes out mirrored across it
+by the \java{lastPortalVec} that \java{Entity.setPortal} recorded on the way in, at the same height from the top, with
+its motion and yaw turned by the angle between the portal it entered (\java{teleportDirection}) and this one. A player
+is moved with \java{setPlayerLocation}, which sends its client the position. When nothing is found
+\java{placeInPortal} builds a portal with \java{makePortal}, at the nearest spot within 16 blocks with a solid floor
+and air above (a 3-deep floor first, then a 1-deep one, else an obsidian platform at a height of 70 to
+\java{getActualHeight()}${}-10$), and places the entity in it. Every hundredth tick \java{WorldServer.tick}'s
+\java{removeStalePortalLocations} drops the cache entries not used for 300 ticks.

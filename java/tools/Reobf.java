@@ -90,7 +90,11 @@ public class Reobf {
         if (emit != null) {
             Path ep = Paths.get(emit);
             if (ep.getParent() != null) Files.createDirectories(ep.getParent());
-            Files.write(ep, USED, StandardCharsets.UTF_8);
+            // LF on every system (Files.write(path, lines) would use CRLF on Windows): the map is a tracked file,
+            // and a copy of the tree taken to a Unix system must build unchanged
+            StringBuilder sb = new StringBuilder();
+            for (String line : USED) sb.append(line).append('\n');
+            Files.write(ep, sb.toString().getBytes(StandardCharsets.UTF_8));
         }
     }
 

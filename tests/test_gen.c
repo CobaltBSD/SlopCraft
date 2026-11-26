@@ -1,12 +1,12 @@
 /* test_gen.c - world generation tests without the block registry.
- * Links only gen_*.c + mathx.c + util.c + json.c + nbt.c + compress.c + zip.c + datafix.c + cpu.c; the World / block-state functions the
+ * Links only gen_*.c + mathx.c + util.c + json.c + nbt.c + compress.c + zip.c + datafix.c + cpu.c + simd.c; the World / block-state functions the
  * generator needs are provided here by a minimal in-memory world that stores legacy (id << 4 | meta) values.
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_gen.exe tests/test_gen.c \
  *     src/gen.c src/gen_noise.c src/gen_layer.c src/gen_biome.c src/gen_overworld.c src/gen_carvers.c \
  *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c src/gen_pool.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c src/cpu.c \
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c src/cpu.c src/simd.c \
  *     -Itools/deps/include -Ltools/deps/lib -lz && ./build/test_gen.exe
  *   (datafix.c: templates go through the STRUCTURE data fixer like TemplateManager.readTemplateFromStream)
  * The structure section reads templates from the imported default resources (resources/assets/...) when present. */
@@ -322,8 +322,8 @@ static void sio_run(World *w, int dim, const char *name, int ccx, int ccz, int R
 }
 
 /* ------------------------------------------------------------------ oracle taken from real vanilla 1.12.2 saves
- * Every row below was read out of a region file the vanilla 1.12.2 client wrote (the worlds under 1.12.2/saves),
- * with tools/genverify.c --emit-oracle. Only the two things a saved chunk records that nothing after generation
+ * Every row below was read out of a region file the vanilla 1.12.2 client wrote (worlds in the user's own saves),
+ * with tests/oracle/genverify.c --emit-oracle. Only the two things a saved chunk records that nothing after generation
  * can change are pinned:
  *   biome_hash    Chunk.blockBiomeArray, written once by ChunkGenerator*.generateChunk and never again
  *   bedrock_hash  which of the 256*5 cells at y 0..4 are bedrock. Biome.generateBiomeTerrain draws
@@ -331,7 +331,7 @@ static void sio_run(World *w, int dim, const char *name, int ccx, int ccz, int R
  *                 replaces bedrock, so this pins the terrain Random's seeding and the bedrock pass.
  * Both are reproducible from gen_provider_biomes / gen_generate_chunk, so no populate is needed and no
  * world-simulation effect (fluid flow, falling blocks, leaf decay) can reach them.
- * tools/genverify.c verified these over the whole of those worlds: 2.2 million biome cells and 6.1 million
+ * tests/oracle/genverify.c verified these over the whole of those worlds: 2.2 million biome cells and 6.1 million
  * bedrock candidates matched vanilla exactly. A change to the biome layer stack, the noise field's chunk seeding
  * or the surface builder moves one of these hashes. */
 typedef struct { int64_t seed; int dim, cx, cz; uint32_t biome_hash, bedrock_hash; } VanillaChunk;
@@ -475,6 +475,12 @@ static void test_noise_identity(void) {
 }
 
 static void test_vanilla_fixtures(void) {
+    /* 0. getBlockFaceShape(UP) == SOLID, which BlockSnow.canPlaceBlockAt asks of the block under a snow layer the
+     *    generator's freeze pass places: BlockPistonBase is SOLID retracted or on the side it faces away from,
+     *    BlockPistonExtension on the side it faces, BlockTrapDoor on top when it is the top half and closed */
+    CHECK(gen_face_up_solid(33, 1) && gen_face_up_solid(29, 8 | 0) && !gen_face_up_solid(33, 8 | 1));
+    CHECK(gen_face_up_solid(34, 1) && !gen_face_up_solid(34, 0) && !gen_face_up_solid(34, 2));
+    CHECK(gen_face_up_solid(96, 8) && gen_face_up_solid(167, 8 | 3) && !gen_face_up_solid(96, 8 | 4) && !gen_face_up_solid(96, 0));
     /* 1. The terrain of the chunk the Forge route left uncarved (seed 12345, chunk -13,10: vanilla's MapGenCaves carves
      *    1958 blocks of it between y 11 and 50) and its neighbours, as ChunkGeneratorOverworld.generateChunk leaves it.
      *    The engine's carvers matched vanilla's here all along; the Forge route's peer World answered seed 0 while the
@@ -622,7 +628,7 @@ static void test_vanilla_oracle(World *w) {
     /* The whole unpopulated terrain of those 20 chunks, over three real seeds and all three dimensions. The
      * hashes above only cover biomes and bedrock; this catches any other change to the noise field, the surface
      * builder, the carvers or the structure pieces written into the primer. Re-pin it deliberately, and only
-     * after tools/genverify.c still reports the same numbers against 1.12.2/saves. */
+     * after tests/oracle/genverify.c still reports the same numbers against those saves. */
     CHECK(sweep == 0x3ab23d28u);
 }
 
@@ -1445,7 +1451,7 @@ int main(void) {
         w->dimension = 0;
     }
 
-    /* ---- the same chunks vanilla 1.12.2 itself generated (tools/genverify.c) ---- */
+    /* ---- the same chunks vanilla 1.12.2 itself generated (tests/oracle/genverify.c) ---- */
     test_vanilla_oracle(w);
 
     /* ---- structure starts saved to and read from <world>/data/<Name>.dat ---- */

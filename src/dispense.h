@@ -16,7 +16,7 @@ void block_dispense(World *w, int x, int y, int z, int dropper);
 int  dispense_pick_slot(const ItemStack *slots, int count);
 
 /* The static TileEntityDispenser.RNG. Vanilla seeds it from `new Random()` (nanoTime); this port seeds it
- * lazily from a fixed constant, like the Math.random() stream in blocks_liquids.c. Tests re-seed it. */
+ * lazily from the clock as well (dispense.c). Tests re-seed it. */
 void dispense_seed_rng(int64_t seed);
 
 /* BlockDispenser.DISPENSE_BEHAVIOR_REGISTRY's entries a mod front end put there for its items (Forge's

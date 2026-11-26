@@ -12,6 +12,7 @@
  * has. */
 #include "audio.h"
 #include "util.h"
+#include "gui_screens.h"
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -19,12 +20,6 @@
 #else
 #include <dlfcn.h>
 #endif
-
-void narrator_start(void);
-void narrator_init(void);
-int  narrator_active(void);
-void narrator_say(const char *text);
-void narrator_clear(void);
 
 #define NARRATOR_QUEUE 64
 static AudioMutex *g_lock;
@@ -97,17 +92,17 @@ static int engine_open(void) {
     static const char *const SPEECHD[] = {"libspeechd.so.2", "libspeechd.so", NULL};
     void *h = lib_open(ESPEAK);
     if (h) {
-        es_init = (int (*)(int, int, const char *, int))dlsym(h, "espeak_Initialize");
+        es_init = (int (*)(int, int, const char *, int))(uintptr_t)dlsym(h, "espeak_Initialize");
         es_synth = (int (*)(const void *, size_t, unsigned int, int, unsigned int, unsigned int, unsigned int *, void *))
-            dlsym(h, "espeak_Synth");
+            (uintptr_t)dlsym(h, "espeak_Synth");
         /* AUDIO_OUTPUT_SYNCH_PLAYBACK: espeak_Synth plays the text and returns when it is done */
         if (es_init && es_synth && es_init(3, 0, NULL, 0) > 0) return 1;
         es_synth = NULL;
     }
     h = lib_open(SPEECHD);
     if (h) {
-        spd_open_fn = (void *(*)(const char *, const char *, const char *, int))dlsym(h, "spd_open");
-        spd_say_fn = (int (*)(void *, int, const char *))dlsym(h, "spd_say");
+        spd_open_fn = (void *(*)(const char *, const char *, const char *, int))(uintptr_t)dlsym(h, "spd_open");
+        spd_say_fn = (int (*)(void *, int, const char *))(uintptr_t)dlsym(h, "spd_say");
         if (spd_open_fn && spd_say_fn && (g_spd = spd_open_fn("minecraft", "narrator", NULL, 0 /* SPD_MODE_SINGLE */)))
             return 1;
     }

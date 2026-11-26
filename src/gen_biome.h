@@ -4,7 +4,9 @@
 #ifndef SC_GEN_BIOME_H
 #define SC_GEN_BIOME_H
 
+#include <stddef.h>   /* size_t: OpenBSD's <stdint.h> does not bring it in */
 #include <stdint.h>
+#include <string.h>   /* memcpy: java_round */
 #include "mathx.h"
 #include "gen.h"
 
@@ -67,6 +69,19 @@ static inline int64_t jd2l(double d) {
     if (d >= 9223372036854775807.0) return INT64_MAX;
     if (d <= -9223372036854775808.0) return INT64_MIN;
     return (int64_t)d;
+}
+/* Math.round(double), JDK 8's: floor(a + 0.5) without the rounding of the addition (0.49999999999999994 is 0) */
+static inline int64_t java_round(double a) {
+    uint64_t bits;
+    memcpy(&bits, &a, sizeof bits);
+    int64_t biased_exp = (int64_t)((bits & 0x7FF0000000000000ULL) >> 52);
+    int64_t shift = (53 - 2 + 1023) - biased_exp;   /* SIGNIFICAND_WIDTH - 2 + EXP_BIAS */
+    if ((shift & -64) == 0) {
+        int64_t r = (int64_t)((bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL);
+        if ((int64_t)bits < 0) r = -r;
+        return ((r >> shift) + 1) >> 1;
+    }
+    return jd2l(a);
 }
 static inline int mh_floor(double d) { int i = jd2i(d); return d < (double)i ? i - 1 : i; }
 static inline int mh_ceil(double d) { int i = jd2i(d); return d > (double)i ? i + 1 : i; }
@@ -273,7 +288,7 @@ static inline int gw_is_air(struct World *w, int x, int y, int z) { return gw_id
 int gw_height(struct World *w, int x, int z);                         /* World.getHeight */
 /* TileEntityLockableLoot.setLootTable on the chest/dispenser at x,y,z (no-op for other blocks; seed already drawn) */
 void gw_set_loot_table(struct World *w, int x, int y, int z, const char *table, int64_t seed);
-struct Nbt *gw_nbt_clone(const struct Nbt *t);
+
 int  gw_has_tile(struct World *w, int x, int y, int z);
 /* replaces the tile entity compound at x,y,z with a copy of data (x/y/z rewritten) */
 void gw_set_tile_nbt(struct World *w, int x, int y, int z, const struct Nbt *data);
@@ -292,7 +307,6 @@ int gw_light(struct World *w, int x, int y, int z);                   /* World.g
 int gw_biome(struct World *w, int x, int z);                          /* World.getBiome */
 int gw_can_block_freeze(struct World *w, int x, int y, int z, int no_water_adj);
 int gw_can_snow_at(struct World *w, int x, int y, int z, int check_light);
-int gw_is_chunk_loaded(struct World *w, int cx, int cz);
 int gw_is_area_loaded(struct World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 /* World.immediateBlockTick for liquids placed by WorldGenLiquids / hell springs (scheduledUpdatesAreImmediate) */
 void gw_immediate_liquid_tick(struct World *w, int x, int y, int z, int block_id, JRandom *rand);
@@ -450,7 +464,9 @@ struct Chunk *gen_pool_take(ChunkGenerator *g, int cx, int cz);
 void gen_pool_free(ChunkGenerator *g);
 int gen_provider_biome(ChunkGenerator *g, int x, int z);                        /* BiomeProvider.getBiome */
 void gen_provider_biomes_for_generation(ChunkGenerator *g, int x, int z, int w, int h, int *out); /* getBiomesForGeneration */
-void gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out);              /* getBiomes (block res) */
+/* gen_lod_heights' two halves (gen.h) */
+void overworld_lod_heights(ChunkGenerator *g, const int *xs, const int *zs, int count, int *heights, uint16_t *tops, int *biomes);
+int  flat_lod_column(ChunkGenerator *g, int *height, uint16_t *top);
 
 /* gen_overworld.c */
 void overworld_init(ChunkGenerator *g);
@@ -499,7 +515,6 @@ void end_fill_primer(ChunkGenerator *g, int cx, int cz, Primer *p);        /* Ch
 void overworld_fill_primer(ChunkGenerator *g, int cx, int cz, Primer *p);  /* ChunkGeneratorOverworld.setBlocksInChunk */
 int flat_features(ChunkGenerator *g, int *village, int *temple, int *mineshaft, int *stronghold, int *monument);
 int flat_structure_param(ChunkGenerator *g, const char *feature, const char *key, char *out, int outlen);
-int end_island_height(ChunkGenerator *g, int cx, int cz, int a, int b);
 void hell_init(ChunkGenerator *g);
 void hell_free(ChunkGenerator *g);
 struct Chunk *hell_generate(ChunkGenerator *g, struct World *w, int cx, int cz);

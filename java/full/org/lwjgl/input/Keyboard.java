@@ -1,4 +1,4 @@
-/* org.lwjgl.input.Keyboard - the Forge layer's stand-in for LWJGL 2's, written by java/tools/gen_lwjgl_input.py
+/* org.lwjgl.input.Keyboard - the Forge layer's stand-in for LWJGL 2's, written by tools/gen/gen_lwjgl_input.py
  * (do not edit by hand). The engine owns the window and the keyboard: the keys held are the engine's (its key codes
  * are LWJGL's). The event queue is filled as LWJGL fills it: the frame's key events arrive together (sc_push, the
  * engine's Display.update: src/forge/forge_fml.inc), a key's character joins its key event (sc_char), repeats only

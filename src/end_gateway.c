@@ -11,8 +11,6 @@
 #include "server.h"
 #include <math.h>
 
-int nbt_has(const Nbt *c, const char *name);
-
 /* WorldGenerator.setBlockAndNotifyAdequately for the generators built with new WorldGenEndGateway() /
  * new WorldGenEndIsland() (doBlockNotify false): setBlockState(pos, state, 2), no neighbour updates */
 static void gw_set(World *w, int x, int y, int z, int id, int meta) {
@@ -158,7 +156,6 @@ static int any_entity(Entity *o, void *ctx) {
     return !o->isDead && !(o->kind == ENT_PLAYER && entity_is_spectator(o));
 }
 
-int *tile_gateway_cooldown(World *w, int x, int y, int z);   /* tile_tick.c: TileEntityEndGateway.teleportCooldown */
 static int teleport_entity(World *w, int x, int y, int z, Entity *e, int *cooldown);
 
 int end_gateway_teleport(World *w, int x, int y, int z, int *cooldown) {

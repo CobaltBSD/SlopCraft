@@ -6,7 +6,7 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_render_chunks.c src/render_util.c \
  *     src/render_colors.c src/render_block.c src/render_chunks.c src/world.c src/region.c src/block.c src/mathx.c \
  *     src/util.c src/compress.c src/zip.c src/png.c src/json.c src/nbt.c src/blocks_liquids.c src/datafix.c \
- *     src/ultrafps.c src/render_gl.c src/render_terrain_glsl.c \
+ *     src/ultrafps.c src/memprofile.c src/render_gl.c src/render_terrain_glsl.c \
  *     -Itools/deps/include -o build/test_render_chunks.exe -lopengl32 -lgdi32 -luser32 \
  *     -Ltools/deps/lib -lpng -lz && ./build/test_render_chunks.exe
  */
@@ -48,10 +48,12 @@ void *gl_proc_checked(int has_core, const char *core, int has_ext, const char *e
     (void)has_core; (void)core; (void)has_ext; (void)ext;
     return 0;
 }
+int gl_has_extension(const char *name) { (void)name; return 0; }
 #include "../src/gen.h"
 #include "../src/assets.h"
 #include "../src/item.h"
 #include "../src/options.h"    /* g_options: render_chunks.c reads Options.useVbo */
+#include "../src/memprofile.h" /* the parked columns test runs under whichever SC_MEMORY_PROFILE says */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -62,28 +64,20 @@ void item_alias_add(const char *from, const char *to) { (void)from; (void)to; }
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
-
-/* internal exports of the render_*.c files */
-int  chunks_debug_build_section(World *w, int cx, int sy, int cz, int layer_quad_counts[LAYER_COUNT]);
-int  chunks_debug_vertex(int layer, int index, float out[10]);
-int  chunks_debug_group(int layer, int face, int *start, int *count, float *plane_min, float *plane_max);
-int  chunks_debug_resort(int cx, int sy, int cz, double cam_x, double cam_y, double cam_z);
-int  chunks_debug_group_faces_away(int layer, int face, float rx, float ry_eye, float rz);
-int  chunks_debug_rendered_sections(const int *layers, int n);
-int  chunks_debug_walk_reach(double cam_x, double cam_y, double cam_z, int spectator, int max_passes);
-int  chunks_debug_settle(double cam_x, double cam_y, double cam_z, int max_passes);
-void lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
-double render_now_seconds(void);
+/* the render_*.c files' internal exports (chunks_debug_*, lightmap_sample, render_now_seconds) are in render.h */
 
 /* ======================================================================== stubs */
 
 int g_leaves_fancy = 1;
+int g_leaves_lite_any;              /* blocks_all.c's: the far ring's reduced detail (render_chunks.c) */
+SC_THREAD_LOCAL int t_leaves_lite;
 
 /* render_chunks.c reads Options.useVbo and resolves the ARB_vertex_buffer_object entry points through the platform
  * layer. Neither options.c nor a platform backend is linked here and there is no GL context, so useVbo stays 0 and
  * the vertex buffer path is never taken; the test only exercises the meshing, which is context-free. */
 Options g_options;
 void *plat_gl_proc(const char *name) { (void)name; return NULL; }
+void plat_get_size(int *w, int *h) { *w = *h = 0; }   /* render_gl.c's glx_clear: no window */
 
 static BState air_actual(const Block *b, BState s, World *w, int x, int y, int z) { return s; }
 static int d_false(const Block *b, BState s) { return 0; }
@@ -276,6 +270,31 @@ static World *make_flat_world(int radius) {
             for (int lx = 0; lx < 16; lx++)
                 for (int lz = 0; lz < 16; lz++)
                     put(w, cx * 16 + lx, 0, cz * 16 + lz, ID_STONE, 0);
+    return w;
+}
+
+/* A strip of chunks along z, three wide (x -1..1) and `len` long each way, stone at y 0 - the far ring's test: a render
+ * distance of 128 without the 66 000 chunks a full square would be. Only the middle column's sections can be built
+ * (a build wants the four chunks beside it loaded). */
+static World *make_strip_world(int len) {
+    World *w = xcalloc(1, sizeof *w);
+    w->has_sky_light = 1;
+    w->chunk_hash_cap = 2048;
+    w->chunk_hash = xcalloc((size_t)w->chunk_hash_cap, sizeof(Chunk *));
+    for (int cx = -1; cx <= 1; cx++)
+        for (int cz = -len; cz <= len; cz++) {
+            Chunk *c = xcalloc(1, sizeof *c);
+            c->cx = cx; c->cz = cz; c->loaded = 1;
+            memset(c->biomes, 1, sizeof c->biomes);
+            uint32_t h = chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1);
+            c->hash_next = w->chunk_hash[h];
+            w->chunk_hash[h] = c;
+            w->chunk_count++;
+        }
+    for (int cx = -1; cx <= 1; cx++)
+        for (int cz = -len; cz <= len; cz++)
+            for (int lx = 0; lx < 16; lx++)
+                for (int lz = 0; lz < 16; lz++) put(w, cx * 16 + lx, 0, cz * 16 + lz, ID_STONE, 0);
     return w;
 }
 
@@ -713,6 +732,81 @@ int main(void) {
             printf("walk reach, no GL, render distance %d: %d sections of a wanted %d\n", rd, reach, want);
             CHECK(reach == want);
         }
+    }
+
+    /* The memory profile's parked columns (memprofile.h; run the suite with SC_MEMORY_PROFILE=high to exercise
+     * them, =low for the dropped copies). The camera goes far enough away for the first view's columns to be
+     * dropped, and comes back: under high they were parked rather than freed, and whatever the profile the walk
+     * then reaches what it reached before - a revived column is rebuilt from the world like a new one. */
+    {
+        int rd = 3;
+        World *fw = make_flat_world(14);
+        RenderSettings frs = {rd, 2, 1, 4, 1};
+        chunks_init(fw, &frs);
+        int before = chunks_debug_walk_reach(8.0, 100.0, 8.0, 1, 20000);
+        chunks_debug_walk_reach(8.0 + 16 * 10, 100.0, 8.0, 1, 20000);
+        int parked = 0;
+        long long parked_bytes = 0;
+        chunks_parked(&parked, &parked_bytes);
+        int after = chunks_debug_walk_reach(8.0, 100.0, 8.0, 1, 20000);
+        printf("memory profile %s: %d columns parked; walk reach %d, then %d after coming back\n",
+               memp_name(memp_get()), parked, before, after);
+        /* (high keeps them while the machine has memory to spare: on one that has less than the margin free, the
+         * columns go back as they come) */
+        CHECK(memp_get() == MEMP_HIGH ? parked >= (2 * rd + 1) * (2 * rd + 1) || memp_cache_room(MEMP_CACHE_MESHES, 0) < 0
+                                      : parked == 0);
+        CHECK(before == (2 * rd + 1) * (2 * rd + 1) && after == before);
+        chunks_shutdown();
+        chunks_parked(&parked, &parked_bytes);
+        CHECK(parked == 0 && parked_bytes == 0);   /* a new world starts with none */
+    }
+
+    /* The far ring (render_lod.h): render distance 128, which only a mod's maximum allows. The per-frame walk stops at
+     * 32 chunks; the far walk, spread over chunks_update calls, reaches the rest of the strip in the view's cone (the
+     * camera looks towards -z) and its candidates are built; the F3 total is the whole square's, (2*128+1)^2 sections
+     * of 16; a column the terrain draws is "covered" for the horizon; the reduced detail rebuilds the far ring and
+     * only it; and when the camera moves 100 chunks the columns out of range go. */
+    {
+        int rd = 128, len = 129;
+        World *fw = make_strip_world(len);
+        RenderSettings frs = {rd, 2, 1, 4, 1};
+        chunks_init(fw, &frs);
+        chunks_set_view(0, 0.0f, 0.0f, -1.0f);
+        chunks_debug_settle(8.0, 100.0, 8.0, 4000);
+        ChunkStats cs;
+        chunks_stats(&cs);
+        ChunksFarStats fs;
+        chunks_far_stats(&fs);
+        printf("far ring, render distance %d: %d sections in the F3 total, near walk %d, far: %d columns, %d sections "
+               "built (%d near), %d walks\n", rd, cs.sections_total, fs.near_radius, fs.columns[1], fs.built[1],
+               fs.built[0], fs.walks);
+        CHECK(chunks_far_active());
+        CHECK(cs.sections_total == (2 * rd + 1) * (2 * rd + 1) * 16);
+        CHECK(fs.near_radius == 32);
+        /* the middle column from z -33 to -128 (the far ring towards -z), one stone section each */
+        CHECK(fs.built[1] == rd - 32);
+        CHECK(fs.walks > 0 && fs.lite == 0);
+        CHECK(chunks_column_covered(0, -100) == 1 && chunks_column_covered(1, -100) == 0 && chunks_column_covered(0, 100) == 0);
+        /* reduced detail: the far ring is built again so, the near square is not */
+        chunks_set_far_detail(1);
+        chunks_debug_settle(8.0, 100.0, 8.0, 4000);
+        chunks_far_stats(&fs);
+        printf("far ring, reduced detail: %d of %d far sections reduced\n", fs.lite, fs.built[1]);
+        CHECK(fs.lite == rd - 32 && fs.built[1] == rd - 32);
+        chunks_set_far_detail(0);
+        chunks_debug_settle(8.0, 100.0, 8.0, 4000);
+        chunks_far_stats(&fs);
+        CHECK(fs.lite == 0);
+        /* a hundred chunks towards -z: what is now more than 129 behind goes */
+        chunks_debug_settle(8.0, 100.0, 8.0 - 16 * 100, 4000);
+        chunks_far_stats(&fs);
+        int cols = fs.columns[0] + fs.columns[1];
+        printf("far ring, moved 100 chunks: %d columns, %d far sections built\n", cols, fs.built[1]);
+        CHECK(cols <= 3 * (len + 1 + (rd - 100) + 2));
+        chunks_set_view(1, 0.0f, 0.0f, -1.0f);
+        chunks_shutdown();
+        chunks_far_stats(&fs);
+        CHECK(fs.columns[0] == 0 && fs.columns[1] == 0);
     }
 
     printf("%d checks, %d failures\n", checks, fails);

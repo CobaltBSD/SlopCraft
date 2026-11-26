@@ -5,6 +5,7 @@
 #include "util.h"
 #include "entity.h"
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -502,6 +503,98 @@ static void set_blocks_in_chunk(ChunkGenerator *g, int cx, int cz, Primer *p) {
 }
 
 void overworld_fill_primer(ChunkGenerator *g, int cx, int cz, Primer *p) { set_blocks_in_chunk(g, cx, cz, p); }
+
+/* render_lod.c (the horizon, a mod's sc.lod): the terrain's height and top block at points, without generating a
+ * chunk. For each point (x, z) - block coordinates - the density column generate_heightmap computes at the 4-block grid
+ * point that holds it, the same noises and the same biome weighting, and its highest block where setBlocksInChunk would
+ * put stone (the column interpolated in y as it is there; in x and z the grid point's own); below the sea level the
+ * sea's surface. The top block is the biome's, snow where it is cold enough at that height, water or ice on the sea.
+ * Carvers and population are not run: no trees, no caves, no ores - what a height and a colour per cell of 2 to 32
+ * blocks needs. biomes[i] is the 1:4 biome there. Points come in rows of n, `count` of them. */
+void overworld_lod_heights(ChunkGenerator *g, const int *xs, const int *zs, int count, int *heights, uint16_t *tops,
+                           int *biomes) {
+    if (count <= 0) return;
+    GenSettings *st = &g->settings;
+    int gx0 = INT32_MAX, gz0 = INT32_MAX, gx1 = INT32_MIN, gz1 = INT32_MIN;
+    for (int i = 0; i < count; i++) {
+        int gx = xs[i] >> 2, gz = zs[i] >> 2;
+        if (gx < gx0) gx0 = gx;
+        if (gx > gx1) gx1 = gx;
+        if (gz < gz0) gz0 = gz;
+        if (gz > gz1) gz1 = gz;
+    }
+    int bw = gx1 - gx0 + 5, bh = gz1 - gz0 + 5;
+    int *area = xmalloc(sizeof(int) * (size_t)(bw * bh));
+    gen_provider_biomes_for_generation(g, gx0 - 2, gz0 - 2, bw, bh, area);
+    float cs = st->coordinateScale, hs = st->heightScale;
+    uint16_t water = g->settings.useLavaOceans ? LEG(B_LAVA, 0) : LEG(B_WATER, 0);
+    for (int p = 0; p < count; p++) {
+        int gx = xs[p] >> 2, gz = zs[p] >> 2;
+        double depth, main_r[33], min_r[33], max_r[33], col[33];
+        noise_octaves_gen2(&g->depth_noise, &depth, gx, gz, 1, 1, st->depthNoiseScaleX, st->depthNoiseScaleZ);
+        noise_octaves_gen3(&g->main_noise, main_r, gx, 0, gz, 1, 33, 1, (double)(cs / st->mainNoiseScaleX),
+                           (double)(hs / st->mainNoiseScaleY), (double)(cs / st->mainNoiseScaleZ));
+        noise_octaves_gen3(&g->min_limit, min_r, gx, 0, gz, 1, 33, 1, (double)cs, (double)hs, (double)cs);
+        noise_octaves_gen3(&g->max_limit, max_r, gx, 0, gz, 1, 33, 1, (double)cs, (double)hs, (double)cs);
+        int ax = gx - gx0 + 2, az = gz - gz0 + 2;
+        const GenBiome *center = biome_get(area[ax + az * bw]);
+        if (!center) center = &gen_biomes[BIOME_PLAINS];
+        float f3 = 0.0f, f4 = 0.0f, f5 = 0.0f;
+        for (int k = -2; k <= 2; k++)
+            for (int m = -2; m <= 2; m++) {
+                const GenBiome *b2 = biome_get(area[ax + k + (az + m) * bw]);
+                if (!b2) b2 = &gen_biomes[BIOME_PLAINS];
+                float f6 = st->biomeDepthOffset + b2->base_height * st->biomeDepthWeight;
+                float f7 = st->biomeScaleOffset + b2->height_variation * st->biomeScaleWeight;
+                if (g->world_type == WT_AMPLIFIED && f6 > 0.0f) { f6 = 1.0f + f6 * 2.0f; f7 = 1.0f + f7 * 4.0f; }
+                float f8 = g->biome_weights[k + 2 + (m + 2) * 5] / (f6 + 2.0f);
+                if (b2->base_height > center->base_height) f8 /= 2.0f;
+                f3 += f7 * f8;
+                f4 += f6 * f8;
+                f5 += f8;
+            }
+        f3 /= f5;
+        f4 /= f5;
+        f3 = f3 * 0.9f + 0.1f;
+        f4 = (f4 * 4.0f - 1.0f) / 8.0f;
+        double dd = depth / 8000.0;
+        if (dd < 0.0) dd = -dd * 0.3;
+        dd = dd * 3.0 - 2.0;
+        if (dd < 0.0) { dd /= 2.0; if (dd < -1.0) dd = -1.0; dd /= 1.4; dd /= 2.0; }
+        else { if (dd > 1.0) dd = 1.0; dd /= 8.0; }
+        double d2 = (double)f4 + dd * 0.2, d3 = (double)f3;
+        d2 = d2 * (double)st->baseSize / 8.0;
+        double d4 = (double)st->baseSize + d2 * 4.0;
+        for (int k = 0; k < 33; k++) {
+            double d5 = ((double)k - d4) * (double)st->stretchY * 128.0 / 256.0 / d3;
+            if (d5 < 0.0) d5 *= 4.0;
+            double d9 = mh_clamped_lerp(min_r[k] / (double)st->lowerLimitScale, max_r[k] / (double)st->upperLimitScale,
+                                        (main_r[k] / 10.0 + 1.0) / 2.0) - d5;
+            if (k > 29) { double d10 = (double)((float)(k - 29) / 3.0f); d9 = d9 * (1.0 - d10) + -10.0 * d10; }
+            col[k] = d9;
+        }
+        int top = 0;
+        for (int k = 31; k >= 0 && !top; k--)
+            for (int i2 = 7; i2 >= 0; i2--)
+                if (col[k] + (col[k + 1] - col[k]) * 0.125 * i2 > 0.0) { top = k * 8 + i2 + 1; break; }
+        int id = area[ax + az * bw];
+        const GenBiome *b = biome_get(id);
+        if (!b) b = &gen_biomes[BIOME_PLAINS];
+        uint16_t tb = b->top_block ? b->top_block : LEG(B_GRASS, 0);
+        if (top <= g->sea_level) {
+            top = g->sea_level;
+            tb = water;
+            if (gen_biome_temperature_at(id, xs[p], top, zs[p]) < 0.15f) tb = LEG(B_ICE, 0);
+        } else if (gen_biome_temperature_at(id, xs[p], top, zs[p]) < 0.15f && LEG_ID(tb) != B_SAND) {
+            tb = LEG(B_SNOW_LAYER, 0);
+        }
+        heights[p] = top;
+        tops[p] = tb;
+        biomes[p] = id;
+    }
+    free(area);
+}
+
 
 Chunk *overworld_generate(ChunkGenerator *g, World *w, int cx, int cz) {
     jr_seed(&g->rand, jl_add(jl_mul((int64_t)cx, 341873128712LL), jl_mul((int64_t)cz, 132897987541LL)));

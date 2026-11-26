@@ -1,7 +1,7 @@
 /* test_mobs.c - headless checks for the entity system (mobs, AI, pathfinding, combat, persistence, spawning, XP).
  * Test worlds: flat_test and default_test (both generated from a pinned seed) and halloween (a copy of one of the
- * user's saves), all under build/testgame/saves and opened read-only; never 1.12.2/saves. They are declared in
- * tests/testworlds.h and made by tools/testworlds.sh - run that if a world is reported missing.
+ * user's saves), all under build/testgame/saves and opened read-only; never the user's own. They are declared in
+ * tests/testworlds.h and made by tests/testworlds.sh - run that if a world is reported missing.
  * Usage: test_mobs [root [group]]   (root = directory containing assets / build; default ".."; group = run only the
  *        test groups whose name contains this substring, e.g. "audit_projectiles")
  * Build (Git Bash, project root, after make):
@@ -22,6 +22,7 @@
 #include "../src/maps.h"
 #include "../src/mods.h"
 #include "../src/gen_biome.h"
+#include "../src/ultrafps.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +93,13 @@ static void reset_player(Player *p, double x, double y, double z) {
     p->e.prevPosZ = p->e.lastTickPosZ = z;
 }
 
+/* dead, or already out of the world's list (and freed: it is not read then) - World.updateEntities removes an entity
+ * that died in its own turn in the same tick, so a pointer kept across a tick may point at nothing */
+static int dead_or_gone(World *w, const Entity *e) {
+    for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i) == e) return e->isDead;
+    return 1;
+}
+
 static int count_type_live(World *w, const char *name) {
     int n = 0;
     for (int i = 0; i < world_entity_count(w); i++) {
@@ -140,7 +148,7 @@ static void test_halloween(const char *root) {
     testworld_dir(root, "halloween", dir, sizeof dir);
     snprintf(region, sizeof region, "%s/region", dir);
     World *w = testworld_open(root, "halloween");
-    if (!w) { CHECK("open the halloween copy", 0, "%s (run tools/testworlds.sh)", dir); return; }
+    if (!w) { CHECK("open the halloween copy", 0, "%s (run tests/testworlds.sh)", dir); return; }
     w->read_only = 1;
 
     typedef struct { int cx, cz, n; } CE;
@@ -326,7 +334,7 @@ static void test_flat(const char *root) {
     for (int t = 0; t < 600 && z; t++) {
         tick_world(w, p);
         if (p->e.health < 20.0f) { hit_tick = t; break; }
-        if (z->isDead) break;
+        if (dead_or_gone(w, z)) break;
     }
     CHECK("zombie paths to and damages player (18 blocks away)", hit_tick >= 0, "hit after %d ticks, player health %.1f, zombie at %.1f,%.1f",
           hit_tick, p->e.health, z ? z->posX : 0.0, z ? z->posZ : 0.0);
@@ -348,8 +356,9 @@ static void test_flat(const char *root) {
     int exploded = -1, swelled = 0;
     for (int t = 0; t < 300 && cr; t++) {
         tick_world(w, p);
-        if (!cr->isDead && creeper_state(cr) > 0) swelled = 1;
+        /* gone first: the tick that exploded it also freed it (World.updateEntities removes the dead) */
         if (count_type_live(w, "creeper") == 0) { exploded = t; break; }
+        if (creeper_state(cr) > 0) swelled = 1;
     }
     CHECK("creeper swells and explodes near player", exploded >= 0 && swelled && p->e.health < 20.0f,
           "exploded at tick %d, player health %.1f", exploded, p->e.health);
@@ -498,7 +507,8 @@ static void test_minecart_tnt(World *w, Player *p) {
     int died = -1;
     for (int t = 1; t <= 90 && cart; t++) {
         tick_world(w, p);
-        if (cart->isDead) { died = t; break; }
+        /* gone, not cart->isDead: the tick that blew it up also freed it */
+        if (count_type_live(w, "tnt_minecart") == 0) { died = t; break; }
     }
     /* EntityMinecartTNT: the fuse counts down one per tick and explodes on the tick it reaches 0 */
     CHECK("tnt minecart explodes 81 ticks after a fuse of 80", lit && died == 81, "lit %d, died on tick %d", lit, died);
@@ -566,8 +576,9 @@ static void test_minecart_loot(World *w, Player *p) {
     out = cart ? entity_to_nbt(cart, NULL) : nbt_new(TAG_COMPOUND, NULL);
     const Nbt *items = nbt_get(out, "Items");
     int saved = items && items->count == filled && !nbt_get(out, "LootTable") && !nbt_get(out, "LootTableSeed");
+    int entries = items ? items->count : -1;   /* read before out (which holds items) is freed */
     nbt_free(out);
-    CHECK("a rolled minecart writes Items, not LootTable", saved, "%d entries", items ? items->count : -1);
+    CHECK("a rolled minecart writes Items, not LootTable", saved, "%d entries", entries);
 
     /* LootTableSeed is deterministic: the same seed gives the same contents */
     Nbt *tag2 = cart_loot_tag("minecraft:chest_minecart", 38.5, 100.5, 24.5, table, 4242);
@@ -634,9 +645,32 @@ static void test_village_roundtrip(World *w, Player *p) {
     world_set_air(w, dx, dy, dz);
 }
 
+/* WorldEntitySpawner walks eligibleChunksForSpawning, a HashSet<ChunkPos> that clear() never shrinks, in its own
+ * order - every spawner draw follows it. The expected orders are what java.util.HashSet gives (JDK 8, run on the
+ * same insertion order): two 15 x 15 squares (450 chunks, a 1024 table), then one square in that same table. */
+static void test_spawn_chunk_order(World *w) {
+    static const int want1[12][2] = {{1,-6},{0,-1},{-1,-2},{-3,2},{-2,-9},{5,-8},{-1,4},{3,-4},{-3,4},{-3,-2},{-2,5},{2,-7}};
+    static const int want2[12][2] = {{40,4},{42,2},{35,9},{40,2},{42,4},{39,3},{41,1},{36,6},{36,0},{35,7},{38,11},{45,5}};
+    int saved = w->spawner_set_cap;
+    w->spawner_set_cap = 0;
+    int ok = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        int xz[2 * 450], n = 0;
+        int px = pass == 0 ? 3 : 40, pz = pass == 0 ? -2 : 7, players = pass == 0 ? 2 : 1;
+        for (int p = 0; p < players; p++)
+            for (int i = -7; i <= 7; i++)
+                for (int j = -7; j <= 7; j++) { xz[2 * n] = px + p * 20 + i; xz[2 * n + 1] = pz + j; n++; }
+        spawner_order_chunks(w, xz, n);
+        const int (*want)[2] = pass == 0 ? want1 : want2;
+        for (int k = 0; k < 12; k++) if (xz[2 * k] != want[k][0] || xz[2 * k + 1] != want[k][1]) ok = 0;
+    }
+    CHECK("spawner walks its chunks in java.util.HashSet order (table kept)", ok && w->spawner_set_cap == 1024, "cap %d", w->spawner_set_cap);
+    w->spawner_set_cap = saved;
+}
+
 static void test_structure_spawn_lists(const char *root) {
     World *w = testworld_open(root, "halloween");
-    if (!w) { CHECK("structure spawn list selection", 0, "cannot open the halloween copy (run tools/testworlds.sh)"); return; }
+    if (!w) { CHECK("structure spawn list selection", 0, "cannot open the halloween copy (run tests/testworlds.sh)"); return; }
     w->read_only = 1;
     const char *names[12];
     int weights[12];
@@ -681,7 +715,7 @@ static int test_spawn_hook(World *w, int what, int cat, int x, int y, int z, Mod
 
 static void test_mod_spawn_lists(const char *root) {
     World *w = testworld_open(root, "halloween");
-    if (!w) { CHECK("mod spawn lists", 0, "cannot open the halloween copy (run tools/testworlds.sh)"); return; }
+    if (!w) { CHECK("mod spawn lists", 0, "cannot open the halloween copy (run tests/testworlds.sh)"); return; }
     w->read_only = 1;
     const char *names[32];
     int weights[32], n, has_slime = 0;
@@ -829,6 +863,44 @@ static void test_parity_potions(World *w, Player *p) {
     reset_player(p, 24.5, 100.0, 8.5);
 }
 
+/* EntityAreaEffectCloud.readEntityFromNBT: setPotion (the registry name, and the colour follows while no Color was
+ * set), and Effects REPLACES the list - a cloud re-read from its own tag (an /entitydata) keeps one copy of each */
+static int cloud_effect_count(Entity *c, char *potion, size_t n) {
+    Nbt *t = nbt_new(TAG_COMPOUND, NULL);
+    entity_vt(c)->write_nbt(c, t);
+    const Nbt *l = nbt_get(t, "Effects");
+    int k = l ? l->count : 0;
+    snprintf(potion, n, "%s", nbt_string(t, "Potion", ""));
+    nbt_free(t);
+    return k;
+}
+static void test_cloud_nbt(World *w) {
+    Nbt *tag = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(tag, "Potion", "Poison");
+    nbt_set_int(tag, TAG_INT, "Duration", 600);
+    nbt_set_double(tag, TAG_FLOAT, "Radius", 3.0);
+    Nbt *ef = nbt_list("Effects", TAG_COMPOUND);
+    Nbt *e1 = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_int(e1, TAG_BYTE, "Id", 1);
+    nbt_set_int(e1, TAG_INT, "Duration", 100);
+    nbt_add(ef, e1);
+    nbt_add(tag, ef);
+    Entity *c = entity_summon_nbt(w, "area_effect_cloud", 30.5, 100.0, 30.5, tag);
+    nbt_free(tag);
+    if (!c) { CHECK("area effect cloud summoned", 0, " "); return; }
+    int color = entity_get_int(c, "cloud.color", 0);
+    Nbt *cur = nbt_new(TAG_COMPOUND, NULL);
+    entity_vt(c)->write_nbt(c, cur);
+    entity_read_nbt_live(c, cur);
+    entity_read_nbt_live(c, cur);
+    nbt_free(cur);
+    char potion[64];
+    int k = cloud_effect_count(c, potion, sizeof potion);
+    CHECK("cloud NBT: colour from its potion, Effects replaced, registry name", color != 0 && k == 1 &&
+          !strcmp(potion, "minecraft:poison"), "color %d effects %d potion %s", color, k, potion);
+    entity_set_dead(c);
+}
+
 static void test_parity_combat(World *w, Player *p) {
     kill_all_non_players(w);
     reset_player(p, 24.5, 100.0, 8.5);
@@ -847,6 +919,31 @@ static void test_parity_combat(World *w, Player *p) {
         CHECK("thorns rolls once per enchanted piece (applyThornEnchantments)", dur == 6 && fabsf(cow->health - 8.0f) < 1e-6f,
               "durability %d (want 6), cow health %.2f (want 8)", dur, cow->health);
     } else CHECK("thorns test mobs", 0, "summon failed");
+    /* EnchantmentHelper.getEnchantedItem(THORNS): the piece nextInt picks is an index into thorns' own slot list,
+     * HEAD, CHEST, LEGS, FEET (it was FEET first) */
+    if (ok) {
+        int seed = 0, want_head = 0, want_feet = 0;
+        for (int sd = 1; sd < 200 && want_head == want_feet; sd++) {
+            JRandom r;
+            jr_seed(&r, sd);
+            want_head = want_feet = 0;
+            for (int k = 0; k < 2; k++) {
+                int idx = jr_next_int_n(&r, 2);
+                int d = 1;
+                if (jr_next_float(&r) < 0.15f) { jr_next_int_n(&r, 4); d = 3; }
+                if (idx == 0) want_head += d; else want_feet += d;
+            }
+            seed = sd;
+        }
+        living_set_slot(z, EQ_HEAD, enchanted(306, 7, 1));
+        living_set_slot(z, EQ_FEET, enchanted(309, 7, 1));
+        cow->health = 20.0f; cow->hurtResistantTime = 0;
+        jr_seed(&z->rand, seed);
+        combat_apply_thorns(z, cow);
+        int head = living_slot(z, EQ_HEAD)->damage, feet = living_slot(z, EQ_FEET)->damage;
+        CHECK("thorns wears the piece its index picks in HEAD..FEET order", head == want_head && feet == want_feet,
+              "seed %d head %d feet %d (want %d %d)", seed, head, feet, want_head, want_feet);
+    }
 
     /* EntityAnimal.attackEntityFrom clears love mode */
     if (cow) {
@@ -969,7 +1066,7 @@ static void test_parity_death_messages(World *w, Player *p) {
          * its SHOW_ENTITY hover (type minecraft:zombie) and its UUID as insertion; the player's the /msg suggestion */
         char *json = entity_death_message_json(&p->e);
         char uuid[40];
-        if (z) uuid_to_string(z->uuid_most, z->uuid_least, uuid);
+        if (z) uuid_format(z->uuid_most, z->uuid_least, uuid);
         CHECK("death message component: translate key and hovers", json && strstr(json, "\"translate\":\"death.attack.mob\"") &&
               strstr(json, "\"action\":\"show_entity\"") && strstr(json, "minecraft:zombie") && z && strstr(json, uuid) &&
               strstr(json, "\"value\":\"/msg Steve \""), "%.300s", json ? json : "(null)");
@@ -1252,6 +1349,8 @@ static void test_new_features(const char *root) {
     test_fishing_wait(w, p);
     test_parity_potions(w, p);
     test_parity_combat(w, p);
+    test_spawn_chunk_order(w);
+    test_cloud_nbt(w);
     test_parity_protection(w, p);
     test_parity_fire_immune(w, p);
     test_parity_death_messages(w, p);
@@ -1334,6 +1433,47 @@ static Entity *path_mob(World *w, const char *name, double x, double y, double z
     entity_set_position(e, x, y, z);
     e->onGround = 1;
     return e;
+}
+
+/* ------------------------------------------------------------------ UltraFPS Far Mob AI */
+/* ultrafps.h's "Far Mob AI": a mob farther than the range from every player runs its two task lists (EntityAITasks:
+ * targetTasks, tasks) every Nth tick only, a mob inside the range every tick; with the setting off, or the mode off,
+ * every mob every tick. The task lists' own tick counters (tickCount) count the calls. */
+static void test_far_mob_ai(const char *root) {
+    Player *p;
+    World *w = audit_open(root, &p);
+    if (!w) return;
+    reset_player(p, 0.5, 100.0, 0.5);
+    Entity *near = path_mob(w, "cow", 8.5, 100.0, 0.5), *far = path_mob(w, "zombie", 40.5, 100.0, 24.5);   /* 8 and 46.6 */
+    if (!near || !far) { CHECK("far mob ai: create mobs", 0, "missing type"); audit_close(w, p); return; }
+    world_add_entity(w, near);
+    world_add_entity(w, far);
+    int saved = g_ultrafps;
+    UltraSettings su = g_ultra;
+    int counts[3][2];
+    for (int arm = 0; arm < 3; arm++) {
+        g_ultrafps = arm != 0;
+        ultra_defaults(&g_ultra);
+        g_ultra.mob_ai_rate = arm == 2 ? 4 : 1;
+        g_ultra.mob_ai_distance = 32;
+        int n0 = near->lv->task_tick + near->lv->ttask_tick, f0 = far->lv->task_tick + far->lv->ttask_tick;
+        for (int t = 0; t < 40; t++) {
+            entity_set_position(near, 8.5, 100.0, 0.5);       /* where the range puts them, whatever they do */
+            entity_set_position(far, 40.5, 100.0, 24.5);
+            tick_world(w, p);
+        }
+        counts[arm][0] = near->lv->task_tick + near->lv->ttask_tick - n0;
+        counts[arm][1] = far->lv->task_tick + far->lv->ttask_tick - f0;
+    }
+    CHECK("far mob ai: off (normal mode) - both lists of both mobs every tick", counts[0][0] == 80 && counts[0][1] == 80,
+          "near %d far %d", counts[0][0], counts[0][1]);
+    CHECK("far mob ai: UltraFPS, setting off - every tick", counts[1][0] == 80 && counts[1][1] == 80, "near %d far %d",
+          counts[1][0], counts[1][1]);
+    CHECK("far mob ai: every 4th tick beyond 32 blocks, every tick inside", counts[2][0] == 80 && counts[2][1] == 20,
+          "near %d far %d", counts[2][0], counts[2][1]);
+    g_ultra = su;
+    g_ultrafps = saved;
+    audit_close(w, p);
 }
 
 static void test_audit_path(const char *root) {
@@ -1997,7 +2137,7 @@ static void test_audit_hostileA(const char *root) {
         anger_a = entity_get_int(pg, "pigman.anger", -1);
         Nbt *out = entity_to_nbt(pg, NULL);
         if (out) { snprintf(hurt_by, sizeof hurt_by, "%s", nbt_string(out, "HurtBy", "")); nbt_free(out); }
-        uuid_to_string(pe->uuid_most, pe->uuid_least, want_uuid);
+        uuid_format(pe->uuid_most, pe->uuid_least, want_uuid);
         for (int i = 0; i < 6; i++) tick_world(w, p);
         anger_b = entity_get_int(pb, "pigman.anger", -1);
     }
@@ -2396,8 +2536,9 @@ static void test_audit_proj(const char *root) {
         a->motionX = 3.0; a->motionY = 0.0; a->motionZ = 0.0;
         world_add_entity(w, a);
         tick_world(w, p);
-        CHECK("proj: arrow damage ceil(3 * 2.0) = 6", pig && fabsf(pig->health - 4.0f) < 1e-4f && a->isDead,
-              "pig health %.2f (expected 4), arrow dead %d", pig ? pig->health : -1.0f, a->isDead);
+        int a_dead = dead_or_gone(w, a);
+        CHECK("proj: arrow damage ceil(3 * 2.0) = 6", pig && fabsf(pig->health - 4.0f) < 1e-4f && a_dead,
+              "pig health %.2f (expected 4), arrow dead %d", pig ? pig->health : -1.0f, a_dead);
         CHECK("proj: arrow count in entity", pig && pig->lv && pig->lv->arrow_count == 1, "count %d", pig && pig->lv ? pig->lv->arrow_count : -1);
         kill_all_non_players(w);
     }
@@ -2458,7 +2599,8 @@ static void test_audit_proj(const char *root) {
         s->motionX = 0.0; s->motionY = -1.0; s->motionZ = 0.0;
         world_add_entity(w, s);
         tick_world(w, p);
-        CHECK("proj: snowball hits tall grass", s->isDead, "dead %d y %.3f", s->isDead, s->posY);
+        int s_dead = dead_or_gone(w, s);
+        CHECK("proj: snowball hits tall grass", s_dead, "dead %d", s_dead);
         kill_all_non_players(w);
         world_set_air(w, 22, 100, 8);
     }
@@ -2815,6 +2957,13 @@ static void test_audit_passiveC(const char *root) {
         MerchantRecipe *m = villager_get_recipes(v, &n);
         CHECK("MerchantRecipe.readFromTags (uses, maxUses 7, rewardExp byte only)", n == 1 && m[0].uses == 3 && m[0].max_uses == 7 && m[0].reward_exp == 1
               && stack_empty(&m[0].buy2), "n=%d uses %d max %d rx %d", n, n ? m[0].uses : -1, n ? m[0].max_uses : -1, n ? m[0].reward_exp : -1);
+        /* readEntityFromNBT replaces the list with the tag's Offers (an /entitydata merge carries them all) */
+        Nbt *cur = nbt_new(TAG_COMPOUND, NULL);
+        entity_vt(v)->write_nbt(v, cur);
+        entity_read_nbt_live(v, cur);
+        nbt_free(cur);
+        villager_get_recipes(v, &n);
+        CHECK("villager Offers replace the trade list on a second read", n == 1, "n=%d", n);
         kill_all_non_players(w);
     }
     /* EntityIronGolem.attackEntityAsMob: 7 + nextInt(15) damage (a golem target: no armour, knockback resistance 1 so
@@ -3158,9 +3307,10 @@ static void test_audit_passiveB(const char *root) {
         entity_vt(s)->read_nbt(s, t);
         nbt_free(t);
         tick_world(w, p);
-        int alive1 = !s->isDead;
+        int alive1 = !dead_or_gone(w, s);
         tick_world(w, p);
-        CHECK("passiveB: skeleton trap horse despawns at trap time 18000", alive1 && s->isDead, "after 1 tick alive %d, after 2 dead %d", alive1, s->isDead);
+        int dead2 = dead_or_gone(w, s);
+        CHECK("passiveB: skeleton trap horse despawns at trap time 18000", alive1 && dead2, "after 1 tick alive %d, after 2 dead %d", alive1, dead2);
         kill_all_non_players(w);
     }
 
@@ -3340,6 +3490,28 @@ static void test_audit_passiveA(const char *root) {
             if (e) entity_free(e);
         }
         CHECK("passiveA: EntityAnimal.getYOffset 0.14 (8 animals)", ok, "%s", ok ? "all 0.14" : "missing");
+    }
+
+    /* ---- EntityBoat.updatePassenger: Vec3d(f, 0, 0).rotateYaw(-yaw - PI/2) puts the first of two riders ahead along
+     * the boat's facing (yaw 0 faces +z): an animal at f = 0.2 + 0.2, the second at -0.6 + 0.2 */
+    {
+        Entity *boat = entity_summon(w, "boat", 10.5, 100.0, 2.5);
+        Entity *a = entity_summon(w, "pig", 10.5, 100.0, 2.5), *b = entity_summon(w, "pig", 10.5, 100.0, 2.5);
+        if (boat && a && b) {
+            boat->rotationYaw = 0.0f;
+            entity_start_riding(a, boat, 1);
+            entity_start_riding(b, boat, 1);
+            entity_vt(boat)->update_passenger(boat, a);
+            entity_vt(boat)->update_passenger(boat, b);
+            CHECK("passiveA: boat seats along the facing (front +z at yaw 0)",
+                  fabs(a->posZ - (boat->posZ + 0.4)) < 1e-6 && fabs(b->posZ - (boat->posZ - 0.4)) < 1e-6 && fabs(a->posX - boat->posX) < 1e-6,
+                  "front z %+.4f back z %+.4f x %+.4f", a->posZ - boat->posZ, b->posZ - boat->posZ, a->posX - boat->posX);
+        } else {
+            CHECK("passiveA: boat seats along the facing (front +z at yaw 0)", 0, "could not summon");
+        }
+        if (a) entity_set_dead(a);
+        if (b) entity_set_dead(b);
+        if (boat) entity_set_dead(boat);
     }
 
     /* ---- EntityPig.boost: totalBoostTime = nextInt(841) + 140, only when not boosting. travel with a carrot-on-a-stick
@@ -4654,11 +4826,19 @@ static void test_parity_entities(const char *root) {
  * must be what the one-by-one removal (world_remove_entity_ptr, which still forgets one at a time) leaves: targets
  * cleared, the leashed let go with their leads dropped in the same order, riders off, nothing else touched. */
 typedef struct { int kind, type, alive, leashed, ridden; double x, y, z; int ta, tr, tl, tg; } RmSnap;
+/* The zombies are summoned from NBT, which skips onInitialSpawn: its world.rand roll for a child (5 %) and then for a
+ * chicken jockey's new chicken (5 % of those) put a ninth entity into one scene and not the other about once in 140
+ * runs (the world's Random is seeded from the clock), and "batch 8 entities, one by one 9" was that chicken, not the
+ * removal. The world's Random is also set to the same seed for both scenes, so nothing else in them can differ. */
 static int rm_scene(World *w, Entity **dead, int *ndead) {
     kill_all_non_players(w);
+    jr_seed(&w->rand, 4242);
+    Nbt *adult = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_int(adult, TAG_BYTE, "IsBaby", 0);
     Entity *cow = entity_summon(w, "cow", 20.5, 100.0, 4.5), *pig = entity_summon(w, "pig", 22.5, 100.0, 4.5);
     Entity *sheep = entity_summon(w, "sheep", 24.5, 100.0, 4.5);
-    Entity *za = entity_summon(w, "zombie", 26.5, 100.0, 4.5), *zb = entity_summon(w, "zombie", 28.5, 100.0, 4.5);
+    Entity *za = entity_summon_nbt(w, "zombie", 26.5, 100.0, 4.5, adult), *zb = entity_summon_nbt(w, "zombie", 28.5, 100.0, 4.5, adult);
+    nbt_free(adult);
     Entity *wa = entity_summon(w, "wolf", 20.5, 100.0, 7.5), *wb = entity_summon(w, "wolf", 22.5, 100.0, 7.5);
     Entity *ch = entity_summon(w, "chicken", 24.5, 100.0, 7.5);
     if (!cow || !pig || !sheep || !za || !zb || !wa || !wb || !ch || !za->lv || !zb->lv) return 0;
@@ -4822,6 +5002,7 @@ int main(int argc, char **argv) {
     RUN_GROUP("sweep_mobs", test_sweep_mobs(root));
     RUN_GROUP("removal_batch", test_removal_batch(root));
     RUN_GROUP("is_type_cache", test_is_type_cache(root));
+    RUN_GROUP("far_mob_ai", test_far_mob_ai(root));
 #undef RUN_GROUP
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

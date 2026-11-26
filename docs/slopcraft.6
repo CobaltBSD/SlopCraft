@@ -2,7 +2,7 @@
 .\" Section 6 (games), the section the Debian and BSD conventions give to a game's own binary; the player-facing
 .\" flags below are a game's, not a system utility's.
 .\" SPDX-License-Identifier: 0BSD
-.TH SLOPCRAFT 6 "September 2026" "SlopCraft" "Games Manual"
+.TH SLOPCRAFT 6 "November 2026" "SlopCraft" "Games Manual"
 .SH NAME
 slopcraft \- a Minecraft 1.12.2 client written in C99
 .SH SYNOPSIS
@@ -11,6 +11,11 @@ slopcraft \- a Minecraft 1.12.2 client written in C99
 .br
 .B slopcraft \-\-import-jar
 .I minecraft-1.12.2-client.jar
+.br
+.B slopcraft
+.BR \-\-fetch-assets | \-\-fetch-libraries
+.RB [ \-\-root
+.IR DIR ]
 .br
 .B slopcraft
 .BR \-h | \-\-help
@@ -33,10 +38,15 @@ DEFLATE, PNG, Ogg Vorbis and RSA come from zlib, libpng, libvorbis and OpenSSL, 
 .PP
 Run with no options,
 .B slopcraft
-opens the main menu on the saves and settings in the game directory; see
+opens the main menu on the saves and settings in the game directory, which is the current directory; see
 .B FILES
 for the layout it expects.
-Before the first run the default resources have to be imported once out of a vanilla client jar with
+Before the first run the game files a vanilla installation has \(em the default resources out of the client jar,
+and the asset index and its objects \(em have to be put under the root once: downloaded from Mojang's public
+servers with
+.B \-\-fetch-assets
+.RB ( "make assets"
+in the source tree), or the resources imported out of a client jar already at hand with
 .BR \-\-import-jar .
 .PP
 Some options exist only for automated testing
@@ -70,6 +80,12 @@ draws in a terminal, through EGL where the build found one \(em a real OpenGL wi
 on a machine with no GPU means Mesa's llvmpipe \(em and otherwise through the software rasteriser this tree
 carries itself, which is what a Windows build always gets.
 The start-up log names which.
+On Unix it drives the terminal through
+.BR ncurses (3):
+terminfo's own sequences, only the changed cells sent, the keys and the mouse decoded from the terminal's entry
+\(em so it plays over
+.BR ssh (1)
+as well as in a local terminal.
 See the
 .B "Terminal front end"
 options below.
@@ -101,8 +117,17 @@ in
 .BR . ,
 .B ..
 and
-.BR ../.. ,
-in that order, and otherwise falls back to the parent of the directory holding the executable.
+.B ../..
+(a game directory one or two levels inside the tree), then in the directory holding the executable and its parent
+(so
+.I build/slopcraft
+finds the tree it was built in from wherever it is started), and takes the first that has one.
+The executable is the one
+.I argv[0]
+names; a bare name is looked up on
+.B PATH
+(on Windows the current directory first).
+When none has them, the root is the parent of the executable's directory, and the program says what is missing.
 .TP
 .BI \-\-gamedir " DIR"
 The game directory:
@@ -110,8 +135,9 @@ The game directory:
 .IR resourcepacks/ ,
 .I options.txt
 and the rest.
-Default:
-.IR <root>/1.12.2 .
+Default: the current directory, the one the program is started in, as the vanilla launcher starts the game in its
+game directory.
+A player keeps a game folder anywhere and starts the program from it; it need not be inside the root.
 .TP
 .BI \-\-import-jar " JAR"
 One-time setup.
@@ -130,6 +156,43 @@ A file list is written to
 in the jar's order, which fixes the order recipes and advancements load in, as in the Java client.
 Honours
 .BR \-\-root .
+.TP
+.B \-\-fetch-assets
+One-time setup, with nothing but the program itself: download from Mojang's public servers what a vanilla 1.12.2
+installation has, into the root, then exit without starting the game.
+It reads the version manifest
+.RI ( https://piston-meta.mojang.com/mc/game/version_manifest_v2.json ),
+the 1.12.2 version JSON it names, and from that the client jar (kept as
+.IR <root>/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar ,
+and imported into
+.I <root>/resources
+as
+.B \-\-import-jar
+does) and the asset index
+.RI ( <root>/assets/indexes/1.12.json ),
+then every object the index names, from
+.IR https://resources.download.minecraft.net/ xx / sha1 ,
+into
+.IR <root>/assets/objects/ xx / sha1 .
+Every file is checked against the SHA\-1 and size the manifest or the index gives for it before it is put in
+place, and a file already there that matches is not downloaded again, so running it again after an interrupted or
+failed run downloads only what is missing.
+A failed download is retried four times, waiting 1, 2, 4 and 8 seconds.
+The real run is about 140 MB in some 1300 files.
+On OpenBSD it runs under
+.BR pledge (2)
+.RB ( "stdio rpath wpath cpath inet dns" )
+with only the root, the resolver's files and the trust store unveiled.
+Honours
+.BR \-\-root .
+.TP
+.B \-\-fetch-libraries
+.B \-\-fetch-assets
+and also the libraries the 1.12.2 version JSON lists for this system (the class-path jars, not the natives), into
+.IR <root>/libraries/ ,
+where the Forge layer's full build
+.RB ( "make FORGE=yes" )
+and the skin signature check look for them.
 .SS Startup
 .TP
 .BI \-\-world " NAME"
@@ -203,8 +266,47 @@ screen reached from Video Settings, and kept in
 .IR <gamedir>/ultrafps.txt
 rather than in options.txt.
 Off unless given.
-Saves, the network protocol, world generation and the simulation stay exactly vanilla's; the Forge layer does not
-start (its jars are listed on the Mods screen with the reason), Lua mods load as usual.
+Saves, the network protocol and world generation stay exactly vanilla's, and so does the simulation unless one of
+its two settings (Far Mob AI, Turbo Redstone; off by default) is turned on, which then acts only on this client's
+integrated server, never on a server it plays on; the Forge layer does not start (its jars are listed on the Mods
+screen with the reason), Lua mods load as usual.
+.TP
+.BI \-\-memory-profile " P"
+The memory profile for this run:
+.BR low ,
+.B balanced
+(the default) or
+.BR high .
+High spends whatever memory the machine has free to go faster, and gives it back when the machine has less:
+once the view in front is finished, the sections every other direction of the camera would show are meshed too,
+so a turn shows terrain at once; columns that leave the view keep their meshes for the rest of the session, so a
+return to any place already seen shows terrain as soon as its chunks are back; and every sound is decoded ahead
+of its first play.
+Its caches grow while the system reports more memory available than a margin (a sixteenth of physical memory,
+512 MB to 2 GB) and a quarter as much again, and are given back, oldest first, when it reports less than the margin,
+whatever took the memory.
+Low gives memory back: decoded sounds past 8 MB are dropped and decoded again when next played, the allocator's
+free memory is handed back to the system after large frees, and the CPU copies of uploaded section meshes are
+dropped even under UltraFPS's Mesh Copies: Keep (every setting drops them otherwise; the region buffers are repacked
+on the GPU instead).
+Balanced is the client as it was before the setting existed.
+Saves, world generation, the simulation and the picture once the world has loaded are the same in all three.
+The choice the game keeps is made with the
+.B Memory
+button of the
+.B SlopCraft Settings
+screen, the
+.B Config
+of the
+.B SlopCraft
+entry on the Mods screen (Video Settings stays vanilla's;
+.B UltraFPS Settings
+in Video Settings under
+.BR \-\-ultrafps ),
+takes effect at once, and is saved in options.txt as
+.IB slopcraftMemoryProfile : P
+(written only when it is not balanced; vanilla ignores the line and drops it).
+This flag overrides it for one run without changing the file; a name other than the three is a usage error.
 .TP
 .BI \-\-connect " ADDR"
 Join a multiplayer server on start instead of showing the main menu, as direct connect in the multiplayer screen
@@ -240,24 +342,35 @@ do not apply to it.
 .TP
 .BI \-\-tty-mode " MODE"
 Colour:
-.BR auto ", " truecolor ", " 256 " or " ascii .
+.BR auto ", " truecolor " (or " 24bit "), " 256 ", " 16 ", " 8 " or " ascii .
+Another value is logged as a warning and leaves the default; it is not a usage error.
 The default,
 .BR auto ,
-takes 24\-bit colour when
-.B COLORTERM
-says
-.B truecolor
-or
-.BR 24bit
-(and always on Windows), the xterm 256\-colour cube when
+takes what the terminal's terminfo entry offers: 24\-bit colour from a direct\-colour entry, which
+.B COLORTERM=truecolor
+(or
+.BR 24bit )
+asks for by taking the
+.B \-direct
+sibling of
 .B TERM
-mentions
-.BR 256color ,
-and luminance shading otherwise.
+(xterm\-256color becomes xterm\-direct) where terminfo has one and the curses is ncurses 6.1 or later; else the
+xterm 256\-colour cube, an 8\-colour
+.B xterm
+entry giving way to its
+.B \-256color
+sibling; else the terminal's 16 or 8 colours; and luminance shading with no colour or no UTF\-8 locale.
+OpenBSD's base curses is ncurses 5.7, which has no direct colour, so there the picture has 256 colours;
+a build made with
+.B "TTY_CURSES=no make tty"
+writes its escape sequences itself, 24\-bit ones included, as a Windows build always does (where
+.B auto
+means 24\-bit colour).
+The start\-up log says what was chosen and why.
 .TP
 .BI \-\-tty-size " COLSxROWS"
 Draw on that many terminal cells instead of asking the terminal how big it is.
-The size is otherwise taken from
+The size is otherwise curses' (the whole window), or, written by hand, taken from
 .BR TIOCGWINSZ ,
 or from
 .B GetConsoleScreenBufferInfo
@@ -358,16 +471,14 @@ There is no hotplug on either system: a device plugged in after start\-up is not
 .SS Automation
 .TP
 .BI \-\-script " FILE"
-Run a frame-timed input script.
+Run a frame-timed input script, with the operations listed under
+.B Script operations
+below.
 Each line is a frame number, white space, an operation and the rest of the line as its argument; operations run
 when the frame counter reaches or passes the number, so the numbers have to increase.
 A line that does not start with a number is skipped, which is the only kind of comment there is: there is no
 comment character, and anything after an operation's argument on the same line is part of that argument.
-The operations are
-.BR key ", " keyup " (an LWJGL key code), " char " (a character code), " f3 " (a key with F3 held),"
-.BR down ", " up " (a mouse button: 0 left, 1 right), " wheel ", " mouse " (a cursor position in window pixels),"
-.BR look " (yaw and pitch), " cmd " (a command run as operator), " pickup ", " sound ", " cheats ", " open ","
-.BR shot " (write a PNG to the given path), " mem " (log the memory in use, with a label) and " quit .
+The script runs with operator permission whether the world allows cheats or not.
 .TP
 .BI \-\-frames " N"
 Quit after
@@ -402,6 +513,155 @@ still work, because they read the back buffer.
 Windows only: under X11 an unmapped window is not a GLX drawable, so the flag warns and does nothing there and
 the terminal build (Mesa EGL into a pbuffer) is the off\-screen route instead; the headless, terminal and DRM
 builds have no window to hide and ignore it.
+.TP
+.BI \-\-debug\-render " VIEWS"
+Draw the developer views of vanilla's DebugRenderer that no key, command or option of 1.12.2 reaches:
+.I VIEWS
+is a comma-separated list of
+.BR pathfinding ", " water ", " heightmap ", " collision ", " neighbors " and " solidface ,
+or
+.BR all .
+Each is drawn as vanilla draws it when its private switch is on: the paths a server sent with
+.B MC|DebugPath
+(and, in single player, the paths the integrated server's mobs take), the water levels around the
+player, the height map, the collision boxes within six blocks, the blocks that neighbour updates reached in the
+last ten seconds
+(in single player, the integrated server's own), and the solid faces
+within six blocks.
+Nothing else changes: the views are not saved, and F3+G's chunk borders stay on their key.
+Also
+.BR SC_DEBUG_RENDER .
+.SS Script operations
+The operations of a
+.B \-\-script
+file.
+.BR cmd ,
+.BR cheats ,
+.BR pickup ,
+.BR sound ,
+.BR settle ,
+.BR look ,
+.B key
+and
+.B keyup
+wait for a world to be open (for at most 6000 frames, then they run anyway with a warning), and the rest of the
+script keeps its spacing after the wait.
+.TP
+.BI key " code" "\fR, \fPkeyup" " code"
+Press or release a key, by its LWJGL key code; a key held this way counts as held for Shift+F3 and the other F3
+combinations.
+.TP
+.BI f3 " code"
+Press a key with F3 held (F3+G, F3+B, ...).
+.TP
+.BI char " code"
+Type a character, by its code.
+.TP
+.BI down " button" "\fR, \fPup" " button"
+Press or release a mouse button: 0 left, 1 right, 2 middle.
+.TP
+.BI wheel " delta"
+Turn the mouse wheel.
+.TP
+.BI mouse " x y"
+Put the cursor at a position in window pixels.
+.TP
+.BI look " yaw pitch"
+Turn the player, in degrees; positive pitch looks down.
+.TP
+.BI cmd " command"
+Run a command as operator; the leading slash is optional.
+.TP
+.BI cheats " 0|1"
+Set the world's
+.BR allowCommands .
+.TP
+.BI pickup " id"
+Give the player three of an item, by its numeric id, as if picked up.
+.TP
+.BI sound " event dx dz"
+Play a sound event at that offset from the player.
+.TP
+.BI open " screen \fR[\fPa b c\fR]"
+Open a screen that has no key of its own:
+.B credits
+(the end poem and credits;
+.I a
+non\-zero shows the poem),
+.B cmd
+.I x y z
+(the command block at that position),
+.B struct
+.I x y z
+(the structure block),
+.B structhit
+(the structure block under the crosshair),
+.B cart
+.I id
+(the command block minecart of that entity id),
+.B carthit
+(the one under the crosshair),
+.B error
+(an error screen),
+.BR custompresets ,
+.B sign
+.I x y z
+(the sign editor),
+.BR memoryerror ,
+.BR demo ,
+.B customize
+(the customised world screen) and, under
+.BR \-\-ultrafps ,
+.BR ultrafps .
+.TP
+.BI settle " \fR[\fPsections \fR[\fPtimeout\fR]]\fP"
+Hold the script until the number of visible chunk sections stops changing and is at least
+.I sections
+(default 1), or until
+.I timeout
+frames have passed (default 3000, then a warning); the rest of the script is shifted by the wait.
+Put one before the first
+.BR shot ,
+or a scripted screenshot can show an empty world.
+.TP
+.BI wait " seconds"
+Hold the script for that much wall\-clock time, shifting the rest by the wait: the unit for timing anything.
+.TP
+.BI stall " seconds"
+Block the client's thread for that long, as a long frame would; the server's thread runs on.
+.TP
+.BI shot " file"
+Write the current frame to a PNG.
+.TP
+.BI mem " label"
+Log the process's resident, peak and committed memory, the section meshes on the CPU and in the region buffers,
+the decoded sounds, the client's chunk store and the Lua heap; under a memory profile other than balanced also the
+parked columns, and under low what trimming the heap gives back; a build with
+.B \-DSC_MEMTRACK
+also writes the live allocations by call stack to
+.IR <gamedir>/memtrack.txt .
+.TP
+.BI vis " label"
+Log how many sections are visible, of the render distance's whole.
+.TP
+.B leave
+Save and Quit to Title.
+.TP
+.BI join " folder"
+Open the save of that folder name, as the world list's Play button does.
+.TP
+.BI freeze " 0|1"
+Hold the world still \(em the ticks and the partial tick, as the pause menu does \(em with no screen over it.
+.TP
+.BI glpath " name 0|1"
+Switch one of the GL paths listed under
+.B ENVIRONMENT
+off or on; with
+.BR freeze ,
+one frame drawn both ways for a pixel comparison.
+.TP
+.B quit
+Quit.
 .SS Information
 .TP
 .BR \-h ", " \-\-help
@@ -439,7 +699,9 @@ is accepted as a synonym, for symmetry with the client.
 .BI \-\-root " dir"
 Where
 .I resources/
-is, if not beside the binary. The server needs the loot tables, the recipes and the language file.
+is, if the search the client does (see
+.B \-\-root
+above) would not find it. The server needs the loot tables, the recipes and the language file.
 .TP
 .BR \-p ", " \-\-port " " \fIn\fR
 Listen on this port for this run instead of the
@@ -453,8 +715,8 @@ Use this
 .B level-name
 for this run.
 .TP
-.B \-\-nogui
-Accepted and ignored; there is no server GUI.
+.BR \-\-nogui ", " nogui
+Accepted and ignored, in either spelling (vanilla's launch line has the bare word); there is no server GUI.
 .PP
 And
 .BR MinecraftServer.main 's
@@ -578,55 +840,451 @@ takes a port instead of a free one.
 While a world is shared the game no longer pauses when the host opens a screen, because the other players are
 still playing.
 .SH ENVIRONMENT
+Only the variables under
+.B "For players and the system"
+are for anyone but a developer.
+Every
+.B SC_
+variable is a development switch: a diagnostic log, a measuring aid, or the way back to the code path a faster
+one replaced, kept so that the two can be measured and compared out of one binary.
+None of them is meant for play, and none changes saves, packets or the simulation's results; the few that change
+the picture or the timing say so.
+.PP
+Each is read once, at its first use (most of them at start\-up), so a change needs a restart.
+How the value is read differs, and every entry says which of these it is:
+.TP
+.I set
+Any value, the empty string included, turns it on; unset is off.
+.TP
+.I "0 turns it off"
+The path is on unless the value is exactly
+.BR 0 ;
+any other value, the empty string included, leaves it on.
+.TP
+.I "number, 0 off"
+The value is read as a number (C's
+.BR atoi ),
+and
+.BR 0 ,
+the empty string and anything that does not start with a digit count as 0.
+.TP
+.I "set and 0 turns it off"
+Unset, the path is on; set, it is on only when the number is not 0, so the empty string turns it off too.
+.TP
+.I "non\-empty 0 turns it off"
+The path is off only when the value is non\-empty and reads as the number 0; the empty string leaves it on.
+.PP
+Where it applies: unless an entry says otherwise, a variable applies to every client build \(em the windowed one,
+.B make headless
+(which draws nothing, so the drawing switches change nothing there),
+.B make tty
+and
+.B make drm
+\(em and not to
+.BR slopcraft\-server .
+An entry marked
+.I "server too"
+is read by the world and server code that the client's integrated server and the dedicated server share, so it
+applies to
+.B slopcraft\-server
+as well.
+.SS For players and the system
 .TP
 .B SLOPCRAFT_USERNAME
 The session name to send when joining a server, when
 .B \-\-username
 was not given.
-.PP
-The rest are development switches.
-Each is read once and tested only for being set, unless noted, so any value including the empty string turns it
-on; none of them is meant for play.
+Default:
+.BR Player .
+.TP
+.B JAVA_HOME
+A Java 8 home.
+The Forge layer starts its JVM from it when
+.I slopcraft\-forge.txt
+names none (see
+.BR FILES ),
+before the JDK bundled under
+.I <root>/tools
+and the usual system places; a home that is not Java 8 is passed over with a warning.
+The https:// client (a server's resource pack) also reads its
+.I cacerts
+as a trust store, and on OpenBSD that file is unveiled.
+.TP
+.B PATH
+Where a bare
+.I argv[0]
+is looked up when the root is searched for (see
+.BR \-\-root ).
+.TP
+.BR LC_ALL ", " LC_CTYPE ", " LANG
+On Unix, the first one set gives the locale the world list's last\-played dates are formatted for, as Java's
+.B Locale.getDefault
+would (on Windows the user's regional format is asked instead).
+Terminal front end on Unix: curses writes the half block U+2580 in the locale's encoding, so a locale that is not
+UTF\-8 (none set at all is the C locale) is replaced with
+.B C.UTF\-8
+(or
+.BR en_US.UTF\-8 ),
+in the environment too; the log says so.
+.TP
+.BR TERM ", " COLORTERM
+Terminal front end on Unix: the terminfo entry curses drives the terminal with, and whether to look for its
+direct\-colour sibling
+.RB ( COLORTERM=truecolor
+or
+.BR 24bit ;
+see
+.BR \-\-tty-mode ).
+With
+.B TERM
+unset, unknown to terminfo or
+.BR dumb ,
+or standard output not a terminal, the escape sequences are written by hand instead, and then
+.B TERM=dumb
+or an empty
+.B TERM
+means the luminance (ascii) picture.
+.TP
+.BR COLUMNS ", " LINES
+Terminal front end: the terminal's size, as the last resort when neither the system nor the cursor\-position
+report answers (see
+.BR \-\-tty-size ).
+.TP
+.BR DISPLAY ", " WINDOWID
+Terminal front end on Unix: with both set (an xterm sets
+.BR WINDOWID ),
+key releases can be read from the X server's key state
+.RB ( SC_TTY_INPUT=x11 ,
+below).
+.TP
+.B ESCDELAY
+How long curses waits after an Escape for the rest of a key's sequence; 25 milliseconds unless set.
+.TP
+.BR HOME ", " XAUTHORITY ", " TERMINFO ", " TERMINFO_DIRS ", " MESA_SHADER_CACHE_DIR ", " XDG_CACHE_HOME
+OpenBSD only: the paths the client adds to its
+.BR unveil (2)
+view because the libraries under it read them \(em the X authority file
+.RB ( XAUTHORITY ,
+else
+.IR ~/.Xauthority ),
+the terminal build's terminfo
+.RB ( TERMINFO ,
+the
+.B TERMINFO_DIRS
+list,
+.IR ~/.terminfo ),
+Mesa's shader cache
+.RB ( MESA_SHADER_CACHE_DIR ,
+.BR XDG_CACHE_HOME ,
+else
+.IR ~/.cache ),
+and sndio's cookie
+.RI ( ~/.sndio ).
+A relative path is ignored.
+.TP
+.B NUMBER_OF_PROCESSORS
+Windows: the processor count the server's network threads are sized by (two per processor, as Netty's), as Java
+reads it.
+.SS Logging and measuring
+Diagnostic switches: each adds lines to the log and changes nothing else, unless it says so.
+.TP
+.B SC_TIMELOG
+.IR set ;
+server too.
+The wall\-clock seconds since start\-up (with the process's memory) at each step of it and at the first frames,
+the asset prefetch's read and wait times, the model loader's steps, a resource reload's steps, the loading
+splash's frame count, how long a world's save took to queue and to finish, and, with the Forge layer, each step
+of the Java side's loading with its heap.
+.TP
+.B SC_STREAMLOG
+.IR set .
+Once a second while a world is open, the frame rate, the visible and rebuilt chunk sections, the loaded chunks,
+the chunks generated and read from disk, the chunks received and the chunk provider's time: how fast a world fills
+in.
+.TP
+.BI SC_FRAMELOG= N
+Read as a number, but set at all means on: the value
+.B 0
+and any non\-numeric one mean level 1.
+Once a second, the distribution of frame intervals, the drawing thread's CPU time per frame and the wall time the
+animated textures' uploads took; at level
+.B 2
+also each spike with the chunk renderer's phases.
+.TP
+.BI SC_FRAMEPHASE= 1
+.IR "number, 0 off" ;
+only with
+.BR SC_FRAMELOG .
+Each stretch of the frame (events, packets, ticks, the world, the GUI, the buffer swap, the rest) as wall time and
+the drawing thread's own CPU time, per frame, on the same once\-a\-second line.
+.TP
+.B SC_TICKLOG
+.IR set ;
+server too.
+The tick's cost by phase once a second (the client's, the integrated server's and the dedicated server's), with
+the time spent sending packets and waiting for the mods' bus lock.
 .TP
 .B SC_PROFILE
-Log a per-frame timing breakdown every 20 frames.
+.IR set .
+A per\-frame timing breakdown every 20 frames, with a
+.B glFinish
+after each part so that the GPU's time is charged to it.
 .TP
 .B SC_PROFILE_CPU
-With
-.BR SC_PROFILE ,
-leave out the
+.IR set ;
+only with
+.BR SC_PROFILE .
+Leave out the
 .B glFinish
 calls, so the buckets measure what the CPU spends submitting rather than what the GPU spends drawing.
 .TP
 .B SC_PROFILE_SKY
-With
-.BR SC_PROFILE ,
-time the sky and the clouds as separate buckets.
+.IR set ;
+only with
+.BR SC_PROFILE .
+Time the sky and the clouds as separate buckets.
 .TP
-.B SC_FRAMELOG
-Log the distribution of frame intervals once a second, the drawing thread's CPU time per frame, and the wall time
-per frame the animated textures' uploads took.
-Set to
-.B 2
-to also log each spike with the chunk renderer's phases.
-This one is read as a number: the value
+.BI SC_PROFDUMP= N
+Set at all means on.
+Keep the Shift+F3 profiler recording without the pie chart on screen, and log the whole section tree every
+.I N
+seconds (default 5, also for a value that is not a positive number).
+The shares are milliseconds per wall second, so they add up to 1000 when the thread is never idle.
+This is how a scripted benchmark run gets the pie chart's numbers, which otherwise only exist while the chart is
+being drawn \(em and therefore only while it is costing the frame it is measuring.
+.TP
+.BR SC_GPUTIME ", " SC_GPUTIME=cpu
+.IR set .
+GPU time stamps between the stretches of the frame (sky, terrain, entities, particles, translucent, hand, GUI) and
+the GPU milliseconds of each logged once a second, with the drawing thread's own CPU time over the same stretches.
+Needs timer queries (OpenGL 3.3).
+The value
+.B cpu
+logs the CPU line alone, without the time stamps (which cost the drawing thread time of their own).
+.TP
+.BI SC_TERRAIN_REPEAT= N
+A number; unset, 0 and 1 mean once.
+Draw the three opaque terrain layers
+.I N
+times a frame, over themselves (the same pixels), so that
+.B SC_GPUTIME
+measures terrain with the GPU kept busy.
+Changes the frame time, not the picture.
+.TP
+.BR SC_GLDEBUG=1 ", " SC_GLDEBUG=2
+.BR 1 " or " 2 ;
+unset, empty and
 .B 0
-turns it on at level 1, as any other non-numeric value does.
+mean off, any other value is
+.BR 2 .
+Which GL call the driver rejected, where vanilla's check (a
+.B GL ERROR
+logged at
+.B @ Pre render
+or
+.BR "@ Post render" )
+only says that one did.
+A debug message callback (KHR_debug or OpenGL 4.3, else ARB_debug_output), synchronous so that it runs inside the
+offending call, logs each error and warning the driver reports in its own words (Mesa's messages name the function
+and the argument it rejected), with the stage of the start\-up or of the frame it came in \(em each message at
+most five times.
+After vanilla's check, the stage the error it read was raised in and every error pending behind it.
+.B 2
+also reads
+.B glGetError
+at the end of every stage (the start\-up's steps, the frame's stretches, a loading screen frame, a Forge mod's raw
+GL), logging each pending error against its stage, and logs the driver's notifications too; on a driver with neither
+extension
+.B 1
+makes those checks as well.
+Vanilla's own report is logged as before; off, the GL sees no call more.
 .TP
-.B SC_TICKLOG
-Log the tick's cost by phase once a second.
+.B SC_MESHLOG
+.IR set .
+Every 1000 chunk sections meshed, the batcher threads' CPU time per section (cycles on Windows, microseconds
+elsewhere) and the quads per section.
+.TP
+.B SC_EDITLAG
+.IR set .
+How long after a block changed its section's new mesh was on screen.
+.TP
+.B SC_SOUNDLOG
+.IR set .
+One line per sound started: the event or file, the position, the volume and the pitch.
+.TP
+.B SC_JNILOG
+.IR set .
+Every five seconds, per call site and thread, how often the mods' code was entered and how long the bus lock was
+held and waited for; for the Forge layer, each entry is one crossing into the JVM.
+.TP
+.B SC_LOG_DEBUG
+.IR set ;
+server too.
+The server also prints the log lines vanilla writes at debug level, which its logging configuration hides (the
+legacy server\-list pings).
+.TP
+.B SC_THREADGUARD
+.IR set .
+Warn, once per call site, when the sound engine, the particle manager, the chat buffer, the renderer or the
+single\-player statistics are reached from a thread that is not the one drawing.
+A development aid for the integrated server's own thread.
+.TP
+.B SC_CULLCHECK
+.IR set .
+Audit the skipping of back\-facing quad groups: re\-classify every quad of every group it rejects from that quad's
+own vertices, test it against the eye, and log once a second how many were skipped, how many faced the eye and how
+many were filed under the wrong facing.
+Only zero is correct for the last two.
+Slow.
+.TP
+.B SC_EGRID_CHECK
+.IR set ;
+server too.
+Check every entity range query against the linear scan it replaced, and report a disagreement.
+.TP
+.B SC_COLLIDE_CHECK
+.IR set ;
+server too.
+Gather every block collision list both ways (see
+.BR SC_COLLIDE )
+and make the entity query where
+.B SC_COLLIDE_SKIP
+would skip it, and log any difference or any box that turns up.
+.TP
+.B SC_OBSERVER_CHECK
+.IR set ;
+server too.
+Read the neighbours
+.B SC_OBSERVER_SKIP
+passes over as well, and log an observer found there.
+.TP
+.BI SC_ANIMCHECK= N
+Set at all means on.
+Read every level of the block atlas back after every
+.IR N th
+client tick (every tick for 0 or a value that is not a positive number) and compare it with the client's CPU copy
+of the atlas (see
+.BR SC_ANIMBAND ),
+and log how many levels were read back and how many texels differ.
+The read\-back stalls the pipeline.
+.TP
+.BI SC_PARTICLE_DEMO
+.IR set .
+Spawn a row of particle types in front of the camera every tick, for visual checks.
+Changes the picture.
+.TP
+.BI SC_CONVERT_SHOT= file
+A PNG path: write the first frame of the old\-save conversion screen there.
+.TP
+.BI SC_SPLASH_SHOTS= dir
+Save every frame of the Forge loading splash
+.RI ( dir /splash\- NNNN .png),
+and every loading frame drawn outside the frame loop
+.RI ( dir /world\- NNNN .png),
+as PNGs in
+.IR dir ,
+which is created.
+.SS Profiles, threads and budgets
+.TP
+.BI SC_MEMORY_PROFILE= P
+.BR low ,
+.B balanced
+or
+.BR high ;
+any other value is ignored.
+Force the memory profile for the whole run, over both options.txt and
+.BR \-\-memory-profile ;
+the settings screen cannot change it.
+For running the test suites under each profile.
+.TP
+.BI SC_MEMORY_MARGIN= MB
+A number of megabytes, 0 or more; anything else is ignored.
+The memory the high profile leaves free for the rest of the machine, instead of a sixteenth of physical memory
+(512 MB to 2 GB); for trying the profile under memory pressure.
+.TP
+.B SC_SERVER_THREAD
+A value starting with
+.B 0
+is the same as
+.BR \-\-no-server-thread ;
+any other non\-empty value asks for the server thread explicitly, which is what the client does anyway.
+The command line wins over it.
+.TP
+.BI SC_ASSET_WORKERS= N
+A number; unset or empty means one fewer than the processors.
+The threads that read and decode the model loader's default resources ahead of it, at most four; 0 turns the
+prefetch off.
+.TP
+.BI SC_SAVE_WORKERS= N
+A number; server too.
+The threads that compress queued chunk saves ahead of the chunk writer: by default one fewer than the processors,
+at most four, and none below three processors; a value given is capped at eight; 0 leaves the writer alone.
+.TP
+.BI SC_GEN_WORKERS= N
+A number; server too.
+The world generation threads that generate chunks ahead of the server: by default 2 with four or more processors,
+1 with three and none below; at most 4; 0 turns them off.
+.TP
+.BI SC_CHUNK_BUDGET_MS= N
+Milliseconds, fractions allowed; server too.
+The time per tick the server's
+.B PlayerChunkMap
+may spend sending and generating chunks, in place of vanilla's 50 (10 when the integrated server ticks on the frame
+loop); 0 or less keeps the default.
+A fixed budget makes two builds' runs comparable.
+.TP
+.B SC_NET_WRITER
+.IR "set and 0 turns it off" ;
+server too.
+Off, the server frames and compresses what it sends on its own thread instead of on a writer thread per remote
+connection.
+.TP
+.B SC_THREAD_PRIORITY
+.IR "non\-empty 0 turns it off" ;
+server too; Windows only.
+Off, the earlier thread priorities: the chunk batchers and the save compressors below normal, the game and server
+threads at normal.
+By default the game thread and the integrated server's run above normal and the workers at normal, so that a
+worker preempted by another program while it holds a lock the tick or the frame needs gets a core back at once
+instead of after Windows' starvation boost, seconds later.
+.TP
+.B SC_BATCHER_NORMAL_PRIORITY
+.IR set ;
+Windows only, with
+.BR SC_THREAD_PRIORITY=0 :
+leave the chunk batcher threads at normal thread priority instead of below normal.
+.TP
+.BI SC_SIMD= level
+Server too.
+Cap the SIMD paths chosen at start\-up:
+.B none
+(or
+.BR 0 ,
+.BR c ),
+.BR sse2 ,
+.B sse41
+(or
+.BR sse4.1 ,
+.BR sse42 ),
+.B avx
+or
+.B avx2
+on x86_64,
+.B neon
+on arm64,
+.B rvv
+on riscv64.
+Another architecture's name means the portable C; an unknown name, or empty, means no cap.
+The results are identical at every level.
+.SS Comparing a rendering path with the one it replaced
+Each of these puts back, or forces, the code a faster path replaced; the picture is the same either way unless the
+entry says otherwise.
 .TP
 .BI SC_GLOFF= name,...
-Leave the named GL fast paths off:
-.B batch
-(immediate\-mode geometry collected into one array and one
-.B glDrawArrays
-per batch) and
-.B terrainshader
-(with
-.BR \-\-ultrafps ,
-terrain drawn by the GLSL program from 16\-byte vertices).
-The developer script op
+A comma\-separated list of the GL fast paths to leave off, by the names under
+.B GL paths
+below; an unknown name is ignored.
+The developer script operation
 .B glpath
 .I name
 .B 0|1
@@ -634,225 +1292,482 @@ switches one mid\-run, and
 .B freeze 1
 holds the world still for a pixel comparison of the two.
 .TP
-.B SC_GPUTIME
-Put GPU time stamps between the stretches of the frame (sky, terrain, entities, particles, translucent, hand, GUI)
-and log the GPU milliseconds of each once a second.
-Needs timer queries (OpenGL 3.3).
-.TP
-.BI SC_TERRAIN_REPEAT= N
-Draw the three opaque terrain layers
-.I N
-times a frame, over themselves, so that
-.B SC_GPUTIME
-measures terrain with the GPU kept busy.
-For measuring only.
-.TP
-.BI SC_PROFDUMP= N
-Keep the Shift+F3 profiler recording without the pie chart on screen, and log the whole section tree every
-.I N
-seconds (default 5).
-The shares are milliseconds per wall second, so they add up to 1000 when the thread is never idle.
-This is how a scripted benchmark run gets the pie chart's numbers, which otherwise only exist while the chart is
-being drawn \(em and therefore only while it is costing the frame it is measuring.
-.TP
 .BI SC_DRAWBATCH= 0|1
-Force terrain draw batching off or on.
+A number; unset follows the driver.
+Force terrain draw batching off (0) or on.
 Unset, it is on when the driver has both vertex buffers and
 .BR glMultiDrawArrays .
 On, a chunk section's whole layer goes to the driver as one range and the back\-facing quads in it are discarded
 by the GPU; off, only the quad groups facing the camera are submitted, one range each.
 .TP
 .BI SC_FONTBATCH= 0
+.IR "set and 0 turns it off" .
 Bind the font texture and open a primitive block once per glyph, instead of once per run of glyphs on the same
 page.
-For comparing against the older submission; the glyphs drawn are the same either way.
 .TP
 .BI SC_COLMASK= 0
+.IR "set and 0 turns it off" .
 Make the scan for sections that need a mesh read every section of every column in range, as it did before the
 per\-column summary masks.
 The candidate set is the same either way; the masks only let a column with nothing to offer be passed over without
 its sixteen sections being touched, which at render distance 32 is about a millisecond of every frame.
 .TP
-.B SC_NO_OCCLUSION
-Disable the VisGraph occlusion culling pass.
-.TP
-.B SC_NO_FACEGROUPS
-Disable the skipping of quad groups that face away from the camera.
-.TP
-.B SC_CULLCHECK
-Audit that skipping: re-classify every quad of every group it rejects from that quad's own vertices, test it
-against the eye, and log once a second how many were skipped, how many faced the eye and how many were filed
-under the wrong facing. Only zero is correct for the last two. Slow; for checking the pass, not for play.
-.TP
-.B SC_NO_LIGHTMAP_TEX
-Apply the lightmap on the CPU instead of on texture unit 1, as on a driver with no multitexturing.
-.TP
-.B SC_NO_MULTIDRAW
-Do not resolve
-.BR glMultiDrawArrays ,
-so each section's quad groups are submitted one draw call at a time instead of one call per section.
-.TP
-.B SC_BATCHER_NORMAL_PRIORITY
-Windows only: leave the chunk batcher threads at normal thread priority instead of below normal.
-.TP
-.B SC_ASSET_WORKERS
-The number of threads that read and decode the model loader's default resources ahead of it (default one fewer
-than the processors, at most four; 0 turns the prefetch off).
-.TP
-.B SC_SAVE_WORKERS
-The number of threads that compress queued chunk saves ahead of the chunk writer (default one fewer than the
-processors, at most four; 0 leaves the writer alone).
-.TP
-.B SC_NET_WRITER
-Set to 0, the server frames and compresses what it sends on its own thread instead of on a writer thread per
-remote connection.
-.TP
-.B SC_LOG_DEBUG
-The server also prints the log lines vanilla writes at debug level, which its logging configuration hides (the
-legacy server-list pings).
-.TP
-.B SC_FAST_CLOUDS
-Draw the flat fast clouds even with the clouds option set to Fancy.
-.TP
-.B SC_PARTICLE_DEMO
-Spawn a row of particle types in front of the camera, for visual checks.
-.TP
-.B SC_EGRID_CHECK
-Check every entity range query against the linear scan it replaced, and report a disagreement.
-.TP
-.B SC_SERVER_THREAD
-Set to 0, the same as
-.BR \-\-no-server-thread ;
-any other value asks for the server thread explicitly, which is what it does anyway.
-.TP
-.B SC_THREADGUARD
-Warn, once per call site, when the sound engine, the particle manager, the chat buffer, the renderer or the
-single-player statistics are reached from a thread that is not the one drawing.  A development aid for the
-integrated server's own thread.
-.TP
-.B SC_CONVERT_SHOT
-A PNG path: write the first frame of the old-save conversion screen there.
-.PP
-These are for measuring:
-.TP
-.B SC_TIMELOG
-Log the wall-clock seconds since start-up at each step of it and at the first frames, and the asset prefetch's
-read and wait times.
-.TP
-.B SC_STREAMLOG
-Once a second while a world is open, log the frame rate, the visible and rebuilt chunk sections, the loaded
-chunks, the chunks generated and read from disk, the chunks received and the chunk provider's time: how fast a
-world fills in.
-.TP
-.B SC_MESHLOG
-Every 1000 chunk sections meshed, log the batcher threads' CPU time per section (cycles on Windows, microseconds
-elsewhere) and the quads per section.
-.TP
-.B SC_EDITLAG
-Log how long after a block changed its section's new mesh was on screen.
-.TP
-.B SC_SOUNDLOG
-Log one line per sound started: the event, the position, the volume and the pitch.
-.TP
-.B SC_JNILOG
-Every five seconds, log per call site and thread how often the mods' code was entered and how long the bus lock
-was held and waited for; for the Forge layer, each entry is one crossing into the JVM.
-.PP
-These compare a path with the one it replaced:
+.BI SC_CHUNKUPD= 0
+.IR "set and 0 turns it off" .
+Make the chunk renderer's update ask the world for every column's chunk every frame and scan all of its render
+list for the sections near the eye, and give the block entities no window of the columns' chunks, as before.
 .TP
 .BI SC_TRANSVBO= 0
-Draw the translucent layer on the client-array path, one draw per section, instead of from its region's vertex
+.IR "set and 0 turns it off" .
+Draw the translucent layer on the client\-array path, one draw per section, instead of from its region's vertex
 buffer.
 .TP
+.BI SC_ONEBUFFER= 0
+.IR "set and 0 turns it off" .
+Keep the terrain regions in vertex buffers of their own instead of ranges of one shared buffer.
+.TP
+.BI SC_VERTEX28= 0
+.IR "set and 0 turns it off" .
+Keep the region buffers in the 32\-byte vertex with float light coordinates, converted on the drawing thread at the
+upload, instead of vanilla's 28\-byte vertex written by the batcher threads.
+No effect under
+.BR \-\-ultrafps 's
+GLSL terrain, whose vertex is 16 bytes.
+.TP
+.BI SC_FLUSHAT= mask
+A number; unset means 2 on Windows and 0 elsewhere.
+Where the world pass calls
+.BR glFlush :
+the sum of 1 after the sky, 2 the opaque terrain, 4 the entities, 8 the particles, 16 the translucent layer and 32
+the hand; 0 nowhere.
+.RB ( SC_GLOFF=flush
+turns them all off.)
+.TP
+.BI SC_QUADTRI_PATTERN= n
+0 to 3.
+Draw the terrain's triangles with that split of each quad whatever the start\-up probe found to match the driver's
+.BR GL_QUADS ,
+with a warning in the log.
+Changes the picture: only for showing what the wrong diagonal costs.
+.TP
 .BI SC_REBUILD_ALL= 1
+.IR "number, 0 off" .
 Take every section inside the render distance as a rebuild candidate, not only the ones the visibility walk
 reached.
 .TP
 .BI SC_MESH_FILL= 1
+.IR "number, 0 off" .
 Also mesh the sections the visibility walk never reached, with what the frontier leaves idle.
 Measured, and off by default.
 .TP
+.BI SC_MESHDIRECT= 0
+.IR "0 turns it off" .
+Send every block and light read of a mesh build through the world's accessors instead of indexing the build's
+section cache directly.
+The meshes are the same bytes.
+.TP
+.BI SC_LIGHTPREFILL= 0
+.IR "set and 0 turns it off" .
+Fill a mesh build's section cache with light on first use instead of a section row at a time when the build starts.
+.TP
+.BI SC_ANIMBAND= 0
+.IR "0 turns it off" .
+Keep no CPU copy of the block atlas, so the animated sprites go up one
+.B glTexSubImage2D
+per sprite and mip level instead of one rectangle per level, and the
+.B animband
+GL path cannot be switched back on.
+.TP
+.BI SC_TSBITS= 0
+.IR "set and 0 turns it off" .
+Make the block entities' client ticks scan all 2048 state slots every frame instead of the slots in use (the same
+slots in the same order).
+.TP
+.BI SC_TEAMFAST= 0
+.IR "0 turns it off" .
+Ask the client's scoreboard\-team lookups for every mob every frame, as vanilla does, instead of answering
+\(lqno team\(rq without the lookup while no team has a member or the mob can have no name tag.
+.TP
+.B SC_NO_OCCLUSION
+.IR set .
+Disable the VisGraph occlusion culling pass.
+.TP
+.B SC_NO_FACEGROUPS
+.IR set .
+Disable the skipping of quad groups that face away from the camera.
+.TP
+.B SC_NO_LIGHTMAP_TEX
+.IR set .
+Apply the lightmap on the CPU instead of on texture unit 1, as on a driver with no multitexturing.
+.TP
+.B SC_NO_MULTIDRAW
+.IR set .
+Do not resolve
+.BR glMultiDrawArrays ,
+so each section's quad groups are submitted one draw call at a time instead of one call per section.
+.TP
 .B SC_NO_BUILD_NOW
+.IR set .
 Do not compile the dirty sections near the eye at once on the drawing thread
 .RB ( RenderGlobal.setupTerrain 's
 updateChunkNow); they wait for the batcher threads, and a broken block can be drawn a frame late.
 .TP
 .B SC_NO_SHADERS
-No GLSL post-processing
+.IR set .
+No GLSL post\-processing
 .RB ( ShaderGroup ):
-the glowing outline and a mod's shader are off and the three spectator views fall back to the CPU path, as on a
-card without shaders.
+the glowing outline and a mod's shader are off and, under
+.BR \-\-ultrafps ,
+the three spectator views fall back to the CPU path, as on a card without shaders.
+Changes the picture.
 .TP
-.BI SC_SIMD= level
-Cap the SIMD paths chosen at start-up:
-.B none
-(or
-.BR 0 ,
-.BR c ),
-.BR sse2 ,
-.BR sse41 ,
-.B avx
-or
-.BR avx2 .
-The results are identical at every level.
-.PP
-Threads and budgets:
+.BI SC_SKY_LISTS= 1
+.IR "number, 0 off" .
+The sky planes and the star field from display lists even with "Use VBOs" on, where vanilla uses buffer objects;
+the same as
+.BR SC_GLOFF=skyvbo .
 .TP
-.BI SC_GEN_WORKERS= N
-The number of world generation threads that generate chunks ahead of the server (default 2 with four or more
-processors, 1 with three, none below; at most 4; 0 turns them off).
+.B SC_FAST_CLOUDS
+.IR set .
+Draw the flat fast clouds even with the clouds option set to Fancy.
+Changes the picture.
 .TP
-.BI SC_CHUNK_BUDGET_MS= N
-The milliseconds per tick the server's
-.B PlayerChunkMap
-may spend on chunks, in place of vanilla's 50 (10 when the integrated server ticks on the frame loop).
-A fixed budget makes two builds' runs comparable.
+.BR SC_SOFT_SOA=0 ", " SC_SOFT_FETCH=0
+.IR "0 turns it off" ;
+the software rasteriser only (the
+.B tty
+and
+.B drm
+builds made without EGL).
+.B SC_SOFT_SOA=0
+shades a span's pixels one by one instead of four at a time;
+.B SC_SOFT_FETCH=0
+reads the terrain's client arrays through the general per\-component path instead of field by field.
+.SS Comparing a world or server path with the one it replaced
+Server too.
+Every one of these gives the same world, the same packets and the same saves either way; they exist to measure
+the change they name.
 .TP
-.BI SC_GEN_YIELD= 0
-Forge layer: a mod's world generation holds the bus lock to its end instead of yielding it at the safe points
-found with JVMTI.
-.PP
-Screenshots, the splash and the terminal:
+.BI SC_FASTPATH= 0
+.IR "non\-empty 0 turns it off" .
+Read chunk look\-ups, stored blocks and light opacities through the out\-of\-line calls instead of inline.
+.TP
+.BI SC_CHUNKCACHE= 0
+.IR "set and 0 turns it off" .
+Find a chunk by walking the hash chain instead of through the world's 64\-slot look\-up cache.
+.TP
+.BI SC_LIGHTWIN= 0
+.IR "set and 0 turns it off" .
+Run the light flood through the plain block and light accessors instead of over a window of the chunks around it.
+.TP
+.BI SC_COLLIDE= 0
+.IR "set and 0 turns it off" .
+Gather the block collision boxes block by block instead of a column at a time from the chunk's sections.
+.TP
+.BI SC_COLLIDE_SKIP= 0
+.IR "non\-empty 0 turns it off" .
+Always make the entity half of a collision query, even when no listed entity has a solid box and the mover has
+none against others.
+.TP
+.BI SC_OBSERVER_SKIP= 0
+.IR "set and 0 turns it off" .
+Read all six neighbours of every block population places for an observer, instead of passing over a loaded
+section that holds none.
+.TP
+.BI SC_EGRID_ONESORT= 0
+.IR "non\-empty 0 turns it off" .
+Sort an entity range query's hits twice, as before, instead of once.
+.TP
+.BI SC_PRESIZE= 0
+.IR "non\-empty 0 turns it off" .
+Grow a chunk's NBT and packet buffers by doubling, as before, instead of sizing them first.
+.SS GL paths
+The names
+.B SC_GLOFF
+and the script's
+.B glpath
+take.
+A path exists only once the code that uses it has run, and only where the driver can do what it needs, so
+.B glpath
+on a name that has not registered yet logs a warning and does nothing.
+Each is on by default and draws what the path it replaced draws, unless noted.
+.TP
+.B batch
+Immediate\-mode geometry collected into one array and one
+.B glDrawArrays
+per batch.
+.TP
+.B fontjoin
+A shadowed string's two passes, and strings drawn one after the other, as one glyph run.
+.TP
+.B guiclear
+The GUI's depth clears left out where they cannot change a pixel.
+.TP
+.B depthquad
+Windows only (off elsewhere): the depth clears before the hand and the GUI made as a depth\-only quad.
+.TP
+.B flush
+Windows: the
+.B glFlush
+calls of
+.BR SC_FLUSHAT .
+.TP
+.B vignettenoop
+The vignette left out while it darkens nothing.
+.TP
+.B outlineskip
+The entity outline overlay not drawn while nothing is outlined.
+.TP
+.B animpbo
+The animated sprites' uploads through a pixel buffer object (OpenGL 2.1).
+.TP
+.B animband
+The animated sprites written into a CPU copy of the atlas and sent as one rectangle per mip level.
+.TP
+.B animmerge
+The animated sprites' changes sent as a few merged rectangles a mip level.
+.TP
+.B partvbo
+The entity model parts from one shared vertex buffer instead of a display list each.
+.TP
+.B entbatch
+The entity pass's shadows, fire, leashes, name\-tag backings and item frame, painting, arrow and XP orb quads as
+array batches.
+.TP
+.B modelbatch
+.B \-\-ultrafps
+with Batched Models only: a model's whole render as one draw of vertices transformed on the CPU.
+.TP
+.B onebuffer
+One bind and one set of vertex pointers a terrain layer, not one a region (where
+.B SC_ONEBUFFER
+left the shared buffer on).
+.TP
+.B stagering
+The batcher threads staging finished meshes in a persistently mapped ring buffer (where the driver has buffer
+storage).
+.TP
+.B quadtri
+Terrain drawn as indexed triangles with the split the start\-up probe matched to the driver's quads.
+.TP
+.B tlgroup
+The translucent layer's sections of one region drawn together where no pixel can tell.
+.TP
+.B terrainshader
+With
+.BR \-\-ultrafps :
+terrain drawn by the GLSL program from 16\-byte vertices.
+.TP
+.B skyvbo
+The sky planes and the stars from buffer objects under "Use VBOs", as vanilla draws them; off, display lists
+.RB ( SC_SKY_LISTS ).
+.TP
+.B skywhite
+The sky's untextured draws through a white texel.
+.TP
+.B sunvbo
+The sun and moon from a vertex buffer.
+.TP
+.B cloudvbo
+The fancy clouds from vertex buffers instead of a display list.
+.SS Front ends and setup
+.TP
+.BI SC_DEBUG_RENDER= views
+The developer views of
+.BR \-\-debug\-render ,
+as the same comma\-separated list, when the option is not given.
+Changes the picture.
+.TP
+.BI SC_SKIN_DOWNLOAD= 0
+.IR "non\-empty 0 turns it off" .
+Off, a skin or cape a server's signed profile names is only looked for in the skin cache
+.RI ( assets/skins )
+and never downloaded from the URL the profile gives, which vanilla does.
 .TP
 .B SC_NO_ANIM
+.IR set .
 Freeze every animated texture on its first frame, so that two runs' screenshots differ only in what is being
 compared.
-.TP
-.BI SC_SPLASH_SHOTS= dir
-Save the frames of the Forge loading splash, and every loading frame drawn outside the frame loop, as PNGs in
-.IR dir .
+Changes the picture.
 .TP
 .BI SC_SPLASH_THREAD= 0
-Draw the Forge loading splash on the client's thread instead of a thread of its own.
+A value starting with
+.B 0
+draws the Forge loading splash on the client's thread instead of a thread of its own.
+.TP
+.BI SC_GEN_YIELD= 0
+.IR "0 turns it off" ;
+Forge layer.
+A mod's world generation holds the bus lock to its end instead of yielding it at the safe points found with JVMTI.
 .TP
 .BI SC_TTY_INPUT= source
-Terminal front end: take the keyboard from
+Terminal front end: take the key releases from
 .B kitty
 (the kitty keyboard protocol),
 .B x11
-(the X server's key state) or
+(the X server's key state, with
+.B DISPLAY
+and
+.BR WINDOWID )
+or
 .B timing
-(releases inferred from the auto-repeat) for the key releases, falling back to timing, instead of the best of the
-three that works
-.RB ( auto ,
-the default).
+(releases inferred from the auto\-repeat), falling back to timing, instead of the best of the three that works
+.RB ( auto
+or empty, the default); another value is warned about and means auto.
 .TP
 .BI SC_TTY_LOG= file
 Terminal front end: where the log goes when standard error is the terminal (default
-.IR slopcraft-tty.log ).
+.I slopcraft-tty.log
+in the current directory).
+.TP
+.BI SC_FETCH_THREADS= n
+.BR \-\-fetch-assets :
+the number of downloads at once (default 8, at least 1, at most 32).
+.TP
+.BI SC_FETCH_MANIFEST= url
+.BR \-\-fetch-assets ,
+for testing against a local stand\-in only: the version manifest's URL in place of Mojang's.
+.TP
+.BI SC_FETCH_OBJECTS= url
+The same for the asset objects' base URL.
+Every other URL comes from the manifests themselves.
+Plain http is accepted, as it is for every URL the manifests give; every file is still checked against the SHA\-1
+that names it, but the manifest itself has none, and only https vouches for it.
 .TP
 .B SC_NO_UNVEIL
-OpenBSD only: skip the
+OpenBSD only; server too.
+A value that is neither empty nor
+.B 0
+skips the
 .BR unveil (2)
 calls that restrict the process to the game root, the game directory and the paths X11, the GL driver, sndio and
-the resolver need.  For a driver that reaches for a path the list does not know about.
+the resolver need.
+For a driver that reaches for a path the list does not know about.
 .BR pledge (2)
 is applied either way and there is no switch that turns it off; if it fails, the client exits.
+.SS Java system properties (Forge layer)
+The Forge layer's Java side reads these, given as
+.BI \-D name = value
+in the
+.B jvmArgs
+line of
+.I slopcraft\-forge.txt
+(see
+.BR FILES ).
+All are diagnostic and off unless given.
+.TP
+.B slopcraft.forge.strictStubs=true
+The first call of each member the layer only stubs throws
+.B UnsupportedOperationException
+instead of being logged once and answered.
+.TP
+.B slopcraft.forge.dumpRegistries=true
+Write every mod's registry entries (blocks, items, entities, biomes, dimensions) to
+.IR <gamedir>/forge\-registries.txt .
+.TP
+.B slopcraft.forge.listBlocks=true
+Log each mod block as it is handed to the engine, with its id.
+.TP
+.B slopcraft.forge.traceBlocks=true
+Log the engine's calls into mod blocks.
+.TP
+.B slopcraft.forge.traceTiles=true
+Log the block entities' traffic between the engine and the mods.
+.TP
+.B slopcraft.forge.traceModels=true
+Log the model and sprite loading, with its slow steps.
+.TP
+.B slopcraft.forge.traceWorldgen=true
+Log the time spent in mod world generation.
+.TP
+.B slopcraft.forge.traceBiome=true
+Log the client player's biome whenever it changes.
+.TP
+.B slopcraft.forge.simTrace=true
+A line a second about each simulated mod entity.
+.TP
+.B slopcraft.forge.dumpDraw=true
+Log one block\-entity pass's recorded draw, op by op.
+.TP
+.BI slopcraft.forge.dumpItem= name
+Log the recorded draw of that built\-in item (a registry name), once.
+.TP
+.BI slopcraft.forge.findBiome= name
+Once per world, log the nearest place of that biome to the player, out to 8192 blocks.
 .PP
-.B SC_ANIMCHECK
+.B slopcraft.gameDir
+is set by the client itself, and FML's own
+.B fml.modStates
+and LaunchWrapper's
+.B legacy.debugClassLoading
+are read as Forge reads them.
+.SS Read by the build and the test programs
+Not by the game.
+.BR CC ,
+.BR ASAN
 and
-.BR SC_SPANBULK ,
-named in the performance chapter of the manual, were removed with the code they measured and are ignored.
+.B ASAN_OPTIONS
+(default
+.BR detect_leaks=0 )
+are read by
+.IR tests/run.sh ;
+.BR CC ,
+.B SAVES
+and
+.B HALLOWEEN_SRC
+by
+.IR tests/testworlds.sh ;
+.B CC
+by
+.I tools/deps/fetch.sh
+and
+.IR tools/deps/fastlibs.sh ,
+and
+.B NINJA
+(the ninja, or samurai's samu, that CMake drives; ninja, else samu, from
+.B PATH
+when unset) by
+.IR tools/deps/fastlibs.sh ;
+.B FORGE
+.RB ( auto ,
+.B yes
+or
+.BR no :
+the Forge layer in every client build) and
+.B LLVM_PROFDATA
+.RB ( "make pgo" 's
+profile merger) by the Makefile, which also takes them as macros;
+.B RVCC
+(a clang with the RISC\-V back end) by
+.IR tools/unixcheck/archcheck.sh ;
+.BR AUDIO ,
+.BR TTY_GL ,
+.B DRM_GL
+and
+.B TTY_CURSES
+by the Makefile's recipes (its header lists them with its macros).
+Single test programs read
+.B DEFLATE_DUMP_DIR
+.RI ( test_deflate :
+write up to five mismatching streams there as
+.IR mismatch N .bin ),
+.B LUAREG_DEBUG
+.RI ( test_luareg :
+print a biome histogram),
+and the oracle of
+.I tests/oracle
+reads
+.B ORACLE_PREFETCH
+(a number: the engine side prefetches that many chunks ahead),
+.B ORACLE_WATCH
+(block positions as
+.IR x , y , z
+separated by semicolons: the Java side traces every block change there) and
+.B ORACLE_STAGES
+(set: the Java side also writes each chunk's generation stages).
+.SS Removed
+.B SC_SPANBULK
+(named in the performance chapter of the manual) was removed with the code it measured and is ignored.
 .SH FILES
 Two directories matter, and
 .B \-\-root
@@ -865,7 +1780,9 @@ The root holds the game data the client reads and never writes:
 .TP
 .I <root>/resources/
 The default resources written by
-.BR \-\-import-jar :
+.B \-\-import-jar
+or
+.BR \-\-fetch-assets :
 textures, models, blockstates, loot tables and recipes.
 .TP
 .I <root>/resources/index.txt
@@ -879,9 +1796,19 @@ The asset index of a vanilla installation.
 .TP
 .I <root>/assets/objects/
 The hashed asset objects it names: sounds and language files.
+.TP
+.I <root>/libraries/
+The client jar
+.B \-\-fetch-assets
+downloaded and, after
+.BR \-\-fetch-libraries ,
+the client's libraries, in the launcher's layout; only the Forge layer's build and the skin signature check read
+them.
 .RE
 .PP
-The game directory holds everything the player owns, in the vanilla layout:
+The game directory (the current directory unless
+.B \-\-gamedir
+names another) holds everything the player owns, in the vanilla layout:
 .RS
 .TP
 .I <gamedir>/saves/
@@ -891,7 +1818,9 @@ One directory per world, each with
 and its region files.
 .TP
 .I <gamedir>/options.txt
-The settings, read at startup and written back on exit.
+The settings, read at startup and written back on exit, in vanilla's format and order; the one SlopCraft line,
+.BR slopcraftMemoryProfile ,
+comes last and only when the memory profile is not balanced.
 .TP
 .I <gamedir>/resourcepacks/
 Zip files and folders holding a
@@ -911,6 +1840,99 @@ writes its profiling results.
 .TP
 .I <gamedir>/crash-reports/
 Where a crash report is written.
+.TP
+.I <gamedir>/config/fmlModState.properties
+FML's file of mods' enabled states, read at startup for Lua and Forge mods alike: a line
+.IB modid =false
+switches that mod off, as in FML (it is not loaded, a mod that requires it fails, and the Mods screen lists it
+as DISABLED);
+.IB modid =true
+or no line leaves it on.
+.TP
+.I <gamedir>/ultrafps.txt
+SlopCraft's own: the UltraFPS settings, read and written only under
+.BR \-\-ultrafps ,
+as
+.IB key : value
+lines.
+A missing key keeps its default, a value out of range is clamped to it and an unknown choice falls back to the
+default; the file is rewritten whole when the settings screen saves.
+The keys, with the screen's label and the default:
+.B renderScale
+(Render Scale, 25 to 100 per cent in steps of 5; 100),
+.B frameCap
+(Frame Cap: 0 for Video Settings' own, or 15, 20, 24, 30, 40, 45, 50, 60, 72, 75, 90, 100, 120, 144, 165, 200 or
+240 fps; 0),
+.B unfocusedFps
+(Unfocused Cap: 0 off, or 1, 5, 10, 15, 30 or 60 fps; 10),
+.B chunkUploads
+(Chunk Updates: 0 auto, or 1, 2, 4, 8, 16 or 32; 0),
+.B builderThreads
+(Chunk Builders: 0 auto, or 1, 2, 3, 4, 6 or 8, at the next start; 0),
+.B biomeBlend
+(Biome Blend; true),
+.B entityDistance
+(Entity Distance, 25 to 100 per cent in steps of 5; 100),
+.B tileDistance
+(Block Entities, 8 to 64 blocks in steps of 8; 64),
+.B entityLod
+(Entity Detail, 0 for Full or 8 to 64 blocks in steps of 8; 0),
+.B itemLod
+(Dropped Items: 0 Fancy, 1 Fast; 0),
+.B particleDistance
+(Particle Distance, 4 to 32 blocks in steps of 4; 32),
+.B particleLimit
+(Particle Limit: 256, 512, 1024, 2048, 4096, 8192 or 16384; 4096),
+.BR sky ,
+.BR stars ,
+.BR sunMoon ,
+.BR fog ,
+.BR weather ,
+.B vignette
+and
+.B animatedTextures
+(true),
+.B lightmapRate
+(Lightmap: every 1, 2, 3, 4, 5 or 10 ticks; 1),
+.B textureScale
+(Textures: 0 Full, 1 Half, 2 Quarter, 3 Eighth; 0),
+.B atlasLimit
+(Atlas Limit: 0 for the driver's, or 8192, 4096, 2048 or 1024; 0),
+.B soundChannels
+(Sound Channels, 4 to 28 in steps of 4; 28),
+.B soundCacheMb
+(Sound Cache, 0 for Unlimited or 8 to 256 MB in steps of 8; 32),
+.B meshCopies
+(Mesh Copies: 0 Drop, 1 Keep; 0),
+.B modelBatch
+(Batched Models; true),
+.B clouds
+(Clouds: 0 for Video Settings', 1 Fast, 2 Off; 2 in the software\-rasteriser builds, 0 otherwise),
+.B turboWire
+(Turbo Redstone; false),
+.B mobAiRate
+(Far Mob AI: every 1, 2, 3 or 4 ticks; 1) and
+.B mobAiDistance
+(Far Mob Range, 16 to 128 blocks in steps of 16; 48).
+.TP
+.I <gamedir>/slopcraft\-forge.txt
+SlopCraft's own: the Forge layer's settings, one
+.IB key = value
+per line, with
+.B #
+comments.
+.B enabled=0
+does not start Java at all;
+.BI javaHome= dir
+is the Java 8 to use instead of searching (see
+.BR JAVA_HOME );
+.BI jar= path
+is the layer's jar when it is not beside the executable;
+.BI jvmArgs= options
+are extra JVM options, separated by spaces (unrecognised ones are ignored), which is where the Java system
+properties under
+.B ENVIRONMENT
+go.
 .RE
 .PP
 A dedicated server's directory
@@ -955,14 +1977,18 @@ or
 .B \-\-version
 printed and exited, or
 .B \-\-import-jar
-imported the resources.
+imported the resources, or
+.B \-\-fetch-assets
+has every file in place.
 .TP
 .B 1
 A fatal error: no window could be created, no default resources were found under
 .IR <root>/resources ,
 model loading failed, or
 .B \-\-import-jar
-could not read the jar.
+could not read the jar; or
+.B \-\-fetch-assets
+could not download or verify some file (run it again to retry just those).
 The reason is logged with a
 .B [FATAL]
 prefix.
@@ -972,7 +1998,18 @@ A usage error on the command line.
 .PP
 A debug crash triggered with F3+C exits with \-1, which a POSIX shell reports as 255.
 .SH EXAMPLES
-Import the default resources, once, before the first run:
+Download the game files from Mojang's servers into the root, once, before the first run:
+.PP
+.RS
+.nf
+slopcraft \-\-fetch-assets \-\-root ~/slopcraft
+.fi
+.RE
+.PP
+Or, with a vanilla installation already there, import the default resources out of its client jar (the asset index
+and objects are then copied from its
+.I assets/
+directory):
 .PP
 .RS
 .nf
@@ -1018,7 +2055,9 @@ slopcraft \-\-world "My World" \-\-look 45 20 \\
 .RE
 .SH SEE ALSO
 .BR make (1),
-.BR pledge (2)
+.BR pledge (2),
+.BR ncurses (3),
+.BR terminfo (5)
 .PP
 .I docs/manual/manual.pdf
 (built with

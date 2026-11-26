@@ -1,4 +1,4 @@
-/* SimNative - the engine calls slopcraft.forge.Sim makes (src/forge/forge_sim.c registers them). */
+/* SimNative - the engine calls slopcraft.forge.Sim makes (src/forge/forge_sim.inc registers them). */
 package slopcraft.forge;
 
 final class SimNative {

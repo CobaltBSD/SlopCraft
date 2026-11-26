@@ -7,10 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 
 #define PI_F ((float)M_PI)
 #define DEG2RAD (PI_F / 180)
@@ -48,19 +45,19 @@ void mdl_quadruped_render(Model *mm, Entity *e, float f, float f2, float f3, flo
     ModelQuadruped *m = (ModelQuadruped *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     if (mm->is_child) {
-        glPushMatrix();
-        glTranslatef(0.0f, m->child_y_offset * f6, m->child_z_offset * f6);
+        mb_push();
+        mb_translate(0.0f, m->child_y_offset * f6, m->child_z_offset * f6);
         mp_render(m->head, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
         mp_render(m->body, f6);
         mp_render(m->leg1, f6);
         mp_render(m->leg2, f6);
         mp_render(m->leg3, f6);
         mp_render(m->leg4, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render(m->head, f6);
         mp_render(m->body, f6);
@@ -205,24 +202,24 @@ static void llama_render(Model *mm, Entity *e, float f, float f2, float f3, floa
     int chest = e && !ent_is_child(e) && ent_int(e, "llama.chest", 0);
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     if (mm->is_child) {
-        glPushMatrix();
-        glScalef(0.71428573f, 0.64935064f, 0.7936508f);
-        glTranslatef(0.0f, 21.0f * f6, 0.22f);
+        mb_push();
+        mb_scale(0.71428573f, 0.64935064f, 0.7936508f);
+        mb_translate(0.0f, 21.0f * f6, 0.22f);
         mp_render(m->q.head, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.625f, 0.45454544f, 0.45454544f);
-        glTranslatef(0.0f, 33.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.625f, 0.45454544f, 0.45454544f);
+        mb_translate(0.0f, 33.0f * f6, 0.0f);
         mp_render(m->q.body, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.45454544f, 0.41322312f, 0.45454544f);
-        glTranslatef(0.0f, 33.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.45454544f, 0.41322312f, 0.45454544f);
+        mb_translate(0.0f, 33.0f * f6, 0.0f);
         mp_render(m->q.leg1, f6);
         mp_render(m->q.leg2, f6);
         mp_render(m->q.leg3, f6);
         mp_render(m->q.leg4, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render(m->q.head, f6);
         mp_render(m->q.body, f6);
@@ -290,20 +287,20 @@ static void polar_bear_render(Model *mm, Entity *e, float f, float f2, float f3,
     if (mm->is_child) {
         m->child_y_offset = 16.0f;
         m->child_z_offset = 4.0f;
-        glPushMatrix();
-        glScalef(0.6666667f, 0.6666667f, 0.6666667f);
-        glTranslatef(0.0f, m->child_y_offset * f6, m->child_z_offset * f6);
+        mb_push();
+        mb_scale(0.6666667f, 0.6666667f, 0.6666667f);
+        mb_translate(0.0f, m->child_y_offset * f6, m->child_z_offset * f6);
         mp_render(m->head, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
         mp_render(m->body, f6);
         mp_render(m->leg1, f6);
         mp_render(m->leg2, f6);
         mp_render(m->leg3, f6);
         mp_render(m->leg4, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render(m->head, f6);
         mp_render(m->body, f6);
@@ -381,21 +378,21 @@ static void chicken_render(Model *mm, Entity *e, float f, float f2, float f3, fl
     ModelChicken *m = (ModelChicken *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     if (mm->is_child) {
-        glPushMatrix();
-        glTranslatef(0.0f, 5.0f * f6, 2.0f * f6);
+        mb_push();
+        mb_translate(0.0f, 5.0f * f6, 2.0f * f6);
         mp_render(m->head, f6);
         mp_render(m->bill, f6);
         mp_render(m->chin, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
         mp_render(m->body, f6);
         mp_render(m->right_leg, f6);
         mp_render(m->left_leg, f6);
         mp_render(m->right_wing, f6);
         mp_render(m->left_wing, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render(m->head, f6);
         mp_render(m->bill, f6);
@@ -462,13 +459,13 @@ static void wolf_render(Model *mm, Entity *e, float f, float f2, float f3, float
     ModelWolf *m = (ModelWolf *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     if (mm->is_child) {
-        glPushMatrix();
-        glTranslatef(0.0f, 5.0f * f6, 2.0f * f6);
+        mb_push();
+        mb_translate(0.0f, 5.0f * f6, 2.0f * f6);
         mp_render_with_rotation(m->head, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
         mp_render(m->body, f6);
         mp_render(m->leg1, f6);
         mp_render(m->leg2, f6);
@@ -476,7 +473,7 @@ static void wolf_render(Model *mm, Entity *e, float f, float f2, float f3, float
         mp_render(m->leg4, f6);
         mp_render_with_rotation(m->tail, f6);
         mp_render(m->mane, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render_with_rotation(m->head, f6);
         mp_render(m->body, f6);
@@ -592,14 +589,14 @@ static void ocelot_render(Model *mm, Entity *e, float f, float f2, float f3, flo
     ModelOcelot *m = (ModelOcelot *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     if (mm->is_child) {
-        glPushMatrix();
-        glScalef(0.75f, 0.75f, 0.75f);
-        glTranslatef(0.0f, 10.0f * f6, 4.0f * f6);
+        mb_push();
+        mb_scale(0.75f, 0.75f, 0.75f);
+        mb_translate(0.0f, 10.0f * f6, 4.0f * f6);
         mp_render(m->head, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
         mp_render(m->body, f6);
         mp_render(m->back_left_leg, f6);
         mp_render(m->back_right_leg, f6);
@@ -607,7 +604,7 @@ static void ocelot_render(Model *mm, Entity *e, float f, float f2, float f3, flo
         mp_render(m->front_right_leg, f6);
         mp_render(m->tail, f6);
         mp_render(m->tail2, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render(m->head, f6);
         mp_render(m->body, f6);
@@ -745,17 +742,17 @@ static void rabbit_render(Model *mm, Entity *e, float f, float f2, float f3, flo
     ModelRabbit *m = (ModelRabbit *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     if (mm->is_child) {
-        glPushMatrix();
-        glScalef(0.56666666f, 0.56666666f, 0.56666666f);
-        glTranslatef(0.0f, 22.0f * f6, 2.0f * f6);
+        mb_push();
+        mb_scale(0.56666666f, 0.56666666f, 0.56666666f);
+        mb_translate(0.0f, 22.0f * f6, 2.0f * f6);
         mp_render(m->head, f6);
         mp_render(m->left_ear, f6);
         mp_render(m->right_ear, f6);
         mp_render(m->nose, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.4f, 0.4f, 0.4f);
-        glTranslatef(0.0f, 36.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.4f, 0.4f, 0.4f);
+        mb_translate(0.0f, 36.0f * f6, 0.0f);
         mp_render(m->left_foot, f6);
         mp_render(m->right_foot, f6);
         mp_render(m->left_thigh, f6);
@@ -764,11 +761,11 @@ static void rabbit_render(Model *mm, Entity *e, float f, float f2, float f3, flo
         mp_render(m->left_arm, f6);
         mp_render(m->right_arm, f6);
         mp_render(m->tail, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
-        glPushMatrix();
-        glScalef(0.6f, 0.6f, 0.6f);
-        glTranslatef(0.0f, 16.0f * f6, 0.0f);
+        mb_push();
+        mb_scale(0.6f, 0.6f, 0.6f);
+        mb_translate(0.0f, 16.0f * f6, 0.0f);
         mp_render(m->left_foot, f6);
         mp_render(m->right_foot, f6);
         mp_render(m->left_thigh, f6);
@@ -781,7 +778,7 @@ static void rabbit_render(Model *mm, Entity *e, float f, float f2, float f3, flo
         mp_render(m->left_ear, f6);
         mp_render(m->tail, f6);
         mp_render(m->nose, f6);
-        glPopMatrix();
+        mb_pop();
     }
 }
 
@@ -883,9 +880,9 @@ static void horse_render(Model *mm, Entity *e, float f, float f2, float f3, floa
         }
     }
     if (bl) {
-        glPushMatrix();
-        glScalef(f8, 0.5f + f8 * 0.5f, f8);
-        glTranslatef(0.0f, 0.95f * (1.0f - f8), 0.0f);
+        mb_push();
+        mb_scale(f8, 0.5f + f8 * 0.5f, f8);
+        mb_translate(0.0f, 0.95f * (1.0f - f8), 0.0f);
     }
     mp_render(m->back_left_leg, f6);
     mp_render(m->back_left_shin, f6);
@@ -900,10 +897,10 @@ static void horse_render(Model *mm, Entity *e, float f, float f2, float f3, floa
     mp_render(m->front_right_shin, f6);
     mp_render(m->front_right_hoof, f6);
     if (bl) {
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(f8, f8, f8);
-        glTranslatef(0.0f, 1.35f * (1.0f - f8), 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(f8, f8, f8);
+        mb_translate(0.0f, 1.35f * (1.0f - f8), 0.0f);
     }
     mp_render(m->body, f6);
     mp_render(m->tail_base, f6);
@@ -912,12 +909,12 @@ static void horse_render(Model *mm, Entity *e, float f, float f2, float f3, floa
     mp_render(m->neck, f6);
     mp_render(m->mane, f6);
     if (bl) {
-        glPopMatrix();
-        glPushMatrix();
+        mb_pop();
+        mb_push();
         float f9 = 0.5f + f8 * f8 * 0.5f;
-        glScalef(f9, f9, f9);
-        if (f7 <= 0.0f) glTranslatef(0.0f, 1.35f * (1.0f - f8), 0.0f);
-        else glTranslatef(0.0f, 0.9f * (1.0f - f8) * f7 + 1.35f * (1.0f - f8) * (1.0f - f7), 0.15f * (1.0f - f8) * f7);
+        mb_scale(f9, f9, f9);
+        if (f7 <= 0.0f) mb_translate(0.0f, 1.35f * (1.0f - f8), 0.0f);
+        else mb_translate(0.0f, 0.9f * (1.0f - f8) * f7 + 1.35f * (1.0f - f8) * (1.0f - f7), 0.15f * (1.0f - f8) * f7);
     }
     if (bl3) {
         mp_render(m->mule_left_ear, f6);
@@ -927,7 +924,7 @@ static void horse_render(Model *mm, Entity *e, float f, float f2, float f3, floa
         mp_render(m->horse_right_ear, f6);
     }
     mp_render(m->head, f6);
-    if (bl) glPopMatrix();
+    if (bl) mb_pop();
     if (bl4) {
         mp_render(m->mule_left_chest, f6);
         mp_render(m->mule_right_chest, f6);

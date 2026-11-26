@@ -1,5 +1,5 @@
-/* test_saves.c - save-format round trips over the test worlds in build/testgame/saves (NEVER 1.12.2/saves).
- * The worlds are declared in tests/testworlds.h and made by tools/testworlds.sh; run that if there are none.
+/* test_saves.c - save-format round trips over the test worlds in build/testgame/saves (NEVER the user's own saves).
+ * The worlds are declared in tests/testworlds.h and made by tests/testworlds.sh; run that if there are none.
  *
  * For every world (and its DIM-1 / DIM1 folders) it checks, without writing into the save:
  *   1. NBT identity: every chunk payload in every region file, level.dat, level.dat_old, playerdata/<uuid>.dat and
@@ -71,8 +71,9 @@ static int g_max_regions;   /* argv[3]: stop after this many region files (0 = a
 static int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
 static int ends_with(const char *s, const char *suf) { size_t a = strlen(s), b = strlen(suf); return a >= b && !strcmp(s + a - b, suf); }
 
-/* ---------------------------------------------------------------- NBT comparison (compound order ignored) */
-static int nbt_equal(const Nbt *a, const Nbt *b);
+/* ---------------------------------------------------------------- NBT comparison (compound order ignored; floats bit for bit,
+ * stricter than nbt.c's NBTBase.equals) */
+static int nbt_bits_equal(const Nbt *a, const Nbt *b);
 static int nbt_payload_equal(const Nbt *a, const Nbt *b) {
     if (a->type != b->type) return 0;
     switch (a->type) {
@@ -90,13 +91,13 @@ static int nbt_payload_equal(const Nbt *a, const Nbt *b) {
         if (a->count != b->count) return 0;
         for (int i = 0; i < a->count; i++) {
             const Nbt *o = nbt_get(b, a->children[i]->name);
-            if (!o || !nbt_equal(a->children[i], o)) return 0;
+            if (!o || !nbt_bits_equal(a->children[i], o)) return 0;
         }
         return 1;
     default: return 1;
     }
 }
-static int nbt_equal(const Nbt *a, const Nbt *b) { return a && b && nbt_payload_equal(a, b); }
+static int nbt_bits_equal(const Nbt *a, const Nbt *b) { return a && b && nbt_payload_equal(a, b); }
 
 /* every compound's keys already in java.util.HashMap iteration order (what NBTTagCompound.write produces). A file
  * that is not (older SlopCraft builds wrote insertion order) comes out reordered, in vanilla as here. */
@@ -208,7 +209,7 @@ static int ticks_match(const Nbt *orig, const Nbt *ours, int cx, int cz, int *bo
         for (int k = 0; k < i && !dup; k++) dup = same_tick_target(orig->children[k], t);
         if (dup) { R.duplicate_ticks++; continue; }
         Nbt *tn = tick_normalised(t);
-        int same = ours && kept < ours->count && nbt_equal(tn, ours->children[kept]);
+        int same = ours && kept < ours->count && nbt_bits_equal(tn, ours->children[kept]);
         nbt_free(tn);
         if (!same) return 0;
         kept++;
@@ -248,12 +249,12 @@ static void sim_write(SimRegion *s, int idx, int length) {
 static int32_t be32(const uint8_t *p) { return (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]); }
 
 /* ---------------------------------------------------------------- one region file */
-/* region.c's section conversion (section_from_arrays, section_to_arrays, section_recalc_refs) takes an SSE2 path
- * where the CPU has one. Every CPU level this machine has (cpu_force_mask) against the per-entry loops it replaced,
+/* region.c's section conversion (section_from_arrays, section_to_arrays, section_recalc_refs) takes the vector
+ * kernels of src/simd.c (SSE2, NEON or RVV) where the CPU has them. Every CPU level this machine has (cpu_force_mask) against the per-entry loops it replaced,
  * written out here: over every section of every chunk test_region reads (section_paths_check) and over random
  * sections of runs and noise, with and without Add and Data. Any difference fails. */
 #include "cpu.h"
-static const unsigned SIMD_LEVELS[] = {0, CPU_SSE2, ~0u};
+static const unsigned SIMD_LEVELS[] = {0, CPU_SIMD_BASE, ~0u};
 static int simd_sections, simd_bad;
 
 static int ref_nib(const uint8_t *a, int i) { return (a[i >> 1] >> ((i & 1) << 2)) & 15; }
@@ -343,7 +344,7 @@ static void test_section_paths_random(void) {
     }
 }
 
-/* world.c's generateSkylightMap has an SSE2 path (all columns a layer at a time) for worlds nobody listens to for
+/* world.c's generateSkylightMap has a vector path (all columns a layer at a time) for worlds nobody listens to for
  * light changes. Run on the chunk both ways: the heights, the lowest height, the precipitation heights and every
  * sky light nibble must agree. The chunk is put back as it was. */
 static int simd_sky_chunks, simd_sky_bad;
@@ -440,7 +441,7 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
         const Nbt *lvl = nbt_get(fixed, "Level");
         if (!lvl) { if (fixed != root) nbt_free(fixed); continue; }
         section_paths_check(lvl);
-        w->tick_count = 0;
+        world_truncate_scheduled_ticks(w, 0);
         Chunk *c = chunk_from_nbt(w, fixed, cx, cz);
         CHECK(c != NULL, "%s chunk %d,%d: chunk_from_nbt failed", path, cx, cz);
         if (!c) { if (fixed != root) nbt_free(fixed); continue; }
@@ -455,7 +456,7 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
             const Nbt *a = nbt_get(lvl, LEVEL_KEYS[k]), *b = nbt_get(blvl, LEVEL_KEYS[k]);
             int ok;
             if (!strcmp(LEVEL_KEYS[k], "TileTicks")) ok = ticks_match(a, b, cx, cz, &R.border_ticks);
-            else ok = (!a && !b) || nbt_equal(a, b);
+            else ok = (!a && !b) || nbt_bits_equal(a, b);
             /* writeChunkToNBT always writes these; a chunk from an older version that lacks one gets the value
              * readChunkFromNBT defaulted to (0 / false), in vanilla as here */
             if (!ok && !a && b && (b->type == TAG_BYTE || b->type == TAG_LONG) && b->v.i == 0) { R.defaults_added++; ok = 1; }
@@ -469,7 +470,7 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
                             const Nbt *t = a->children[i];
                             if (!tick_in_chunk(t, cx, cz)) continue;
                             int found = 0;
-                            for (int q = 0; b && q < b->count && !found; q++) found = nbt_equal(t, b->children[q]);
+                            for (int q = 0; b && q < b->count && !found; q++) found = nbt_bits_equal(t, b->children[q]);
                             if (!found) { printf(" [lost i=%s x=%d y=%d z=%d t=%d]", nbt_string(t, "i", "?"), (int)nbt_int(t, "x", 0),
                                                  (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0), (int)nbt_int(t, "t", 0)); break; }
                         }
@@ -1185,7 +1186,7 @@ static void df_expect(const char *what, DfType type, int version, const char *in
     if (!t || !e) { nbt_free(t); nbt_free(e); return; }
     int ok;
     Nbt *r = datafix_process_version(type, t, version, &ok);
-    int eq = nbt_equal(r, e);
+    int eq = nbt_bits_equal(r, e);
     CHECK(ok == want_ok && (!want_ok || eq), "datafix %s (ok %d)", what, ok);
     if (want_ok && !eq) { snbt_print("got   ", r); snbt_print("expect", e); }
     nbt_free(r);
@@ -1354,12 +1355,12 @@ static void test_datafix(void) {
                                 "RootVehicle:{Entity:{id:\"Boat\"}},ShoulderEntityLeft:{id:\"Chicken\"}}}");
         Nbt *e = nbt_parse_snbt("{Player:{Inventory:[{id:\"minecraft:stone\",Count:1b,Slot:0b}],EnderItems:[{id:\"minecraft:grass\",Count:1b,Slot:0b}],"
                                 "RootVehicle:{Entity:{id:\"minecraft:boat\"}},ShoulderEntityLeft:{id:\"minecraft:chicken\"}}}");
-        CHECK(datafix_process(DF_LEVEL, d) && nbt_equal(d, e), "datafix LEVEL Player");
-        if (!nbt_equal(d, e)) { snbt_print("got   ", d); snbt_print("expect", e); }
+        CHECK(datafix_process(DF_LEVEL, d) && nbt_bits_equal(d, e), "datafix LEVEL Player");
+        if (!nbt_bits_equal(d, e)) { snbt_print("got   ", d); snbt_print("expect", e); }
         nbt_free(d); nbt_free(e);
         d = nbt_parse_snbt("{DataVersion:1343,Player:{Inventory:[{id:1s,Count:1b,Slot:0b}]}}");
         e = nbt_parse_snbt("{DataVersion:1343,Player:{Inventory:[{id:1s,Count:1b,Slot:0b}]}}");
-        CHECK(datafix_process(DF_LEVEL, d) && nbt_equal(d, e), "datafix LEVEL at 1343 untouched");
+        CHECK(datafix_process(DF_LEVEL, d) && nbt_bits_equal(d, e), "datafix LEVEL at 1343 untouched");
         nbt_free(d); nbt_free(e);
     }
     /* CHUNK: walker over Level.Entities / TileEntities, AddBedTileEntity */
@@ -1379,9 +1380,9 @@ static void test_datafix(void) {
                                 "TileEntities:[{id:\"Chest\",x:16,y:64,z:32,Items:[{id:1s,Count:1b,Slot:0b}]},"
                                 "{id:\"bed\",x:19,y:17,z:34}]}}");
         const Nbt *el = nbt_get(e, "Level");
-        CHECK(nbt_equal(nbt_get(lvl, "Entities"), nbt_get(el, "Entities")) && nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities")),
+        CHECK(nbt_bits_equal(nbt_get(lvl, "Entities"), nbt_get(el, "Entities")) && nbt_bits_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities")),
               "datafix CHUNK at 1100");
-        if (!nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities"))) { snbt_print("got   ", lvl); snbt_print("expect", el); }
+        if (!nbt_bits_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities"))) { snbt_print("got   ", lvl); snbt_print("expect", el); }
         nbt_free(e);
         nbt_free(root);
         /* version -1: every fix */
@@ -1399,9 +1400,9 @@ static void test_datafix(void) {
                            "TileEntities:[{id:\"minecraft:chest\",x:-16,y:64,z:0,Items:[{id:\"minecraft:stone\",Count:1b,Slot:0b}]},"
                            "{id:\"bed\",x:-13,y:17,z:2}]}}");
         el = nbt_get(e, "Level");
-        CHECK(nbt_equal(nbt_get(lvl, "Entities"), nbt_get(el, "Entities")), "datafix CHUNK entities");
-        CHECK(nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities")), "datafix CHUNK tile entities + bed");
-        if (!nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities"))) { snbt_print("got   ", lvl); snbt_print("expect", el); }
+        CHECK(nbt_bits_equal(nbt_get(lvl, "Entities"), nbt_get(el, "Entities")), "datafix CHUNK entities");
+        CHECK(nbt_bits_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities")), "datafix CHUNK tile entities + bed");
+        if (!nbt_bits_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities"))) { snbt_print("got   ", lvl); snbt_print("expect", el); }
         nbt_free(e);
         nbt_free(root);
     }
@@ -1725,7 +1726,11 @@ static void test_save_queue_stress(void) {
 
 int main(int argc, char **argv) {
     const char *saves = argc > 1 ? argv[1] : "build/testgame/saves";
-    if (strstr(saves, "1.12.2/saves")) { printf("refusing to run on the real saves folder\n"); return 2; }
+    /* only the test worlds under build/: a player's own saves folder is never opened, even read-only */
+    if (strcmp(saves, "--datafix") && !strstr(saves, "build/") && !strstr(saves, "build\\")) {
+        printf("refusing to run on %s: only a saves folder under build/ (the test worlds)\n", saves);
+        return 2;
+    }
     blocks_init();
     test_datafix();
     if (argc > 1 && !strcmp(argv[1], "--datafix")) {
@@ -1769,8 +1774,8 @@ int main(int argc, char **argv) {
     CHECK(R.chunk_semantic == R.chunks, "chunk round trip differences (see above)");
     printf("section conversion, SIMD paths against the per-entry loops: %d sections, %d differ\n", simd_sections, simd_bad);
     CHECK(simd_bad == 0, "a SIMD path of the section conversion differs from the per-entry loop");
-    printf("generateSkylightMap, SSE2 path against the per-column loop: %d chunks, %d differ\n", simd_sky_chunks, simd_sky_bad);
-    CHECK(simd_sky_bad == 0, "the SSE2 generateSkylightMap differs from the per-column loop");
+    printf("generateSkylightMap, vector path against the per-column loop: %d chunks, %d differ\n", simd_sky_chunks, simd_sky_bad);
+    CHECK(simd_sky_bad == 0, "the vector generateSkylightMap differs from the per-column loop");
     printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_SAVES FAILED" : "TEST_SAVES PASSED");
     return fails ? 1 : 0;
 }

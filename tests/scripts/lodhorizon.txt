@@ -1,0 +1,23 @@
+# lodhorizon.txt - the level-of-detail horizon with the distantlands mod (docs/examples/mods/distantlands; manual
+# ch. 11, "Far terrain"): render distance 8 and a horizon of 4096 blocks, from the generator past the chunks the
+# client has. Copy the mod into the game directory's mods/ (and, for 4096 blocks, put distance=4096 in its config) and
+# set renderDistance:8 in its options.txt first:
+#   mkdir -p DIR/mods && cp -r docs/examples/mods/distantlands DIR/mods/
+#   slopcraft --gamedir DIR --new-world horizon 1234567 --script tests/scripts/lodhorizon.txt
+# Two shots: looking out over the horizon at noon, and the same at dusk (the lightmap reaches the horizon too).
+2 cheats 1
+4 cmd /gamemode 3
+6 cmd /gamerule doDaylightCycle false
+8 cmd /gamerule doMobSpawning false
+10 cmd /gamerule doWeatherCycle false
+12 cmd /time set 6000
+14 cmd /weather clear 1000000
+20 cmd /tp 0 160 0 0 12
+25 look 0 12
+30 wait 40
+31 mem horizon40
+32 shot lodhorizon.png
+40 cmd /time set 12800
+42 wait 3
+43 shot lodhorizon_dusk.png
+50 quit

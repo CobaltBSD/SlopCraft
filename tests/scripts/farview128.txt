@@ -1,0 +1,22 @@
+# farview128.txt - the far ring: a render distance of 128 chunks with the farsight mod (docs/examples/mods/farsight;
+# manual ch. 11, "Far terrain"). Copy the mod into the game directory's mods/ and set renderDistance:128 in its
+# options.txt first; a fresh world, high above the ground so the far ring is in view, and a shot of what has streamed
+# in after two minutes (a 128-chunk view takes the integrated server far longer than that to generate in full):
+#   mkdir -p DIR/mods && cp -r docs/examples/mods/farsight DIR/mods/
+#   slopcraft --gamedir DIR --new-world farview 1234567 --memory-profile low --script tests/scripts/farview128.txt
+# The log's "mem" lines give the far ring's columns, sections and vertex memory and the integrated server's chunks.
+2 cheats 1
+4 cmd /gamemode 3
+6 cmd /gamerule doDaylightCycle false
+8 cmd /gamerule doMobSpawning false
+10 cmd /gamerule doWeatherCycle false
+12 cmd /time set 6000
+14 cmd /weather clear 1000000
+20 cmd /tp 0 200 0 0 20
+25 look 0 20
+30 wait 60
+31 mem farview60
+40 wait 60
+41 mem farview120
+42 shot farview128.png
+50 quit

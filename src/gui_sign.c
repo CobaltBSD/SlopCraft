@@ -197,7 +197,8 @@ static void sign_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass SIGN_CLASS = {"GuiEditSign", sign_init, sign_draw, sign_tick, sign_key, sign_mouse_down, NULL, NULL, NULL, sign_close, 1, sign_closed};
+static const ScreenClass SIGN_CLASS = {.name = "GuiEditSign", .init = sign_init, .draw = sign_draw, .tick = sign_tick,
+    .key = sign_key, .mouse_down = sign_mouse_down, .close = sign_close, .pauses_game = 1, .closed = sign_closed};
 
 Screen *screen_sign_editor(int x, int y, int z) {
     SignData *d = xcalloc(1, sizeof *d);

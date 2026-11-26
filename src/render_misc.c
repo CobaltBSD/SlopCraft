@@ -4,6 +4,7 @@
  * RenderMinecart/TntMinecart/MinecartMobSpawner, RenderArmorStand, RenderLightningBolt, RenderLeashKnot,
  * RenderEnderCrystal, RenderEvokerFangs, RenderFish, RenderAreaEffectCloud. GL 1.1 fixed function. */
 #include "render_mobs.h"
+#include "render_gl.h"   /* rb_*: the item frame through rm_begin */
 #include "maps.h"
 #include "model_entity_misc.h"
 #include "render_tile.h"
@@ -17,9 +18,8 @@
 #include <string.h>
 #include <math.h>
 
-void render_item_stack_builtin(const ItemStack *st, int transform_slot) __attribute__((weak));
-void render_tile_skull(float x, float y, float z, int facing, float rotation, int skull_type, const Nbt *owner, float anim) __attribute__((weak));
-void render_map_in_frame(World *w, const ItemStack *map);   /* render_map.c */
+void render_item_stack_builtin(const ItemStack *st, int transform_slot) SC_WEAK;
+void render_tile_skull(float x, float y, float z, int facing, float rotation, int skull_type, const Nbt *owner, float anim) SC_WEAK;
 
 #define PI_F ((float)M_PI)
 
@@ -67,29 +67,29 @@ static void arrow_render(Entity *e, double d, double d2, double d3, float yaw, f
     glRotatef(45.0f, 1.0f, 0.0f, 0.0f);
     glScalef(0.05625f, 0.05625f, 0.05625f);
     glTranslatef(-4.0f, 0.0f, 0.0f);
-    glNormal3f(0.05625f, 0.0f, 0.0f);
-    glBegin(GL_QUADS);
-    glTexCoord2f(0.0f, 0.15625f); glVertex3f(-7.0f, -2.0f, -2.0f);
-    glTexCoord2f(0.15625f, 0.15625f); glVertex3f(-7.0f, -2.0f, 2.0f);
-    glTexCoord2f(0.15625f, 0.3125f); glVertex3f(-7.0f, 2.0f, 2.0f);
-    glTexCoord2f(0.0f, 0.3125f); glVertex3f(-7.0f, 2.0f, -2.0f);
-    glEnd();
-    glNormal3f(-0.05625f, 0.0f, 0.0f);
-    glBegin(GL_QUADS);
-    glTexCoord2f(0.0f, 0.15625f); glVertex3f(-7.0f, 2.0f, -2.0f);
-    glTexCoord2f(0.15625f, 0.15625f); glVertex3f(-7.0f, 2.0f, 2.0f);
-    glTexCoord2f(0.15625f, 0.3125f); glVertex3f(-7.0f, -2.0f, 2.0f);
-    glTexCoord2f(0.0f, 0.3125f); glVertex3f(-7.0f, -2.0f, -2.0f);
-    glEnd();
+    rb_normal3f(0.05625f, 0.0f, 0.0f);
+    rm_begin(GL_QUADS);
+    rb_texcoord2f(0.0f, 0.15625f); rb_vertex3f(-7.0f, -2.0f, -2.0f);
+    rb_texcoord2f(0.15625f, 0.15625f); rb_vertex3f(-7.0f, -2.0f, 2.0f);
+    rb_texcoord2f(0.15625f, 0.3125f); rb_vertex3f(-7.0f, 2.0f, 2.0f);
+    rb_texcoord2f(0.0f, 0.3125f); rb_vertex3f(-7.0f, 2.0f, -2.0f);
+    rb_end();
+    rb_normal3f(-0.05625f, 0.0f, 0.0f);
+    rm_begin(GL_QUADS);
+    rb_texcoord2f(0.0f, 0.15625f); rb_vertex3f(-7.0f, 2.0f, -2.0f);
+    rb_texcoord2f(0.15625f, 0.15625f); rb_vertex3f(-7.0f, 2.0f, 2.0f);
+    rb_texcoord2f(0.15625f, 0.3125f); rb_vertex3f(-7.0f, -2.0f, 2.0f);
+    rb_texcoord2f(0.0f, 0.3125f); rb_vertex3f(-7.0f, -2.0f, -2.0f);
+    rb_end();
     for (int i = 0; i < 4; i++) {
         glRotatef(90.0f, 1.0f, 0.0f, 0.0f);
-        glNormal3f(0.0f, 0.0f, 0.05625f);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 0.0f); glVertex3f(-8.0f, -2.0f, 0.0f);
-        glTexCoord2f(0.5f, 0.0f); glVertex3f(8.0f, -2.0f, 0.0f);
-        glTexCoord2f(0.5f, 0.15625f); glVertex3f(8.0f, 2.0f, 0.0f);
-        glTexCoord2f(0.0f, 0.15625f); glVertex3f(-8.0f, 2.0f, 0.0f);
-        glEnd();
+        rb_normal3f(0.0f, 0.0f, 0.05625f);
+        rm_begin(GL_QUADS);
+        rb_texcoord2f(0.0f, 0.0f); rb_vertex3f(-8.0f, -2.0f, 0.0f);
+        rb_texcoord2f(0.5f, 0.0f); rb_vertex3f(8.0f, -2.0f, 0.0f);
+        rb_texcoord2f(0.5f, 0.15625f); rb_vertex3f(8.0f, 2.0f, 0.0f);
+        rb_texcoord2f(0.0f, 0.15625f); rb_vertex3f(-8.0f, 2.0f, 0.0f);
+        rb_end();
     }
     glEnable(GL_LIGHTING);
     glPopMatrix();
@@ -271,13 +271,13 @@ static void xp_orb_render(Entity *e, double d, double d2, double d3, float f, fl
     billboard_rotate();
     glScalef(0.3f, 0.3f, 0.3f);
     rm_color((float)r / 255.0f, 1.0f, (float)b / 255.0f, 128.0f / 255.0f);
-    glBegin(GL_QUADS);
-    glNormal3f(0.0f, 1.0f, 0.0f);
-    glTexCoord2f(f3, f6); glVertex3f(-0.5f, -0.25f, 0.0f);
-    glTexCoord2f(f4, f6); glVertex3f(0.5f, -0.25f, 0.0f);
-    glTexCoord2f(f4, f5); glVertex3f(0.5f, 0.75f, 0.0f);
-    glTexCoord2f(f3, f5); glVertex3f(-0.5f, 0.75f, 0.0f);
-    glEnd();
+    rm_begin(GL_QUADS);
+    rb_normal3f(0.0f, 1.0f, 0.0f);
+    rb_texcoord2f(f3, f6); rb_vertex3f(-0.5f, -0.25f, 0.0f);
+    rb_texcoord2f(f4, f6); rb_vertex3f(0.5f, -0.25f, 0.0f);
+    rb_texcoord2f(f4, f5); rb_vertex3f(0.5f, 0.75f, 0.0f);
+    rb_texcoord2f(f3, f5); rb_vertex3f(-0.5f, 0.75f, 0.0f);
+    rb_end();
     glDisable(GL_BLEND);
     rm_set_light_packed(packed);
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
@@ -328,7 +328,7 @@ static void painting_light(Entity *e, int facing, float f, float f2) {
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
 }
 
-static void pv(float x, float y, float z, float u, float v) { glTexCoord2f(u, v); glVertex3f(x, y, z); }
+static void pv(float x, float y, float z, float u, float v) { rb_texcoord2f(u, v); rb_vertex3f(x, y, z); }
 
 static void painting_render(Entity *e, double d, double d2, double d3, float yaw, float partial) {
     (void)partial;
@@ -349,20 +349,20 @@ static void painting_render(Entity *e, double d, double d2, double d3, float yaw
             painting_light(e, facing, (f16 + f17) / 2.0f, (f18 + f19) / 2.0f);
             float f20 = (float)(n3 + n - i * 16) / 256.0f, f21 = (float)(n3 + n - (i + 1) * 16) / 256.0f;
             float f22 = (float)(n4 + n2 - j * 16) / 256.0f, f23 = (float)(n4 + n2 - (j + 1) * 16) / 256.0f;
-            glBegin(GL_QUADS);
-            glNormal3f(0.0f, 0.0f, -1.0f);
+            rm_begin(GL_QUADS);
+            rb_normal3f(0.0f, 0.0f, -1.0f);
             pv(f16, f19, -0.5f, f21, f22); pv(f17, f19, -0.5f, f20, f22); pv(f17, f18, -0.5f, f20, f23); pv(f16, f18, -0.5f, f21, f23);
-            glNormal3f(0.0f, 0.0f, 1.0f);
+            rb_normal3f(0.0f, 0.0f, 1.0f);
             pv(f16, f18, 0.5f, 0.75f, 0.0f); pv(f17, f18, 0.5f, 0.8125f, 0.0f); pv(f17, f19, 0.5f, 0.8125f, 0.0625f); pv(f16, f19, 0.5f, 0.75f, 0.0625f);
-            glNormal3f(0.0f, 1.0f, 0.0f);
+            rb_normal3f(0.0f, 1.0f, 0.0f);
             pv(f16, f18, -0.5f, 0.75f, 0.001953125f); pv(f17, f18, -0.5f, 0.8125f, 0.001953125f); pv(f17, f18, 0.5f, 0.8125f, 0.001953125f); pv(f16, f18, 0.5f, 0.75f, 0.001953125f);
-            glNormal3f(0.0f, -1.0f, 0.0f);
+            rb_normal3f(0.0f, -1.0f, 0.0f);
             pv(f16, f19, 0.5f, 0.75f, 0.001953125f); pv(f17, f19, 0.5f, 0.8125f, 0.001953125f); pv(f17, f19, -0.5f, 0.8125f, 0.001953125f); pv(f16, f19, -0.5f, 0.75f, 0.001953125f);
-            glNormal3f(-1.0f, 0.0f, 0.0f);
+            rb_normal3f(-1.0f, 0.0f, 0.0f);
             pv(f16, f18, 0.5f, 0.751953125f, 0.0f); pv(f16, f19, 0.5f, 0.751953125f, 0.0625f); pv(f16, f19, -0.5f, 0.751953125f, 0.0625f); pv(f16, f18, -0.5f, 0.751953125f, 0.0f);
-            glNormal3f(1.0f, 0.0f, 0.0f);
+            rb_normal3f(1.0f, 0.0f, 0.0f);
             pv(f17, f18, -0.5f, 0.751953125f, 0.0f); pv(f17, f19, -0.5f, 0.751953125f, 0.0625f); pv(f17, f19, 0.5f, 0.751953125f, 0.0625f); pv(f17, f18, 0.5f, 0.751953125f, 0.0f);
-            glEnd();
+            rb_end();
         }
     }
     rm_set_light_packed(packed);
@@ -388,13 +388,13 @@ static void elem_face(const ModelElem *el, int face) {
     };
     static const int UI[4] = {0, 0, 2, 2}, VI[4] = {1, 3, 3, 1};
     static const float N[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
-    glNormal3f(N[face][0], N[face][1], N[face][2]);
+    rb_normal3f(N[face][0], N[face][1], N[face][2]);
     for (int i = 0; i < 4; i++) {
         float x = (V[face][i][0] ? el->to[0] : el->from[0]) / 16.0f;
         float y = (V[face][i][1] ? el->to[1] : el->from[1]) / 16.0f;
         float z = (V[face][i][2] ? el->to[2] : el->from[2]) / 16.0f;
-        glTexCoord2f(fu->uv[UI[i]] / 16.0f, fu->uv[VI[i]] / 16.0f);
-        glVertex3f(x, y, z);
+        rb_texcoord2f(fu->uv[UI[i]] / 16.0f, fu->uv[VI[i]] / 16.0f);
+        rb_vertex3f(x, y, z);
     }
 }
 
@@ -427,14 +427,14 @@ static void item_frame_model(int map) {
     const ModelElem *els = map ? IM_ELEMS : IF_ELEMS;
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
     rm_bind("textures/blocks/itemframe_background.png");
-    glBegin(GL_QUADS);
+    rm_begin(GL_QUADS);
     for (int f = 0; f < 6; f++) elem_face(&els[0], f);
-    glEnd();
+    rb_end();
     rm_bind("textures/blocks/planks_birch.png");
-    glBegin(GL_QUADS);
+    rm_begin(GL_QUADS);
     for (int i = 1; i < 5; i++)
         for (int f = 0; f < 6; f++) elem_face(&els[i], f);
-    glEnd();
+    rb_end();
 }
 
 static void item_frame_render(Entity *e, double d, double d2, double d3, float yaw, float partial) {
@@ -626,7 +626,6 @@ static int minecart_get_pos_offset(World *w, double d, double d2, double d3, dou
 }
 
 /* BlockRendererDispatcher.renderBlockBrightness (MODEL: rotate 90 + baked quads; ENTITYBLOCK_ANIMATED: chest item) */
-void render_block_brightness_state(BState st, int packed_light, float alpha);
 static void render_block_brightness(BState st, int packed_light, float alpha) { render_block_brightness_state(st, packed_light, alpha); }
 
 void render_block_brightness_state(BState st, int packed_light, float alpha) {
@@ -1018,8 +1017,8 @@ static void fish_render(Entity *e, double d, double d2, double d3, float f, floa
         double f13 = (double)options_fov_degrees(&g_options) / 100.0;
         double vx = (double)n2 * -0.36 * f13, vy = -0.045 * f13, vz = 0.4;
         /* Vec3d.rotatePitch / rotateYaw */
-        #define ROT_PITCH(a) do { double c = cos(a), s = sin(a), ny = vy * c + vz * s, nz = vz * c - vy * s; vy = ny; vz = nz; } while (0)
-        #define ROT_YAW(a) do { double c = cos(a), s = sin(a), nx = vx * c + vz * s, nz = vz * c - vx * s; vx = nx; vz = nz; } while (0)
+        #define ROT_PITCH(a) do { double c = (double)mh_cos((float)(a)), s = (double)mh_sin((float)(a)), ny = vy * c + vz * s, nz = vz * c - vy * s; vy = ny; vz = nz; } while (0)
+        #define ROT_YAW(a) do { double c = (double)mh_cos((float)(a)), s = (double)mh_sin((float)(a)), nx = vx * c + vz * s, nz = vz * c - vx * s; vx = nx; vz = nz; } while (0)
         ROT_PITCH(-(pl->prevRotationPitch + (pl->rotationPitch - pl->prevRotationPitch) * f2) * (PI_F / 180.0f));
         ROT_YAW(-(pl->prevRotationYaw + (pl->rotationYaw - pl->prevRotationYaw) * f2) * (PI_F / 180.0f));
         ROT_YAW(f11 * 0.5f);

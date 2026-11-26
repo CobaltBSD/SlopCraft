@@ -4,9 +4,10 @@
  * has beyond them: block states, block behaviour, coremods, key bindings, named channels, chunk generators,
  * capabilities and models.
  *
- * The mods it loads are written out into build/tmp/modtest/mods by the test itself, so nothing here depends on the
- * example mods in docs/examples/mods and a failure points at this file rather than at one of them. It reads no
- * assets and needs no window, and it runs from the project root rather than from build/ because the mods it
+ * The mods it loads are written out into build/tmp/modtest/mods by the test itself, so a failure points at this file
+ * rather than at one of the example mods in docs/examples/mods - all but the last check, which copies
+ * docs/examples/mods/examplemod into a fresh game directory to show that being in mods/ is what loads a mod. It reads
+ * no assets and needs no window, and it runs from the project root rather than from build/ because the mods it
  * writes are addressed relative to the root.
  *
  * This is a test of the Lua API, so it is built with -DSC_HAVE_LUA and linked against LuaJIT. Compiled without
@@ -425,6 +426,9 @@ static const char *EPSILON_LUA =
     "sc.worldgen.generator('slab', { generate = function(chunk)\n"
     "  chunk:fill(0, 0, 0, 15, 3, 15, 'minecraft:stone')\n"
     "  chunk:set(1, 4, 2, 'epsilon:lamp', { lit = true, facing = 'north' })\n"
+    "  chunk:set(2, 4, 2, 'minecraft:stone@3')\n"
+    "  chunk:set(3, 4, 2, { 'epsilon:lamp', { lit = true, facing = 'north' } })\n"
+    "  chunk:set(4, 4, 2, 'minecraft:stone', { nope = 1 })\n"
     "  chunk:biome(0, 0, 2)\n"
     "end })\n"
     "sc.capabilities.register { name = 'mana', default = { points = 5, nested = { a = 1 } } }\n"
@@ -1351,6 +1355,147 @@ static void luaevents_checks(void) {
     }
 }
 
+/* ------------------------------------------------------------------ the mods folder decides */
+
+#define DIR_FOLDER "build/tmp/modtest_folder"
+
+static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { put16(p, v & 0xFFFF); put16(p + 2, v >> 16); }
+
+/* a jar of stored entries (names[i], texts[i]): enough of the zip format for a file the loader lists */
+static void write_jar(const char *path, const char *const *names, const char *const *texts, int n) {
+    Buf b = {0}, cd = {0};
+    uint8_t h[46];
+    for (int i = 0; i < n; i++) {
+        uint32_t len = (uint32_t)strlen(texts[i]), crc = crc32_update(0, (const uint8_t *)texts[i], len);
+        unsigned nl = (unsigned)strlen(names[i]);
+        uint32_t off = (uint32_t)b.len;
+        memset(h, 0, sizeof h);
+        put32(h, 0x04034b50); put16(h + 4, 20);
+        put32(h + 14, crc); put32(h + 18, len); put32(h + 22, len); put16(h + 26, nl);
+        buf_push(&b, h, 30);
+        buf_push(&b, names[i], nl);
+        buf_push(&b, texts[i], len);
+        memset(h, 0, sizeof h);
+        put32(h, 0x02014b50); put16(h + 4, 20); put16(h + 6, 20);
+        put32(h + 16, crc); put32(h + 20, len); put32(h + 24, len); put16(h + 28, nl); put32(h + 42, off);
+        buf_push(&cd, h, 46);
+        buf_push(&cd, names[i], nl);
+    }
+    uint32_t cd_off = (uint32_t)b.len, cd_len = (uint32_t)cd.len;
+    buf_push(&b, cd.data, cd.len);
+    memset(h, 0, sizeof h);
+    put32(h, 0x06054b50); put16(h + 8, (unsigned)n); put16(h + 10, (unsigned)n); put32(h + 12, cd_len); put32(h + 16, cd_off);
+    buf_push(&b, h, 22);
+    if (!file_write(path, b.data, b.len)) printf("FAIL could not write %s\n", path), failures++;
+    buf_free(&b);
+    buf_free(&cd);
+}
+
+/* a directory copied as a player copies a mod's folder: every file, every subdirectory */
+typedef struct { const char *from, *to; int files; } TreeCopy;
+static void tree_copy_cb(void *ctx, const char *name, int is_dir) {
+    TreeCopy *t = ctx;
+    char from[512], to[512];
+    if (name[0] == '.') return;
+    snprintf(from, sizeof from, "%s/%s", t->from, name);
+    snprintf(to, sizeof to, "%s/%s", t->to, name);
+    if (is_dir) {
+        TreeCopy sub = {from, to, 0};
+        dir_create_all(to);
+        dir_list(from, tree_copy_cb, &sub);
+        t->files += sub.files;
+    } else {
+        size_t len = 0;
+        uint8_t *data = file_read(from, &len);
+        if (data && file_write(to, data, len)) t->files++;
+        else printf("FAIL could not copy %s to %s\n", from, to), failures++;
+        free(data);
+    }
+}
+static int tree_copy(const char *from, const char *to) {
+    TreeCopy t = {from, to, 0};
+    dir_create_all(to);
+    dir_list(from, tree_copy_cb, &t);
+    return t.files;
+}
+
+/* Whether a mod loads is whether it is in <gamedir>/mods, and nothing else: an example copied into a fresh game
+ * directory loads with no command-line switch and no config file, a jar there is handed to the Forge layer, and the
+ * mod removed from the folder is gone on the next start. Runs last: it loads another game directory. */
+static void folder_checks(void) {
+    const char *const jar_names[] = {"META-INF/MANIFEST.MF", "mcmod.info"};
+    const char *const jar_texts[] = {"Manifest-Version: 1.0\n", "[{\"modid\":\"somejar\",\"version\":\"1\"}]"};
+    char config[256];
+    dir_delete_tree(DIR_FOLDER);
+    dir_create_all(DIR_FOLDER "/game/mods");
+    CHECK(tree_copy("docs/examples/mods/examplemod", DIR_FOLDER "/game/mods/examplemod") >= 2,
+          "could not copy docs/examples/mods/examplemod into a fresh game directory");
+    write_jar(DIR_FOLDER "/game/mods/somejar.jar", jar_names, jar_texts, 2);
+    snprintf(config, sizeof config, "%s", DIR_FOLDER "/game/config");
+    CHECK(!file_exists(config), "the fresh game directory has a config directory");
+
+    mods_init(DIR_FOLDER "/game");
+    CHECK(loaded("examplemod") && !failed_reason("examplemod"),
+          "the example mod copied into a fresh game directory did not load: %s",
+          failed_reason("examplemod") ? failed_reason("examplemod") : "(not listed)");
+    CHECK(mods_active(), "a game directory with a mod in it left the mod API inactive");
+    {
+        int seen = 0;
+        for (int i = 0; i < mods_jar_count(); i++) seen += mods_jar_at(i) && !strcmp(mods_jar_at(i), "somejar.jar");
+        CHECK(seen == 1, "the jar in mods/ was not handed to the Forge layer (%d)", seen);
+    }
+    mods_shutdown();
+
+    /* config/fmlModState.properties (Loader.disableRequestedMods): modid=false switches a Lua mod off - DISABLED,
+     * not loaded, not failed - and a mod that requires it fails for it; Properties rules: comments, ':' and white
+     * space as separators, a key given twice keeps its last value, only "true" (any case) is true */
+    CHECK(tree_copy("docs/examples/mods/copper_tools", DIR_FOLDER "/game/mods/copper_tools") >= 2,
+          "could not copy docs/examples/mods/copper_tools into the game directory");
+    dir_create_all(DIR_FOLDER "/game/config");
+    {
+        static const char states[] = "# FML mod states\n! a comment too\nexamplemod=true\n  somejar : false\n"
+                                     "examplemod   false\nnosuchmod=false\n";
+        CHECK(file_write(DIR_FOLDER "/game/config/fmlModState.properties", states, sizeof states - 1),
+              "could not write config/fmlModState.properties");
+    }
+    mods_init(DIR_FOLDER "/game");
+    CHECK(!loaded("examplemod") && !failed_reason("examplemod"), "examplemod=false did not switch the mod off cleanly");
+    {
+        const char *name = NULL;
+        int off = 0;
+        for (int i = 0; i < mods_off_count(); i++) off += !strcmp(mods_off_at(i, &name, NULL), "examplemod");
+        CHECK(off == 1 && mods_off_count() == 1, "examplemod not listed once as disabled (%d of %d)", off, mods_off_count());
+    }
+    CHECK(!loaded("copper_tools") && failed_reason("copper_tools") && strstr(failed_reason("copper_tools"), "disabled"),
+          "copper_tools, which requires the disabled examplemod, did not fail for it: %s",
+          failed_reason("copper_tools") ? failed_reason("copper_tools") : "(not listed)");
+    mods_shutdown();
+    /* the last value wins: blockguard (which registers nothing, so it can load again in this process) switched off
+     * and then on; examplemod and copper_tools, which loaded or registered earlier in this process, stay off */
+    CHECK(tree_copy("docs/examples/mods/blockguard", DIR_FOLDER "/game/mods/blockguard") >= 2,
+          "could not copy docs/examples/mods/blockguard into the game directory");
+    {
+        static const char states[] = "examplemod=false\ncopper_tools:false\nblockguard=false\nblockguard = TRUE\n";
+        CHECK(file_write(DIR_FOLDER "/game/config/fmlModState.properties", states, sizeof states - 1),
+              "could not rewrite config/fmlModState.properties");
+    }
+    mods_init(DIR_FOLDER "/game");
+    CHECK(loaded("blockguard") && !loaded("examplemod") && !loaded("copper_tools") && mods_off_count() == 2,
+          "blockguard = TRUE (the last value) did not load it, or the others are not off (%d off)", mods_off_count());
+    mods_shutdown();
+    CHECK(dir_delete_tree(DIR_FOLDER "/game/config"), "could not remove the config directory");
+    CHECK(dir_delete_tree(DIR_FOLDER "/game/mods/copper_tools"), "could not remove copper_tools");
+    CHECK(dir_delete_tree(DIR_FOLDER "/game/mods/blockguard"), "could not remove blockguard");
+
+    /* taken out of the folder: not loaded, and nothing remembers it */
+    CHECK(dir_delete_tree(DIR_FOLDER "/game/mods/examplemod"), "could not remove the example from the game directory");
+    mods_init(DIR_FOLDER "/game");
+    CHECK(!loaded("examplemod") && !failed_reason("examplemod"), "the example removed from mods/ still loaded");
+    CHECK(mods_count() == 0, "%d Lua mods loaded from a mods folder with none in it", mods_count());
+    mods_shutdown();
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
 
@@ -1923,7 +2068,15 @@ int main(int argc, char **argv) {
                 int id = 0, meta = block_state_to_legacy(bs_parse("epsilon:lamp[facing=north,lit=true]"), &id);
                 CHECK(primer[(1 << 12) | (2 << 8) | 4] == ((id << 4) | meta), "chunk:set with properties wrote %d, expected %d",
                       primer[(1 << 12) | (2 << 8) | 4], (id << 4) | meta);
+                /* the block spellings a replaced carver's chunk takes too (one binding): {name, {properties}} */
+                CHECK(primer[(3 << 12) | (2 << 8) | 4] == ((id << 4) | meta), "chunk:set {name, properties} wrote %d, expected %d",
+                      primer[(3 << 12) | (2 << 8) | 4], (id << 4) | meta);
             }
+            CHECK(primer[(2 << 12) | (2 << 8) | 4] == ((1 << 4) | 3), "chunk:set \"name@meta\" wrote %d, expected %d",
+                  primer[(2 << 12) | (2 << 8) | 4], (1 << 4) | 3);
+            /* a generator's chunk passes over a property the block does not have, as it always did */
+            CHECK(primer[(4 << 12) | (2 << 8) | 4] == (1 << 4), "chunk:set with an unknown property wrote %d, expected stone",
+                  primer[(4 << 12) | (2 << 8) | 4]);
             CHECK(biomes[0] == 2 && biomes[1] == 255, "the generator's biomes are %d, %d", biomes[0], biomes[1]);
         }
     }
@@ -2223,6 +2376,8 @@ int main(int argc, char **argv) {
     mods_shutdown();
     CHECK(!mods_active(), "mods_active() is still set after shutdown");
     CHECK(mods_event_block_break(NULL, NULL, 0, 0, 0, 0) == 1, "the hooks are not inert again after shutdown");
+
+    folder_checks();
 
     if (failures) printf("test_mods: %d failure(s)\n", failures);
     else printf("test_mods: all checks passed\n");

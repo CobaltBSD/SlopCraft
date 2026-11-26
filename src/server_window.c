@@ -6,13 +6,14 @@
  * has a window open, with the vanilla slot layout of its kind first and the 36 player slots after it - the order
  * net_gui.c (and a vanilla client) lays its own slots out in, because the slot index is the protocol.
  *
- * The slot arithmetic is not written twice.  Container / CSlot / container_slot_click (gui_container.h,
- * gui_inventory.c) is the port of net.minecraft.inventory.Container that single player already clicks through -
- * all seven ClickTypes, the QUICK_CRAFT drag state machine, the shift-click merge, the hotbar swap, the throw and
- * the double-click pickup-all - and this module builds Containers for it exactly the way the GUI does, only with
- * the remote player's InventoryPlayer instead of the local one (Container.player, set here, is what tells
- * container_slot_click whose cursor stack and whose hotbar to use; it stays NULL for every client container, so
- * single player runs the code it always ran).  What the server adds around that is the protocol: window ids,
+ * The slot arithmetic is written once.  Container / CSlot / container_slot_click (container.h, container.c) is the
+ * port of net.minecraft.inventory.Container - all seven ClickTypes, the QUICK_CRAFT drag state machine, the
+ * shift-click merge, the hotbar swap, the throw and the double-click pickup-all - and so are the transferStackInSlot
+ * and the slot rules of every vanilla container.  This module builds the server's Containers on it with the served
+ * player's InventoryPlayer (Container.player, set here, is what tells container_slot_click whose cursor stack and
+ * whose hotbar to use), and net_gui.c builds the client's copy of the same window on the same code, which predicts
+ * each click as vanilla's client does.  Single player is one of those clients: it plays over the integrated
+ * server's loopback connection.  What the server adds around the containers is the protocol: window ids,
  * detectAndSendChanges against the last stack sent per slot, the window properties of a furnace or a brewing
  * stand, and the transaction handshake.
  *
@@ -23,19 +24,19 @@
  * same id, and the whole window is re-sent.  A spectator's click changes nothing and is answered with the window
  * contents, which is what keeps the view-only container access of blocks_containers.c view-only.
  *
- * Block containers read and write the tile entity's "Items" NBT the way gui_containers.c does - reloaded before
- * every click and stored after it, so a hopper or a furnace ticking between two clicks is never overwritten with
- * a stale copy - and the per-tick detectAndSendChanges reloads as well, so a hopper filling a chest somebody is
- * looking at shows up.  The InventoryEnderChest is the one inventory that is per player rather than per block:
- * the single-player one is a global in gui_containers.c, so each remote player gets its own copy here and the
+ * Block containers read and write the tile entity's "Items" NBT - reloaded before every click and stored after it,
+ * so a hopper or a furnace ticking between two clicks is never overwritten with a stale copy - and the per-tick
+ * detectAndSendChanges reloads as well, so a hopper filling a chest somebody is looking at shows up.  The
+ * InventoryEnderChest is the one inventory that is per player rather than per block: the host's is a global
+ * (container.c gui_ender_items, which player.c persists), so each other player gets its own copy here and the
  * global is swapped in and out around player_load / player_save (sv_window_ender_bind).
  *
- * The five windows with mechanics of their own are here too, each built on the logic single player already runs:
- *   the enchanting table   ContainerEnchantment.  The three offers come out of EnchantTable (gui_enchant.c) seeded
+ * The five windows with mechanics of their own are here too:
+ *   the enchanting table   ContainerEnchantment.  The three offers come out of EnchantTable (enchant.c) seeded
  *                          from EntityPlayer.xpSeed, and go out as the ten window properties vanilla's
  *                          detectAndSendChanges sends unconditionally (enchantLevels, xpSeed & -16, enchantClue,
  *                          worldClue).  CPacketEnchantItem is enchantItem.
- *   the anvil              ContainerRepair.  anvil_update_output (gui_enchant.c) is updateRepairOutput, the one
+ *   the anvil              ContainerRepair.  anvil_update_output (enchant.c) is updateRepairOutput, the one
  *                          window property is maximumCost, MC|ItemName is updateItemName, and the output slot's
  *                          onTake charges the levels, eats the inputs and damages the anvil.
  *   the beacon             ContainerBeacon.  The three fields are TileEntityBeacon's Levels / Primary / Secondary,
@@ -54,8 +55,8 @@
  * containers at all (vanilla sends the tile entity update and opens a screen, which the chunk map already does). */
 #include "mods.h"          /* the mod event bus: inert with no mod loaded */
 #include "server_internal.h"
-#include "gui_container.h"
-#include "gui_enchant.h"
+#include "container.h"
+#include "enchant.h"
 #include "advancements.h"
 #include "crafting.h"
 #include "tile_tick.h"
@@ -66,15 +67,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);        /* item.c */
-int  beacon_valid_effect(int id);                                    /* tile_tick.c: TileEntityBeacon.isBeaconEffect */
-Entity *villager_customer(Entity *e);
-
-/* GuiKind, as blocks_containers.c hands them to g_client_hooks.open_container */
-enum {
-    GUI_CHEST, GUI_ENDER_CHEST, GUI_CRAFTING_TABLE, GUI_FURNACE, GUI_ENCHANTING_TABLE, GUI_BREWING_STAND,
-    GUI_BEACON, GUI_HOPPER, GUI_DISPENSER, GUI_SHULKER_BOX, GUI_ANVIL
-};
+/* the window kinds: container.h's GuiKind (what blocks_containers.c hands g_client_hooks.open_container), entity.h's
+ * GUI_ENTITY_*, and these */
 #define GUI_INVENTORY (-1)
 #define GUI_FORGE 200           /* a Forge mod's Container (Guis.java): its slots in its order, mirrored below */
 #define GUI_MOD_INV 201         /* [luaent] a Lua mod's container over storage the mod layer owns (sv_window_open_mod) */
@@ -86,11 +80,6 @@ enum {
 #define ID_ENCHANTING_TABLE 116
 #define ID_BEACON 138
 #define ID_ANVIL_BLOCK 145
-
-/* AbstractHorse.getHorseInventory flags, as mobs_passive2.c's horse_inventory reports them */
-enum { HF_SADDLE = 1, HF_ARMOR = 2, HF_LLAMA = 4 };
-#define ID_SADDLE_ITEM 329
-#define ID_CARPET_ITEM 171
 
 #define SV_MAX_FIELDS 10        /* ContainerEnchantment, the widest of them */
 
@@ -149,7 +138,7 @@ typedef struct SvWindow {
 /* The Forge layer's half of a GUI_FORGE window (src/forge/forge_bridge.c installs it; all NULL without one). */
 SvForgeWindowHooks g_sv_forge_window_hooks;
 
-/* InventoryEnderChest of each remote player (the local player's is gui_containers.c's global) */
+/* InventoryEnderChest of each remote player (the host's is container.c's global) */
 typedef struct EnderBox {
     ServerPlayer *sp;
     ItemStack items[27];
@@ -181,7 +170,7 @@ static void ender_box_free(ServerPlayer *sp) {
         }
 }
 
-/* player.c reads and writes "EnderItems" through gui_containers.c's single global (the local player's
+/* player.c reads and writes "EnderItems" through container.c's single global (the local player's
  * InventoryEnderChest).  A remote player's player_load / player_save would overwrite the host's, so
  * server_players.c brackets both calls with bind / unbind: bind puts this player's box in the global and the
  * host's aside, unbind takes whatever is in the global back into the box and puts the host's back. */
@@ -349,90 +338,9 @@ static int mod_inv_limit(Container *c, int i) {
     return w->mod_c.limit(w->mod_c.inv, c->slots[i].index);
 }
 
-/* ================================================================== transferStackInSlot per container */
-static ItemStack transfer_generic(Container *c, int n) {
-    SvWindow *w = c->owner;
-    return transfer_tile_then_player(c, n, w->container_slots, w->kind == GUI_DISPENSER);
-}
-
-/* ContainerFurnace.transferStackInSlot: slots 0 input, 1 fuel, 2 output; 3..29 inventory, 30..38 hotbar */
-static ItemStack transfer_furnace(Container *c, int n) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return ret;
-    ret = stack_copy(s);
-    int fail;
-    if (n == 2) {
-        fail = !container_merge(c, s, 3, 39, 1);
-    } else if (n == 1 || n == 0) {
-        fail = !container_merge(c, s, 3, 39, 0);
-    } else {
-        ItemStack smelted = furnace_smelting_result(s);
-        int smeltable = !stack_empty(&smelted);
-        stack_free(&smelted);
-        if (smeltable) fail = !container_merge(c, s, 0, 1, 0);
-        else if (furnace_is_fuel(s)) fail = !container_merge(c, s, 1, 2, 0);
-        else if (n >= 3 && n < 30) fail = !container_merge(c, s, 30, 39, 0);
-        else fail = n >= 30 && n < 39 && !container_merge(c, s, 3, 30, 0);
-    }
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s);
-    c->dirty = 1;
-    if (s->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-    if (c->on_take && n != 2) c->on_take(c, n, s);
-    return ret;
-}
-
-/* ContainerBrewingStand.transferStackInSlot: 0..2 potions, 3 ingredient, 4 fuel */
-static ItemStack transfer_brewing(Container *c, int n) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return ret;
-    ret = stack_copy(s);
-    int fail;
-    if (n >= 0 && n <= 4) {
-        fail = !container_merge(c, s, 5, 41, 1);
-    } else if (slot_is_valid(c, 3, s)) {
-        fail = !container_merge(c, s, 3, 4, 0);
-    } else if (slot_is_valid(c, 0, s) && !stack_empty(s)) {
-        fail = !container_merge(c, s, 0, 3, 0);
-    } else if (slot_is_valid(c, 4, s)) {
-        fail = !container_merge(c, s, 4, 5, 0);
-    } else if (n >= 5 && n < 32) {
-        fail = !container_merge(c, s, 32, 41, 0);
-    } else {
-        fail = n >= 32 && n < 41 && !container_merge(c, s, 5, 32, 0);
-    }
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s);
-    c->dirty = 1;
-    if (s->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
-}
-
-/* ContainerWorkbench.transferStackInSlot: 0 result, 1..9 grid, 10..36 inventory, 37..45 hotbar */
-static ItemStack transfer_workbench(Container *c, int n) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return ret;
-    ret = stack_copy(s);
-    int fail;
-    if (n == 0) {
-        /* [items] Item.onCreated before the merge (a map from RecipesMapExtending is scaled) */
-        if (c->player) maps_on_crafted(c->player->e.world, s);
-        fail = !container_merge(c, s, 10, 46, 1);
-    } else if (n >= 10 && n < 37) fail = !container_merge(c, s, 37, 46, 0);
-    else if (n >= 37 && n < 46) fail = !container_merge(c, s, 10, 37, 0);
-    else fail = !container_merge(c, s, 10, 46, 0);
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s);
-    c->dirty = 1;
-    if (s->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
-}
-
+/* ================================================================== the containers' own callbacks
+ * (each container's transferStackInSlot and slot rules are container.c's, shared with the client's copy) */
+/* ContainerWorkbench / ContainerPlayer.onCraftMatrixChanged */
 static void craft_changed(Container *c, int i) {
     SvWindow *w = c->owner;
     if (c->slots[i].inv != INV_CRAFT_MATRIX) return;
@@ -455,8 +363,6 @@ static void craft_taken(Container *c, int i, ItemStack *taken) {
     if (c->player && taken) maps_on_crafted(c->player->e.world, taken);
     craft_on_take(c, &w->craft);
 }
-
-static int craft_can_merge(Container *c, int i) { return c->slots[i].inv != INV_CRAFT_RESULT; }
 
 /* SlotFurnaceOutput.onCrafting: the experience the smelted stacks were worth */
 static void furnace_taken(Container *c, int i, ItemStack *taken) {
@@ -495,36 +401,6 @@ static void sv_ench_changed(Container *c, int i) {
     if (i == 0 || i == 1) ench_recompute(w, c->player ? c->player->e.world : NULL);
 }
 
-/* ContainerEnchantment.transferStackInSlot (slots 0 item, 1 lapis, 2..37 player) */
-static ItemStack transfer_enchant(Container *c, int n) {
-    ItemStack none = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return none;
-    ItemStack ret = stack_copy(s);
-    int ok = 1;
-    if (n == 0 || n == 1) {
-        ok = container_merge(c, s, 2, 38, 1);
-    } else if (s->id == 351 && s->damage == 4) {           /* Items.DYE, EnumDyeColor.BLUE */
-        ok = container_merge(c, s, 1, 2, 1);
-    } else if (stack_empty(c->slots[0].st) && slot_is_valid(c, 0, s)) {
-        if (s->tag && s->count == 1) {
-            slot_put(c, 0, stack_copy(s));
-            s->count = 0;
-        } else {
-            slot_put(c, 0, stack_make(s->id, 1, s->damage));
-            s->count--;
-        }
-    } else {
-        ok = 0;
-    }
-    if (!ok) { stack_free(&ret); return none; }
-    if (stack_empty(s)) slot_put(c, n, stack_make(0, 0, 0));
-    else { c->dirty = 1; if (c->changed) c->changed(c, n); }
-    if (!stack_empty(s) && s->count == ret.count) { stack_free(&ret); return none; }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
-}
-
 /* ================================================================== ContainerRepair */
 static void anvil_recompute(SvWindow *w, Player *p) {
     ItemStack out = anvil_update_output(&w->anvil, &w->items[0], &w->items[1], p && p->is_creative);
@@ -540,12 +416,8 @@ static void sv_anvil_changed(Container *c, int i) {
 
 /* the output slot's canTakeStack: the levels have to be there and the cost has to be real */
 static int sv_anvil_can_take(Container *c, int i) {
-    if (i != 2) return 1;
     SvWindow *w = c->owner;
-    Player *p = c->player;
-    if (!p) return 0;
-    return (p->is_creative || p->xp_level >= w->anvil.maximum_cost) && w->anvil.maximum_cost > 0 &&
-           !stack_empty(&w->items[2]);
+    return i != 2 || anvil_output_takeable(&w->anvil, c->player, &w->items[2]);
 }
 
 /* the output Slot.onTake of ContainerRepair: the levels, the inputs and the anvil's own damage */
@@ -586,45 +458,6 @@ static void sv_anvil_on_take(Container *c, int i, ItemStack *taken) {
     } else {
         world_play_event(world, NULL, 1030, w->pos[0][0], w->pos[0][1], w->pos[0][2], 0);
     }
-}
-
-/* ContainerRepair.transferStackInSlot (0 left, 1 right, 2 output, 3..38 player) */
-static ItemStack transfer_anvil(Container *c, int n) {
-    ItemStack none = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return none;
-    ItemStack ret = stack_copy(s);
-    int ok = 1;
-    if (n == 2) ok = container_merge(c, s, 3, 39, 1);
-    else if (n == 0 || n == 1) ok = container_merge(c, s, 3, 39, 0);
-    else if (n >= 3 && n < 39) ok = container_merge(c, s, 0, 2, 0);
-    if (!ok) { stack_free(&ret); return none; }
-    if (stack_empty(s)) slot_put(c, n, stack_make(0, 0, 0));
-    else { c->dirty = 1; if (c->changed) c->changed(c, n); }
-    if (!stack_empty(s) && s->count == ret.count) { stack_free(&ret); return none; }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
-}
-
-/* ================================================================== ContainerBeacon */
-/* ContainerBeacon.transferStackInSlot (0 payment, 1..36 player) */
-static ItemStack transfer_beacon(Container *c, int n) {
-    ItemStack none = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return none;
-    ItemStack ret = stack_copy(s);
-    int ok;
-    if (n == 0) ok = container_merge(c, s, 1, 37, 1);
-    else if (stack_empty(c->slots[0].st) && slot_is_valid(c, 0, s) && s->count == 1) ok = container_merge(c, s, 0, 1, 0);
-    else if (n >= 1 && n < 28) ok = container_merge(c, s, 28, 37, 0);
-    else if (n >= 28 && n < 37) ok = container_merge(c, s, 1, 28, 0);
-    else ok = container_merge(c, s, 1, 37, 0);
-    if (!ok) { stack_free(&ret); return none; }
-    if (stack_empty(s)) slot_put(c, n, stack_make(0, 0, 0));
-    else { c->dirty = 1; if (c->changed) c->changed(c, n); }
-    if (!stack_empty(s) && s->count == ret.count) { stack_free(&ret); return none; }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
 }
 
 /* ================================================================== ContainerMerchant */
@@ -693,49 +526,18 @@ static void sv_merchant_on_take(Container *c, int i, ItemStack *taken) {
     int r = w->merchant_recipe;
     if (!list || r < 0 || r >= count) return;
     MerchantRecipe rec = list[r];       /* the list may grow (a new career tier) inside villager_use_recipe */
-    if (merchant_recipe_do_trade(&rec, &w->items[0], &w->items[1]) || merchant_recipe_do_trade(&rec, &w->items[1], &w->items[0])) {
+    if (merchant_do_trade(&rec.buy1, &rec.buy2, &w->items[0], &w->items[1]) ||
+        merchant_do_trade(&rec.buy1, &rec.buy2, &w->items[1], &w->items[0])) {
         adv_on_trade(v, p ? &p->e : NULL, taken);
         villager_use_recipe(v, r);
         sv_merchant_reset(w, world);
     }
 }
 
-/* ContainerMerchant.transferStackInSlot (0, 1 payment, 2 result, 3..38 player) */
-static ItemStack transfer_merchant(Container *c, int n) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return ret;
-    ret = stack_copy(s);
-    int fail;
-    if (n == 2) fail = !container_merge(c, s, 3, 39, 1);
-    else if (n == 0 || n == 1) fail = !container_merge(c, s, 3, 39, 0);
-    else if (n >= 3 && n < 30) fail = !container_merge(c, s, 30, 39, 0);
-    else fail = n >= 30 && n < 39 && !container_merge(c, s, 3, 30, 0);
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s);
-    c->dirty = 1;
-    if (c->changed) c->changed(c, n);
-    if (s->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-    if (c->on_take) c->on_take(c, n, s);
-    return ret;
-}
-
 /* ================================================================== ContainerHorseInventory */
-static int sv_horse_is_armor(SvWindow *w, const ItemStack *st) {
-    if (stack_empty(st) || !(w->horse_flags & HF_ARMOR)) return 0;
-    if (w->horse_flags & HF_LLAMA) return st->id == ID_CARPET_ITEM;
-    return st->id >= 417 && st->id <= 419;
-}
-
 static int sv_horse_slot_valid(Container *c, int i, const ItemStack *st) {
-    SvWindow *w = c->owner;
-    if (i >= w->container_slots) return 1;
-    if (i == 0) return !stack_empty(st) && st->id == ID_SADDLE_ITEM && stack_empty(c->slots[i].st) && (w->horse_flags & HF_SADDLE);
-    if (i == 1) return sv_horse_is_armor(w, st);
-    return 1;
+    return horse_slot_valid(((SvWindow *)c->owner)->horse_flags, c, i, st);
 }
-
-static int sv_horse_slot_limit(Container *c, int i) { return i == 1 ? 1 : 64; }
 
 static void sv_horse_changed(Container *c, int i) {
     SvWindow *w = c->owner;
@@ -746,26 +548,6 @@ static void sv_horse_changed(Container *c, int i) {
     horse_inventory_changed(e, &w->horse_old_armor);
     stack_free(&w->horse_old_armor);
     w->horse_old_armor = stack_copy(c->slots[1].st);
-}
-
-/* ContainerHorseInventory.transferStackInSlot */
-static ItemStack transfer_horse(Container *c, int n) {
-    SvWindow *w = c->owner;
-    int size = w->container_slots;
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s = c->slots[n].st;
-    if (stack_empty(s)) return ret;
-    ret = stack_copy(s);
-    int fail;
-    if (n < size) fail = !container_merge(c, s, size, c->count, 1);
-    else if (slot_is_valid(c, 1, s) && stack_empty(c->slots[1].st)) fail = !container_merge(c, s, 1, 2, 0);
-    else if (slot_is_valid(c, 0, s)) fail = !container_merge(c, s, 0, 1, 0);
-    else fail = size <= 2 || !container_merge(c, s, 2, size, 0);
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s);
-    c->dirty = 1;
-    if (c->changed) c->changed(c, n);
-    return ret;
 }
 
 /* ================================================================== building the containers */
@@ -875,11 +657,12 @@ static void build_container(SvWindow *w, Player *p) {
         w->container_slots = 5;
         w->field_count = 2;
         c->transfer = transfer_brewing;
+        c->on_take = brewing_potion_taken;
         break;
     case GUI_SHULKER_BOX:
         add_grid(c, w->items, 27, SK_SHULKER);
         w->container_slots = 27;
-        c->transfer = transfer_generic;
+        c->transfer = transfer_chest;
         break;
     case GUI_ENCHANTING_TABLE:
         container_add(c, &w->items[0], INV_OTHER, 0, 0, 0, SK_ENCHANT_ITEM);
@@ -925,7 +708,7 @@ static void build_container(SvWindow *w, Player *p) {
         add_grid(c, w->entity_items, w->container_slots, SK_NORMAL);
         c->custom_valid = mod_inv_valid;
         c->custom_limit = mod_inv_limit;
-        c->transfer = transfer_generic;
+        c->transfer = transfer_chest;
         break;
     case GUI_ENTITY_HORSE:
         /* the slots point straight into the horse's own array; disabled slots stay in the container */
@@ -934,11 +717,11 @@ static void build_container(SvWindow *w, Player *p) {
         c->transfer = transfer_horse;
         c->changed = sv_horse_changed;
         c->custom_valid = sv_horse_slot_valid;
-        c->custom_limit = sv_horse_slot_limit;
+        c->custom_limit = horse_slot_limit;
         break;
     default:                                   /* chest, ender chest, dispenser, dropper, hopper, minecarts */
         add_grid(c, w->entity_items ? w->entity_items : w->items, w->container_slots, SK_NORMAL);
-        c->transfer = transfer_generic;
+        c->transfer = w->kind == GUI_DISPENSER ? transfer_dispenser : transfer_chest;
         break;
     }
     container_add_player_inventory(c, p, 0, 0);
@@ -1006,17 +789,11 @@ static void send_confirm(ServerPlayer *sp, int window, int action, int accepted)
     sv_pkt(sp, SP_CONFIRM_TRANSACTION, &b);
 }
 
-static int stacks_equal(const ItemStack *a, const ItemStack *b) {
-    int ae = stack_empty(a), be = stack_empty(b);
-    if (ae || be) return ae && be;
-    return a->id == b->id && a->count == b->count && a->damage == b->damage && stack_tags_equal(a, b);
-}
-
 /* Container.detectAndSendChanges */
 static void detect_and_send_changes(ServerPlayer *sp, SvWindow *w, int changing_quantity_only) {
     for (int i = 0; i < w->c.count; i++) {
         const ItemStack *cur = w->c.slots[i].st;
-        int same = w->last_known && stacks_equal(cur, &w->last[i]);
+        int same = w->last_known && st_equal(cur, &w->last[i]);
         /* EntityPlayerMP.sendSlotContents: a SlotCrafting result is never sent, and nothing is sent while the
          * client's own prediction of this click is still authoritative - but a crafting grid's result is:
          * ContainerWorkbench / ContainerPlayer.slotChangedCraftingGrid sends it (SPacketSetSlot) every time the grid
@@ -1380,7 +1157,7 @@ static void entity_display_json(Entity *e, char *out, size_t n) {
         snprintf(name, sizeof name, "%s", i18n(key));
     }
     entity_display_name(e, shown, sizeof shown);     /* the same name with the team's prefix and suffix */
-    uuid_to_string(e->uuid_most, e->uuid_least, uuid);
+    uuid_format(e->uuid_most, e->uuid_least, uuid);
 #define PW_LIT(buf, s) pw_bytes((buf), (const uint8_t *)(s), sizeof(s) - 1)
     Buf nbt = {0};
     PW_LIT(&nbt, "{name:");
@@ -1418,7 +1195,7 @@ static void entity_display_json(Entity *e, char *out, size_t n) {
 void sv_player_display_json(Entity *e, const char *name, char *out, size_t n) {
     char shown[300], uuid[37];
     entity_display_name(e, shown, sizeof shown);
-    uuid_to_string(e->uuid_most, e->uuid_least, uuid);
+    uuid_format(e->uuid_most, e->uuid_least, uuid);
 #define PW_LIT(buf, s) pw_bytes((buf), (const uint8_t *)(s), sizeof(s) - 1)
     Buf nbt = {0};
     PW_LIT(&nbt, "{name:");
@@ -1544,8 +1321,8 @@ static void sv_open_container_hook(void *ctx, Player *p, int x, int y, int z, in
         /* the command block / structure block / command minecart editors are not containers at all: the client
          * opens them itself, and for the command block displayGuiCommandBlock sends its tile entity (the structure
          * block's is in every chunk packet, the cart's command is entity metadata) */
-        if (kind == 30) { sv_send_command_block_update(sp, p->e.world, x, y, z); return; }
-        if (kind == 31 || kind == 104) return;
+        if (kind == GUI_COMMAND_BLOCK) { sv_send_command_block_update(sp, p->e.world, x, y, z); return; }
+        if (kind == GUI_STRUCTURE_BLOCK || kind == GUI_ENTITY_MINECART_COMMAND_BLOCK) return;
         if (kind >= 100) {
             Entity *e = world_entity_by_id(p->e.world, x);     /* entity kinds carry the entity id in x */
             if (e) sv_window_open_entity(sp, e, kind);
@@ -1682,13 +1459,13 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
             w->c.dirty = 0;
         }
     }
-    if (stacks_equal(&claimed, &got) && own_click) {
+    if (st_equal(&claimed, &got) && own_click) {
         /* vanilla's client predicts with the mod's own slotClick too; the engine's client predicts with the port, so
          * after the mod's click the window and the cursor go to the client whole, whatever it predicted (a ghost
          * slot, a recipe slot) */
         send_confirm(sp, window, action, 1);
         send_all_contents(sp, w);
-    } else if (stacks_equal(&claimed, &got)) {
+    } else if (st_equal(&claimed, &got)) {
         send_confirm(sp, window, action, 1);
         /* processClickWindow's detectAndSendChanges is a mod Container's own: its window properties go now, not at
          * the player's next onUpdate */

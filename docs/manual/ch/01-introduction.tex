@@ -22,10 +22,10 @@ rendering, the GUI, the command system, and the 1.12.2 network protocol includin
         compatibility layer (Chapter~\ref{ch:forge}).
   \item It does not authenticate with Mojang. Multiplayer works against servers in offline mode; a server in online
         mode will reject the login.
-  \item It does not talk to Mojang's or Microsoft's servers at all, so player skins are not downloaded: a skin the
-        vanilla launcher has already cached is shown, and any other player is drawn with the default skin of their
-        UUID. The only download is a resource pack a server asks for.
-  \item Realms is not implemented.
+  \item It makes no request of its own to Mojang's or Microsoft's servers. What a server asks for is fetched: a
+        resource pack, and a player's skin or cape from the URL its signed profile names when the skin cache does not
+        have it, as vanilla does.
+  \item Realms shows what it shows a player without a valid Mojang session, without asking the Realms service.
 \end{itemize}
 
 \section{Target platforms}
@@ -57,8 +57,9 @@ Three kinds of departure recur, and it is worth naming them once:
         then done differently on the CPU or omitted; with a driver that has them, vanilla's path is taken.
   \item \textbf{Performance and quality of life.} Work moved onto other threads, batched or cached, with the same
         results in the same order (Chapter~\ref{ch:performance}).
-  \item \textbf{Online services.} Skin downloads, Realms and authentication are not implemented. (A server's resource
-        pack is downloaded, over http or https, from wherever the server says.)
+  \item \textbf{Online services.} Realms and authentication are not implemented. (A server's resource pack is
+        downloaded, over http or https, from wherever the server says, and a player's skin from the URL its signed
+        profile names.)
 \end{enumerate}
 
 \section{Licence}

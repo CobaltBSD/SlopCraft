@@ -1,7 +1,7 @@
 /* gui_bidi_tables.h - generated from ICU4J 51.2 (com.ibm.icu:icu4j-core-mojang:51.2, the ICU that Minecraft
  * 1.12.2 runs FontRenderer.bidiReorder on): the BMP's bidi classes as ranges (UCharacter.getDirection), the
  * mirroring pairs (UCharacter.getMirror).
- * Do not edit by hand; regenerate with GenBidi.java (tests/bidi/GenBidi.java). */
+ * Do not edit by hand; regenerate with tools/gen/GenBidiTables.java. */
 
 /* class indices: L R EN ES ET AN CS B S WS ON LRE LRO AL RLE RLO PDF NSM BN (UCharacterDirection) */
 static const struct { uint16_t start; uint8_t cls; } BIDI_RANGES[] = {

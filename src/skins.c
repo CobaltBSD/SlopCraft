@@ -1,23 +1,28 @@
 /* skins.c - player skins and capes (net.minecraft.client.resources.DefaultPlayerSkin, SkinManager,
- * net.minecraft.client.network.NetworkPlayerInfo's textures, renderer.ImageBufferDownload, and the cache half of
+ * net.minecraft.client.network.NetworkPlayerInfo's textures, renderer.ImageBufferDownload and
  * renderer.ThreadDownloadImageData).
  *
  * A server hands each player's GameProfile to the client with its "textures" property: base64 JSON naming the skin,
- * cape and elytra URLs on textures.minecraft.net, signed by Mojang. Vanilla checks the signature, then
- * ThreadDownloadImageData takes the image from the launcher's skin cache (<assets>/skins/<hash[0..2]>/<hash>) when
- * it is there and downloads it from textures.minecraft.net when it is not. The download is a request to Microsoft's
- * servers, which SlopCraft does not make (DESIGN.md's first exception); everything else is here, so a skin or cape
- * the vanilla launcher has already cached is shown exactly as vanilla shows it, and one that is not cached leaves the
- * player on the default skin, which is also what vanilla shows until its download completes. */
+ * cape and elytra URLs on textures.minecraft.net, signed by Mojang (an offline-mode server behind a proxy passes the
+ * proxy's on; a LAN host sends its own session's). Vanilla checks the signature, then ThreadDownloadImageData takes
+ * the image from the skin cache (<assets>/skins/<hash[0..2]>/<hash>) when it is there and otherwise downloads it
+ * from its URL on a "Texture Downloader" thread into that cache file - only ever a URL such a property named (on
+ * .minecraft.net or .mojang.com: isWhitelistedDomain), never one of the client's own making. Until the download is
+ * in, the player keeps the default skin of its UUID; a reply that is not 2xx, or a failed connection, leaves it there
+ * for the session (a failure other than the status is logged, as "Couldn't download http texture"). A skull shows the
+ * legacy Steve placeholder while its owner's skin downloads, as SkinManager.loadSkin's texture object does. */
 #include "skins.h"
 #include "net.h"
 #include "assets.h"
 #include "textures.h"
 #include "util.h"
 #include "options.h"
+#include "server.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void remember_url(const char *url);   /* the skin cache, below */
 
 /* ------------------------------------------------------------------ DefaultPlayerSkin */
 static int32_t uuid_hash(int64_t most, int64_t least) {   /* java.util.UUID.hashCode */
@@ -29,31 +34,6 @@ int skins_default_slim(int64_t most, int64_t least) { return (uuid_hash(most, le
 
 const char *skins_default(int64_t most, int64_t least) {
     return skins_default_slim(most, least) ? "textures/entity/alex.png" : "textures/entity/steve.png";
-}
-
-static void uuid_split(const uint8_t u[16], int64_t *most, int64_t *least) {
-    uint64_t m = 0, l = 0;
-    for (int i = 0; i < 8; i++) { m = m << 8 | u[i]; l = l << 8 | u[8 + i]; }
-    *most = (int64_t)m;
-    *least = (int64_t)l;
-}
-
-/* UUID.fromString / UUIDTypeAdapter: 32 hex digits, dashes ignored; 0 when it is not a UUID */
-static int uuid_parse(const char *s, uint8_t out[16]) {
-    int n = 0;
-    memset(out, 0, 16);
-    for (; s && *s; s++) {
-        int x;
-        if (*s == '-') continue;
-        if (*s >= '0' && *s <= '9') x = *s - '0';
-        else if (*s >= 'a' && *s <= 'f') x = *s - 'a' + 10;
-        else if (*s >= 'A' && *s <= 'F') x = *s - 'A' + 10;
-        else return 0;
-        if (n >= 32) return 0;
-        out[n / 2] = (uint8_t)(out[n / 2] << 4 | x);
-        n++;
-    }
-    return n == 32;
 }
 
 /* ------------------------------------------------------------------ the textures property */
@@ -156,7 +136,7 @@ int skins_parse_property(const char *value, const char *signature, const uint8_t
     free(text);
     if (!j || j->type != J_OBJ) { json_free(j); return 0; }
     uint8_t pid[16];
-    int ok = uuid_parse(json_str(j, "profileId", ""), pid) && !memcmp(pid, profile_uuid, 16);
+    int ok = uuid_parse_hex(json_str(j, "profileId", ""), pid) && !memcmp(pid, profile_uuid, 16);
     const JVal *t = json_get(j, "textures");
     static const char *const TYPES[3] = {"SKIN", "CAPE", "ELYTRA"};
     for (int i = 0; ok && t && t->type == J_OBJ && i < t->count; i++)
@@ -165,6 +145,7 @@ int skins_parse_property(const char *value, const char *signature, const uint8_t
         const JVal *tex = json_get(t, TYPES[i]);
         if (!tex || tex->type != J_OBJ) continue;
         skins_texture_hash(json_str(tex, "url", ""), hashes[i]);
+        remember_url(json_str(tex, "url", ""));
         if (i == 0) {
             const JVal *meta = json_get(tex, "metadata");
             *slim = meta && !strcmp(json_str(meta, "model", ""), "slim");
@@ -176,9 +157,44 @@ int skins_parse_property(const char *value, const char *signature, const uint8_t
 }
 
 /* ------------------------------------------------------------------ the skin cache */
-typedef struct { char hash[72]; char path[80]; int state; } Cached;   /* state 1 loaded, -1 not in the cache */
-static Cached *g_cache;
+/* SkinManager's texture objects, "skins/<hash>": a ThreadDownloadImageData each. The URL of each hash a textures
+ * property named (MinecraftProfileTexture.getUrl) is remembered as the property is read, for the download. */
+enum { SK_NONE, SK_LOADED, SK_DOWNLOADING, SK_FAILED };
+typedef struct SkinJob SkinJob;
+typedef struct {
+    char hash[72], path[80];
+    int state;            /* SK_*: SK_NONE no cache file and no URL; SK_FAILED the download did not deliver */
+    int is_skin;
+    SkinJob *job;         /* SK_DOWNLOADING: the "Texture Downloader #n" thread's work */
+} Cached;
+static Cached **g_cache;
 static int g_cache_n, g_cache_cap, g_cache_gen = -1;
+typedef struct { char hash[72], url[256]; } KnownUrl;
+static KnownUrl *g_urls;
+static int g_url_n, g_url_cap;
+int g_skins_download = 1;   /* skins.h: 0 keeps every texture to the cache */
+
+/* MinecraftProfileTexture: the hash and the URL it came from */
+static void remember_url(const char *url) {
+    if (!url || !*url || strlen(url) >= sizeof g_urls[0].url) return;
+    char hash[72];
+    skins_texture_hash(url, hash);
+    if (!hash[0]) return;
+    for (int i = 0; i < g_url_n; i++)
+        if (!strcmp(g_urls[i].hash, hash)) { snprintf(g_urls[i].url, sizeof g_urls[i].url, "%s", url); return; }
+    if (g_url_n == g_url_cap) {
+        g_url_cap = g_url_cap ? g_url_cap * 2 : 16;
+        g_urls = xrealloc(g_urls, sizeof *g_urls * (size_t)g_url_cap);
+    }
+    snprintf(g_urls[g_url_n].hash, sizeof g_urls[0].hash, "%s", hash);
+    snprintf(g_urls[g_url_n].url, sizeof g_urls[0].url, "%s", url);
+    g_url_n++;
+}
+
+static const char *known_url(const char *hash) {
+    for (int i = 0; i < g_url_n; i++) if (!strcmp(g_urls[i].hash, hash)) return g_urls[i].url;
+    return NULL;
+}
 
 /* ImageBufferDownload.setAreaOpaque / setAreaTransparent on a 64x64 RGBA image */
 static void area_opaque(uint8_t *px, int x0, int y0, int x1, int y1) {
@@ -233,41 +249,139 @@ uint8_t *skins_parse_user_skin(const uint8_t *src, int w, int h) {
     return px;
 }
 
-/* SkinManager.loadSkin: "skins/<hash>", from the cache file; NULL when the image is not cached (it would be
- * downloaded, which is not done) */
-static const char *cached_texture(const char *hash, int is_skin) {
-    if (!hash || !*hash) return NULL;
-    if (g_cache_gen != assets_generation()) { g_cache_n = 0; g_cache_gen = assets_generation(); }   /* reloaded */
-    for (int i = 0; i < g_cache_n; i++)
-        if (!strcmp(g_cache[i].hash, hash)) return g_cache[i].state > 0 ? g_cache[i].path : NULL;
-    if (g_cache_n == g_cache_cap) {
-        g_cache_cap = g_cache_cap ? g_cache_cap * 2 : 16;
-        g_cache = xrealloc(g_cache, sizeof *g_cache * (size_t)g_cache_cap);
+/* ThreadDownloadImageData.loadTextureFromServer's work, off the game's thread: GET the URL into the cache file
+ * (FileUtils.copyInputStreamToFile), read it back (ImageIO.read) and, for a skin, ImageBufferDownload.parseUserSkin.
+ * Returns 1 with the image in *px (NULL when the file is not an image: ImageIO.read's null, which vanilla still
+ * reports as available), 0 when nothing came: a reply that is not 2xx returns at once, unlogged; an exception is
+ * logged as vanilla logs it. */
+int skins_download(const char *url, const char *file, int is_skin, uint8_t **px, int *w, int *h) {
+    *px = NULL;
+    *w = *h = 0;
+    char dir[1300], err[600] = "";
+    snprintf(dir, sizeof dir, "%s", file);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = 0; dir_create_all(dir); }   /* copyInputStreamToFile: openOutputStream makes the parents */
+    if (!net_http_download(url, NULL, 0, file, 0, NULL, NULL, NULL, err, sizeof err)) {
+        remove(file);   /* what a broken copy leaves is no cached image */
+        /* getResponseCode() / 100 != 2: returns without a word; anything else is "Couldn't download http texture" */
+        if (!strstr(err, "Server returned HTTP response code")) log_warn("Couldn't download http texture: %s", err);
+        return 0;
     }
-    Cached *c = &g_cache[g_cache_n++];
-    snprintf(c->hash, sizeof c->hash, "%s", hash);
-    snprintf(c->path, sizeof c->path, "skins/%s", hash);
-    c->state = -1;
-    char file[1300];
-    snprintf(file, sizeof file, "%s/assets/skins/%.2s/%s", assets_root(), strlen(hash) > 2 ? hash : "xx", hash);
-    if (strlen(hash) <= 2) snprintf(file, sizeof file, "%s/assets/skins/xx/%s", assets_root(), hash);
     size_t len = 0;
     uint8_t *data = file_read(file, &len);
-    if (!data) return NULL;
-    int w = 0, h = 0;
-    uint8_t *px = png_decode(data, len, &w, &h);
+    uint8_t *img = data ? png_decode(data, len, w, h) : NULL;
     free(data);
-    if (!px) return NULL;
-    if (is_skin) {
-        uint8_t *p2 = skins_parse_user_skin(px, w, h);
-        free(px);
-        px = p2;
-        w = h = 64;
+    if (img && is_skin) {
+        uint8_t *p2 = skins_parse_user_skin(img, *w, *h);
+        free(img);
+        img = p2;
+        *w = *h = 64;
     }
-    tex_set_pixels(c->path, px, w, h);
-    free(px);
-    c->state = 1;
-    return c->path;
+    *px = img;
+    return 1;
+}
+
+struct SkinJob {
+    char url[256], file[1300];
+    int is_skin;
+    volatile int done;
+    int ok, w, h;
+    uint8_t *px;
+    NetThread *thread;
+};
+
+static void skin_job_main(void *arg) {
+    SkinJob *j = arg;
+    j->ok = skins_download(j->url, j->file, j->is_skin, &j->px, &j->w, &j->h);
+    j->done = 1;
+}
+
+/* the image a texture object ends up with: its pixels, or - for no image - the placeholder's
+ * (SimpleTexture.loadTexture of DefaultPlayerSkin.getDefaultSkinLegacy) */
+static void set_texture(Cached *c, const uint8_t *px, int w, int h) {
+    if (px) { tex_set_pixels(c->path, px, w, h); return; }
+    int sw = 0, sh = 0;
+    uint8_t *steve = tex_pixels("textures/entity/steve.png", &sw, &sh);
+    if (steve) tex_set_pixels(c->path, steve, sw, sh);
+    free(steve);
+}
+
+/* SC_SKIN_DOWNLOAD=0: the skin cache only, for a player who wants no request made on a server's say-so */
+static int skin_download_allowed(void) {
+    static int allowed = -1;
+    if (allowed < 0) {
+        const char *e = getenv("SC_SKIN_DOWNLOAD");
+        allowed = !(e && *e && atoi(e) == 0);
+    }
+    return allowed;
+}
+
+/* SkinManager.loadSkin: "skins/<hash>", from the cache file or downloaded into it. Returns the texture once it is
+ * available (the callback's skinAvailable), NULL before; placeholder 1 (a skull's direct use of the location)
+ * returns it as soon as the texture object exists, showing the legacy Steve until the image is in. */
+static const char *cached_texture(const char *hash, int is_skin, int placeholder) {
+    if (!hash || !*hash) return NULL;
+    if (g_cache_gen != assets_generation()) {   /* a resource reload: the texture objects load again */
+        int k = 0;
+        for (int i = 0; i < g_cache_n; i++) {
+            if (g_cache[i]->state == SK_DOWNLOADING) g_cache[k++] = g_cache[i];   /* its thread still writes into it */
+            else free(g_cache[i]);
+        }
+        g_cache_n = k;
+        g_cache_gen = assets_generation();
+    }
+    Cached *c = NULL;
+    for (int i = 0; i < g_cache_n && !c; i++) if (!strcmp(g_cache[i]->hash, hash)) c = g_cache[i];
+    if (!c) {
+        if (g_cache_n == g_cache_cap) {
+            g_cache_cap = g_cache_cap ? g_cache_cap * 2 : 16;
+            g_cache = xrealloc(g_cache, sizeof *g_cache * (size_t)g_cache_cap);
+        }
+        c = g_cache[g_cache_n++] = xcalloc(1, sizeof *c);
+        snprintf(c->hash, sizeof c->hash, "%s", hash);
+        snprintf(c->path, sizeof c->path, "skins/%s", hash);
+        c->is_skin = is_skin;
+        c->state = SK_NONE;
+        char file[1300];
+        snprintf(file, sizeof file, "%s/assets/skins/%.2s/%s", assets_root(), strlen(hash) > 2 ? hash : "xx", hash);
+        size_t len = 0;
+        uint8_t *data = file_read(file, &len);
+        if (data) {   /* loadTexture: the cache file (an unreadable image is still "available", the placeholder shown) */
+            int w = 0, h = 0;
+            uint8_t *px = png_decode(data, len, &w, &h);
+            free(data);
+            if (px && is_skin) {
+                uint8_t *p2 = skins_parse_user_skin(px, w, h);
+                free(px);
+                px = p2;
+                w = h = 64;
+            }
+            set_texture(c, px, w, h);
+            free(px);
+            c->state = SK_LOADED;
+        } else if (known_url(hash) && g_skins_download && skin_download_allowed()) {
+            SkinJob *j = xcalloc(1, sizeof *j);
+            snprintf(j->url, sizeof j->url, "%s", known_url(hash));
+            snprintf(j->file, sizeof j->file, "%s", file);
+            j->is_skin = is_skin;
+            set_texture(c, NULL, 0, 0);   /* the texture object: the placeholder until the image comes */
+            c->job = j;
+            c->state = SK_DOWNLOADING;
+            j->thread = net_thread_start(skin_job_main, j);
+        }
+    }
+    if (c->state == SK_DOWNLOADING && c->job->done) {   /* setBufferedImage, and the upload here on the game's thread */
+        SkinJob *j = c->job;
+        net_thread_join(j->thread);
+        if (j->ok) set_texture(c, j->px, j->w, j->h);
+        c->state = j->ok ? SK_LOADED : SK_FAILED;
+        free(j->px);
+        free(j);
+        c->job = NULL;
+    }
+    if (c->state == SK_LOADED) return c->path;
+    if (placeholder && (c->state == SK_DOWNLOADING || c->state == SK_FAILED)) return c->path;
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ AbstractClientPlayer */
@@ -279,10 +393,7 @@ static const NetPlayerInfo *player_info(const uint8_t uuid[16]) {
 void skins_for_entity(const Entity *e, PlayerSkin *out) {
     memset(out, 0, sizeof *out);
     uint8_t u[16];
-    for (int i = 0; i < 8; i++) {
-        u[i] = (uint8_t)((uint64_t)e->uuid_most >> (56 - 8 * i));
-        u[8 + i] = (uint8_t)((uint64_t)e->uuid_least >> (56 - 8 * i));
-    }
+    uuid_to_bytes(e->uuid_most, e->uuid_least, u);
     const NetPlayerInfo *pi = player_info(u);
     out->skin = skins_default(e->uuid_most, e->uuid_least);
     out->slim = skins_default_slim(e->uuid_most, e->uuid_least);
@@ -290,23 +401,21 @@ void skins_for_entity(const Entity *e, PlayerSkin *out) {
     out->has_info = 1;
     /* NetworkPlayerInfo: the loaded textures, the default skin of the profile's UUID otherwise */
     int64_t most, least;
-    uuid_split(pi->uuid, &most, &least);
+    uuid_from_bytes(pi->uuid, &most, &least);
     out->skin = skins_default(most, least);
     out->slim = skins_default_slim(most, least);
-    const char *s = cached_texture(pi->tex_hash[0], 1);
+    const char *s = cached_texture(pi->tex_hash[0], 1, 0);
     if (s) {
         out->skin = s;
         out->slim = pi->skin_slim;   /* skinType from the texture's "model" metadata, "default" without it */
     }
-    out->cape = cached_texture(pi->tex_hash[1], 0);
-    out->elytra = cached_texture(pi->tex_hash[2], 0);
+    out->cape = cached_texture(pi->tex_hash[1], 0, 0);
+    out->elytra = cached_texture(pi->tex_hash[2], 0, 0);
 }
 
 /* TileEntitySkullRenderer: SkinManager.loadSkinFromCache(profile) (the profile's own textures property, unsigned
  * allowed), else DefaultPlayerSkin.getDefaultSkin(EntityPlayer.getUUID(profile)) - the profile's Id, or the offline
  * UUID of its name */
-void sv_offline_uuid(const char *name, uint8_t out[16]);   /* server_net.c: UUID.nameUUIDFromBytes("OfflinePlayer:" + name) */
-
 const char *skins_for_owner(const Nbt *owner) {
     if (!owner) return "textures/entity/steve.png";
     const char *name = NULL, *id = NULL;
@@ -333,17 +442,20 @@ const char *skins_for_owner(const Nbt *owner) {
                 for (int i = 0; t && t->type == J_OBJ && i < t->count; i++)
                     if (!skins_url_whitelisted(json_str(t->items[i], "url", ""))) ok = 0;
                 char hash[72] = "";
-                if (ok && skin && skin->type == J_OBJ) skins_texture_hash(json_str(skin, "url", ""), hash);
+                if (ok && skin && skin->type == J_OBJ) {
+                    skins_texture_hash(json_str(skin, "url", ""), hash);
+                    remember_url(json_str(skin, "url", ""));
+                }
                 json_free(j);
-                const char *tex = cached_texture(hash, 1);
+                const char *tex = cached_texture(hash, 1, 1);
                 if (tex) return tex;
             }
         }
     }
     uint8_t u[16];
-    if (id && uuid_parse(id, u)) {
+    if (id && uuid_parse_hex(id, u)) {
         int64_t most, least;
-        uuid_split(u, &most, &least);
+        uuid_from_bytes(u, &most, &least);
         return skins_default(most, least);
     }
     int blank = 1;   /* StringUtils.isBlank */
@@ -351,7 +463,7 @@ const char *skins_for_owner(const Nbt *owner) {
     if (blank) return "textures/entity/steve.png";
     sv_offline_uuid(name, u);
     int64_t most, least;
-    uuid_split(u, &most, &least);
+    uuid_from_bytes(u, &most, &least);
     return skins_default(most, least);
 }
 
@@ -369,8 +481,8 @@ int skins_wearing(const Entity *e, int part) {
 const char *skins_for_uuid(const uint8_t uuid[16]) {
     const NetPlayerInfo *pi = player_info(uuid);
     int64_t most, least;
-    uuid_split(uuid, &most, &least);
-    const char *s = pi ? cached_texture(pi->tex_hash[0], 1) : NULL;
+    uuid_from_bytes(uuid, &most, &least);
+    const char *s = pi ? cached_texture(pi->tex_hash[0], 1, 0) : NULL;
     return s ? s : skins_default(most, least);
 }
 
@@ -378,7 +490,7 @@ const char *skins_for_uuid(const uint8_t uuid[16]) {
 Entity *skins_player_by_uuid(World *w, const uint8_t uuid[16]) {
     if (!w) return NULL;
     int64_t most, least;
-    uuid_split(uuid, &most, &least);
+    uuid_from_bytes(uuid, &most, &least);
     for (int i = 0; i < world_player_count(w); i++) {
         Entity *e = world_player_at(w, i);
         if (e && e->uuid_most == most && e->uuid_least == least) return e;
@@ -393,7 +505,7 @@ const char *skins_legacy_for_name(const char *name) {
     uint8_t u[16];
     sv_offline_uuid(name ? name : "", u);
     int64_t most, least;
-    uuid_split(u, &most, &least);
+    uuid_from_bytes(u, &most, &least);
     return skins_default(most, least);
 }
 

@@ -6,10 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 
 #define PI_F ((float)M_PI)
 #define DEG2RAD (PI_F / 180.0f)
@@ -47,7 +44,7 @@ static void boat_render_paddle(ModelBoat *m, Entity *e, int n, float scale, floa
 
 static void boat_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelBoat *m = (ModelBoat *)mm;
-    glRotatef(90.0f, 0.0f, 1.0f, 0.0f);
+    mb_rotate(90.0f, 0.0f, 1.0f, 0.0f);
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
     for (int i = 0; i < 5; i++) mp_render(m->sides[i], f6);
     boat_render_paddle(m, e, 0, f6, f);
@@ -57,10 +54,10 @@ static void boat_render(Model *mm, Entity *e, float f, float f2, float f3, float
 void mdl_boat_render_multipass(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelBoat *m = (ModelBoat *)mm;
     (void)e; (void)f; (void)f2; (void)f3; (void)f4; (void)f5;
-    glRotatef(90.0f, 0.0f, 1.0f, 0.0f);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    mb_rotate(90.0f, 0.0f, 1.0f, 0.0f);
+    mb_flush(); glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     mp_render(m->no_water, f6);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    mb_flush(); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
 Model *mdl_boat_new(void) {
@@ -195,18 +192,18 @@ static void armor_stand_set_angles(Model *mm, float f, float f2, float f3, float
 static void armor_stand_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelArmorStand *m = (ModelArmorStand *)mm;
     mdl_biped_render(mm, e, f, f2, f3, f4, f5, f6);
-    glPushMatrix();
+    mb_push();
     if (mm->is_child) {
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
     } else if (e && entity_is_sneaking(e)) {
-        glTranslatef(0.0f, 0.2f, 0.0f);
+        mb_translate(0.0f, 0.2f, 0.0f);
     }
     mp_render(m->stand_right_side, f6);
     mp_render(m->stand_left_side, f6);
     mp_render(m->stand_waist, f6);
     mp_render(m->stand_base, f6);
-    glPopMatrix();
+    mb_pop();
 }
 
 static void armor_stand_post_render_arm(Model *mm, float f, int side) {
@@ -290,23 +287,23 @@ Model *mdl_leash_knot_new(int u, int v, int tw, int th) {
 static void ender_crystal_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelEnderCrystal *m = (ModelEnderCrystal *)mm;
     (void)e; (void)f; (void)f4; (void)f5;
-    glPushMatrix();
-    glScalef(2.0f, 2.0f, 2.0f);
-    glTranslatef(0.0f, -0.5f, 0.0f);
+    mb_push();
+    mb_scale(2.0f, 2.0f, 2.0f);
+    mb_translate(0.0f, -0.5f, 0.0f);
     if (m->base_part) mp_render(m->base_part, f6);
-    glRotatef(f2, 0.0f, 1.0f, 0.0f);
-    glTranslatef(0.0f, 0.8f + f3, 0.0f);
-    glRotatef(60.0f, 0.7071f, 0.0f, 0.7071f);
+    mb_rotate(f2, 0.0f, 1.0f, 0.0f);
+    mb_translate(0.0f, 0.8f + f3, 0.0f);
+    mb_rotate(60.0f, 0.7071f, 0.0f, 0.7071f);
     mp_render(m->glass, f6);
-    glScalef(0.875f, 0.875f, 0.875f);
-    glRotatef(60.0f, 0.7071f, 0.0f, 0.7071f);
-    glRotatef(f2, 0.0f, 1.0f, 0.0f);
+    mb_scale(0.875f, 0.875f, 0.875f);
+    mb_rotate(60.0f, 0.7071f, 0.0f, 0.7071f);
+    mb_rotate(f2, 0.0f, 1.0f, 0.0f);
     mp_render(m->glass, f6);
-    glScalef(0.875f, 0.875f, 0.875f);
-    glRotatef(60.0f, 0.7071f, 0.0f, 0.7071f);
-    glRotatef(f2, 0.0f, 1.0f, 0.0f);
+    mb_scale(0.875f, 0.875f, 0.875f);
+    mb_rotate(60.0f, 0.7071f, 0.0f, 0.7071f);
+    mb_rotate(f2, 0.0f, 1.0f, 0.0f);
     mp_render(m->cube, f6);
-    glPopMatrix();
+    mb_pop();
 }
 
 Model *mdl_ender_crystal_new(float f, int with_base) {

@@ -24,43 +24,22 @@
  * them a clock that jumps would break them for no gain. */
 
 #include "platform.h"
+#include "platform_input.h"
 #include "util.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <errno.h>
-#include <time.h>
-#endif
-
-enum { EVQ_SIZE = 256 };
-
 static struct {
     int inited;
     int width, height;
-    Event queue[EVQ_SIZE];
-    int q_head, q_count;
-    unsigned char keys[KEY_COUNT];
-    unsigned char buttons[MOUSE_BUTTONS];
-    int mouse_x, mouse_y;
+    PlatInput input;               /* 256 events; injected input that overflows them is dropped with a warning */
     int dx, dy;
-    int grabbed, fullscreen, vsync, focused;
+    int grabbed, fullscreen, vsync;
     char *clip;
 } H;
 
 int plat_is_headless(void) { return 1; }
-
-static void push_event(const Event *e) {
-    if (H.q_count >= EVQ_SIZE) {
-        log_warn("platform: headless event queue full, dropping an event");
-        return;
-    }
-    H.queue[(H.q_head + H.q_count) % EVQ_SIZE] = *e;
-    H.q_count++;
-}
 
 /* ------------------------------------------------------------ init / shutdown */
 
@@ -68,9 +47,10 @@ int plat_init(const char *title, int width, int height) {
     memset(&H, 0, sizeof H);
     H.width = width > 0 ? width : 1;
     H.height = height > 0 ? height : 1;
-    H.mouse_x = H.width / 2;
-    H.mouse_y = H.height / 2;
-    H.focused = 1;
+    plat_input_init(&H.input, 256, PLAT_EVQ_DROP_NEW_WARN, 0);
+    H.input.mouse_x = H.width / 2;
+    H.input.mouse_y = H.height / 2;
+    H.input.focused = 1;
     H.inited = 1;
     log_info("platform: headless - \"%s\", %dx%d off-screen, no window system and no GL driver",
              title ? title : "", H.width, H.height);
@@ -84,69 +64,31 @@ void plat_shutdown(void) {
 
 /* ------------------------------------------------------------ injected input */
 
-static void emit_key(int key, int down, int repeat) {
-    Event e;
-    if (key <= 0 || key >= KEY_COUNT) return;
-    H.keys[key] = (unsigned char)(down ? 1 : 0);
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_KEY_DOWN : EV_KEY_UP;
-    e.key = key;
-    e.repeat = down ? repeat : 0;
-    e.focused = H.focused;
-    push_event(&e);
-}
-
-static void emit_button(int button, int down) {
-    Event e;
-    if (button < 0 || button >= MOUSE_BUTTONS) return;
-    H.buttons[button] = (unsigned char)(down ? 1 : 0);
-    memset(&e, 0, sizeof e);
-    e.type = down ? EV_MOUSE_DOWN : EV_MOUSE_UP;
-    e.key = button;
-    e.x = H.mouse_x;
-    e.y = H.mouse_y;
-    e.focused = H.focused;
-    push_event(&e);
-}
-
 void plat_inject_event(const Event *e) {
-    if (!e) return;
-    switch (e->type) {
-    case EV_KEY_DOWN: emit_key(e->key, 1, e->repeat); break;
-    case EV_KEY_UP:   emit_key(e->key, 0, 0); break;
-    case EV_MOUSE_DOWN: emit_button(e->key, 1); break;
-    case EV_MOUSE_UP:   emit_button(e->key, 0); break;
-    case EV_RESIZE:
+    Event ev;
+    if (!e || plat_input_inject(&H.input, e)) return;   /* keys and buttons */
+    if (e->type == EV_RESIZE) {
         /* The framebuffer cannot follow: a headless run draws at the size plat_init was given, for the whole run. */
         log_warn("platform: headless ignores an injected EV_RESIZE (the framebuffer is fixed at %dx%d)",
                  H.width, H.height);
-        break;
-    default: {
-        Event ev = *e;
-        ev.focused = (e->type == EV_FOCUS) ? e->focused : H.focused;
-        if (ev.type == EV_FOCUS) H.focused = ev.focused ? 1 : 0;
-        push_event(&ev);
-        break;
+        return;
     }
-    }
+    ev = *e;
+    ev.focused = (e->type == EV_FOCUS) ? e->focused : H.input.focused;
+    if (ev.type == EV_FOCUS) H.input.focused = ev.focused ? 1 : 0;
+    plat_input_push(&H.input, &ev);
 }
 
 void plat_inject_mouse(int x, int y, int dx, int dy) {
-    if (x >= 0) H.mouse_x = x;
-    if (y >= 0) H.mouse_y = y;
+    if (x >= 0) H.input.mouse_x = x;
+    if (y >= 0) H.input.mouse_y = y;
     H.dx += dx;
     H.dy += dy;
 }
 
 /* ------------------------------------------------------------ the interface the client uses */
 
-int plat_poll_event(Event *ev) {
-    if (H.q_count == 0) return 0;
-    *ev = H.queue[H.q_head];
-    H.q_head = (H.q_head + 1) % EVQ_SIZE;
-    H.q_count--;
-    return 1;
-}
+int plat_poll_event(Event *ev) { return plat_input_pop(&H.input, ev); }
 
 void plat_swap_buffers(void) {}
 
@@ -165,16 +107,16 @@ void *plat_gl_proc(const char *name) { (void)name; return NULL; }
 
 void plat_set_fullscreen(int on) { H.fullscreen = on ? 1 : 0; }
 
-int plat_key_down(int key) { return (key > 0 && key < KEY_COUNT) ? H.keys[key] : 0; }
+int plat_key_down(int key) { return plat_input_key_down(&H.input, key); }
 
-int plat_mouse_down(int button) { return (button >= 0 && button < MOUSE_BUTTONS) ? H.buttons[button] : 0; }
+int plat_mouse_down(int button) { return plat_input_button_down(&H.input, button); }
 
 void plat_get_mouse(int *x, int *y) {
-    if (x) *x = H.mouse_x;
-    if (y) *y = H.mouse_y;
+    if (x) *x = H.input.mouse_x;
+    if (y) *y = H.input.mouse_y;
 }
 
-void plat_set_mouse(int x, int y) { H.mouse_x = x; H.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
+void plat_set_mouse(int x, int y) { H.input.mouse_x = x; H.input.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
 
 /* Recorded, and that is all: there is no cursor to hide, confine or recentre. The pending delta is cleared the way
  * the windowed backends clear it on a grab change, so the first look after a grab does not jump. */
@@ -193,41 +135,9 @@ void plat_mouse_delta(int *dx, int *dy) {
 
 /* ------------------------------------------------------------ clock */
 
-#ifdef _WIN32
+double plat_time(void) { return plat_mono_seconds(); }
 
-double plat_time(void) {
-    static LARGE_INTEGER freq, start;
-    LARGE_INTEGER now;
-    if (!freq.QuadPart) {
-        QueryPerformanceFrequency(&freq);
-        QueryPerformanceCounter(&start);
-    }
-    QueryPerformanceCounter(&now);
-    return (double)(now.QuadPart - start.QuadPart) / (double)freq.QuadPart;
-}
-
-void plat_sleep_ms(int ms) { if (ms > 0) Sleep((DWORD)ms); }
-
-#else
-
-double plat_time(void) {
-    static struct timespec start;
-    static int have_start;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (!have_start) { start = now; have_start = 1; }
-    return (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9;
-}
-
-void plat_sleep_ms(int ms) {
-    struct timespec ts;
-    if (ms <= 0) return;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-}
-
-#endif
+void plat_sleep_ms(int ms) { if (ms > 0) sc_sleep_ms(ms); }
 
 /* ------------------------------------------------------------ clipboard, links */
 

@@ -2,6 +2,7 @@
  * play packet handlers (NetHandlerPlayClient), applied to the local World (is_remote = 1) / Player. Nothing in here
  * touches OpenGL or screens directly: renderer and GUI reactions go through g_net_hooks (installed by
  * gui_multiplayer.c), so the whole client can be driven headlessly. Also: the server list ping (ServerPinger). */
+#include "portal.h"
 #include "mods.h"
 #include "net.h"
 #include "skins.h"   /* rendering (rnd) */
@@ -18,6 +19,7 @@
 #include "sound.h"          /* Minecraft.loadWorld: SoundHandler.stopSounds */
 #include "gui_container.h"
 #include "tile_tick.h"
+#include "entity_internal.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -28,18 +30,10 @@
 NetClient g_net;
 NetHooks g_net_hooks;
 
-/* provided elsewhere in the game */
-void section_recalc_refs(ChunkSection *s);                 /* region.c */
-void tutorial_handle_set_slot(const ItemStack *st);         /* tutorial.c */
-Nbt *nbt_clone(const Nbt *t);                              /* item.c */
-
 #define NET_ENTITIES 1   /* multiplayer entity synchronisation (entity_net.c) */
 
 #ifdef NET_ENTITIES
 /* entity system (entity*.c); the multiplayer entry points are declared in entity.h (entity_net.c) */
-Entity *entity_create_by_name(World *w, const char *name);   /* entity_internal.h */
-void    projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az);   /* projectiles.c */
-void    world_set_entity_state(Entity *e, int state);         /* entity_internal.h */
 #endif
 
 /* SoundEvent.REGISTRY in registration order (network sound ids) */
@@ -385,7 +379,7 @@ static int keepalive_io_handler(int id, const uint8_t *payload, size_t len, int 
     if (id != SP_KEEP_ALIVE || len != 8) return 0;   /* 0x1F clientbound is SPacketKeepAlive only in PLAY */
     pw_bytes(reply, payload, len);                    /* CPacketKeepAlive(packet.getId()) */
     *reply_id = CP_KEEP_ALIVE;
-    __atomic_fetch_add(&g_net.keep_alives_answered, 1, __ATOMIC_RELAXED);
+    sc_atomic_fetch_add(&g_net.keep_alives_answered, 1, SC_ATOMIC_RELAXED);
     return 1;
 }
 
@@ -710,6 +704,7 @@ static void handle_chunk_data(Game *g, PRead *r) {
     c->loaded = 1;
     chunk_height_map(c);
     for (int i = 0; i < CHUNK_SECTIONS; i++) c->dirty_sections[i] = 1;
+    w->render_dirty_gen++;   /* world.h: the renderer's rebuild scan */
     if (!full && g_mods_tile_chunk_hook) g_mods_tile_chunk_hook(w, c, 2);   /* the mods' tiles whose blocks went */
     int32_t n = pr_varint(r);
     for (int i = 0; i < n && !r->err; i++) {
@@ -1045,8 +1040,6 @@ static NetObjective *objective_find(const char *name, int create) {
     return slot;
 }
 
-const NetObjective *net_objective(const char *name) { return name && name[0] ? objective_find(name, 0) : NULL; }
-
 const NetObjective *net_display_objective(int slot) {
     if (slot < 0 || slot >= NET_DISPLAY_SLOTS || !g_net.display_slot[slot][0]) return NULL;
     return objective_find(g_net.display_slot[slot], 0);
@@ -1334,7 +1327,6 @@ static int g_rp_refresh_pending;
 static int g_resource_mode = NET_RESOURCE_PROMPT;
 
 void net_set_server_resource_mode(int mode) { g_resource_mode = mode; }
-int net_server_resource_mode(void) { return g_resource_mode; }
 
 static void rp_status(int status) {   /* CPacketResourcePackStatus.Action */
     Buf b = {0};
@@ -1657,6 +1649,43 @@ void net_resource_pack_confirm(int accept) {
     else rp_status(1);
 }
 
+/* PathPoint.createFromBuffer: x, y, z, distanceFromOrigin, cost, costMalus, visited, nodeType's ordinal,
+ * distanceToTarget (33 bytes) */
+static int read_path_point(PRead *r, NetPathPoint *pt) {
+    pt->x = pr_i32(r);
+    pt->y = pr_i32(r);
+    pt->z = pr_i32(r);
+    (void)pr_f32(r);
+    (void)pr_f32(r);
+    pt->cost_malus = pr_f32(r);
+    (void)pr_bool(r);
+    pt->node_type = pr_i32(r);
+    (void)pr_f32(r);
+    if (r->err) return 0;
+    if (pt->node_type < 0 || pt->node_type > 16) { r->err = 1; return 0; }   /* PathNodeType.values()[n] throws */
+    return 1;
+}
+
+static int read_path_points(PRead *r, NetPathPoint **out, int *n) {
+    int32_t count = pr_i32(r);
+    if (r->err || count < 0 || (size_t)count > pr_remaining(r) / 33) { r->err = 1; return 0; }   /* new PathPoint[n] */
+    *out = count ? xcalloc((size_t)count, sizeof **out) : NULL;
+    *n = count;
+    for (int i = 0; i < count; i++) if (!read_path_point(r, &(*out)[i])) return 0;
+    return 1;
+}
+
+/* Path.read: currentPathIndex, the target, then points, openSet and closedSet, each a count and its PathPoints */
+static int read_debug_path(PRead *r, NetDebugPath *p) {
+    p->index = pr_i32(r);
+    if (r->err || !read_path_point(r, &p->target)) return 0;
+    return read_path_points(r, &p->pts, &p->npts) && read_path_points(r, &p->open, &p->nopen) &&
+           read_path_points(r, &p->closed, &p->nclosed);
+}
+
+/* portal.h: SC|portal's reader (portal_init sets it at start-up; NULL in a program without portal.c) */
+void (*g_portal_payload_hook)(const uint8_t *data, size_t len);
+
 static void handle_custom_payload(Game *g, PRead *r) {
     char channel[32];
     pr_string(r, channel, sizeof channel, 20);
@@ -1678,6 +1707,10 @@ static void handle_custom_payload(Game *g, PRead *r) {
         if (held->id != 387 || held->count <= 0) return;   /* Items.WRITTEN_BOOK */
         g_net.books_opened++;
         if (g_net_hooks.open_book) g_net_hooks.open_book(g, hand);
+    } else if (!strcmp(channel, "SC|portal")) {
+        /* portal.h: the server's portals of this world (a SlopCraft server with a mod that makes them) */
+        if (g_portal_payload_hook) g_portal_payload_hook(r->data + r->pos, r->len - r->pos);
+        else g_net.payloads_ignored++;
     } else if (!strcmp(channel, "SC|net")) {
         /* a mod's message (sc.net) */
         if (g_mods_net_client_hook) g_mods_net_client_hook(r->data + r->pos, r->len - r->pos);
@@ -1700,8 +1733,26 @@ static void handle_custom_payload(Game *g, PRead *r) {
         pr_string(r, category, sizeof category, 32767);
         pr_string(r, sound, sizeof sound, 256);
         if (!r->err && g_net_hooks.stop_sound) g_net_hooks.stop_sound(g, category, sound);
+    } else if (!strcmp(channel, "MC|DebugPath")) {
+        /* readInt entity id, readFloat, Path.read: no vanilla server sends it, the client draws it only when its
+         * DebugRenderer's pathfinding view is on (render_world.c) - and reads it regardless */
+        int id = pr_i32(r);
+        float maxd = pr_f32(r);
+        NetDebugPath path;
+        memset(&path, 0, sizeof path);
+        if (read_debug_path(r, &path) && g_net_hooks.debug_path) g_net_hooks.debug_path(g, id, maxd, &path);
+        free(path.pts);
+        free(path.open);
+        free(path.closed);
+    } else if (!strcmp(channel, "MC|DebugNeighborsUpdate")) {
+        /* NetHandlerPlayClient's branch for it, unreachable as vanilla's is: the name is 23 characters and the
+         * channel is read with readString(20), so such a packet fails to decode before it gets here */
+        int64_t t = pr_varlong(r);
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        if (!r->err && g_net_hooks.debug_neighbor_update) g_net_hooks.debug_neighbor_update(g, t, x, y, z);
     } else {
-        /* unknown channel (mods, MC|DebugPath, ...): PacketBuffer is released without reading it */
+        /* unknown channel (mods, ...): PacketBuffer is released without reading it */
         g_net.payloads_ignored++;
     }
 }
@@ -2589,9 +2640,622 @@ static void handle_advancement_info(Game *g, PRead *r) {
     free(prog);
 }
 
-static void handle_play(Game *g, int id, PRead *r) {
+/* ------------------------------------------------------------------ the PLAY packets handle_play dispatches */
+static void handle_keep_alive(PRead *r) {
+    int64_t k = pr_i64(r);
+    Buf b = {0};
+    pw_i64(&b, k);
+    send_packet(CP_KEEP_ALIVE, &b);
+    g_net.keep_alives_answered++;
+}
+
+static void handle_disconnect(Game *g, PRead *r) {
+    char *json = pr_string_alloc(r, 32767);
+    disconnect_json(g, json);
+    free(json);
+}
+
+static void handle_unload_chunk(Game *g, PRead *r) {
+    World *w = g->world;
+    int cx = pr_i32(r), cz = pr_i32(r);
+    if (r->err) return;
+    Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+    if (c) {
+        c->is_modified = 0;
+        world_mark_render_dirty(w, cx * 16, 0, cz * 16, cx * 16 + 15, 255, cz * 16 + 15);
+        world_unload_chunk(w, cx, cz);
+    }
+}
+
+static void handle_block_change(Game *g, PRead *r) {
+    World *w = g->world;
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    int32_t st = pr_varint(r);
+    if (!r->err) set_block_remote(w, x, y, z, st);
+}
+
+static void handle_multi_block_change(Game *g, PRead *r) {
+    World *w = g->world;
+    int cx = pr_i32(r), cz = pr_i32(r);
+    int n = pr_varint(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        int h = pr_u8(r), yy = pr_u8(r);
+        int32_t st = pr_varint(r);
+        if (r->err) break;
+        set_block_remote(w, cx * 16 + ((h >> 4) & 15), yy, cz * 16 + (h & 15), st);
+    }
+}
+
+static void handle_spawn_position(Game *g, PRead *r) {
     World *w = g->world;
     Player *p = g->player;
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    if (r->err) return;
+    p->spawn_x = x; p->spawn_y = y; p->spawn_z = z;
+    p->has_spawn = 1;
+    p->spawn_forced = 1;
+    w->info.spawn_x = x; w->info.spawn_y = y; w->info.spawn_z = z;
+}
+
+static void handle_time_update(Game *g, PRead *r) {
+    World *w = g->world;
+    int64_t total = pr_i64(r), time = pr_i64(r);
+    if (r->err) return;
+    w->info.total_time = total;
+    /* WorldClient.setWorldTime: negative time = doDaylightCycle false */
+    if (time < 0) { w->info.world_time = -time; g_net.daylight_cycle = 0; }
+    else { w->info.world_time = time; g_net.daylight_cycle = 1; }
+}
+
+static void handle_player_abilities(Game *g, PRead *r) {
+    Player *p = g->player;
+    int flags = pr_i8(r);
+    float fly = pr_f32(r), walk = pr_f32(r);
+    if (r->err) return;
+    p->disable_damage = (flags & 1) != 0;
+    p->is_flying = (flags & 2) != 0;
+    g_net.server_flying = p->is_flying;
+    p->allow_flying = (flags & 4) != 0;
+    p->is_creative = (flags & 8) != 0;
+    p->fly_speed = fly;
+    p->walk_speed = walk;
+}
+
+static void handle_held_item_change(Game *g, PRead *r) {
+    Player *p = g->player;
+    int slot = pr_i8(r);
+    if (!r->err && slot >= 0 && slot < 9) p->current_item = slot;
+}
+
+static void handle_set_slot(Game *g, PRead *r) {
+    Player *p = g->player;
+    int window = pr_i8(r);
+    int slot = pr_i16(r);
+    ItemStack st = pr_slot(r);
+    if (r->err) { stack_free(&st); return; }
+    tutorial_handle_set_slot(&st);   /* [gui] NetHandlerPlayClient.handleSetSlot: Tutorial.handleSetSlot first */
+    if (window == -1) set_stack(&p->cursor, st);
+    else if (window == -2) {
+        ItemStack *dst = slot >= 0 && slot < INV_MAIN ? &p->main[slot] : slot >= 36 && slot < 40 ? &p->armor[slot - 36] : slot == 40 ? &p->offhand : NULL;
+        if (dst) set_stack(dst, st); else stack_free(&st);
+    } else {
+        if (window == 0 && slot >= 36 && slot < 45 && !stack_empty(&st)) {
+            /* handleSetSlot: a hotbar stack that appeared or grew bobs for 5 frames (pick-up animation) */
+            const ItemStack *old = &p->main[slot - 36];
+            if (stack_empty(old) || old->count < st.count) st.animations_to_go = 5;
+        }
+        window_set(p, window, slot, st);
+    }
+    if (g_net_hooks.window_items_changed) g_net_hooks.window_items_changed(g, window);
+}
+
+static void handle_window_items(Game *g, PRead *r) {
+    Player *p = g->player;
+    int window = pr_u8(r);
+    int n = pr_i16(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        ItemStack st = pr_slot(r);
+        if (r->err) { stack_free(&st); break; }
+        window_set(p, window, i, st);
+    }
+    if (window != 0 && window == g_net.window_id && n <= NET_MAX_WINDOW_SLOTS) g_net.window_item_count = n;
+    if (g_net_hooks.window_items_changed) g_net_hooks.window_items_changed(g, window);
+}
+
+static void handle_open_window(Game *g, PRead *r) {
+    int window = pr_u8(r);
+    char type[64];
+    pr_string(r, type, sizeof type, 32);
+    char *json = pr_string_alloc(r, 32767);
+    int slots = pr_u8(r);
+    int entity = !strcmp(type, "EntityHorse") ? pr_i32(r) : 0;
+    char *title = net_text_format_json(json);
+    free(json);
+    if (!r->err) net_client_open_window(g, window, type, title, slots, entity);
+    free(title);
+}
+
+static void handle_close_window(Game *g, PRead *r) {
+    Player *p = g->player;
+    pr_u8(r);
+    clear_window();
+    if (p) stack_free(&p->cursor);   /* EntityPlayerSP.closeScreenAndDropStack: the cursor stack is discarded */
+    if (g_net_hooks.close_window) g_net_hooks.close_window(g);
+}
+
+static void handle_window_property(Game *g, PRead *r) {
+    int window = pr_u8(r), prop = pr_i16(r), value = pr_i16(r);
+    if (r->err) return;
+    if (window == g_net.window_id && prop >= 0 && prop < 16) g_net.window_props[prop] = value;
+    if (g_net_hooks.window_property) g_net_hooks.window_property(g, window, prop, value);
+}
+
+static void handle_confirm_transaction(PRead *r) {
+    int window = pr_u8(r), action = pr_i16(r), accepted = pr_bool(r);
+    if (!r->err && !accepted && (window == 0 || window == g_net.window_id)) net_send_confirm_transaction(window, action, 1);
+}
+
+static void handle_update_health(Game *g, PRead *r) {
+    Player *p = g->player;
+    float health = pr_f32(r);
+    int food = pr_varint(r);
+    float sat = pr_f32(r);
+    if (r->err) return;
+    /* EntityPlayerSP.setPlayerSPHealth (EntityLivingBase.setHealth clamps to [0, max health]) */
+    float max = (float)entity_attribute(&p->e, ATTR_MAX_HEALTH);
+    if (!g_net.valid_health) {
+        p->e.health = health < 0.0f ? 0.0f : health > max ? max : health;
+        g_net.valid_health = 1;
+    } else {
+        float f = p->e.health - health;
+        if (f <= 0.0f) {
+            p->e.health = health < 0.0f ? 0.0f : health > max ? max : health;
+            if (f < 0.0f) p->e.hurtResistantTime = 20 / 2;              /* maxHurtResistantTime / 2 */
+        } else {
+            entity_net_set_last_damage(&p->e, f);
+            p->e.hurtResistantTime = 20;
+            if (!p->e.invulnerable) {                                   /* damageEntity(GENERIC, f) */
+                float nh = p->e.health - f;
+                p->e.health = nh < 0.0f ? 0.0f : nh > max ? max : nh;
+            }
+            p->e.maxHurtTime = 10;
+            p->e.hurtTime = p->e.maxHurtTime;
+            p->last_damage_ticks = 0;
+        }
+    }
+    p->food.food_level = food;
+    p->food.saturation = sat;
+    if (health <= 0.0f) p->dead = 1;
+}
+
+static void handle_set_experience(Game *g, PRead *r) {
+    Player *p = g->player;
+    float bar = pr_f32(r);
+    int level = pr_varint(r), total = pr_varint(r);
+    if (r->err) return;
+    p->xp = bar; p->xp_level = level; p->xp_total = total;
+}
+
+static void handle_effect(Game *g, PRead *r) {
+    World *w = g->world;
+    Player *p = g->player;
+    int type = pr_i32(r);
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    int data = pr_i32(r);
+    int server_wide = pr_bool(r);
+    if (r->err) return;
+    if (type == 2001) data = fml_state_id_in(data);     /* [fgmisc] a block's state id, in the server's numbers */
+    else if (type == 1010) data = fml_item_in(data);    /* a record's item id */
+    if (!server_wide) { world_play_event(w, NULL, type, x, y, z, data); return; }
+    /* World.playBroadcastSound -> RenderGlobal.broadcastSound: heard at full volume from 2 blocks towards the source */
+    if (!p || (type != 1023 && type != 1028 && type != 1038)) return;
+    double dx = x - p->e.posX, dy = y - p->e.posY, dz = z - p->e.posZ, d = sqrt(dx * dx + dy * dy + dz * dz);
+    double sx = p->e.posX, sy = p->e.posY, sz = p->e.posZ;
+    if (d > 0.0) { sx += dx / d * 2.0; sy += dy / d * 2.0; sz += dz / d * 2.0; }
+    world_play_sound(w, NULL, sx, sy, sz, type == 1023 ? "entity.wither.spawn" : type == 1038 ? "block.end_portal.spawn" : "entity.enderdragon.death",
+                     SC_HOSTILE, type == 1028 ? 5.0f : 1.0f, 1.0f);
+}
+
+static void handle_sound_effect(Game *g, PRead *r) {
+    World *w = g->world;
+    int sid = pr_varint(r), cat = pr_varint(r);
+    int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+    float vol = pr_f32(r), pitch = pr_f32(r);
+    const char *name = net_sound_name(sid);
+    if (!r->err && name) world_play_sound(w, NULL, x / 8.0, y / 8.0, z / 8.0, name, cat, vol, pitch);
+}
+
+static void handle_custom_sound(Game *g, PRead *r) {
+    World *w = g->world;
+    char name[257];
+    pr_string(r, name, sizeof name, 256);
+    int cat = pr_varint(r);
+    int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+    float vol = pr_f32(r), pitch = pr_f32(r);
+    const char *n = strncmp(name, "minecraft:", 10) ? name : name + 10;
+    if (!r->err) world_play_sound(w, NULL, x / 8.0, y / 8.0, z / 8.0, n, cat, vol, pitch);
+}
+
+static void handle_block_action(Game *g, PRead *r) {
+    World *w = g->world;
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    int a = pr_u8(r), b = pr_u8(r);
+    int block = pr_varint(r) & 0xFFF;
+    if (!r->err && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
+        world_add_block_event(w, x, y, z, block_by_id(block), a, b);
+        /* TileEntityChest / TileEntityEnderChest / TileEntityShulkerBox.receiveClientEvent(1, numPlayersUsing):
+         * the lid the renderer animates follows the server's count, whoever opened it */
+        int lidded = block == 54 || block == 146 || block == 130 || (block >= 219 && block <= 234);
+        if (a == 1 && lidded && BS_ID(world_get_state(w, x, y, z)) == block) render_tile_set_chest_open(x, y, z, b > 0);
+    }
+}
+
+static void handle_block_break_anim(Game *g, PRead *r) {
+    int breaker = pr_varint(r);
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    int progress = pr_u8(r);          /* readUnsignedByte: -1 arrives as 255, which removes the entry */
+    if (!r->err && g_net_hooks.block_break_progress) g_net_hooks.block_break_progress(g, breaker, x, y, z, progress);
+}
+
+static void handle_update_tile_entity(Game *g, PRead *r) {
+    World *w = g->world;
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    int action = pr_u8(r);
+    Nbt *t = pr_nbt(r);
+    if (!r->err && t && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
+        update_tile_entity(w, action, t, x, y, z);
+        world_mark_render_dirty(w, x, y, z, x, y, z);
+        /* handleUpdateTileEntity: a command block's data arriving refreshes the GuiCommandBlock open on it */
+        if (action == 2 && g_net_hooks.command_block_updated) g_net_hooks.command_block_updated(g, x, y, z);
+    }
+    nbt_free(t);
+}
+
+static void handle_sign_editor_open(Game *g, PRead *r) {
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    if (!r->err && g_net_hooks.open_sign_editor) g_net_hooks.open_sign_editor(g, x, y, z);
+}
+
+static void handle_combat_event(Game *g, PRead *r) {
+    Player *p = g->player;
+    int ev = pr_varint(r);
+    if (ev == 1) {                     /* END_COMBAT: the duration and the attacker's id (Twitch metadata) */
+        pr_varint(r);
+        pr_i32(r);
+    } else if (ev == 2) {
+        int player_id = pr_varint(r);
+        pr_i32(r);
+        char *json = pr_string_alloc(r, 32767);
+        char *msg = net_text_format_json(json);
+        if (!r->err && p && player_id == p->e.id) {
+            p->dead = 1;
+            if (g_net_hooks.game_over) g_net_hooks.game_over(g, msg);
+        }
+        free(msg); free(json);
+    }
+}
+
+static void handle_server_difficulty(Game *g, PRead *r) {
+    World *w = g->world;
+    /* handleServerDifficulty: the difficulty and its lock into the WorldClient's WorldInfo */
+    int d = pr_u8(r);
+    int locked = pr_bool(r);
+    if (r->err) return;
+    g_net.difficulty = d;
+    if (w) { w->info.difficulty = d; w->info.difficulty_locked = locked; }
+}
+
+static void handle_player_list_header_footer(PRead *r) {
+    char *h = pr_string_alloc(r, 32767), *f = pr_string_alloc(r, 32767);
+    char *hs = net_text_format_json(h), *fs = net_text_format_json(f);
+    snprintf(g_net.tab_header, sizeof g_net.tab_header, "%s", hs);
+    snprintf(g_net.tab_footer, sizeof g_net.tab_footer, "%s", fs);
+    free(h); free(f); free(hs); free(fs);
+}
+
+static void handle_world_border(Game *g, PRead *r) {
+    World *w = g->world;
+    /* NetHandlerPlayClient.handleWorldBorder: SPacketWorldBorder.apply to this WorldClient's own border (the
+     * Nether's divides the centre it is given by 8, whichever border it came from) */
+    WorldBorder *wb = world_border(w);
+    int action = pr_varint(r);
+    if (action == 0) {                                   /* SET_SIZE */
+        double size = pr_f64(r);
+        if (!r->err) wb_set_transition(wb, size);
+    } else if (action == 1) {                            /* LERP_SIZE */
+        double from = pr_f64(r), to = pr_f64(r);
+        int64_t ms = pr_varlong(r);
+        if (!r->err) wb_set_transition_lerp(wb, from, to, ms);
+    } else if (action == 2) {                            /* SET_CENTER */
+        double cx = pr_f64(r), cz = pr_f64(r);
+        if (!r->err) wb_set_center(wb, cx, cz);
+    } else if (action == 3) {                            /* INITIALIZE */
+        double cx = pr_f64(r), cz = pr_f64(r), diameter = pr_f64(r), target = pr_f64(r);
+        int64_t ms = pr_varlong(r);
+        int size = pr_varint(r), warn_distance = pr_varint(r), warn_time = pr_varint(r);
+        if (r->err) return;
+        wb_set_center(wb, cx, cz);
+        if (ms > 0) wb_set_transition_lerp(wb, diameter, target, ms);
+        else wb_set_transition(wb, target);
+        wb->world_size = size;
+        wb_set_warning_distance(wb, warn_distance);
+        wb_set_warning_time(wb, warn_time);
+    } else if (action == 4) {                            /* SET_WARNING_TIME */
+        int v = pr_varint(r);
+        if (!r->err) wb_set_warning_time(wb, v);
+    } else if (action == 5) {                            /* SET_WARNING_BLOCKS */
+        int v = pr_varint(r);
+        if (!r->err) wb_set_warning_distance(wb, v);
+    }
+}
+
+static void handle_resource_pack_send(Game *g, PRead *r) {
+    char url[1024], hash[64];
+    pr_string(r, url, sizeof url, 32767);
+    pr_string(r, hash, sizeof hash, 40);
+    if (!r->err) handle_resource_pack(g, url, hash);
+}
+
+static void handle_tab_complete(Game *g, PRead *r) {
+    int n = pr_varint(r);
+    g_net.completion_count = 0;
+    for (int i = 0; i < n && !r->err; i++) {
+        char s[128];
+        pr_string(r, s, sizeof s, 32767);
+        if (!r->err && g_net.completion_count < NET_MAX_COMPLETIONS)
+            snprintf(g_net.completions[g_net.completion_count++], sizeof g_net.completions[0], "%s", s);
+    }
+    g_net.completion_serial++;
+    if (g_net_hooks.tab_complete) g_net_hooks.tab_complete(g);
+}
+
+static void handle_statistics(Game *g, PRead *r) {
+    int n = pr_varint(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        char name[160];
+        pr_string(r, name, sizeof name, 32767);
+        int value = pr_varint(r);
+        if (r->err) break;
+        stat_set(name, value);
+        g_net.statistics_received++;
+    }
+    if (g_net_hooks.stats_updated) g_net_hooks.stats_updated(g);   /* IProgressMeter.onStatsUpdated */
+}
+
+static void handle_select_advancement_tab(PRead *r) {
+    g_net.selected_advancement_tab[0] = 0;
+    if (pr_bool(r)) pr_string(r, g_net.selected_advancement_tab, sizeof g_net.selected_advancement_tab, 32767);
+}
+
+static void handle_camera(Game *g, PRead *r) {
+    /* handleCamera: setRenderViewEntity(packet.getEntity(world)) - an id this client has no entity for is
+     * ignored, and the camera stays where it was */
+    int eid = pr_varint(r);
+    if (!r->err && net_entity(g, eid)) g_net.camera_entity_id = eid;
+}
+
+static void handle_cooldown(Game *g, PRead *r) {
+    Player *p = g->player;
+    int item = pr_varint(r), ticks = pr_varint(r);
+    if (r->err) return;
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (g_net.cooldowns[i].item == item) { slot = i; break; }
+        if (slot < 0 && g_net.cooldowns[i].ticks == 0) slot = i;
+    }
+    if (slot >= 0) { g_net.cooldowns[slot].item = item; g_net.cooldowns[slot].ticks = ticks; }
+    /* handleCooldown: the player's CooldownTracker (item bar sweep, ender pearl / chorus fruit / shield lockout) */
+    if (p) { if (ticks == 0) player_cooldown_remove(&p->e, item); else player_cooldown_set(&p->e, item, ticks); }
+}
+
+static void handle_set_passengers(Game *g, PRead *r) {
+    World *w = g->world;
+    Player *p = g->player;
+    int vehicle_id = pr_varint(r);
+    int n = pr_varint(r);
+    Entity *vehicle = world_entity_by_id(w, vehicle_id);
+    if (p && vehicle_id == p->e.id) vehicle = &p->e;
+    if (n < 0 || n > 32767) return;
+    int *ids = xmalloc(sizeof(int) * (size_t)(n + 1));   /* every passenger the packet lists */
+    for (int i = 0; i < n && !r->err; i++) ids[i] = pr_varint(r);
+    if (r->err || !vehicle) { free(ids); return; }
+    /* SPacketSetPassengers: passengers not listed any more dismount, the listed ones start riding */
+    for (int i = vehicle->passenger_count - 1; i >= 0; i--) {
+        Entity *pe = vehicle->passengers[i];
+        int keep = 0;
+        for (int k = 0; k < n; k++) if (pe && pe->id == ids[k]) keep = 1;
+        if (!keep && pe) entity_dismount(pe);
+    }
+    for (int k = 0; k < n; k++) {
+        Entity *pe = world_entity_by_id(w, ids[k]);
+        if (p && ids[k] == p->e.id) pe = &p->e;
+        if (pe && pe->riding != vehicle) entity_start_riding(pe, vehicle, 1);
+    }
+    free(ids);
+}
+
+static void handle_entity_attach(Game *g, PRead *r) {
+    World *w = g->world;
+    Player *p = g->player;
+    /* SPacketEntityAttach is only used for leads in 1.12 (vehicles go through SPacketSetPassengers) */
+    int eid = pr_i32(r), holder = pr_i32(r);
+    if (r->err) return;
+    Entity *e = world_entity_by_id(w, eid);
+    if (!e) return;
+    Entity *h = holder >= 0 ? world_entity_by_id(w, holder) : NULL;
+    if (p && holder == p->e.id) h = &p->e;
+    entity_set_int(e, "leash.leashed", h != NULL);
+    entity_set_int(e, "leash.holder_id", h ? holder : 0);
+    entity_set_int(e, "leash.knot", h && h->kind == ENT_HANGING);
+}
+
+static void handle_entity_effect(Game *g, PRead *r) {
+    int eid = pr_varint(r);
+    int potion = pr_i8(r), amplifier = pr_i8(r);
+    int duration = pr_varint(r);
+    int flags = pr_i8(r);
+    if (r->err) return;
+    if (entity_net_add_effect(net_entity(g, eid), potion, amplifier, duration, flags)) g_net.effects_received++;
+}
+
+static void handle_remove_entity_effect(Game *g, PRead *r) {
+    int eid = pr_varint(r);
+    int potion = pr_u8(r);
+    if (!r->err) entity_net_remove_effect(net_entity(g, eid), potion);
+}
+
+static void handle_entity_properties(Game *g, PRead *r) {
+    Entity *e = net_entity(g, pr_varint(r));
+    int32_t n = pr_i32(r);
+    for (int32_t i = 0; i < n && !r->err; i++) {
+        char name[257];
+        pr_string(r, name, sizeof name, 64);
+        double base = pr_f64(r);
+        int mods = pr_varint(r);
+        int attr = r->err ? -1 : entity_net_attribute_begin(e, name, base);
+        for (int k = 0; k < mods && !r->err; k++) {
+            uint8_t u[16];
+            pr_uuid(r, u);
+            double amount = pr_f64(r);
+            int op = pr_i8(r);
+            int64_t most = 0, least = 0;
+            for (int j = 0; j < 8; j++) { most = (int64_t)(((uint64_t)most << 8) | u[j]); least = (int64_t)(((uint64_t)least << 8) | u[8 + j]); }
+            if (!r->err && attr >= 0) entity_net_attribute_modifier(e, attr, most, least, amount, op);
+        }
+        if (attr >= 0) g_net.attributes_received++;
+    }
+}
+
+static void handle_move_vehicle(Game *g, PRead *r) {
+    Player *p = g->player;
+    double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+    float yaw = pr_f32(r), pitch = pr_f32(r);
+    Entity *v = r->err || !p ? NULL : entity_net_steered_vehicle(&p->e);
+    if (!v) return;
+    entity_net_set_position_and_rotation(v, x, y, z, yaw, pitch);
+    net_send_vehicle_move(v->posX, v->posY, v->posZ, v->rotationYaw, v->rotationPitch);
+    g_net.vehicle_moves++;
+}
+
+static void handle_place_ghost_recipe(Game *g, PRead *r) {
+    /* handlePlaceGhostRecipe: only for the open container (window id), shown by its GuiRecipeBook */
+    int window = pr_i8(r);
+    int recipe = pr_varint(r);
+    if (!r->err && window == g_net.window_id && recipe >= 11 && g_net_hooks.place_ghost_recipe)
+        g_net_hooks.place_ghost_recipe(g, recipe - 11);
+    g_net.ghost_recipes++;
+}
+
+static void handle_recipe_book(PRead *r) {
+    /* handleRecipeBook: settings, then REMOVE / INIT / ADD of CraftingManager.REGISTRY ids */
+    int state = pr_varint(r);
+    int gui_open = pr_bool(r), filtering = pr_bool(r);
+    int n = pr_varint(r);
+    if (r->err || n < 0 || n > 65536) return;
+    int *ids = xmalloc(sizeof(int) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) ids[i] = pr_varint(r);
+    int m = 0, *shown = NULL;
+    if (state == 0) {
+        m = pr_varint(r);
+        if (m < 0 || m > 65536) m = 0;
+        shown = xmalloc(sizeof(int) * (size_t)(m + 1));
+        for (int i = 0; i < m; i++) shown[i] = pr_varint(r);
+    }
+    if (!r->err && state >= 0 && state <= 2) adv_recipe_book_apply(state, gui_open, filtering, ids, n, shown, m);
+    g_net.recipe_book_packets++;
+    free(ids);
+    free(shown);
+}
+
+static void handle_use_bed(Game *g, PRead *r) {
+    World *w = g->world;
+    Player *p = g->player;
+    int eid = pr_varint(r);
+    int x, y, z;
+    pr_position(r, &x, &y, &z);
+    if (!r->err && p && eid == p->e.id) {
+        /* EntityPlayer.trySleep on the client's own player: out of any vehicle, shrunk, into the bed */
+        if (p->e.riding) entity_dismount(&p->e);
+        entity_set_size(&p->e, 0.2f, 0.2f);
+        BState bs = world_get_state(w, x, y, z);
+        double fx = 0.5, fz = 0.5;
+        if (world_get_chunk_if_loaded(w, x >> 4, z >> 4) && BS_ID(bs) == 26) {
+            Facing f = (Facing)(bs_get(bs, &PROP_HFACING) + 2);
+            fx = (double)(0.5f + (float)FACE_DX[f] * 0.4f);
+            fz = (double)(0.5f + (float)FACE_DZ[f] * 0.4f);
+        }
+        entity_set_position(&p->e, (double)((float)x + (float)fx), (double)((float)y + 0.6875f), (double)((float)z + (float)fz));
+        p->e.motionX = p->e.motionY = p->e.motionZ = 0.0;
+        p->sleeping = 1; p->bed_x = x; p->bed_y = y; p->bed_z = z; p->sleep_timer = 0;
+    }
+    else if (!r->err) {
+        /* handleUseBed -> EntityPlayer.trySleep on another player's client copy: shrunk to 0.2, put in the bed
+         * (0.4 towards the head end when the bed is loaded), lying until SPacketAnimation 2 wakes it */
+        Entity *o = world_entity_by_id(w, eid);
+        ProfileName *pn = o && o->kind == ENT_PLAYER ? profile_of(eid) : NULL;
+        if (pn) {
+            if (o->riding) entity_dismount(o);
+            entity_set_size(o, 0.2f, 0.2f);
+            BState bs = world_get_state(w, x, y, z);
+            int loaded = world_get_chunk_if_loaded(w, x >> 4, z >> 4) != NULL;
+            double fx = 0.5, fz = 0.5;
+            if (loaded && BS_ID(bs) == 26) {
+                Facing f = (Facing)(bs_get(bs, &PROP_HFACING) + 2);
+                fx = (double)(0.5f + (float)FACE_DX[f] * 0.4f);
+                fz = (double)(0.5f + (float)FACE_DZ[f] * 0.4f);
+            }
+            entity_set_position(o, (double)((float)x + (float)fx), (double)((float)y + 0.6875f), (double)((float)z + (float)fz));
+            o->motionX = o->motionY = o->motionZ = 0.0;
+            pn->sleeping = 1;
+            pn->bed_x = x; pn->bed_y = y; pn->bed_z = z;
+        }
+    }
+}
+
+static void handle_animation(Game *g, PRead *r) {
+    Player *p = g->player;
+    int eid = pr_varint(r);
+    int anim = pr_u8(r);
+    if (!r->err && p && eid == p->e.id && anim == 2 && p->sleeping) {
+        /* EntityPlayer.wakeUpPlayer(false, false, false): full size, out at the bed's safe exit, and the
+         * sleep timer at 100 so the dark overlay fades out over the next ten ticks */
+        player_wake_up_ex(p, 0, 0);
+    }
+}
+
+static void handle_entity_status(Game *g, PRead *r) {
+    World *w = g->world;
+    Player *p = g->player;
+    int eid = pr_i32(r);
+    int op = pr_i8(r);
+    if (r->err || !p || eid != p->e.id) return;
+    /* EntityPlayerSP / EntityPlayer / EntityLivingBase.handleStatusUpdate for the local player */
+    if (op >= 24 && op <= 28) {
+        /* setPermissionLevel: canUseCommandBlock (creative + level 2) reads it through allow_commands */
+        g_net.permission_level = op - 24;
+        if (w) w->info.allow_commands = g_net.permission_level >= 2;
+    } else if (op == 22 || op == 23) {
+        g_net.reduced_debug = op == 22;                            /* reducedDebugInfo gamerule */
+    } else if (op == 9) {
+        player_item_use_finished(p);                               /* onItemUseFinish */
+    } else if (op == 35) {
+        world_set_entity_state(&p->e, 35);                         /* totem: emitter, sound, item activation */
+    } else if (!entity_net_living_status(&p->e, op)) {
+        world_set_entity_state(&p->e, op);
+    }
+}
+
+/* NetHandlerPlayClient's dispatch: one handle_<packet> per packet (above, and the longer ones earlier in the file).
+ * A switch, not a table of function pointers: the handlers are static and inline into it. */
+static void handle_play(Game *g, int id, PRead *r) {
+    World *w = g->world;
     if (!w && id != SP_JOIN_GAME && id != SP_DISCONNECT && id != SP_KEEP_ALIVE && id != SP_CUSTOM_PAYLOAD &&
         id != SP_PLAYER_LIST_ITEM && id != SP_SERVER_DIFFICULTY && id != SP_PLAYER_LIST_HEADER_FOOTER && id != SP_BOSS_BAR &&
         id != SP_CHAT && id != SP_SCOREBOARD_OBJECTIVE && id != SP_UPDATE_SCORE && id != SP_DISPLAY_OBJECTIVE &&
@@ -2605,602 +3269,70 @@ static void handle_play(Game *g, int id, PRead *r) {
 #endif
     switch (id) {
     case SP_JOIN_GAME: handle_join_game(g, r); break;
-    case SP_KEEP_ALIVE: {
-        int64_t k = pr_i64(r);
-        Buf b = {0};
-        pw_i64(&b, k);
-        send_packet(CP_KEEP_ALIVE, &b);
-        g_net.keep_alives_answered++;
-        break;
-    }
-    case SP_DISCONNECT: {
-        char *json = pr_string_alloc(r, 32767);
-        disconnect_json(g, json);
-        free(json);
-        break;
-    }
+    case SP_KEEP_ALIVE: handle_keep_alive(r); break;
+    case SP_DISCONNECT: handle_disconnect(g, r); break;
     case SP_CHUNK_DATA: handle_chunk_data(g, r); break;
-    case SP_UNLOAD_CHUNK: {
-        int cx = pr_i32(r), cz = pr_i32(r);
-        if (r->err) break;
-        Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
-        if (c) {
-            c->is_modified = 0;
-            world_mark_render_dirty(w, cx * 16, 0, cz * 16, cx * 16 + 15, 255, cz * 16 + 15);
-            world_unload_chunk(w, cx, cz);
-        }
-        break;
-    }
-    case SP_BLOCK_CHANGE: {
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        int32_t st = pr_varint(r);
-        if (!r->err) set_block_remote(w, x, y, z, st);
-        break;
-    }
-    case SP_MULTI_BLOCK_CHANGE: {
-        int cx = pr_i32(r), cz = pr_i32(r);
-        int n = pr_varint(r);
-        for (int i = 0; i < n && !r->err; i++) {
-            int h = pr_u8(r), yy = pr_u8(r);
-            int32_t st = pr_varint(r);
-            if (r->err) break;
-            set_block_remote(w, cx * 16 + ((h >> 4) & 15), yy, cz * 16 + (h & 15), st);
-        }
-        break;
-    }
-    case SP_SPAWN_POSITION: {
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        if (r->err) break;
-        p->spawn_x = x; p->spawn_y = y; p->spawn_z = z;
-        p->has_spawn = 1;
-        p->spawn_forced = 1;
-        w->info.spawn_x = x; w->info.spawn_y = y; w->info.spawn_z = z;
-        break;
-    }
-    case SP_TIME_UPDATE: {
-        int64_t total = pr_i64(r), time = pr_i64(r);
-        if (r->err) break;
-        w->info.total_time = total;
-        /* WorldClient.setWorldTime: negative time = doDaylightCycle false */
-        if (time < 0) { w->info.world_time = -time; g_net.daylight_cycle = 0; }
-        else { w->info.world_time = time; g_net.daylight_cycle = 1; }
-        break;
-    }
+    case SP_UNLOAD_CHUNK: handle_unload_chunk(g, r); break;
+    case SP_BLOCK_CHANGE: handle_block_change(g, r); break;
+    case SP_MULTI_BLOCK_CHANGE: handle_multi_block_change(g, r); break;
+    case SP_SPAWN_POSITION: handle_spawn_position(g, r); break;
+    case SP_TIME_UPDATE: handle_time_update(g, r); break;
     case SP_PLAYER_POS_LOOK: handle_player_pos_look(g, r); break;
-    case SP_PLAYER_ABILITIES: {
-        int flags = pr_i8(r);
-        float fly = pr_f32(r), walk = pr_f32(r);
-        if (r->err) break;
-        p->disable_damage = (flags & 1) != 0;
-        p->is_flying = (flags & 2) != 0;
-        g_net.server_flying = p->is_flying;
-        p->allow_flying = (flags & 4) != 0;
-        p->is_creative = (flags & 8) != 0;
-        p->fly_speed = fly;
-        p->walk_speed = walk;
-        break;
-    }
-    case SP_HELD_ITEM_CHANGE: {
-        int slot = pr_i8(r);
-        if (!r->err && slot >= 0 && slot < 9) p->current_item = slot;
-        break;
-    }
-    case SP_SET_SLOT: {
-        int window = pr_i8(r);
-        int slot = pr_i16(r);
-        ItemStack st = pr_slot(r);
-        if (r->err) { stack_free(&st); break; }
-        tutorial_handle_set_slot(&st);   /* [gui] NetHandlerPlayClient.handleSetSlot: Tutorial.handleSetSlot first */
-        if (window == -1) set_stack(&p->cursor, st);
-        else if (window == -2) {
-            ItemStack *dst = slot >= 0 && slot < INV_MAIN ? &p->main[slot] : slot >= 36 && slot < 40 ? &p->armor[slot - 36] : slot == 40 ? &p->offhand : NULL;
-            if (dst) set_stack(dst, st); else stack_free(&st);
-        } else {
-            if (window == 0 && slot >= 36 && slot < 45 && !stack_empty(&st)) {
-                /* handleSetSlot: a hotbar stack that appeared or grew bobs for 5 frames (pick-up animation) */
-                const ItemStack *old = &p->main[slot - 36];
-                if (stack_empty(old) || old->count < st.count) st.animations_to_go = 5;
-            }
-            window_set(p, window, slot, st);
-        }
-        if (g_net_hooks.window_items_changed) g_net_hooks.window_items_changed(g, window);
-        break;
-    }
-    case SP_WINDOW_ITEMS: {
-        int window = pr_u8(r);
-        int n = pr_i16(r);
-        for (int i = 0; i < n && !r->err; i++) {
-            ItemStack st = pr_slot(r);
-            if (r->err) { stack_free(&st); break; }
-            window_set(p, window, i, st);
-        }
-        if (window != 0 && window == g_net.window_id && n <= NET_MAX_WINDOW_SLOTS) g_net.window_item_count = n;
-        if (g_net_hooks.window_items_changed) g_net_hooks.window_items_changed(g, window);
-        break;
-    }
-    case SP_OPEN_WINDOW: {
-        int window = pr_u8(r);
-        char type[64];
-        pr_string(r, type, sizeof type, 32);
-        char *json = pr_string_alloc(r, 32767);
-        int slots = pr_u8(r);
-        int entity = !strcmp(type, "EntityHorse") ? pr_i32(r) : 0;
-        char *title = net_text_format_json(json);
-        free(json);
-        if (!r->err) net_client_open_window(g, window, type, title, slots, entity);
-        free(title);
-        break;
-    }
-    case SP_CLOSE_WINDOW:
-        pr_u8(r);
-        clear_window();
-        if (p) stack_free(&p->cursor);   /* EntityPlayerSP.closeScreenAndDropStack: the cursor stack is discarded */
-        if (g_net_hooks.close_window) g_net_hooks.close_window(g);
-        break;
-    case SP_WINDOW_PROPERTY: {
-        int window = pr_u8(r), prop = pr_i16(r), value = pr_i16(r);
-        if (r->err) break;
-        if (window == g_net.window_id && prop >= 0 && prop < 16) g_net.window_props[prop] = value;
-        if (g_net_hooks.window_property) g_net_hooks.window_property(g, window, prop, value);
-        break;
-    }
-    case SP_CONFIRM_TRANSACTION: {
-        int window = pr_u8(r), action = pr_i16(r), accepted = pr_bool(r);
-        if (!r->err && !accepted && (window == 0 || window == g_net.window_id)) net_send_confirm_transaction(window, action, 1);
-        break;
-    }
-    case SP_UPDATE_HEALTH: {
-        float health = pr_f32(r);
-        int food = pr_varint(r);
-        float sat = pr_f32(r);
-        if (r->err) break;
-        /* EntityPlayerSP.setPlayerSPHealth (EntityLivingBase.setHealth clamps to [0, max health]) */
-        float max = (float)entity_attribute(&p->e, ATTR_MAX_HEALTH);
-        if (!g_net.valid_health) {
-            p->e.health = health < 0.0f ? 0.0f : health > max ? max : health;
-            g_net.valid_health = 1;
-        } else {
-            float f = p->e.health - health;
-            if (f <= 0.0f) {
-                p->e.health = health < 0.0f ? 0.0f : health > max ? max : health;
-                if (f < 0.0f) p->e.hurtResistantTime = 20 / 2;              /* maxHurtResistantTime / 2 */
-            } else {
-                entity_net_set_last_damage(&p->e, f);
-                p->e.hurtResistantTime = 20;
-                if (!p->e.invulnerable) {                                   /* damageEntity(GENERIC, f) */
-                    float nh = p->e.health - f;
-                    p->e.health = nh < 0.0f ? 0.0f : nh > max ? max : nh;
-                }
-                p->e.maxHurtTime = 10;
-                p->e.hurtTime = p->e.maxHurtTime;
-                p->last_damage_ticks = 0;
-            }
-        }
-        p->food.food_level = food;
-        p->food.saturation = sat;
-        if (health <= 0.0f) p->dead = 1;
-        break;
-    }
-    case SP_SET_EXPERIENCE: {
-        float bar = pr_f32(r);
-        int level = pr_varint(r), total = pr_varint(r);
-        if (r->err) break;
-        p->xp = bar; p->xp_level = level; p->xp_total = total;
-        break;
-    }
+    case SP_PLAYER_ABILITIES: handle_player_abilities(g, r); break;
+    case SP_HELD_ITEM_CHANGE: handle_held_item_change(g, r); break;
+    case SP_SET_SLOT: handle_set_slot(g, r); break;
+    case SP_WINDOW_ITEMS: handle_window_items(g, r); break;
+    case SP_OPEN_WINDOW: handle_open_window(g, r); break;
+    case SP_CLOSE_WINDOW: handle_close_window(g, r); break;
+    case SP_WINDOW_PROPERTY: handle_window_property(g, r); break;
+    case SP_CONFIRM_TRANSACTION: handle_confirm_transaction(r); break;
+    case SP_UPDATE_HEALTH: handle_update_health(g, r); break;
+    case SP_SET_EXPERIENCE: handle_set_experience(g, r); break;
     case SP_CHAT: handle_chat(g, r); break;
     case SP_EXPLOSION: handle_explosion(g, r); break;
-    case SP_EFFECT: {
-        int type = pr_i32(r);
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        int data = pr_i32(r);
-        int server_wide = pr_bool(r);
-        if (r->err) break;
-        if (type == 2001) data = fml_state_id_in(data);     /* [fgmisc] a block's state id, in the server's numbers */
-        else if (type == 1010) data = fml_item_in(data);    /* a record's item id */
-        if (!server_wide) { world_play_event(w, NULL, type, x, y, z, data); break; }
-        /* World.playBroadcastSound -> RenderGlobal.broadcastSound: heard at full volume from 2 blocks towards the source */
-        if (!p || (type != 1023 && type != 1028 && type != 1038)) break;
-        double dx = x - p->e.posX, dy = y - p->e.posY, dz = z - p->e.posZ, d = sqrt(dx * dx + dy * dy + dz * dz);
-        double sx = p->e.posX, sy = p->e.posY, sz = p->e.posZ;
-        if (d > 0.0) { sx += dx / d * 2.0; sy += dy / d * 2.0; sz += dz / d * 2.0; }
-        world_play_sound(w, NULL, sx, sy, sz, type == 1023 ? "entity.wither.spawn" : type == 1038 ? "block.end_portal.spawn" : "entity.enderdragon.death",
-                         SC_HOSTILE, type == 1028 ? 5.0f : 1.0f, 1.0f);
-        break;
-    }
-    case SP_SOUND_EFFECT: {
-        int sid = pr_varint(r), cat = pr_varint(r);
-        int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
-        float vol = pr_f32(r), pitch = pr_f32(r);
-        const char *name = net_sound_name(sid);
-        if (!r->err && name) world_play_sound(w, NULL, x / 8.0, y / 8.0, z / 8.0, name, cat, vol, pitch);
-        break;
-    }
-    case SP_CUSTOM_SOUND: {
-        char name[257];
-        pr_string(r, name, sizeof name, 256);
-        int cat = pr_varint(r);
-        int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
-        float vol = pr_f32(r), pitch = pr_f32(r);
-        const char *n = strncmp(name, "minecraft:", 10) ? name : name + 10;
-        if (!r->err) world_play_sound(w, NULL, x / 8.0, y / 8.0, z / 8.0, n, cat, vol, pitch);
-        break;
-    }
+    case SP_EFFECT: handle_effect(g, r); break;
+    case SP_SOUND_EFFECT: handle_sound_effect(g, r); break;
+    case SP_CUSTOM_SOUND: handle_custom_sound(g, r); break;
     case SP_PARTICLES: handle_particles(g, r); break;
     case SP_CHANGE_GAME_STATE: handle_change_game_state(g, r); break;
     case SP_RESPAWN: handle_respawn(g, r); break;
-    case SP_BLOCK_ACTION: {
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        int a = pr_u8(r), b = pr_u8(r);
-        int block = pr_varint(r) & 0xFFF;
-        if (!r->err && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
-            world_add_block_event(w, x, y, z, block_by_id(block), a, b);
-            /* TileEntityChest / TileEntityEnderChest / TileEntityShulkerBox.receiveClientEvent(1, numPlayersUsing):
-             * the lid the renderer animates follows the server's count, whoever opened it */
-            int lidded = block == 54 || block == 146 || block == 130 || (block >= 219 && block <= 234);
-            if (a == 1 && lidded && BS_ID(world_get_state(w, x, y, z)) == block) render_tile_set_chest_open(x, y, z, b > 0);
-        }
-        break;
-    }
-    case SP_BLOCK_BREAK_ANIM: {
-        int breaker = pr_varint(r);
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        int progress = pr_u8(r);          /* readUnsignedByte: -1 arrives as 255, which removes the entry */
-        if (!r->err && g_net_hooks.block_break_progress) g_net_hooks.block_break_progress(g, breaker, x, y, z, progress);
-        break;
-    }
-    case SP_UPDATE_TILE_ENTITY: {
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        int action = pr_u8(r);
-        Nbt *t = pr_nbt(r);
-        if (!r->err && t && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
-            update_tile_entity(w, action, t, x, y, z);
-            world_mark_render_dirty(w, x, y, z, x, y, z);
-            /* handleUpdateTileEntity: a command block's data arriving refreshes the GuiCommandBlock open on it */
-            if (action == 2 && g_net_hooks.command_block_updated) g_net_hooks.command_block_updated(g, x, y, z);
-        }
-        nbt_free(t);
-        break;
-    }
-    case SP_SIGN_EDITOR_OPEN: {
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        if (!r->err && g_net_hooks.open_sign_editor) g_net_hooks.open_sign_editor(g, x, y, z);
-        break;
-    }
-    case SP_COMBAT_EVENT: {
-        int ev = pr_varint(r);
-        if (ev == 1) {                     /* END_COMBAT: the duration and the attacker's id (Twitch metadata) */
-            pr_varint(r);
-            pr_i32(r);
-        } else if (ev == 2) {
-            int player_id = pr_varint(r);
-            pr_i32(r);
-            char *json = pr_string_alloc(r, 32767);
-            char *msg = net_text_format_json(json);
-            if (!r->err && p && player_id == p->e.id) {
-                p->dead = 1;
-                if (g_net_hooks.game_over) g_net_hooks.game_over(g, msg);
-            }
-            free(msg); free(json);
-        }
-        break;
-    }
-    case SP_SERVER_DIFFICULTY: {
-        /* handleServerDifficulty: the difficulty and its lock into the WorldClient's WorldInfo */
-        int d = pr_u8(r);
-        int locked = pr_bool(r);
-        if (r->err) break;
-        g_net.difficulty = d;
-        if (w) { w->info.difficulty = d; w->info.difficulty_locked = locked; }
-        break;
-    }
+    case SP_BLOCK_ACTION: handle_block_action(g, r); break;
+    case SP_BLOCK_BREAK_ANIM: handle_block_break_anim(g, r); break;
+    case SP_UPDATE_TILE_ENTITY: handle_update_tile_entity(g, r); break;
+    case SP_SIGN_EDITOR_OPEN: handle_sign_editor_open(g, r); break;
+    case SP_COMBAT_EVENT: handle_combat_event(g, r); break;
+    case SP_SERVER_DIFFICULTY: handle_server_difficulty(g, r); break;
     case SP_TITLE: handle_title(g, r); break;
-    case SP_PLAYER_LIST_HEADER_FOOTER: {
-        char *h = pr_string_alloc(r, 32767), *f = pr_string_alloc(r, 32767);
-        char *hs = net_text_format_json(h), *fs = net_text_format_json(f);
-        snprintf(g_net.tab_header, sizeof g_net.tab_header, "%s", hs);
-        snprintf(g_net.tab_footer, sizeof g_net.tab_footer, "%s", fs);
-        free(h); free(f); free(hs); free(fs);
-        break;
-    }
+    case SP_PLAYER_LIST_HEADER_FOOTER: handle_player_list_header_footer(r); break;
     case SP_PLAYER_LIST_ITEM: handle_player_list(r); break;
     case SP_BOSS_BAR: handle_boss_bar(r); break;
-    case SP_WORLD_BORDER: {
-        /* NetHandlerPlayClient.handleWorldBorder: SPacketWorldBorder.apply to this WorldClient's own border (the
-         * Nether's divides the centre it is given by 8, whichever border it came from) */
-        WorldBorder *wb = world_border(w);
-        int action = pr_varint(r);
-        if (action == 0) {                                   /* SET_SIZE */
-            double size = pr_f64(r);
-            if (!r->err) wb_set_transition(wb, size);
-        } else if (action == 1) {                            /* LERP_SIZE */
-            double from = pr_f64(r), to = pr_f64(r);
-            int64_t ms = pr_varlong(r);
-            if (!r->err) wb_set_transition_lerp(wb, from, to, ms);
-        } else if (action == 2) {                            /* SET_CENTER */
-            double cx = pr_f64(r), cz = pr_f64(r);
-            if (!r->err) wb_set_center(wb, cx, cz);
-        } else if (action == 3) {                            /* INITIALIZE */
-            double cx = pr_f64(r), cz = pr_f64(r), diameter = pr_f64(r), target = pr_f64(r);
-            int64_t ms = pr_varlong(r);
-            int size = pr_varint(r), warn_distance = pr_varint(r), warn_time = pr_varint(r);
-            if (r->err) break;
-            wb_set_center(wb, cx, cz);
-            if (ms > 0) wb_set_transition_lerp(wb, diameter, target, ms);
-            else wb_set_transition(wb, target);
-            wb->world_size = size;
-            wb_set_warning_distance(wb, warn_distance);
-            wb_set_warning_time(wb, warn_time);
-        } else if (action == 4) {                            /* SET_WARNING_TIME */
-            int v = pr_varint(r);
-            if (!r->err) wb_set_warning_time(wb, v);
-        } else if (action == 5) {                            /* SET_WARNING_BLOCKS */
-            int v = pr_varint(r);
-            if (!r->err) wb_set_warning_distance(wb, v);
-        }
-        break;
-    }
+    case SP_WORLD_BORDER: handle_world_border(g, r); break;
     case SP_CUSTOM_PAYLOAD: handle_custom_payload(g, r); break;
-    case SP_RESOURCE_PACK: {
-        char url[1024], hash[64];
-        pr_string(r, url, sizeof url, 32767);
-        pr_string(r, hash, sizeof hash, 40);
-        if (!r->err) handle_resource_pack(g, url, hash);
-        break;
-    }
+    case SP_RESOURCE_PACK: handle_resource_pack_send(g, r); break;
     case SP_SCOREBOARD_OBJECTIVE: handle_scoreboard_objective(r); break;
     case SP_UPDATE_SCORE: handle_update_score(r); break;
     case SP_DISPLAY_OBJECTIVE: handle_display_objective(r); break;
     case SP_TEAMS: handle_teams(r); break;
-    case SP_TAB_COMPLETE: {
-        int n = pr_varint(r);
-        g_net.completion_count = 0;
-        for (int i = 0; i < n && !r->err; i++) {
-            char s[128];
-            pr_string(r, s, sizeof s, 32767);
-            if (!r->err && g_net.completion_count < NET_MAX_COMPLETIONS)
-                snprintf(g_net.completions[g_net.completion_count++], sizeof g_net.completions[0], "%s", s);
-        }
-        g_net.completion_serial++;
-        if (g_net_hooks.tab_complete) g_net_hooks.tab_complete(g);
-        break;
-    }
-    case SP_STATISTICS: {
-        int n = pr_varint(r);
-        for (int i = 0; i < n && !r->err; i++) {
-            char name[160];
-            pr_string(r, name, sizeof name, 32767);
-            int value = pr_varint(r);
-            if (r->err) break;
-            stat_set(name, value);
-            g_net.statistics_received++;
-        }
-        if (g_net_hooks.stats_updated) g_net_hooks.stats_updated(g);   /* IProgressMeter.onStatsUpdated */
-        break;
-    }
+    case SP_TAB_COMPLETE: handle_tab_complete(g, r); break;
+    case SP_STATISTICS: handle_statistics(g, r); break;
     case SP_ADVANCEMENT_INFO: handle_advancement_info(g, r); break;
-    case SP_SELECT_ADVANCEMENT_TAB: {
-        g_net.selected_advancement_tab[0] = 0;
-        if (pr_bool(r)) pr_string(r, g_net.selected_advancement_tab, sizeof g_net.selected_advancement_tab, 32767);
-        break;
-    }
+    case SP_SELECT_ADVANCEMENT_TAB: handle_select_advancement_tab(r); break;
     case SP_MAP: handle_map(g, r); break;
-    case SP_CAMERA: {
-        /* handleCamera: setRenderViewEntity(packet.getEntity(world)) - an id this client has no entity for is
-         * ignored, and the camera stays where it was */
-        int eid = pr_varint(r);
-        if (!r->err && net_entity(g, eid)) g_net.camera_entity_id = eid;
-        break;
-    }
-    case SP_COOLDOWN: {
-        int item = pr_varint(r), ticks = pr_varint(r);
-        if (r->err) break;
-        int slot = -1;
-        for (int i = 0; i < 16; i++) {
-            if (g_net.cooldowns[i].item == item) { slot = i; break; }
-            if (slot < 0 && g_net.cooldowns[i].ticks == 0) slot = i;
-        }
-        if (slot >= 0) { g_net.cooldowns[slot].item = item; g_net.cooldowns[slot].ticks = ticks; }
-        /* handleCooldown: the player's CooldownTracker (item bar sweep, ender pearl / chorus fruit / shield lockout) */
-        if (p) { if (ticks == 0) player_cooldown_remove(&p->e, item); else player_cooldown_set(&p->e, item, ticks); }
-        break;
-    }
-    case SP_SET_PASSENGERS: {
-        int vehicle_id = pr_varint(r);
-        int n = pr_varint(r);
-        Entity *vehicle = world_entity_by_id(w, vehicle_id);
-        if (p && vehicle_id == p->e.id) vehicle = &p->e;
-        if (n < 0 || n > 32767) break;
-        int *ids = xmalloc(sizeof(int) * (size_t)(n + 1));   /* every passenger the packet lists */
-        for (int i = 0; i < n && !r->err; i++) ids[i] = pr_varint(r);
-        if (r->err || !vehicle) { free(ids); break; }
-        /* SPacketSetPassengers: passengers not listed any more dismount, the listed ones start riding */
-        for (int i = vehicle->passenger_count - 1; i >= 0; i--) {
-            Entity *pe = vehicle->passengers[i];
-            int keep = 0;
-            for (int k = 0; k < n; k++) if (pe && pe->id == ids[k]) keep = 1;
-            if (!keep && pe) entity_dismount(pe);
-        }
-        for (int k = 0; k < n; k++) {
-            Entity *pe = world_entity_by_id(w, ids[k]);
-            if (p && ids[k] == p->e.id) pe = &p->e;
-            if (pe && pe->riding != vehicle) entity_start_riding(pe, vehicle, 1);
-        }
-        free(ids);
-        break;
-    }
-    case SP_ENTITY_ATTACH: {
-        /* SPacketEntityAttach is only used for leads in 1.12 (vehicles go through SPacketSetPassengers) */
-        int eid = pr_i32(r), holder = pr_i32(r);
-        if (r->err) break;
-        Entity *e = world_entity_by_id(w, eid);
-        if (!e) break;
-        Entity *h = holder >= 0 ? world_entity_by_id(w, holder) : NULL;
-        if (p && holder == p->e.id) h = &p->e;
-        entity_set_int(e, "leash.leashed", h != NULL);
-        entity_set_int(e, "leash.holder_id", h ? holder : 0);
-        entity_set_int(e, "leash.knot", h && h->kind == ENT_HANGING);
-        break;
-    }
-    case SP_ENTITY_EFFECT: {
-        int eid = pr_varint(r);
-        int potion = pr_i8(r), amplifier = pr_i8(r);
-        int duration = pr_varint(r);
-        int flags = pr_i8(r);
-        if (r->err) break;
-        if (entity_net_add_effect(net_entity(g, eid), potion, amplifier, duration, flags)) g_net.effects_received++;
-        break;
-    }
-    case SP_REMOVE_ENTITY_EFFECT: {
-        int eid = pr_varint(r);
-        int potion = pr_u8(r);
-        if (!r->err) entity_net_remove_effect(net_entity(g, eid), potion);
-        break;
-    }
-    case SP_ENTITY_PROPERTIES: {
-        Entity *e = net_entity(g, pr_varint(r));
-        int32_t n = pr_i32(r);
-        for (int32_t i = 0; i < n && !r->err; i++) {
-            char name[257];
-            pr_string(r, name, sizeof name, 64);
-            double base = pr_f64(r);
-            int mods = pr_varint(r);
-            int attr = r->err ? -1 : entity_net_attribute_begin(e, name, base);
-            for (int k = 0; k < mods && !r->err; k++) {
-                uint8_t u[16];
-                pr_uuid(r, u);
-                double amount = pr_f64(r);
-                int op = pr_i8(r);
-                int64_t most = 0, least = 0;
-                for (int j = 0; j < 8; j++) { most = (int64_t)(((uint64_t)most << 8) | u[j]); least = (int64_t)(((uint64_t)least << 8) | u[8 + j]); }
-                if (!r->err && attr >= 0) entity_net_attribute_modifier(e, attr, most, least, amount, op);
-            }
-            if (attr >= 0) g_net.attributes_received++;
-        }
-        break;
-    }
-    case SP_MOVE_VEHICLE: {
-        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
-        float yaw = pr_f32(r), pitch = pr_f32(r);
-        Entity *v = r->err || !p ? NULL : entity_net_steered_vehicle(&p->e);
-        if (!v) break;
-        entity_net_set_position_and_rotation(v, x, y, z, yaw, pitch);
-        net_send_vehicle_move(v->posX, v->posY, v->posZ, v->rotationYaw, v->rotationPitch);
-        g_net.vehicle_moves++;
-        break;
-    }
-    case SP_PLACE_GHOST_RECIPE: {
-        /* handlePlaceGhostRecipe: only for the open container (window id), shown by its GuiRecipeBook */
-        int window = pr_i8(r);
-        int recipe = pr_varint(r);
-        if (!r->err && window == g_net.window_id && recipe >= 11 && g_net_hooks.place_ghost_recipe)
-            g_net_hooks.place_ghost_recipe(g, recipe - 11);
-        g_net.ghost_recipes++;
-        break;
-    }
-    case SP_RECIPE_BOOK: {
-        /* handleRecipeBook: settings, then REMOVE / INIT / ADD of CraftingManager.REGISTRY ids */
-        int state = pr_varint(r);
-        int gui_open = pr_bool(r), filtering = pr_bool(r);
-        int n = pr_varint(r);
-        if (r->err || n < 0 || n > 65536) break;
-        int *ids = xmalloc(sizeof(int) * (size_t)(n + 1));
-        for (int i = 0; i < n; i++) ids[i] = pr_varint(r);
-        int m = 0, *shown = NULL;
-        if (state == 0) {
-            m = pr_varint(r);
-            if (m < 0 || m > 65536) m = 0;
-            shown = xmalloc(sizeof(int) * (size_t)(m + 1));
-            for (int i = 0; i < m; i++) shown[i] = pr_varint(r);
-        }
-        if (!r->err && state >= 0 && state <= 2) adv_recipe_book_apply(state, gui_open, filtering, ids, n, shown, m);
-        g_net.recipe_book_packets++;
-        free(ids);
-        free(shown);
-        break;
-    }
-    case SP_USE_BED: {
-        int eid = pr_varint(r);
-        int x, y, z;
-        pr_position(r, &x, &y, &z);
-        if (!r->err && p && eid == p->e.id) {
-            /* EntityPlayer.trySleep on the client's own player: out of any vehicle, shrunk, into the bed */
-            if (p->e.riding) entity_dismount(&p->e);
-            entity_set_size(&p->e, 0.2f, 0.2f);
-            BState bs = world_get_state(w, x, y, z);
-            double fx = 0.5, fz = 0.5;
-            if (world_get_chunk_if_loaded(w, x >> 4, z >> 4) && BS_ID(bs) == 26) {
-                Facing f = (Facing)(bs_get(bs, &PROP_HFACING) + 2);
-                fx = (double)(0.5f + (float)FACE_DX[f] * 0.4f);
-                fz = (double)(0.5f + (float)FACE_DZ[f] * 0.4f);
-            }
-            entity_set_position(&p->e, (double)((float)x + (float)fx), (double)((float)y + 0.6875f), (double)((float)z + (float)fz));
-            p->e.motionX = p->e.motionY = p->e.motionZ = 0.0;
-            p->sleeping = 1; p->bed_x = x; p->bed_y = y; p->bed_z = z; p->sleep_timer = 0;
-        }
-        else if (!r->err) {
-            /* handleUseBed -> EntityPlayer.trySleep on another player's client copy: shrunk to 0.2, put in the bed
-             * (0.4 towards the head end when the bed is loaded), lying until SPacketAnimation 2 wakes it */
-            Entity *o = world_entity_by_id(w, eid);
-            ProfileName *pn = o && o->kind == ENT_PLAYER ? profile_of(eid) : NULL;
-            if (pn) {
-                if (o->riding) entity_dismount(o);
-                entity_set_size(o, 0.2f, 0.2f);
-                BState bs = world_get_state(w, x, y, z);
-                int loaded = world_get_chunk_if_loaded(w, x >> 4, z >> 4) != NULL;
-                double fx = 0.5, fz = 0.5;
-                if (loaded && BS_ID(bs) == 26) {
-                    Facing f = (Facing)(bs_get(bs, &PROP_HFACING) + 2);
-                    fx = (double)(0.5f + (float)FACE_DX[f] * 0.4f);
-                    fz = (double)(0.5f + (float)FACE_DZ[f] * 0.4f);
-                }
-                entity_set_position(o, (double)((float)x + (float)fx), (double)((float)y + 0.6875f), (double)((float)z + (float)fz));
-                o->motionX = o->motionY = o->motionZ = 0.0;
-                pn->sleeping = 1;
-                pn->bed_x = x; pn->bed_y = y; pn->bed_z = z;
-            }
-        }
-        break;
-    }
-    case SP_ANIMATION: {
-        int eid = pr_varint(r);
-        int anim = pr_u8(r);
-        if (!r->err && p && eid == p->e.id && anim == 2 && p->sleeping) {
-            /* EntityPlayer.wakeUpPlayer(false, false, false): full size, out at the bed's safe exit, and the
-             * sleep timer at 100 so the dark overlay fades out over the next ten ticks */
-            player_wake_up_ex(p, 0, 0);
-        }
-        break;
-    }
-    case SP_ENTITY_STATUS: {
-        int eid = pr_i32(r);
-        int op = pr_i8(r);
-        if (r->err || !p || eid != p->e.id) break;
-        /* EntityPlayerSP / EntityPlayer / EntityLivingBase.handleStatusUpdate for the local player */
-        if (op >= 24 && op <= 28) {
-            /* setPermissionLevel: canUseCommandBlock (creative + level 2) reads it through allow_commands */
-            g_net.permission_level = op - 24;
-            if (w) w->info.allow_commands = g_net.permission_level >= 2;
-        } else if (op == 22 || op == 23) {
-            g_net.reduced_debug = op == 22;                            /* reducedDebugInfo gamerule */
-        } else if (op == 9) {
-            player_item_use_finished(p);                               /* onItemUseFinish */
-        } else if (op == 35) {
-            world_set_entity_state(&p->e, 35);                         /* totem: emitter, sound, item activation */
-        } else if (!entity_net_living_status(&p->e, op)) {
-            world_set_entity_state(&p->e, op);
-        }
-        break;
-    }
+    case SP_CAMERA: handle_camera(g, r); break;
+    case SP_COOLDOWN: handle_cooldown(g, r); break;
+    case SP_SET_PASSENGERS: handle_set_passengers(g, r); break;
+    case SP_ENTITY_ATTACH: handle_entity_attach(g, r); break;
+    case SP_ENTITY_EFFECT: handle_entity_effect(g, r); break;
+    case SP_REMOVE_ENTITY_EFFECT: handle_remove_entity_effect(g, r); break;
+    case SP_ENTITY_PROPERTIES: handle_entity_properties(g, r); break;
+    case SP_MOVE_VEHICLE: handle_move_vehicle(g, r); break;
+    case SP_PLACE_GHOST_RECIPE: handle_place_ghost_recipe(g, r); break;
+    case SP_RECIPE_BOOK: handle_recipe_book(r); break;
+    case SP_USE_BED: handle_use_bed(g, r); break;
+    case SP_ANIMATION: handle_animation(g, r); break;
+    case SP_ENTITY_STATUS: handle_entity_status(g, r); break;
     default:
-        break;   /* statistics, recipes, advancements, scoreboard, maps, cooldowns, vehicles: ignored */
+        break;   /* anything else of PLAY: ignored */
     }
 }
 

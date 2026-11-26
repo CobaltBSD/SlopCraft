@@ -8,7 +8,7 @@
  *
  * Packets that belong to a slice that is not implemented yet (scoreboard, advancements, the recipe book and the
  * statistics reply) are no-ops here rather than absent, so the call sites can already be written the vanilla way.
- * See server.h for the file layout and docs/parity/server.md for what is implemented. */
+ * See server.h for the file layout and docs/parity/network.md (and the other domain reports) for what is implemented. */
 #include "server_internal.h"
 #include "util.h"
 #include <stdlib.h>
@@ -736,12 +736,7 @@ static int boss_bar_of(ServerPlayer *sp, Entity *e, char *name, size_t n, float 
     return 1;
 }
 
-static void boss_uuid(const Entity *e, uint8_t out[16]) {
-    for (int i = 0; i < 8; i++) {
-        out[i] = (uint8_t)((uint64_t)e->uuid_most >> (56 - 8 * i));
-        out[8 + i] = (uint8_t)((uint64_t)e->uuid_least >> (56 - 8 * i));
-    }
-}
+static void boss_uuid(const Entity *e, uint8_t out[16]) { uuid_to_bytes(e->uuid_most, e->uuid_least, out); }
 
 void sv_sync_boss_bars(ServerPlayer *sp) {
     if (!sp || !sp->c || !sp->p || !sp->p->e.world) return;
@@ -826,9 +821,4 @@ void sv_send_respawn(ServerPlayer *sp, int dim, World *w) {
     sv_pkt(sp, SP_RESPAWN, &b);
 }
 
-/* ------------------------------------------------------------------ not in this slice
- * These belong to slices that are still to be written (a scoreboard / advancement / statistics slice). They are
- * no-ops so the join sequence and the command paths can already call them where vanilla does; nothing the client
- * needs to be in the world depends on them. */
 /* sv_send_scoreboard / sv_send_advancements / sv_send_recipe_book / sv_send_statistics: server_progress.c */
-void sv_send_tab_complete(ServerPlayer *sp, char (*list)[64], int n) { (void)sp; (void)list; (void)n; }

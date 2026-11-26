@@ -2,47 +2,11 @@
  * cauldron, beacon, shulker boxes, bed, signs, skull, banners, flower pot (1.12.2 Block* classes). */
 #include "blocks_internal.h"
 #include "tile_tick.h"
+#include "player.h"
+#include "container.h"   /* GuiKind: the GUI_* kinds player_open_container takes */
+#include "lang.h"
+#include "stats.h"
 #include <stdlib.h>
-
-/* ------------------------------------------------------------------ GUI kinds for player_open_container */
-typedef enum {
-    GUI_CHEST,            /* minecraft:chest (single or double, resolved by the GUI side) */
-    GUI_ENDER_CHEST,      /* player ender inventory bound to the ender chest tile */
-    GUI_CRAFTING_TABLE,   /* minecraft:crafting_table */
-    GUI_FURNACE,          /* minecraft:furnace */
-    GUI_ENCHANTING_TABLE, /* minecraft:enchanting_table */
-    GUI_BREWING_STAND,    /* minecraft:brewing_stand */
-    GUI_BEACON,           /* minecraft:beacon */
-    GUI_HOPPER,           /* minecraft:hopper */
-    GUI_DISPENSER,        /* minecraft:dispenser / minecraft:dropper */
-    GUI_SHULKER_BOX,      /* minecraft:shulker_box */
-    GUI_ANVIL             /* minecraft:anvil */
-} GuiKind;
-
-/* ------------------------------------------------------------------ externs (player / tile entity side) */
-void    player_open_container(Entity *player, World *w, int x, int y, int z, int gui_kind);
-int     player_try_sleep(Entity *player, int x, int y, int z);            /* EntityPlayer.SleepResult ordinal */
-ItemStack *player_held_item(Entity *player, int hand);                    /* never NULL */
-void    player_set_held_item(Entity *player, int hand, ItemStack st);     /* takes ownership of st */
-int     player_add_item_to_inventory(Entity *player, ItemStack *st);      /* 1 if fully added (takes ownership) */
-void    player_toss_stack(struct Player *p, ItemStack st, int trace_item);   /* gui_inventory.c: EntityPlayer.dropItem(st, false, trace) */
-void    player_send_status_key(Entity *player, const char *key, const char *color, int action_bar);   /* glue.c */
-Entity *world_player_in_bed(World *w, int x, int y, int z);               /* sleeping player whose bedLocation == pos */
-void    world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
-int     tile_receive_client_event(World *w, int x, int y, int z, int id, int param); /* 0 if no tile entity */
-int     tile_chest_viewers(World *w, int x, int y, int z);
-int     tile_try_open(World *w, int x, int y, int z, Entity *player);   /* Lock check + fillWithLoot(player) */
-int     tile_shulker_animation_status(World *w, int x, int y, int z);   /* CLOSED,OPENING,OPENED,CLOSING; -1 no tile */
-float   tile_shulker_progress(World *w, int x, int y, int z, float partial);
-void    tile_shulker_on_harvested(World *w, int x, int y, int z, Entity *player);  /* setDestroyedByCreativePlayer + fillWithLoot */
-int     tile_beacon_update(World *w, int x, int y, int z);        /* 0 if no tile */
-float   block_biome_temperature(World *w, int x, int y, int z);   /* blocks_liquids.c */
-
-/* ------------------------------------------------------------------ exported */
-void furnace_set_lit(World *w, int x, int y, int z, int lit);
-void jukebox_insert_record(World *w, int x, int y, int z, BState s, const ItemStack *record);
-void cauldron_fill_with_rain(World *w, int x, int y, int z);
-int  bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);
 
 enum { CAT_BLOCKS = 4 };
 enum { P_SMOKE_NORMAL = 11, P_PORTAL = 24, P_ENCHANTMENT_TABLE = 25, P_FLAME = 26 };
@@ -96,28 +60,11 @@ static void apply_custom_name(World *w, int x, int y, int z, const ItemStack *st
     if (name) tile_set_custom_name(w, x, y, z, name);
 }
 
-static void nbt_remove(Nbt *parent, const char *name) {
-    if (!parent) return;
-    for (int i = 0; i < parent->count; i++) {
-        if (!parent->children[i]->name || strcmp(parent->children[i]->name, name)) continue;
-        nbt_free(parent->children[i]);
-        memmove(parent->children + i, parent->children + i + 1, sizeof(Nbt *) * (size_t)(parent->count - i - 1));
-        parent->count--;
-        return;
-    }
-}
-
 /* shared class entries */
 static int no(const Block *b, BState s) { UNUSED(b, s); return 0; }
 static int yes(const Block *b, BState s) { UNUSED(b, s); return 1; }
 static RenderType render_animated(const Block *b, BState s) { UNUSED(b, s); return RENDER_ENTITYBLOCK_ANIMATED; }
-static RenderType render_invisible(const Block *b, BState s) { UNUSED(b, s); return RENDER_INVISIBLE; }
-static int no_model(const Block *b, BState s, char *file, int fl, char *variant, int vl) { UNUSED(b, s, file, fl, variant, vl); return 0; }
-static int no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out) { UNUSED(b, s, w, x, y, z, out); return 0; }
-static FaceShape shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing f) { UNUSED(b, s, w, x, y, z, f); return SHAPE_UNDEFINED; }
 static int passable(const Block *b, World *w, int x, int y, int z) { UNUSED(b, w, x, y, z); return 1; }
-static int no_item(const Block *b, BState s, JRandom *r, int fortune) { UNUSED(b, s, r, fortune); return -1; }
-static int zero_quantity(const Block *b, BState s, int fortune, JRandom *r) { UNUSED(b, s, fortune, r); return 0; }
 static int no_pick(const Block *b, World *w, int x, int y, int z, BState s, int *damage) { UNUSED(b, w, x, y, z, s); *damage = 0; return -1; }
 static int comparator_from_tile(const Block *b, BState s, World *w, int x, int y, int z) { UNUSED(b, s); return tile_comparator_output(w, x, y, z); }
 /* BlockContainer.eventReceived */
@@ -279,7 +226,6 @@ static int chest_activated(const Block *b, World *w, int x, int y, int z, BState
  * an ILootContainer, so a double chest opens and rolls its loot); locks do not apply to spectators. No stat, no
  * sound and no lid animation (TileEntityChest / TileEntityShulkerBox.openInventory skip spectators). Returns 1 for
  * EnumActionResult.SUCCESS, 0 for PASS. */
-const char *i18n(const char *key);
 int block_spectator_open_container(World *w, int x, int y, int z, Entity *player) {
     Nbt *t = tile_get(w, x, y, z);
     if (!t) return 0;
@@ -329,8 +275,8 @@ static const BlockClass CHEST = {
     .is_full_cube = no,
     .render_type = render_animated,
     .bounding_box = chest_bb,
-    .face_shape = shape_undefined,
-    .model_location = no_model,
+    .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
     .can_place_at = chest_can_place,
     .state_for_placement = chest_placement,
     .on_placed_by = chest_placed_by,
@@ -386,8 +332,8 @@ static const BlockClass ENDER_CHEST = {
     .is_full_cube = no,
     .render_type = render_animated,
     .bounding_box = ender_chest_bb,
-    .face_shape = shape_undefined,
-    .model_location = no_model,
+    .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
     .state_for_placement = opposite_facing_placement,
     .on_placed_by = ender_chest_placed_by,
     .on_activated = ender_chest_activated,
@@ -407,7 +353,7 @@ static int workbench_activated(const Block *b, World *w, int x, int y, int z, BS
 static const BlockClass WORKBENCH = {.java_name = "BlockWorkbench", .on_activated = workbench_activated};
 
 /* ================================================================== BlockFurnace */
-static __thread int furnace_keep_inventory;   /* per thread: the client and the integrated server run this at once */
+static SC_THREAD_LOCAL int furnace_keep_inventory;   /* per thread: the client and the integrated server run this at once */
 
 static void furnace_added(const Block *b, World *w, int x, int y, int z, BState s) {
     UNUSED(b);
@@ -550,8 +496,8 @@ static const BlockClass JUKEBOX = {
 static const BlockClass MOB_SPAWNER = {
     .java_name = "BlockMobSpawner",
     .is_opaque_cube = no,
-    .item_dropped = no_item,
-    .quantity_dropped = zero_quantity,
+    .item_dropped = blk_no_item,
+    .quantity_dropped = blk_zero_quantity,
     .pick_item = no_pick,
     .event_received = container_event,
 };
@@ -647,7 +593,7 @@ static const BlockClass BREWING_STAND = {
     .is_full_cube = no,
     .bounding_box = brewing_bb,
     .add_collision_boxes = brewing_boxes,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .on_placed_by = named_placed_by,
     .on_activated = brewing_activated,
     .break_block = brewing_break,
@@ -724,7 +670,6 @@ static void banner_remove_last_pattern(ItemStack *st) {  /* TileEntityBanner.rem
     }
 }
 
-void stat_add(struct Player *p, const char *name, int amount);   /* stats.c: EntityPlayer.addStat */
 static void block_stat(Entity *e, const char *name) { if (e && e->kind == ENT_PLAYER && e->player) stat_add(e->player, name, 1); }
 
 static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *p, int hand, Facing f, float hx, float hy, float hz) {
@@ -930,13 +875,13 @@ static const BlockClass SHULKER_BOX = {
     .render_type = render_animated,
     .bounding_box = shulker_bb,
     .face_shape = shulker_shape,
-    .model_location = no_model,
+    .model_location = blk_no_model,
     .state_for_placement = shulker_placement,
     .on_placed_by = named_placed_by,
     .on_activated = shulker_activated,
     .on_harvested = shulker_harvested,
     .break_block = shulker_break,
-    .item_dropped = no_item,
+    .item_dropped = blk_no_item,
     .event_received = container_event,
     .has_comparator_output = yes,
     .comparator_output = comparator_from_tile,
@@ -1090,8 +1035,8 @@ static const BlockClass BED = {
     .is_full_cube = no,
     .render_type = render_animated,
     .bounding_box = bed_bb,
-    .face_shape = shape_undefined,
-    .model_location = no_model,
+    .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
     .on_activated = bed_activated,
     .on_harvested = bed_harvested,
     .neighbor_changed = bed_neighbor,
@@ -1141,8 +1086,8 @@ static AABB wall_sign_bb(const Block *b, BState s, World *w, int x, int y, int z
 }
 
 #define SIGN_COMMON \
-    .is_opaque_cube = no, .is_full_cube = no, .render_type = render_invisible, .collision_box = no_collision, \
-    .face_shape = shape_undefined, .is_passable = passable, .model_location = no_model, .can_place_at = sign_can_place, \
+    .is_opaque_cube = no, .is_full_cube = no, .render_type = blk_render_invisible, .collision_box = blk_no_collision, \
+    .face_shape = blk_shape_undefined, .is_passable = passable, .model_location = blk_no_model, .can_place_at = sign_can_place, \
     .on_activated = sign_activated, .item_dropped = sign_item, .pick_item = sign_pick, .event_received = container_event
 
 static const BlockClass STANDING_SIGN = {
@@ -1213,14 +1158,14 @@ static const BlockClass SKULL = {
     .meta_from_state = skull_to_meta,
     .is_opaque_cube = no,
     .is_full_cube = no,
-    .render_type = render_invisible,
+    .render_type = blk_render_invisible,
     .bounding_box = skull_bb,
-    .face_shape = shape_undefined,
-    .model_location = no_model,
+    .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
     .state_for_placement = skull_placement,
     .on_harvested = skull_harvested,
     .break_block = skull_break,
-    .item_dropped = no_item,        /* dropBlockAsItemWithChance is empty; drops happen in breakBlock */
+    .item_dropped = blk_no_item,        /* dropBlockAsItemWithChance is empty; drops happen in breakBlock */
     .pick_item = skull_pick,
     .event_received = container_event,
 };
@@ -1275,8 +1220,8 @@ static AABB wall_banner_bb(const Block *b, BState s, World *w, int x, int y, int
 }
 
 #define BANNER_COMMON \
-    .is_opaque_cube = no, .is_full_cube = no, .render_type = render_invisible, .collision_box = no_collision, \
-    .face_shape = shape_undefined, .is_passable = passable, .model_location = no_model, .can_place_at = sign_can_place, \
+    .is_opaque_cube = no, .is_full_cube = no, .render_type = blk_render_invisible, .collision_box = blk_no_collision, \
+    .face_shape = blk_shape_undefined, .is_passable = passable, .model_location = blk_no_model, .can_place_at = sign_can_place, \
     .item_dropped = banner_item_dropped, .pick_item = banner_pick, .pick_tag = banner_pick_tag, .event_received = container_event
 
 static const BlockClass STANDING_BANNER = {
@@ -1387,7 +1332,7 @@ static const BlockClass FLOWER_POT = {
     .is_opaque_cube = no,
     .is_full_cube = no,
     .bounding_box = flower_pot_bb,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .model_location = flower_pot_model,
     .can_place_at = flower_pot_can_place,
     .on_activated = flower_pot_activated,

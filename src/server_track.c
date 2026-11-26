@@ -32,8 +32,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
-
 /* DataSerializers registration order (1.12.2), the same table entity_net.c reads with */
 enum { SER_BYTE, SER_VARINT, SER_FLOAT, SER_STRING, SER_TEXT, SER_ITEM, SER_BOOL, SER_ROTATIONS, SER_POS,
        SER_OPT_POS, SER_FACING, SER_OPT_UUID, SER_OPT_BLOCK, SER_NBT };
@@ -100,8 +98,10 @@ static SvTracker *tracker_of(World *w) {
 }
 
 /* ================================================================== the metadata mirror */
+/* A set's slots keep their value buffers from one build to the next (meta_add empties a slot's buffer rather than
+ * dropping it), so a slot past n may still own one: meta_clear frees every slot's. */
 static void meta_clear(MetaSet *m) {
-    for (int i = 0; i < m->n; i++) buf_free(&m->v[i].v);
+    for (int i = 0; i < SV_MAX_META; i++) if (m->v[i].v.data) buf_free(&m->v[i].v);
     m->n = 0;
 }
 
@@ -110,7 +110,7 @@ static Buf *meta_add(MetaSet *m, int index, int ser) {
     MetaEnt *e = &m->v[m->n++];
     e->index = index;
     e->ser = ser;
-    memset(&e->v, 0, sizeof e->v);
+    e->v.len = 0;
     return &e->v;
 }
 
@@ -146,7 +146,7 @@ static void mb_opt_uuid(MetaSet *m, int i, int present, int64_t most, int64_t le
     pw_bool(b, present);
     if (!present) return;
     uint8_t u[16];
-    for (int k = 0; k < 8; k++) { u[k] = (uint8_t)((uint64_t)most >> (56 - k * 8)); u[8 + k] = (uint8_t)((uint64_t)least >> (56 - k * 8)); }
+    uuid_to_bytes(most, least, u);
     pw_uuid(b, u);
 }
 
@@ -410,7 +410,7 @@ static void meta_object(MetaSet *m, const Entity *e) {
 }
 
 static void meta_build(MetaSet *m, const Entity *e) {
-    meta_clear(m);
+    m->n = 0;   /* the slots' buffers are refilled, not freed */
     if (!e) return;
     meta_entity(m, e);
     if (e->lv) meta_living(m, e);
@@ -686,10 +686,7 @@ static void write_uuid_of(Buf *b, const Entity *e) {
     uint8_t u[16];
     const ServerPlayer *sp = sv_player_of(e);
     if (sp) { memcpy(u, sp->uuid, 16); pw_uuid(b, u); return; }
-    for (int k = 0; k < 8; k++) {
-        u[k] = (uint8_t)((uint64_t)e->uuid_most >> (56 - k * 8));
-        u[8 + k] = (uint8_t)((uint64_t)e->uuid_least >> (56 - k * 8));
-    }
+    uuid_to_bytes(e->uuid_most, e->uuid_least, u);
     pw_uuid(b, u);
 }
 
@@ -977,9 +974,16 @@ static int is_visible_to(SvTracker *t, SvTrackEntry *en, ServerPlayer *sp) {
     return 1;
 }
 
+/* [bodies] a client that can know a mod's body: the host's own (no connection, or the loopback pipe) or one that came
+ * in with FML's marker (a client with the mods, whose handshake checked them); a vanilla client is never sent one */
+static int player_has_mods(const ServerPlayer *sp) {
+    return !sp->c || sp->c->fml_marker || net_conn_is_pipe(&sp->c->conn);
+}
+
 static void update_player_entity(SvTracker *t, SvTrackEntry *en, ServerPlayer *sp) {
     if (!sp->p || sp->p->e.world != t->w) return;
     if (&sp->p->e == en->e) return;
+    if (en->e->type && (en->e->type->flags & ETF_BODY) && !player_has_mods(sp)) return;
     if (is_visible_to(t, en, sp)) {
         if (!tracking_has(en, sp) && (player_watching_entity_chunk(sp, en) || entity_is_type(en->e, "leash_knot")))
             send_spawn_to(en, sp);
@@ -997,20 +1001,25 @@ static void update_player_entities(SvTracker *t, SvTrackEntry *en) {
 }
 
 /* ================================================================== sendMetadata (dirty diff) */
+/* EntityTrackerEntry.sendMetadata builds every tracked entity's whole set each tick only to find it unchanged as a
+ * rule; the set is built into this one (the server thread's), whose slots' buffers are reused from entity to entity
+ * rather than allocated and freed some fifteen times an entity a tick. When the set changed it is swapped with the
+ * entry's, whose buffers come here for the next build. sv_track_free gives them back. */
+static MetaSet g_meta_scratch;
+
 static void send_metadata(SvTrackEntry *en) {
     Entity *e = en->e;
-    MetaSet cur;
-    memset(&cur, 0, sizeof cur);
-    meta_build(&cur, e);
+    MetaSet *cur = &g_meta_scratch;
+    meta_build(cur, e);
     Buf b = {0};
     int dirty = 0;
-    for (int i = 0; i < cur.n; i++) {
+    for (int i = 0; i < cur->n; i++) {
         int same = 0;
         if (en->meta_known)
             for (int j = 0; j < en->meta.n; j++)
-                if (en->meta.v[j].index == cur.v[i].index) { same = meta_same(&en->meta.v[j], &cur.v[i]); break; }
+                if (en->meta.v[j].index == cur->v[i].index) { same = meta_same(&en->meta.v[j], &cur->v[i]); break; }
         if (same) continue;
-        meta_write_entry(&b, &cur.v[i]);
+        meta_write_entry(&b, &cur->v[i]);
         dirty = 1;
     }
     if (dirty) {
@@ -1020,11 +1029,10 @@ static void send_metadata(SvTrackEntry *en) {
         pw_bytes(&pkt, b.data, b.len);
         send_to_tracking_and_self(en, SP_ENTITY_METADATA, &pkt);
         buf_free(&pkt);
-        meta_clear(&en->meta);
-        en->meta = cur;
+        MetaSet old = en->meta;
+        en->meta = *cur;
+        *cur = old;
         en->meta_known = 1;
-    } else {
-        meta_clear(&cur);
     }
     buf_free(&b);
     /* AttributeMap.getDirtyInstances: the watched attributes whose base value or modifiers changed since the last
@@ -1077,6 +1085,13 @@ static void send_metadata(SvTrackEntry *en) {
 static void entry_update(SvTracker *t, SvTrackEntry *en) {
     Entity *e = en->e;
     en->player_entities_updated = 0;
+    if (e->type && (e->type->flags & ETF_BODY)) {
+        /* [bodies] a body's moves go on its own channel (mod_lua_body.c) and none on vanilla's: its entry only keeps
+         * where it is, which is where the visibility test (isVisibleTo) measures from */
+        en->enc_x = fixed_pos(e->posX);
+        en->enc_y = fixed_pos(e->posY);
+        en->enc_z = fixed_pos(e->posZ);
+    }
     double ddx = e->posX - en->last_x, ddy = e->posY - en->last_y, ddz = e->posZ - en->last_z;
     if (!en->updated_visibility || ddx * ddx + ddy * ddy + ddz * ddz > 16.0) {
         en->last_x = e->posX;
@@ -1220,6 +1235,22 @@ static void entry_update(SvTracker *t, SvTrackEntry *en) {
     }
 }
 
+/* EntityPlayer.attackTargetEntityWithCurrentItem, for a victim that is an EntityPlayerMP whose velocity the hit
+ * changed: SPacketEntityVelocity to that player alone, at once (the caller then clears velocityChanged and puts the
+ * server's motion back, so the tracker sends nothing). 0 when e is no served player. */
+int server_send_own_velocity(Entity *e) {
+    ServerPlayer *sp = g_server.running && e && e->kind == ENT_PLAYER ? sv_player_of(e) : NULL;
+    if (!sp || !sp->c) return 0;
+    Buf v = {0};
+    pw_varint(&v, e->id);
+    pw_i16(&v, clamp_velocity(e->motionX));
+    pw_i16(&v, clamp_velocity(e->motionY));
+    pw_i16(&v, clamp_velocity(e->motionZ));
+    sv_pkt(sp, SP_ENTITY_VELOCITY, &v);
+    buf_free(&v);
+    return 1;
+}
+
 /* ================================================================== track / untrack */
 static SvTrackEntry *track_entity(SvTracker *t, Entity *e) {
     int range = 0, freq = 0, velocity = 0;
@@ -1325,6 +1356,7 @@ void sv_track_init(World *w) {
 }
 
 void sv_track_free(World *w) {
+    meta_clear(&g_meta_scratch);   /* send_metadata's buffers (made again when a set is next built) */
     for (int i = 0; i < SV_MAX_TRACKERS; i++) {
         SvTracker *t = g_trackers[i];
         if (!t || t->w != w) continue;

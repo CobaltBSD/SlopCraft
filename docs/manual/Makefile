@@ -44,9 +44,12 @@ CHAPTERS = \
 	ch/14-commands.tex \
 	ch/15-network.tex \
 	ch/16-performance.tex \
+	ch/16-ultrafps.tex \
 	ch/17-testing.tex \
 	ch/18-differences.tex \
 	ch/19-modding.tex \
+	ch/19-modding-fluids.tex \
+	ch/19-modding-structures.tex \
 	ch/19-forge.tex \
 	ch/A1-files.tex \
 	ch/gen-blocks.tex \
@@ -54,10 +57,12 @@ CHAPTERS = \
 	ch/gen-entities.tex \
 	ch/gen-gui.tex \
 	ch/gen-items.tex \
+	ch/gen-modding.tex \
 	ch/gen-network.tex \
 	ch/gen-rendering.tex \
 	ch/gen-sound.tex \
 	ch/gen-summary.tex \
+	ch/gen-ultrafps.tex \
 	ch/gen-worldgen.tex
 
 all: manual.pdf

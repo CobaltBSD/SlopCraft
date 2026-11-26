@@ -3,8 +3,7 @@
  * Ported from net.minecraft.block.Block{Stairs,Slab,...} and BlockModelShapes state mappers (1.12.2). */
 #include "blocks_internal.h"
 #include "player.h"
-
-void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
+#include "stats.h"
 
 /* Items.* ids (Item.registerItems) */
 enum { ITEM_NONE = -1, ITEM_OAK_DOOR = 324, ITEM_IRON_DOOR = 330, ITEM_SNOWBALL = 332, ITEM_CAKE = 354,
@@ -141,7 +140,7 @@ static int stairs_boxes(BState s, AABB *out) {
 /* [blocks] Block.addCollisionBoxToList's isActualState: set by a moving piston block (TileEntityPiston passes true), whose
  * carried state already holds the connections and stair shape it had where it started. Per thread: the client's world
  * collides on its own thread. */
-__thread int g_collision_state_is_actual;
+SC_THREAD_LOCAL int g_collision_state_is_actual;
 
 static void stairs_add_boxes(const Block *b, BState s, World *w, int x, int y, int z, AABB mask, BoxList *out) {
     AABB boxes[3];
@@ -161,9 +160,7 @@ static FaceShape stairs_face_shape(const Block *b, BState s, World *w, int x, in
     }
 }
 static int stairs_top_solid(const Block *b, BState s) { return bs_get(s, &PROP_HALF_STAIRS) == TOP; }
-static int ret_false(const Block *b, BState s) { return 0; }
 static int ret_true_side(const Block *b, BState s, World *w, int x, int y, int z, Facing side) { return 1; }
-static FaceShape shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing side) { return SHAPE_UNDEFINED; }
 static int passable_false(const Block *b, World *w, int x, int y, int z) { return 0; }
 static BState stairs_placement(const Block *b, World *w, int x, int y, int z, Facing face, float hx, float hy, float hz,
                                int meta, Entity *placer) {
@@ -178,8 +175,8 @@ static const BlockClass STAIRS = {
     .state_from_meta = stairs_from_meta,
     .meta_from_state = stairs_meta,
     .actual_state = stairs_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .is_top_solid = stairs_top_solid,
     .add_collision_boxes = stairs_add_boxes,
     .face_shape = stairs_face_shape,
@@ -302,7 +299,6 @@ static void fence_add_boxes(const Block *b, BState s, World *w, int x, int y, in
 static FaceShape fence_face_shape(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
     return side == FACE_UP || side == FACE_DOWN ? SHAPE_CENTER : SHAPE_MIDDLE_POLE;
 }
-int leash_attach_to_fence(Entity *player, World *w, int x, int y, int z);   /* leash.c: ItemLead.attachToFence */
 /* BlockFence.onBlockActivated: on the server, ties every mob the player is leading to this fence (whatever is held);
  * handled only if something was tied, so a held block is still placed otherwise */
 static int fence_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face,
@@ -318,8 +314,8 @@ static int fence_activated(const Block *b, World *w, int x, int y, int z, BState
 static const BlockClass FENCE = {
     .java_name = "BlockFence",
     .actual_state = fence_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .is_passable = passable_false,
     .bounding_box = fence_bb,
     .add_collision_boxes = fence_add_boxes,
@@ -398,8 +394,8 @@ static const BlockClass FENCE_GATE = {
     .state_from_meta = gate_from_meta,
     .meta_from_state = gate_meta,
     .actual_state = gate_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = gate_bb,
     .collision_box = gate_collision,
     .should_side_render = ret_true_side,
@@ -460,8 +456,8 @@ static const BlockClass WALL = {
     .state_from_meta = wall_from_meta,
     .meta_from_state = wall_meta,
     .actual_state = wall_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .is_passable = passable_false,
     .bounding_box = wall_bb,
     .collision_box = wall_collision,
@@ -522,7 +518,7 @@ static int stained_pane_model(const Block *b, BState s, char *file, int flen, ch
 }
 
 #define PANE_COMMON \
-    .actual_state = pane_actual, .is_opaque_cube = ret_false, .is_full_cube = ret_false, .bounding_box = pane_bb, \
+    .actual_state = pane_actual, .is_opaque_cube = blk_ret_false, .is_full_cube = blk_ret_false, .bounding_box = pane_bb, \
     .add_collision_boxes = pane_add_boxes, .should_side_render = pane_side, .face_shape = pane_face_shape, \
     .item_dropped = pane_item_dropped
 static const BlockClass PANE = { .java_name = "BlockPane", PANE_COMMON };
@@ -654,10 +650,10 @@ static const BlockClass DOOR = {
     .state_from_meta = door_from_meta,
     .meta_from_state = door_meta,
     .actual_state = door_actual,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = door_bb,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .is_passable = door_passable,
     .model_location = gate_model, /* ignore(POWERED) */
     .can_place_at = door_can_place,
@@ -733,8 +729,8 @@ static const BlockClass TRAPDOOR = {
     .java_name = "BlockTrapDoor",
     .state_from_meta = trapdoor_from_meta,
     .meta_from_state = trapdoor_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = trapdoor_bb,
     .face_shape = trapdoor_face_shape,
     .is_passable = trapdoor_passable,
@@ -792,10 +788,10 @@ static const BlockClass LADDER = {
     .java_name = "BlockLadder",
     .state_from_meta = ladder_from_meta,
     .meta_from_state = ladder_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = ladder_bb,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .can_place_on_side = ladder_place_on_side,
     .state_for_placement = ladder_placement,
     .neighbor_changed = ladder_neighbor,
@@ -829,8 +825,8 @@ static const BlockClass CARPET = {
     .java_name = "BlockCarpet",
     .state_from_meta = color_from_meta,
     .meta_from_state = color_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = carpet_bb,
     .should_side_render = carpet_side,
     .face_shape = down_solid_shape,
@@ -885,8 +881,8 @@ static const BlockClass SNOW_LAYER = {
     .java_name = "BlockSnow",
     .state_from_meta = snow_from_meta,
     .meta_from_state = snow_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .is_top_solid = snow_top_solid,
     .bounding_box = snow_bb,
     .collision_box = snow_collision,
@@ -937,10 +933,10 @@ static const BlockClass END_ROD = {
     .java_name = "BlockEndRod",
     .state_from_meta = end_rod_from_meta,
     .meta_from_state = end_rod_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = end_rod_bb,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .can_place_at = can_place_true,
     .state_for_placement = end_rod_placement,
     .random_display_tick = end_rod_display,
@@ -1004,11 +1000,11 @@ static const BlockClass ANVIL = {
     .java_name = "BlockAnvil",
     .state_from_meta = anvil_from_meta,
     .meta_from_state = anvil_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = anvil_bb,
     .should_side_render = ret_true_side,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .state_for_placement = anvil_placement,
     .on_activated = anvil_activated,
     .on_block_added = falling_added,
@@ -1032,7 +1028,6 @@ static int cake_player_can_eat(Entity *p) {
 static int cake_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face,
                           float hx, float hy, float hz) {
     if (!cake_player_can_eat(player)) return 0;
-    void stat_add(Player *p, const char *name, int amount);   /* stats.c */
     stat_add(player->player, "stat.cakeSlicesEaten", 1);      /* EntityPlayer.addStat(StatList.CAKE_SLICES_EATEN) */
     FoodStats *fs = &player->player->food;
     fs->food_level = fs->food_level + 2 < 20 ? fs->food_level + 2 : 20;
@@ -1052,24 +1047,23 @@ static int item_none(const Block *b, BState s, JRandom *r, int fortune) { return
 static int cake_pick(const Block *b, World *w, int x, int y, int z, BState s, int *damage) { *damage = 0; return ITEM_CAKE; }
 static BState cake_from_meta(const Block *b, int meta) { return bs_with(b->default_state, &PROP_BITES, meta); }
 static int cake_meta(const Block *b, BState s) { return bs_get(s, &PROP_BITES); }
-static int ret_true(const Block *b, BState s) { return 1; }
 static int cake_comparator(const Block *b, BState s, World *w, int x, int y, int z) { return (7 - bs_get(s, &PROP_BITES)) * 2; }
 
 static const BlockClass CAKE = {
     .java_name = "BlockCake",
     .state_from_meta = cake_from_meta,
     .meta_from_state = cake_meta,
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = cake_bb,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .can_place_at = cake_can_place,
     .on_activated = cake_activated,
     .neighbor_changed = cake_neighbor,
     .item_dropped = item_none,
     .quantity_dropped = quantity_zero,
     .pick_item = cake_pick,
-    .has_comparator_output = ret_true,
+    .has_comparator_output = blk_ret_true,
     .comparator_output = cake_comparator,
 };
 
@@ -1094,8 +1088,8 @@ static int path_pick(const Block *b, World *w, int x, int y, int z, BState s, in
 
 static const BlockClass GRASS_PATH = {
     .java_name = "BlockGrassPath",
-    .is_opaque_cube = ret_false,
-    .is_full_cube = ret_false,
+    .is_opaque_cube = blk_ret_false,
+    .is_full_cube = blk_ret_false,
     .bounding_box = path_bb,
     .should_side_render = path_side,
     .face_shape = down_solid_shape,

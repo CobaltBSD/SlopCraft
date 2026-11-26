@@ -4,13 +4,10 @@
 #include "net.h"
 #include "item.h"   /* ITEM_ID_LIMIT: FML's registry sync */
 #include "sc_thread.h"
-#include "cpu.h"    /* the SIMD paths of the block-state codec */
+#include "simd.h"   /* the vector kernels of the block-state codec */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#if SC_X86_SIMD
-#include <immintrin.h>
-#endif
 
 #define SECT "\xC2\xA7"
 
@@ -440,35 +437,9 @@ ItemStack pr_slot(PRead *r) {
 }
 
 /* ================================================================== uuid / base64 / addresses */
-void net_uuid_to_string(const uint8_t u[16], char out[37]) {
-    static const char HEX[] = "0123456789abcdef";
-    int k = 0;
-    for (int i = 0; i < 16; i++) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) out[k++] = '-';
-        out[k++] = HEX[u[i] >> 4];
-        out[k++] = HEX[u[i] & 15];
-    }
-    out[k] = 0;
-}
-
-static int hexval(int c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-int net_uuid_parse(const char *s, uint8_t out[16]) {
-    int n = 0, hi = -1;
-    for (; *s && n < 16; s++) {
-        if (*s == '-') continue;
-        int v = hexval((unsigned char)*s);
-        if (v < 0) return 0;
-        if (hi < 0) hi = v;
-        else { out[n++] = (uint8_t)(hi << 4 | v); hi = -1; }
-    }
-    return n == 16;
-}
+/* the wire's 16 bytes: util.c's java.util.UUID helpers */
+void net_uuid_to_string(const uint8_t u[16], char out[37]) { uuid_format_bytes(u, out); }
+int net_uuid_parse(const char *s, uint8_t out[16]) { return uuid_parse_hex(s, out); }
 
 uint8_t *net_base64_decode(const char *s, size_t *out_len) {
     size_t n = strlen(s);
@@ -493,25 +464,6 @@ uint8_t *net_base64_decode(const char *s, size_t *out_len) {
     return out;
 }
 
-/* Integer.parseInt(s.trim()) or def (ServerAddress.getInt): an optional sign, decimal digits, the int range */
-static int java_parse_int(const char *s, size_t len, int def) {
-    while (len && (unsigned char)*s <= ' ') { s++; len--; }                 /* String.trim: everything <= U+0020 */
-    while (len && (unsigned char)s[len - 1] <= ' ') len--;
-    if (!len) return def;
-    int neg = 0;
-    size_t i = 0;
-    if (s[0] == '-' || s[0] == '+') { neg = s[0] == '-'; i = 1; if (len == 1) return def; }
-    long long v = 0;
-    for (; i < len; i++) {
-        if (s[i] < '0' || s[i] > '9') return def;
-        v = v * 10 + (s[i] - '0');
-        if (v > 2147483648LL) return def;
-    }
-    if (neg) v = -v;
-    if (v > 2147483647LL || v < -2147483648LL) return def;
-    return (int)v;
-}
-
 /* ServerAddress.fromString without the SRV step (net_dns.c does that for port 25565). String.split(":") drops the
  * trailing empty parts; a "[...]" prefix is an IPv6 literal, with ":port" after the "]" (after trim()); more than two
  * parts otherwise means the whole string is the host (a bare IPv6 literal); the port is getInt's, 25565 when it does
@@ -527,7 +479,7 @@ void net_parse_address(const char *s, char *host, size_t host_len, int *port) {
             size_t rl = strlen(rest);
             while (rl && (unsigned char)*rest <= ' ') { rest++; rl--; }   /* trim() */
             while (rl && (unsigned char)rest[rl - 1] <= ' ') rl--;
-            if (rl && rest[0] == ':') *port = java_parse_int(rest + 1, rl - 1, NET_DEFAULT_PORT);
+            if (rl && rest[0] == ':') *port = java_parse_int_trim(rest + 1, rl - 1, NET_DEFAULT_PORT);
             return;
         }
     }
@@ -552,7 +504,7 @@ void net_parse_address(const char *s, char *host, size_t host_len, int *port) {
     if (parts == 2) {
         const char *ps = first_colon + 1;
         const char *pe = strchr(ps, ':');
-        *port = java_parse_int(ps, pe ? (size_t)(pe - ps) : strlen(ps), NET_DEFAULT_PORT);
+        *port = java_parse_int_trim(ps, pe ? (size_t)(pe - ps) : strlen(ps), NET_DEFAULT_PORT);
     }
 }
 
@@ -1676,7 +1628,7 @@ static inline uint64_t be64_load(const uint8_t *p) {
     uint64_t w;
     memcpy(&w, p, 8);
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    w = __builtin_bswap64(w);
+    w = sc_bswap64(w);
 #endif
     return w;
 #else
@@ -1688,122 +1640,22 @@ static inline uint64_t be64_load(const uint8_t *p) {
 
 static inline void be64_store(uint8_t *p, uint64_t w) {
 #if (defined(__GNUC__) || defined(__clang__)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    w = __builtin_bswap64(w);
+    w = sc_bswap64(w);
     memcpy(p, &w, 8);
 #else
     for (int i = 0; i < 8; i++) p[i] = (uint8_t)(w >> (56 - 8 * i));
 #endif
 }
 
-/* 4-bit entries to blocks. lut is the palette as the general loop reads it - an index past its end is air - with
- * FML's remap already applied, so every entry is one table read. */
-static void read_states4_c(const uint64_t *words, const uint16_t lut[16], uint16_t *blocks) {
-    for (int k = 0; k < 256; k++) {
-        uint64_t w = words[k];
-        for (int j = 0; j < 16; j++) blocks[k * 16 + j] = lut[(w >> (4 * j)) & 15];
-    }
-}
-
-/* The palette in order of first appearance and every entry's index in it, in one pass; a block equal to the one
- * before it (most of a section: runs of stone, air, water) takes that one's index without a search. Returns the
- * palette's length, or -1 when a 257th block appears (the global palette). pal has room for 256 + 8, idx for
- * 4096 + 8. */
-static int states_palette_c(const uint16_t *blocks, uint16_t *pal, uint8_t *idx) {
-    int n = 0, prev = -1;
-    uint8_t pv = 0;
-    for (int i = 0; i < 4096; i++) {
-        if (blocks[i] == prev) { idx[i] = pv; continue; }
-        prev = blocks[i];
-        int k = 0;
-        while (k < n && pal[k] != blocks[i]) k++;
-        if (k == n) {
-            if (n == 256) return -1;
-            pal[n++] = blocks[i];
-        }
-        idx[i] = pv = (uint8_t)k;
-    }
-    return n;
-}
-
-/* 4-bit indices to longs (native order) */
-static void pack_states4_c(const uint8_t *idx, uint64_t *data) {
-    for (int k = 0; k < 256; k++) {
-        uint64_t w = 0;
-        for (int j = 0; j < 16; j++) w |= (uint64_t)idx[k * 16 + j] << (4 * j);
-        data[k] = w;
-    }
-}
-
-#if SC_X86_SIMD
-/* SSSE3: the two nibbles of every byte split and interleaved back into entry order, and the table read done by
- * PSHUFB - once for the ids' low bytes, once for their high bytes. Two longs (32 entries) a step. */
-CPU_TARGET("ssse3")
-static void read_states4_ssse3(const uint64_t *words, const uint16_t lut[16], uint16_t *blocks) {
-    uint8_t lo[16], hi[16];
-    for (int v = 0; v < 16; v++) { lo[v] = (uint8_t)lut[v]; hi[v] = (uint8_t)(lut[v] >> 8); }
-    __m128i tlo = _mm_loadu_si128((const __m128i *)lo), thi = _mm_loadu_si128((const __m128i *)hi);
-    __m128i m = _mm_set1_epi8(15);
-    for (int k = 0; k < 256; k += 2) {
-        __m128i x = _mm_loadu_si128((const __m128i *)(words + k));
-        __m128i a = _mm_and_si128(x, m), b = _mm_and_si128(_mm_srli_epi16(x, 4), m);
-        __m128i e0 = _mm_unpacklo_epi8(a, b), e1 = _mm_unpackhi_epi8(a, b);   /* entries 0-15 and 16-31 */
-        __m128i l0 = _mm_shuffle_epi8(tlo, e0), h0 = _mm_shuffle_epi8(thi, e0);
-        __m128i l1 = _mm_shuffle_epi8(tlo, e1), h1 = _mm_shuffle_epi8(thi, e1);
-        __m128i *o = (__m128i *)(blocks + k * 16);
-        _mm_storeu_si128(o, _mm_unpacklo_epi8(l0, h0));
-        _mm_storeu_si128(o + 1, _mm_unpackhi_epi8(l0, h0));
-        _mm_storeu_si128(o + 2, _mm_unpacklo_epi8(l1, h1));
-        _mm_storeu_si128(o + 3, _mm_unpackhi_epi8(l1, h1));
-    }
-}
-
-/* states_palette_c with SSE2. The search happens only where an entry differs from the one before it, so those
- * places are found eight at a time (PCMPEQW against the entries shifted by one) and the palette is searched eight
- * entries at a time; an index is written once per eight entries and once more per change. idx has room for
- * 4096 + 8. */
-static int states_palette_sse2(const uint16_t *blocks, uint16_t *pal, uint8_t *idx) {
-    int n = 0;
-    uint8_t pv = 0;
-    for (int i = 0; i < 4096; i += 8) {
-        __m128i cur = _mm_loadu_si128((const __m128i *)(blocks + i));
-        unsigned m;
-        if (i) m = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(cur, _mm_loadu_si128((const __m128i *)(blocks + i - 1))));
-        else m = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(cur, _mm_slli_si128(cur, 2))) | 1;   /* entry 0 */
-        m &= 0x5555;   /* one bit per entry that differs from the one before it */
-        _mm_storel_epi64((__m128i *)(idx + i), _mm_set1_epi8((char)pv));
-        while (m) {
-            int p = i + (__builtin_ctz(m) >> 1);
-            m &= m - 1;
-            __m128i key = _mm_set1_epi16((short)blocks[p]);
-            int k = n;
-            for (int c = 0; c < n; c += 8) {
-                unsigned e = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128((const __m128i *)(pal + c)), key));
-                int valid = n - c < 8 ? n - c : 8;
-                e &= (1u << (2 * valid)) - 1;   /* the palette's own entries only, not what lies past its end */
-                if (e) { k = c + (__builtin_ctz(e) >> 1); break; }
-            }
-            if (k == n) {
-                if (n == 256) return -1;
-                pal[n++] = blocks[p];
-            }
-            pv = (uint8_t)k;
-            _mm_storel_epi64((__m128i *)(idx + p), _mm_set1_epi8((char)pv));   /* to p + 7: what follows overwrites */
-        }
-    }
-    return n;
-}
-
-/* SSE2: 32 indices (each under 16) to two longs, the odd entry of every byte pair shifted into the high nibble */
-static void pack_states4_sse2(const uint8_t *idx, uint64_t *data) {
-    __m128i lo = _mm_set1_epi16(0x0F), hi = _mm_set1_epi16(0xF0);
-    for (int i = 0; i < 4096; i += 32) {
-        __m128i a = _mm_loadu_si128((const __m128i *)(idx + i)), b = _mm_loadu_si128((const __m128i *)(idx + i + 16));
-        a = _mm_or_si128(_mm_and_si128(a, lo), _mm_and_si128(_mm_srli_epi16(a, 4), hi));
-        b = _mm_or_si128(_mm_and_si128(b, lo), _mm_and_si128(_mm_srli_epi16(b, 4), hi));
-        _mm_storeu_si128((__m128i *)(data + i / 16), _mm_packus_epi16(a, b));
-    }
-}
-#endif
+/* The 4-bit sections and the palette are three kernels of src/simd.c (portable C, and SSE2/SSSE3, NEON or RVV):
+ *   simd_read_states4    4-bit entries to blocks. lut is the palette as the general loop reads it - an index past its
+ *                        end is air - with FML's remap already applied, so every entry is one table read
+ *   simd_states_palette  the palette in order of first appearance and every entry's index in it, in one pass; a block
+ *                        equal to the one before it (most of a section: runs of stone, air, water) takes that one's
+ *                        index without a search. -1 when a 257th block appears (the global palette)
+ *   simd_pack_states4    4-bit indices to longs (native order)
+ * tests/test_net.c compares the codec with BlockStateContainer.write / read at every CPU level, and
+ * tests/test_simd.c each kernel's versions with its portable C. */
 
 int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
     int raw_bits = pr_u8(r);
@@ -1841,10 +1693,7 @@ int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
             if (g_fml_remap) id = fml_block_in(id);
             lut[v] = (uint16_t)(id & 0xFFFF);
         }
-#if SC_X86_SIMD
-        if (cpu_features() & CPU_SSSE3) { read_states4_ssse3(words, lut, blocks); return 0; }
-#endif
-        read_states4_c(words, lut, blocks);
+        simd_read_states4(words, lut, blocks);
         return 0;
     }
     for (int i = 0; i < 4096; i++) {
@@ -1869,11 +1718,7 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
     uint16_t palette[256 + 8] = {0};
     uint8_t idx[4096 + 8];
     int n;
-#if SC_X86_SIMD
-    n = (cpu_features() & CPU_SSE2) ? states_palette_sse2(blocks, palette, idx) : states_palette_c(blocks, palette, idx);
-#else
-    n = states_palette_c(blocks, palette, idx);
-#endif
+    n = simd_states_palette(blocks, palette, idx);
     int overflow = n < 0;
     int bits = 4;
     while (!overflow && (1 << bits) < n) bits++;
@@ -1894,10 +1739,7 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
     size_t longs = (size_t)((4096 * bits + 63) / 64);
     uint64_t data[(4096 * 16 + 63) / 64];
     if (bits == 4) {
-#if SC_X86_SIMD
-        if (cpu_features() & CPU_SSE2) pack_states4_sse2(idx, data); else
-#endif
-        pack_states4_c(idx, data);
+        simd_pack_states4(idx, data);
     } else {
         memset(data, 0, longs * sizeof data[0]);
         for (int i = 0; i < 4096; i++) {

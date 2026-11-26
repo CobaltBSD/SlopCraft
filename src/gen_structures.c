@@ -13,6 +13,7 @@
 #include "block.h"
 #include "util.h"
 #include "datafix.h"
+#include "assets.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
@@ -824,20 +825,6 @@ static int find_biome_position(ChunkGenerator *g, int x, int z, int radius, cons
     return found;
 }
 
-/* Math.round(double) (JDK 8) */
-static int64_t java_round(double a) {
-    uint64_t bits;
-    memcpy(&bits, &a, sizeof bits);
-    int64_t biased_exp = (int64_t)((bits & 0x7FF0000000000000ULL) >> 52);
-    int64_t shift = (53 - 2 + 1023) - biased_exp;   /* SIGNIFICAND_WIDTH - 2 + EXP_BIAS */
-    if ((shift & -64) == 0) {
-        int64_t r = (int64_t)((bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL);
-        if ((int64_t)bits < 0) r = -r;
-        return ((r >> shift) + 1) >> 1;
-    }
-    return jd2l(a);
-}
-
 /* ChunkPrimer.findGroundBlockIdx, with vanilla's indexing: it starts from (x << 12 | z << 8) + 256 - 1 and adds y,
  * so it scans the next column along z (z + 1; past z 15 that is x + 1, z 0) one block lower and answers that
  * column's top block + 1. MapGenEndCity.getYPosForStructure and WoodlandMansion.Start place their starts with it
@@ -895,8 +882,6 @@ static Placement placement_default(void) {
     p.integrity = 1.0f;
     return p;
 }
-
-uint8_t *assets_load(const char *ns, const char *path, size_t *len);
 
 static Template *template_get(W *w, const char *name, int server);   /* TemplateManager.getTemplate */
 
@@ -982,8 +967,8 @@ static Nbt *nbt_pos_list(double x, double y, double z) {
 /* UUID.randomUUID() for a template entity: version 4 from a generator of its own (never the world's or the
  * populate Random), one per thread */
 static void tpl_random_uuid(int64_t *most, int64_t *least) {
-    static __thread JRandom r;
-    static __thread int seeded;
+    static SC_THREAD_LOCAL JRandom r;
+    static SC_THREAD_LOCAL int seeded;
     if (!seeded) {
         jr_seed(&r, (int64_t)time(NULL) ^ (int64_t)(intptr_t)&r ^ 0x5DEECE66DLL);
         seeded = 1;
@@ -1017,7 +1002,7 @@ static void template_add_entities(W *w, const Template *t, int x, int y, int z, 
         int bx, by, bz;
         tpl_transform(e->bx, e->by, e->bz, ps->mirror, ps->rotation, &bx, &by, &bz);
         if (ps->has_bb && !sbb_inside(&ps->bb, bx + x, by + y, bz + z)) continue;
-        Nbt *tag = gw_nbt_clone(e->nbt);
+        Nbt *tag = nbt_clone(e->nbt);
         if (!tag) continue;
         double vx, vy, vz;
         tpl_transform_vec(e->px, e->py, e->pz, ps->mirror, ps->rotation, &vx, &vy, &vz);
@@ -1093,7 +1078,7 @@ static void template_place(W *w, const Template *t, int x, int y, int z, const P
             gw_set(w, tx, ty, tz, v, flags);
             if (changed && LEG_ID(v) == 144 && (LEG_META(v) & 7) == 1) {
                 /* TileEntitySkull.mirror / .rotate on a floor skull (the end ship's dragon head): Rot is 0..15 */
-                Nbt *te = gw_nbt_clone(b->te);
+                Nbt *te = nbt_clone(b->te);
                 if (te) {
                     int rot = (int)nbt_int(te, "Rot", 0) & 15;
                     int half = rot > 8 ? rot - 16 : rot;
@@ -1282,7 +1267,7 @@ static void template_parse(Template *t, const Nbt *root) {
                 tb->is_structure_block_data = 1;
                 tb->data = xstrdup(nbt_string(te, "metadata", ""));
             }
-            if (te && te->type == TAG_COMPOUND) tb->te = gw_nbt_clone(te);
+            if (te && te->type == TAG_COMPOUND) tb->te = nbt_clone(te);
         }
     }
     const Nbt *ents = nbt_get(root, "entities");
@@ -1303,7 +1288,7 @@ static void template_parse(Template *t, const Nbt *root) {
                 te->by = (int)bp->children[1]->v.i;
                 te->bz = (int)bp->children[2]->v.i;
             }
-            te->nbt = gw_nbt_clone(data);
+            te->nbt = nbt_clone(data);
         }
     }
     free(pal);
@@ -1843,8 +1828,6 @@ static int mapgen_structure_populate(SCtx *c, JRandom *rand, int cx, int cz) {
 }
 
 /* ---- public entry points used by the chunk generators ---- */
-int flat_features(ChunkGenerator *g, int *village, int *temple, int *mineshaft, int *stronghold, int *monument);
-int flat_structure_param(ChunkGenerator *g, const char *feature, const char *key, char *out, int outlen);
 
 /* MathHelper.getInt(String, default, min) / getDouble(String, default, min) */
 static int param_int(const char *s, int def, int min) {
@@ -2216,7 +2199,6 @@ int structs_find_nearest_ex(ChunkGenerator *g, W *w, const char *name, int x, in
 }
 
 /* MapGenEndCity.getYPosForStructure */
-struct Chunk *end_generate(ChunkGenerator *g, W *w, int cx, int cz);
 static int end_city_y(ChunkGenerator *g, int cx, int cz) {
     JRandom r;
     jr_seed(&r, (int64_t)ji_add(cx, ji_mul(cz, 10387313)));
@@ -2645,7 +2627,6 @@ void gen_fossil(W *w, int64_t seed, int bx, int bz) {
     template_place(w, t2, zx, zy, zz, &ps, 20);
 }
 
-#define HAVE_FORTRESS
 /* ================================================================== nether fortresses (MapGenNetherBridge.Start / StructureNetherBridgePieces) */
 enum {
     PK_NB_START = 600, PK_NB_CROSSING3 = 601, PK_NB_CROSSING = 602, PK_NB_STAIRS = 603, PK_NB_THRONE = 604,
@@ -3247,7 +3228,6 @@ static int fortress_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB 
 #undef NB_S
 #undef NB_R
 
-#define HAVE_STRONGHOLD
 /* ================================================================== strongholds (MapGenStronghold.Start + StructureStrongholdPieces) */
 enum {
     PK_SH_STAIRS2 = 400, PK_SH_STAIRS = 401, PK_SH_STRAIGHT = 402, PK_SH_PRISON = 403, PK_SH_LEFT_TURN = 404,
@@ -4074,7 +4054,6 @@ static int stronghold_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SB
 #undef SH_FILL
 #undef SH_SET
 
-#define HAVE_VILLAGE
 /* ================================================================== villages (MapGenVillage.Start, StructureVillagePieces) */
 enum {
     PK_VIL_START = 300,  /* StructureVillagePieces.Start (extends Well) */
@@ -5148,7 +5127,6 @@ static int village_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *
     }
 }
 
-#define HAVE_TEMPLE
 /* ================================================================== scattered features (MapGenScatteredFeature.Start,
  * ComponentScatteredFeaturePieces: DesertPyramid, JunglePyramid, SwampHut, Igloo) */
 enum { PK_TP_DESERT = 200, PK_TP_JUNGLE = 201, PK_TP_SWAMP = 202, PK_TP_IGLOO = 203 };
@@ -5688,7 +5666,6 @@ static int temple_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *c
     }
 }
 
-#define HAVE_ENDCITY
 /* ================================================================== end cities (MapGenEndCity.Start, StructureEndCityPieces) */
 enum { PK_EC_TEMPLATE = 700 };
 /* CityTemplate fields: v[0] template name index, v[1] rotation, v[2] overwrite; p->depth = componentType;
@@ -5969,7 +5946,6 @@ static int endcity_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *
     return 1;
 }
 
-#define HAVE_MONUMENT
 /* ================================================================== ocean monuments (StructureOceanMonument.StartMonument,
  * StructureOceanMonumentPieces). The MonumentBuilding is the only component of the start (as in vanilla); its
  * childPieces live in the building's extra block (MonChildren) and are generated from the building's
@@ -7289,7 +7265,6 @@ static int monument_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB 
 #undef MON_WB
 #undef MON_FILLONLY
 
-#define HAVE_MANSION
 /* ================================================================== woodland mansions (WoodlandMansion.Start, WoodlandMansionPieces)
  * Note: the CFR decompile of Placer.traverseOuterWalls folds the straight step into a short-circuit condition; the
  * bytecode always advances both coordinates, which is what is implemented here. */
@@ -8090,37 +8065,6 @@ static void mansion_post_generate(SCtx *c, Start *s, const SBB *clip) {
 }
 
 /*@@FAMILIES@@*/
-
-/* ================================================================== family stubs (replaced by the implementations above) */
-#ifndef HAVE_TEMPLE
-static Start *temple_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (void)c; (void)rand; return start_new(ST_TEMPLE, cx, cz); }
-static int temple_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-#endif
-#ifndef HAVE_VILLAGE
-static Start *village_create_start(SCtx *c, JRandom *rand, int cx, int cz, int size) { (void)c; (void)rand; (void)size; Start *s = start_new(ST_VILLAGE, cx, cz); s->sizeable = 0; return s; }
-static int village_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-#endif
-#ifndef HAVE_STRONGHOLD
-static Start *stronghold_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (void)c; (void)rand; return start_new(ST_STRONGHOLD, cx, cz); }
-static int stronghold_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-#endif
-#ifndef HAVE_MONUMENT
-static Start *monument_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (void)c; (void)rand; return start_new(ST_MONUMENT, cx, cz); }
-static int monument_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-#endif
-#ifndef HAVE_FORTRESS
-static Start *fortress_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (void)c; (void)rand; return start_new(ST_FORTRESS, cx, cz); }
-static int fortress_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-#endif
-#ifndef HAVE_ENDCITY
-static Start *endcity_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (void)c; (void)rand; Start *s = start_new(ST_ENDCITY, cx, cz); s->sizeable = 0; return s; }
-static int endcity_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-#endif
-#ifndef HAVE_MANSION
-static Start *mansion_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (void)c; (void)rand; Start *s = start_new(ST_MANSION, cx, cz); s->sizeable = 0; return s; }
-static int mansion_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
-static void mansion_post_generate(SCtx *c, Start *s, const SBB *clip) { (void)c; (void)s; (void)clip; }
-#endif
 
 /* MapGenStructureData / MapGenStructureIO (needs every family above) */
 #include "gen_structures_io.inc"

@@ -14,11 +14,11 @@
  *                 tests touch are generated on demand and (with World.read_only set) never saved.
  *
  *   TW_COPIED     A copy of one of the user's own saves, because the test needs data a real vanilla 1.12.2 client
- *                 wrote - which we cannot generate by definition. tools/testworlds.sh makes the copy; it is never
+ *                 wrote - which we cannot generate by definition. tests/testworlds.sh makes the copy; it is never
  *                 created here, and testworld_open() fails with that command in the message. `origin` names the
  *                 save it comes from and `why` says what the test needs out of it.
  *
- * Tests open worlds read-only (set World.read_only = 1 right after testworld_open) and never touch 1.12.2/saves.
+ * Tests open worlds read-only (set World.read_only = 1 right after testworld_open) and never touch the user's own saves.
  * test_dragon is the exception: it writes into its own generated world, which is why dragontest is listed here.
  */
 #ifndef SLOPCRAFT_TESTWORLDS_H
@@ -38,7 +38,7 @@ typedef struct TestWorldDef {
     const char *generator;      /* TW_GENERATED: "default", "flat", ... */
     const char *options;        /* TW_GENERATED: generatorOptions (the superflat preset, "" for default) */
     int game_type;
-    const char *origin;         /* TW_COPIED: the save under 1.12.2/saves it is copied from */
+    const char *origin;         /* TW_COPIED: the save in the user's saves/ it is copied from */
     const char *why;            /* what the tests need from it */
 } TestWorldDef;
 
@@ -71,7 +71,7 @@ static const TestWorldDef TEST_WORLDS[] = {
      * test_mobs scans its region files for chunks with entities and requires the entity list it writes back to be
      * identical to what the client wrote, and test_deflate uses every chunk in them as a java.util.zip.Deflater
      * oracle. None of that can be generated: the point is bytes a real vanilla 1.12.2 client produced. Only a
-     * subset is copied - level.dat, data/ and the four region files around the origin; see tools/testworlds.sh. */
+     * subset is copied - level.dat, data/ and the four region files around the origin; see tests/testworlds.sh. */
     { "halloween", TW_COPIED, 0, NULL, NULL, 0, "halloween - SolidState backup (question mark)",
       "three tests need chunk and level.dat bytes that a real vanilla 1.12.2 client wrote" },
 };
@@ -142,9 +142,9 @@ static inline World *testworld_open(const char *root, const char *name) {
         } else {
             fprintf(stderr,
                     "\n*** missing test world: %s\n"
-                    "    It is a copy of the save \"%s\" under 1.12.2/saves, kept because\n"
-                    "    %s.\n"
-                    "    Nothing creates it automatically. Run:  sh tools/testworlds.sh\n\n",
+                    "    It is a copy of the save \"%s\" in your own game directory's saves/, kept\n"
+                    "    because %s.\n"
+                    "    Nothing creates it automatically. Run:  SAVES=<your saves folder> sh tests/testworlds.sh\n\n",
                     dir, d->origin ? d->origin : "?", d->why ? d->why : "the test needs real vanilla output");
             return NULL;
         }

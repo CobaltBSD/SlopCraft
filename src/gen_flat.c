@@ -302,6 +302,17 @@ void flat_init(ChunkGenerator *g) {
     structs_init(g);
 }
 
+/* render_lod.c: a flat world's surface, the same everywhere - the top layer that is not air */
+int flat_lod_column(ChunkGenerator *g, int *height, uint16_t *top) {
+    FlatGen *f = g->flat;
+    if (!f) return 0;
+    for (int y = 255; y >= 0; y--)
+        if (f->has_column[y]) { *height = y + 1; *top = f->column[y]; return 1; }
+    *height = 0;
+    *top = 0;
+    return 1;
+}
+
 void flat_free(ChunkGenerator *g) {
     structs_free(g);
     free(g->flat);

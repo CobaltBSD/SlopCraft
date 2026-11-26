@@ -1,0 +1,15 @@
+30 cheats 1
+40 cmd gamemode 1
+45 cmd time set 1000
+50 cmd give @p coppercraft:copper_wand 1
+55 cmd give @p coppercraft:copper_ore 3
+60 cmd fill ~-2 ~ ~1 ~2 ~3 ~5 air
+62 cmd setblock ~ ~ ~3 coppercraft:copper_ore
+70 look 0 10
+80 wait 2
+100 down 1
+101 up 1
+110 wait 2
+130 key 1
+140 wait 1
+150 quit

@@ -11,17 +11,6 @@
 #include <string.h>
 #include <time.h>
 
-int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
-
-int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
-
-int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
-
-int world_entity_count(World *w);
-Entity *world_entity_at(World *w, int i);
-DamageSource ds_explosion(Entity *exploder);   /* combat.c */
-double ench_blast_reduction(Entity *e, double amount);   /* combat.c */
-
 typedef struct { int x, y, z; int32_t hash; int order, bucket; } EPos;
 
 static int32_t blockpos_hash(int x, int y, int z) {
@@ -94,8 +83,8 @@ static Entity *explosive_placed_by(Entity *exploder) {
 
 /* [entities] the client random of NetHandlerPlayClient's Explosion.doExplosionB(true) (block particles) and the
  * Explosion's own Random for fire (audit: both drew from World.rand, shifting the server's sequence) */
-static __thread JRandom g_client_rand, g_fire_rand;   /* per thread: the client's and the server's explosions */
-static __thread int g_rand_init;
+static SC_THREAD_LOCAL JRandom g_client_rand, g_fire_rand;   /* per thread: the client's and the server's explosions */
+static SC_THREAD_LOCAL int g_rand_init;
 static void expl_rand_init(void) {
     if (g_rand_init) return;
     /* [blocks] both are Java's new Random(), seeded from the clock (seedUniquifier ^ System.nanoTime) */

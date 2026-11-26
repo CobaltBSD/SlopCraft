@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <unistd.h>     /* mingw's, while it still compiles; sandbox.c includes it again behind its guard */
 
+#include <time.h>       /* util.h and sc_thread.h's: mingw's refuses to be included once _WIN32 is gone */
 #undef _WIN32
 #define __OpenBSD__ 1
 
@@ -33,4 +34,5 @@ void unixcheck_openbsd_use(const char *root, const char *game_dir, const char *s
     sandbox_lock(0);
     sandbox_lock(1);
     sandbox_lock_server();
+    sandbox_lock_fetch();
 }

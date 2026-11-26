@@ -38,7 +38,6 @@
 #include "../src/commands.h"
 #include "../src/gui_screens.h"
 #include "../src/util.h"
-void nbt_remove(Nbt *c, const char *name);   /* entity.c */
 #include "../src/crafting.h"     /* tile_items_load / tile_items_save, for the chest the window test opens */
 #include "../src/gui_enchant.h"   /* ContainerRepair, which the window test runs on its own side of the wire */
 #include "../src/advancements.h"  /* the per-player progress the progress test reads back */
@@ -2220,6 +2219,92 @@ static void test_play(int local) {
         CHECK(fc.tx_count == 1 && fc.tx_accepted == 1, "the server produced exactly the same output stack");
         CHECK(sp->p->xp_level < levels_before, "taking the anvil output spent the levels");
         CHECK(sp->p->cursor.id == 267, "the repaired sword is on the cursor");
+        {
+            /* two Sharpness III diamond swords make one Sharpness IV for four levels; taken with a shift-click, the
+             * levels go, both inputs go and, the player's Random rolling under 0.12, the anvil takes a step of
+             * damage (ContainerRepair's output Slot.onTake) */
+            fc_click(&fc, awin, 30, 0, 0, 60, &none);   /* the repaired sword into hotbar slot 0 */
+            fc_pump(&fc, 3);
+            fc_click(&fc, awin, 1, 0, 1, 59, &none);    /* QUICK_MOVE: the ingots the repair left in the right slot */
+            fc_pump(&fc, 3);
+            ItemStack l = stack_make(276, 1, 0), r = stack_make(276, 1, 0);
+            ench_add_to_stack(&l, 16, 3);
+            ench_add_to_stack(&r, 16, 3);
+            stack_free(&sp->p->main[1]);
+            stack_free(&sp->p->main[2]);
+            sp->p->main[1] = stack_copy(&l);
+            sp->p->main[2] = stack_copy(&r);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 31, 0, 0, 61, &l);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 0, 0, 0, 62, &none);
+            fc_pump(&fc, 2);
+            {   /* GuiRepair's field follows the new left item (the name it had: no renaming), so "Stabby" goes */
+                Buf nm2 = {0};
+                pw_string(&nm2, "MC|ItemName");
+                pw_string(&nm2, "");
+                fc_send(&fc, CP_CUSTOM_PAYLOAD, &nm2);
+                fc_pump(&fc, 2);
+            }
+            fc_click(&fc, awin, 32, 0, 0, 63, &r);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 1, 0, 0, 64, &none);
+            fc_pump(&fc, 3);
+            CHECK(fc.prop_of[0] == 4, "two Sharpness III swords cost four levels");
+            sp->p->xp_level = 10;
+            int id0, meta0 = block_state_to_legacy(world_get_state(w, ax, ay, az), &id0);
+            fc.tx_count = 0;
+            fc_click(&fc, awin, 2, 0, 1, 65, &none);    /* QUICK_MOVE the output */
+            /* the player's Random, seeded once the click is waiting on the server's end: the next tick reads the network
+             * before anything else draws from it */
+            for (int64_t i = 1; i < 100000; i++) {
+                int64_t seed = i * 0x9E3779B97F4ALL;
+                JRandom tr;
+                jr_seed(&tr, seed);
+                if (jr_next_float(&tr) < 0.12f) { jr_seed(&sp->p->e.rand, seed); break; }
+            }
+            fc_wait(&fc, &fc.tx_count, 1, 4);
+            fc_pump(&fc, 2);
+            int got = 0;
+            for (int i = 0; i < 36; i++)
+                if (sp->p->main[i].id == 276 && sp->p->main[i].tag && nbt_get(sp->p->main[i].tag, "ench")) {
+                    const Nbt *en = nbt_get(sp->p->main[i].tag, "ench");
+                    if (en->count == 1 && nbt_int(en->children[0], "lvl", 0) == 4) got = 1;
+                }
+            int id, meta = block_state_to_legacy(world_get_state(w, ax, ay, az), &id);
+            CHECK(fc.tx_count == 1 && fc.tx_accepted == 1, "the shift-click on the output was accepted");
+            CHECK(got && sp->p->xp_level == 6, "shift-taking the output: the Sharpness IV sword, four levels spent");
+            CHECK(stack_empty(&sp->p->main[1]) && stack_empty(&sp->p->main[2]) && fc.prop_of[0] == 0, "both inputs went");
+            if (id0 == 145 && (meta0 >> 2) < 2)
+                CHECK(id == 145 && (meta >> 2) == (meta0 >> 2) + 1, "the anvil took one step of damage (the roll under 0.12)");
+            else
+                CHECK(id == 0, "the anvil broke at its third step of damage");
+            if (id == id0 && meta == meta0) fprintf(stderr, "  (the anvil: id %d, meta %d before and after)\n", id, meta);
+            /* without the levels the output stays where it is */
+            sp->p->main[1] = stack_copy(&l);
+            sp->p->main[2] = stack_copy(&r);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 31, 0, 0, 66, &l);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 0, 0, 0, 67, &none);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 32, 0, 0, 68, &r);
+            fc_pump(&fc, 2);
+            fc_click(&fc, awin, 1, 0, 0, 69, &none);
+            fc_pump(&fc, 3);
+            sp->p->xp_level = 2;
+            AnvilLogic lg;
+            memset(&lg, 0, sizeof lg);
+            ItemStack out = anvil_update_output(&lg, &l, &r, 0);
+            fc.tx_count = 0;
+            fc_click(&fc, awin, 2, 0, 0, 70, &out);     /* PICKUP: slotClick answers the slot's stack, takes nothing */
+            fc_wait(&fc, &fc.tx_count, 1, 4);
+            CHECK(fc.tx_accepted == 1 && stack_empty(&sp->p->cursor) && sp->p->xp_level == 2,
+                  "the output is locked without enough levels");
+            stack_free(&out);
+            stack_free(&l);
+            stack_free(&r);
+        }
         Buf ac = {0};
         pw_u8(&ac, awin);
         fc_send(&fc, CP_CLOSE_WINDOW, &ac);
@@ -2227,6 +2312,106 @@ static void test_play(int local) {
         stack_free(&none); stack_free(&sword); stack_free(&iron);
         sv_player_set_game_type(sp, 1);
         world_set_state(w, ax, ay, az, BS_AIR, 3);
+    }
+    {
+        /* ---- the crafting table: a shift-click out of the grid is onCraftMatrixChanged, which empties the result
+         * (the result once stayed, to be taken for nothing) ---- */
+        int tx = cx + 2, tz = cz, ty = world_get_height(w, cx + 2, cz);
+        world_set_state(w, tx, ty, tz, block_state_from_legacy(58, 0), 3);
+        world_set_state(w, tx, ty + 1, tz, BS_AIR, 3);
+        for (int i = 0; i < 36; i++) { stack_free(&sp->p->main[i]); memset(&sp->p->main[i], 0, sizeof sp->p->main[i]); }
+        stack_free(&sp->p->cursor);
+        memset(&sp->p->cursor, 0, sizeof sp->p->cursor);
+        sp->p->main[0] = stack_make(17, 1, 0);         /* one oak log */
+        sv_player_set_game_type(sp, 0);
+        fc.window_opens = 0;
+        Buf to = {0};
+        pw_position(&to, tx, ty, tz);
+        pw_varint(&to, 1);
+        pw_varint(&to, 0);
+        pw_f32(&to, 0.5f); pw_f32(&to, 1.0f); pw_f32(&to, 0.5f);
+        fc_send(&fc, CP_TRY_USE_ITEM_ON_BLOCK, &to);
+        fc_wait(&fc, &fc.window_opens, 1, 6);
+        CHECK(fc.window_opens == 1 && !strcmp(fc.window_type, "minecraft:crafting_table"), "right-clicking the crafting table opened it");
+        int cwin = fc.window_open_id;
+        ItemStack none = stack_make(0, 0, 0), log = stack_make(17, 1, 0);
+        stack_free(&fc.slot_of[0]);
+        memset(&fc.slot_of[0], 0, sizeof fc.slot_of[0]);
+        fc_click(&fc, cwin, 37, 0, 0, 80, &log);       /* hotbar slot 0 is container slot 10 + 27 */
+        fc_pump(&fc, 2);
+        fc_click(&fc, cwin, 1, 0, 0, 81, &none);       /* into the grid */
+        fc_pump(&fc, 3);
+        CHECK(fc.slot_of[0].id == 5 && fc.slot_of[0].count == 4, "a log in the grid: four planks in the result");
+        fc.tx_count = 0;
+        fc_click(&fc, cwin, 1, 0, 1, 82, &none);       /* QUICK_MOVE the log out of the grid */
+        fc_wait(&fc, &fc.tx_count, 1, 4);
+        fc_pump(&fc, 2);
+        CHECK(fc.tx_accepted == 1 && stack_empty(&fc.slot_of[0]), "the log out of the grid: the result went (SPacketSetSlot)");
+        fc_click(&fc, cwin, 0, 0, 0, 83, &none);       /* and there is nothing to take */
+        fc_pump(&fc, 3);
+        int logs = 0, planks = 0;
+        for (int i = 0; i < 36; i++) {
+            if (sp->p->main[i].id == 17) logs += sp->p->main[i].count;
+            if (sp->p->main[i].id == 5) planks += sp->p->main[i].count;
+        }
+        if (sp->p->cursor.id == 5) planks += sp->p->cursor.count;
+        CHECK(logs == 1 && planks == 0, "one log and no planks: the emptied grid crafts nothing");
+        Buf tc = {0};
+        pw_u8(&tc, cwin);
+        fc_send(&fc, CP_CLOSE_WINDOW, &tc);
+        fc_pump(&fc, 3);
+        world_set_state(w, tx, ty, tz, BS_AIR, 3);
+
+        /* ---- the furnace: taking the output with a shift-click is SlotFurnaceOutput.onCrafting too - the
+         * experience of the smelted stack ---- */
+        world_set_state(w, tx, ty, tz, block_state_from_legacy(61, 2), 3);
+        Nbt *ft = tile_get_or_create(w, tx, ty, tz);
+        CHECK(ft != NULL, "the furnace has a tile entity");
+        if (ft) {
+            ItemStack fi[3];
+            memset(fi, 0, sizeof fi);
+            fi[2] = stack_make(265, 5, 0);             /* five iron ingots waiting in the output */
+            tile_items_save(w, ft, fi, 3);
+            stack_free(&fi[2]);
+        }
+        for (int i = 0; i < 36; i++) { stack_free(&sp->p->main[i]); memset(&sp->p->main[i], 0, sizeof sp->p->main[i]); }
+        fc_pump(&fc, 2);
+        fc.window_opens = 0;
+        Buf fo = {0};
+        pw_position(&fo, tx, ty, tz);
+        pw_varint(&fo, 1);
+        pw_varint(&fo, 0);
+        pw_f32(&fo, 0.5f); pw_f32(&fo, 1.0f); pw_f32(&fo, 0.5f);
+        fc_send(&fc, CP_TRY_USE_ITEM_ON_BLOCK, &fo);
+        fc_wait(&fc, &fc.window_opens, 1, 6);
+        CHECK(fc.window_opens == 1 && !strcmp(fc.window_type, "minecraft:furnace"), "right-clicking the furnace opened it");
+        int fwin = fc.window_open_id;
+        int orbs0 = 0;
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_XP_ORB && !e->isDead) orbs0++;
+        }
+        int xp0 = sp->p->xp_total;
+        fc.tx_count = 0;
+        fc_click(&fc, fwin, 2, 0, 1, 84, &none);       /* QUICK_MOVE the ingots */
+        fc_wait(&fc, &fc.tx_count, 1, 4);
+        int orbs = 0, ingots = 0;
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_XP_ORB && !e->isDead) orbs++;
+        }
+        for (int i = 0; i < 36; i++) if (sp->p->main[i].id == 265) ingots += sp->p->main[i].count;
+        CHECK(fc.tx_accepted == 1 && ingots == 5, "shift-click took the five ingots");
+        CHECK(orbs > orbs0 || sp->p->xp_total > xp0, "... and their experience came with them");
+        Buf fcl = {0};
+        pw_u8(&fcl, fwin);
+        fc_send(&fc, CP_CLOSE_WINDOW, &fcl);
+        fc_pump(&fc, 3);
+        for (int i = 0; i < 36; i++) { stack_free(&sp->p->main[i]); memset(&sp->p->main[i], 0, sizeof sp->p->main[i]); }
+        world_set_state(w, tx, ty, tz, BS_AIR, 3);
+        stack_free(&none);
+        stack_free(&log);
+        sv_player_set_game_type(sp, 1);
     }
     {
         /* ---- the beacon: the three fields out of TileEntityBeacon and the MC|Beacon payment ---- */
@@ -2426,7 +2611,7 @@ static void test_play(int local) {
         if (cart) {
             int was = sp->p->game_type;
             char uuid[37], want[1024];
-            uuid_to_string(cart->uuid_most, cart->uuid_least, uuid);
+            uuid_format(cart->uuid_most, cart->uuid_least, uuid);
             for (int round = 0; round < 4; round++) {
                 /* 0: a spectator, loot pending; 1: creative, which rolls the loot; 2: a spectator again, now
                  * allowed to look; 3: creative on the cart once it has a custom name */
@@ -3228,8 +3413,38 @@ static void test_play(int local) {
         fc_wait(&fc, &fc.difficulties, 1, 1);
         CHECK(fc.difficulties >= 1 && fc.difficulty == (was == 3 ? 2 : 3), "a difficulty change reached the client");
         CHECK(sv_world(-1) && sv_world(-1)->info.difficulty == (was == 3 ? 2 : 3), "and every world has it");
+        /* IntegratedServer.setDifficultyForAllWorlds sets the client's WorldInfo too, so the IntegratedServer.tick
+         * check after the command's tick does not take the client's old difficulty for a change and put it back
+         * (it did: /difficulty never held in single player, the log saying "Changing difficulty to NORMAL, from
+         * HARD") */
+        server_set_client_difficulty(was, 0);
+        server_set_difficulty_for_all_worlds(was == 3 ? 1 : 3);
+        fc_pump(&fc, 3);
+        CHECK(w->info.difficulty == (was == 3 ? 1 : 3), "a difficulty set by the server holds over the next ticks");
         server_set_difficulty_for_all_worlds(was);
         fc_pump(&fc, 1);
+    }
+
+    /* ============================================================ commands across dimensions */
+    {
+        World *nether = sv_world(-1);
+        int64_t t0 = w->info.world_time;
+        /* CommandTime sets every world's time - the Nether's DerivedWorldInfo ignores it, so it is the overworld's */
+        if (nether) commands_execute_console_in(g_server.g, nether, "time set 6000");
+        fc_pump(&fc, 1);
+        CHECK(nether && w->info.world_time >= 6000 && w->info.world_time <= 6001, "/time set from the Nether sets the overworld's time");
+        w->info.world_time = t0;
+        /* CommandExecuteAt runs its command in the entity's world (CommandSenderWrapper.getEntityWorld), and a
+         * selector's UUID is looked up in every world (MinecraftServer.getEntityFromUuid) */
+        if (nether) {
+            world_get_chunk(nether, 0, 0);
+            commands_execute_console_in(g_server.g, nether, "summon armor_stand 0.5 70 0.5 {Tags:[\"exe\"],NoGravity:1b}");
+            commands_execute_console_in(g_server.g, w, "execute @e[tag=exe] ~ ~ ~ setblock ~ ~2 ~ gold_block");
+            CHECK(BS_ID(world_get_state(nether, 0, 72, 0)) == 41 && BS_ID(world_get_state(w, 0, 72, 0)) != 41,
+                  "/execute from the overworld at an entity in the Nether acts in the Nether");
+            commands_execute_console_in(g_server.g, w, "kill @e[tag=exe]");
+            commands_execute_console_in(g_server.g, nether, "setblock 0 72 0 air");
+        }
     }
 
     /* ============================================================ EntityPlayerMP.trySleep (SPacketUseBed) */
@@ -3413,6 +3628,44 @@ static void test_play(int local) {
         gamerule_set(w, "keepInventory", keep_inv);
         gamerule_set(w, "randomTickSpeed", keep_rts);
         nbt_remove(w->info.game_rules, "perf2TestRule");
+        /* the weather: WorldServerMulti runs World.calculateInitialWeather through DerivedWorldInfo when it is opened and
+         * nothing after that - WorldProviderHell's and WorldProviderEnd's init() never set hasSkyLight, so
+         * World.updateWeather returns at once there. The overworld's rain starting or stopping leaves the Nether's
+         * strengths where they were (they used to be copied from the overworld every tick). */
+        {
+            float nr = nether->rain_strength, nt = nether->thunder_strength, npr = nether->prev_rain_strength;
+            float er = sv_world(1) ? sv_world(1)->rain_strength : -1.0f;
+            float wr = w->rain_strength, wpr = w->prev_rain_strength, wt = w->thunder_strength, wpt = w->prev_thunder_strength;
+            int raining = w->info.raining, rain_time = w->info.rain_time, clear_time = w->info.clear_weather_time;
+            w->info.raining = !(nr > 0.5f);         /* the other way from what the Nether was opened with */
+            w->info.rain_time = 100000;
+            w->info.clear_weather_time = 0;
+            for (int i = 0; i < 30; i++) world_update_weather(w);
+            fc_pump(&fc, 2);                         /* two server ticks of every world: the old copy happened in each */
+            CHECK(fabsf(w->rain_strength - wr) > 0.25f, "the overworld's rain strength moved");
+            CHECK(nether->rain_strength == nr && nether->thunder_strength == nt && nether->prev_rain_strength == npr,
+                  "the Nether's rain and thunder strengths did not follow it");
+            CHECK(!sv_world(1) || sv_world(1)->rain_strength == er, "nor did the End's");
+            w->info.raining = raining;
+            w->info.rain_time = rain_time;
+            w->info.clear_weather_time = clear_time;
+            w->rain_strength = wr; w->prev_rain_strength = wpr; w->thunder_strength = wt; w->prev_thunder_strength = wpt;
+            /* calculateInitialWeather itself: full rain when the overworld's WorldInfo says it rains, full thunder only
+             * with the rain, and Java's 0 for the previous strengths, which a world without sky light keeps */
+            World *probe = calloc(1, sizeof *probe);
+            World *fake = calloc(1, sizeof *fake);
+            probe->derived_from = fake;
+            fake->info.raining = 1; fake->info.thundering = 1;
+            world_initial_weather(probe);
+            world_update_weather(probe);
+            CHECK(probe->rain_strength == 1.0f && probe->thunder_strength == 1.0f && probe->prev_rain_strength == 0.0f &&
+                  probe->prev_thunder_strength == 0.0f, "a dimension opened in a thunderstorm keeps full rain and thunder");
+            fake->info.raining = 0;
+            world_initial_weather(probe);
+            CHECK(probe->rain_strength == 0.0f && probe->thunder_strength == 0.0f, "thunder without rain is none");
+            free(probe);
+            free(fake);
+        }
         /* transferEntityToWorld: 8:1 coordinate scaling, then Teleporter.placeInPortal */
         CHECK(fabs(sp->p->e.posX) < fabs(fc.pos[0]) + 1.0e9, "a position was chosen");
         int nx = (int)floor(sp->p->e.posX), ny = (int)floor(sp->p->e.posY), nz = (int)floor(sp->p->e.posZ);
@@ -3657,6 +3910,7 @@ static void test_play(int local) {
         }
         sv_player_set_game_type(sp, 0);
         fc_pump(&fc, 2);
+        sp->respawn_invulnerability_ticks = 0;   /* the respawn above: its 60 invulnerable ticks are not the point here */
         pe->health = 20.0f;
         pe->hurtResistantTime = 0;
         sp_p->food.food_level = 17;               /* below 18: no regeneration between the two hits */
@@ -3667,6 +3921,26 @@ static void test_play(int local) {
         fc_pump(&fc, 15);                          /* hurtResistantTime 20 -> 5, below maxHurtResistantTime / 2 */
         entity_attack(pe, DMG_MAGIC, 4.0f);
         CHECK(after_one == 16.0f && pe->health == 12.0f, "hurtResistantTime counts down: a second hit 15 ticks later lands");
+        /* EntityPlayerMP.onUpdate counts hurtResistantTime down a second time (EntityLivingBase.onEntityUpdate is the
+         * first): 6 ticks after a hit it is 8, below 10, so the next hit lands in full */
+        pe->health = 20.0f;
+        pe->hurtResistantTime = 0;
+        entity_attack(pe, DMG_MAGIC, 4.0f);
+        fc_pump(&fc, 6);
+        float h6 = pe->health;
+        entity_attack(pe, DMG_MAGIC, 4.0f);
+        CHECK(h6 == 16.0f && pe->health == 12.0f && pe->hurtResistantTime == 20,
+              "a served player's hurtResistantTime counts down twice a tick (a hit 6 ticks later lands)");
+        /* EntityPlayerMP.respawnInvulnerabilityTicks: for 60 ticks after the login or a respawn only the void hurts */
+        sp->respawn_invulnerability_ticks = 60;
+        pe->hurtResistantTime = 0;
+        entity_attack(pe, DMG_MAGIC, 4.0f);
+        int refused = pe->health == 12.0f;
+        fc_pump(&fc, 61);
+        pe->hurtResistantTime = 0;
+        entity_attack(pe, DMG_MAGIC, 0.5f);
+        CHECK(refused && pe->health == 11.5f, "respawnInvulnerabilityTicks refuses damage for 60 ticks, then not");
+        pe->health = 12.0f;
         sp_p->food.exhaustion = 4.5f;
         fc_pump(&fc, 2);
         CHECK(sp_p->food.food_level == 16, "FoodStats.onUpdate runs for a served player (exhaustion took a food point)");
@@ -3848,6 +4122,22 @@ static void test_play(int local) {
             fc_pump(&fc, 3);
             CHECK(fc.boss_removes == 1, "and the bar is removed with the wither");
         }
+    }
+
+    /* WorldServer.tick runs playerChunkMap.tick between updateBlocks and the villages, inside the world's own tick and
+     * before updateEntities and the EntityTracker - the Profiler shows it as root.levels.<world>.tick.chunkMap. It ran
+     * after the trackers, at the end of the server tick, outside every world's section. */
+    if (sp->p && sp->p->e.world == w) {
+        const char *lv = w->info.level_name[0] ? w->info.level_name : "world";
+        char sect[300], trk[300];
+        snprintf(sect, sizeof sect, "root.levels.%s.tick.chunkMap", lv);
+        snprintf(trk, sizeof trk, "root.levels.%s.tracker", lv);
+        commands_execute_console_in(g_server.g, w, "debug start");
+        fc_pump(&fc, 3);
+        long long ns = commands_profiler_ns(sect), tns = commands_profiler_ns(trk);
+        commands_execute_console_in(g_server.g, w, "debug stop");
+        CHECK(ns >= 0 && tns >= 0, "the Profiler has the chunk map inside the world's tick, apart from the tracker");
+        if (ns < 0 || tns < 0) fprintf(stderr, "  %s %lld, %s %lld\n", sect, ns, trk, tns);
     }
 
     /* logging out. On the pipe this also proves the lifetime rule: the client end drops its reference, the server
@@ -5706,6 +5996,134 @@ static void test_end_exit(void) {
     g_test_game.world = NULL;
 }
 
+/* ================================================================== Teleporter (net.minecraft.world.Teleporter)
+ * placeInExistingPortal searches every column within 128 blocks, and vanilla's world.getBlockState loads or generates
+ * the chunks it touches: a portal in a chunk nobody has loaded is still found (it used to be skipped, and a player
+ * coming back from the Nether got a new portal built beside the old one). The entity comes out lined up by its
+ * lastPortalVec and turned by teleportDirection against the portal's facing; destinationCoordinateCache keeps the
+ * find per arrival column until removeStalePortalLocations drops it, 300 ticks unused, on a hundredth tick. */
+#define TP_CHECKF(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); \
+                                           fprintf(stderr, "\n"); fails++; } } while (0)
+
+/* the pig that came through last: the newest entity id (the chunks the search generated may have pigs of their own,
+ * spawned before the traveller's copy is made), unless that is one seen before */
+static Entity *tp_pig_other_than(World *w, int a, int b) {
+    Entity *best = NULL;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (!e->isDead && e->type && entity_is_type(e, "pig") && (!best || e->id > best->id)) best = e;
+    }
+    return best && best->id != a && best->id != b ? best : NULL;
+}
+
+static Entity *tp_send_pig(World *nether) {
+    Entity *pig = entity_summon(nether, "pig", 258.5, 64.0, 258.5);   /* 8:1 -> (2068, 2068) in the overworld */
+    if (pig && sv_entity_change_dimension(pig, 0) != 1) return NULL;
+    return pig;
+}
+
+static void test_teleporter(void) {
+    const char *dir = "build/tmp/teleportertest";
+    WorldSettings ws = {0};
+    ws.seed = 97531;
+    ws.game_type = 1;
+    ws.generator = "flat";   /* grass at y = 3, air from 4 up; cheap to generate across the search's 17 x 17 chunks */
+    ws.generator_options = "";
+    dir_delete_tree(dir);
+    memset(&g_test_game, 0, sizeof g_test_game);
+    snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
+    char err[256];
+    CHECK(server_start_split(&g_test_game, dir, "teleportertest", &ws, err, sizeof err) == 0, "teleporter: server_start_split");
+    if (!server_is_running()) return;
+    World *w = sv_world(0), *nether = sv_world(-1);
+    CHECK(w && nether, "teleporter: the overworld and the Nether are open");
+    if (!w || !nether) { server_stop(); return; }
+
+    /* a 4 x 5 portal along X at x 2000..2003, z 2000, 68 blocks from where the pigs arrive, its chunk saved and
+     * unloaded (a fresh world of the test's own, so it may save) */
+    BState portal = block_state_from_legacy(90, 1), obsidian = block_state_from_legacy(49, 0);
+    world_get_chunk(w, 125, 125);
+    for (int dy = 0; dy <= 4; dy++)
+        for (int dx = 0; dx <= 3; dx++)
+            world_set_state(w, 2000 + dx, 4 + dy, 2000, dx == 0 || dx == 3 || dy == 0 || dy == 4 ? obsidian : portal, 2);
+    CHECK(BS_ID(world_get_state(w, 2001, 5, 2000)) == 90 && BS_ID(world_get_state(w, 2002, 7, 2000)) == 90, "teleporter: the portal stands");
+    world_unload_chunk(w, 125, 125);
+    region_flush();
+    CHECK(!world_is_chunk_loaded(w, 125, 125), "teleporter: and its chunk is not loaded");
+    CHECK(!world_is_chunk_loaded(w, 2068 >> 4, 2068 >> 4), "teleporter: nor is the arrival chunk");
+
+    /* a pig that went into a portal facing south, a quarter of the way across and at its bottom, looking 30 degrees
+     * and moving (0.1, 0, 0.2) */
+    world_get_chunk(nether, 16, 16);
+    Entity *pig = entity_summon(nether, "pig", 258.5, 64.0, 258.5);
+    CHECK(pig != NULL, "teleporter: a pig in the Nether");
+    if (!pig) { server_stop(); g_test_game.world = NULL; return; }
+    pig->have_last_portal = 1;
+    pig->last_portal_x = 258; pig->last_portal_y = 64; pig->last_portal_z = 258;
+    pig->portal_vec_x = 0.25;
+    pig->portal_vec_y = 1.0;
+    pig->teleport_direction = FACE_SOUTH;
+    pig->rotationYaw = 30.0f;
+    pig->motionX = 0.1; pig->motionY = 0.0; pig->motionZ = 0.2;
+    CHECK(sv_entity_change_dimension(pig, 0) == 1, "teleporter: the pig travels to the overworld");
+    Entity *a = tp_pig_other_than(w, -1, -1);
+    CHECK(a != NULL, "teleporter: and arrives");
+    CHECK(world_is_chunk_loaded(w, 125, 125), "teleporter: the search loaded the portal's chunk");
+    int cx = 0, cy = 0, cz = 0;
+    CHECK(dimension_portal_cached(w, 2068, 2068, &cx, &cy, &cz) && cx == 2002 && cy == 5 && cz == 2000,
+          "teleporter: the find is cached for the arrival column: the bottom of the nearest portal column");
+    int a_id = a ? a->id : -1;
+    if (a) {
+        /* both sides open: the pattern faces south (positive on a tie), its front top left the east column's top;
+         * 1 - 0.25 of the width back from x 2003 is 2001.5, the bottom is y 5, and moveToBlockPosAndAngles centres it */
+        TP_CHECKF(a->posX == 2001.5 && a->posY == 5.0 && a->posZ == 2000.5,
+               "teleporter: the pig came out of the existing portal at (2001.5, 5, 2000.5), not (%.2f, %.2f, %.2f)", a->posX, a->posY, a->posZ);
+        /* forwards SOUTH, teleportDirection SOUTH: forwards.getOpposite() == teleportDirection.getOpposite() */
+        TP_CHECKF(a->rotationYaw == -150.0f, "teleporter: yaw 30 - 2 * 90 + 0 * 90 = -150, not %.2f", a->rotationYaw);
+        TP_CHECKF(fabs(a->motionX + 0.1) < 1e-9 && fabs(a->motionZ + 0.2) < 1e-9,
+               "teleporter: the motion reversed to (-0.1, -0.2), not (%.3f, %.3f)", a->motionX, a->motionZ);
+    }
+    /* nothing was built near the arrival point: placeInExistingPortal never builds */
+    int built = 0;
+    for (int dx = -20; dx <= 20 && !built; dx++)
+        for (int dz = -20; dz <= 20 && !built; dz++)
+            for (int y = 4; y < 80 && !built; y++)
+                if (BS_ID(world_get_state(w, 2068 + dx, y, 2068 + dz)) == 90) built = 1;
+    CHECK(!built, "teleporter: and no portal was built where it arrived");
+
+    /* the cache is used as it is: with the portal gone, a pig arriving at the same column goes where it was (the
+     * 1 x 1 pattern of a block that is no portal now, facing north) and refreshes the entry */
+    for (int dy = 0; dy <= 4; dy++)
+        for (int dx = 0; dx <= 3; dx++) world_set_state(w, 2000 + dx, 4 + dy, 2000, BS_AIR, 2);
+    w->info.total_time += 250;
+    int64_t used = w->info.total_time;
+    tp_send_pig(nether);
+    Entity *b = tp_pig_other_than(w, a_id, -1);
+    CHECK(b != NULL, "teleporter: a second pig arrives");
+    int b_id = b ? b->id : -1;
+    if (b) TP_CHECKF(b->posX == 2002.5 && b->posY == 5.0 && b->posZ == 2000.5,
+                  "teleporter: at the cached portal (2002.5, 5, 2000.5), not (%.2f, %.2f, %.2f)", b->posX, b->posY, b->posZ);
+
+    /* removeStalePortalLocations from WorldServer.tick: a hundredth tick less than 300 after the use keeps it, the
+     * first one after drops it */
+    w->info.total_time = (used / 100) * 100 + 99;
+    tick_server(1);
+    CHECK(w->info.total_time % 100 == 0 && dimension_portal_cached(w, 2068, 2068, &cx, &cy, &cz),
+          "teleporter: an entry used within 300 ticks stays");
+    w->info.total_time = ((used + 300) / 100) * 100 + 99;
+    tick_server(1);
+    CHECK(!dimension_portal_cached(w, 2068, 2068, &cx, &cy, &cz), "teleporter: one unused for over 300 ticks goes");
+    /* and the next pig searches again, finds no portal anywhere, and stays at the scaled position */
+    tp_send_pig(nether);
+    Entity *c = tp_pig_other_than(w, a_id, b_id);
+    CHECK(c != NULL, "teleporter: a third pig arrives");
+    if (c) TP_CHECKF(c->posX == 2068.5 && c->posZ == 2068.5,
+                  "teleporter: with no portal left it stays at (2068.5, 2068.5), not (%.2f, %.2f)", c->posX, c->posZ);
+    CHECK(!dimension_portal_cached(w, 2068, 2068, &cx, &cy, &cz), "teleporter: and nothing is cached for a search that found nothing");
+    server_stop();
+    g_test_game.world = NULL;
+}
+
 /* ================================================================== a Lua mod's container over the network
  * tests/luasys/lgui: a container of the mod's own (mod_lua_gui.lua / mod_lua_gui.c) opened for a player of the
  * server with sc.gui.open, as FMLNetworkHandler.openGui opens a Forge mod's: FML's OpenGui on the mod channel, then
@@ -5949,6 +6367,7 @@ int main(void) {
     test_console();
     test_world_border();
     test_end_exit();
+    test_teleporter();
     test_decoder();
     test_legacy_and_conns();
     test_timeouts();

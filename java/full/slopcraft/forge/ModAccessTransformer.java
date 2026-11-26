@@ -56,7 +56,7 @@ public final class ModAccessTransformer implements IClassTransformer {
         int n = 0;
         for (File f : files) {
             String low = f.getName().toLowerCase(Locale.ROOT);
-            if (!f.isFile() || !(low.endsWith(".jar") || low.endsWith(".zip"))) continue;
+            if (!f.isFile() || !(low.endsWith(".jar") || low.endsWith(".zip")) || SkippedJars.skipped(f)) continue;
             try (JarFile jf = new JarFile(f)) {
                 Manifest mf = jf.getManifest();
                 String at = mf == null ? null : mf.getMainAttributes().getValue("FMLAT");

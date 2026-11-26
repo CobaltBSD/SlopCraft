@@ -77,20 +77,25 @@ void models_atlas_no_mipmap(void);                /* setBlurMipmap(false, false)
  * Exposed for tests/test_integration.c, which compares it with Math.pow on every texel of the atlas. */
 uint8_t **models_generate_mips(const uint8_t *lvl0, int w, int h, int levels);
 void models_restore_atlas_filter(void);           /* restoreLastBlurMipmap (binds the atlas) */
-void models_tick_animations(void);
-void models_tick_animations_n(int n);             /* n ticks of it, each sprite uploaded once */
+/* TextureMap.updateAnimations for n client ticks (game.c: the ticks the frame ran), each sprite uploaded once */
+void models_tick_animations_n(int n);
+/* a mod's own GL may have written into the block atlas texture (src/forge): the animated sprites go up per sprite,
+ * not as one rectangle per level from the CPU copy, until the next models_upload_atlas */
+void models_atlas_foreign(void);
 /* Item model with its "overrides" applied (ItemOverrideList); prop returns the named item property (IItemPropertyGetter)
  * for the stack being drawn, e.g. "pull", "angle", "time". item_props.c provides the getters. */
 typedef float (*ItemPropertyFn)(const char *name, void *ctx);
 /* ctx, when not NULL, must begin with a `const ItemStack *` (the stack being drawn); its NBT tints (dyed leather,
  * potion colour, ...) are stashed for blockrender_item_model via render_item_tint_context. */
-const BakedModel *models_get_item_overridden(int item_id, int damage, ItemPropertyFn prop, void *ctx);                /* TextureMap.updateAnimations (call each client tick) */
+const BakedModel *models_get_item_overridden(int item_id, int damage, ItemPropertyFn prop, void *ctx);
 void models_shutdown(void);
 
 /* Model for a block state (after actual_state), selecting the weighted variant using the block position
  * the same way vanilla does (MathHelper.getPositionRandom). Returns NULL for invisible/builtin states.
  * `out` receives up to max quad-list pointers for multipart (each part a BakedModel). Returns part count. */
 int  models_get_for_state(BState actual, int x, int y, int z, const BakedModel **out, int max);
+/* the state's variant sets themselves, every variant it can pick (render_block.c's buried-block test): part count */
+int  models_get_state_sets(BState s, const ModelVariantSet **out, int max);
 /* Item model by item registry name and damage ("minecraft:stone" meta 1 => "granite" etc) */
 const BakedModel *models_get_item(int item_id, int damage);
 /* item model name for (item id, damage): installed by item_models.c (RenderItem.registerItems table) */

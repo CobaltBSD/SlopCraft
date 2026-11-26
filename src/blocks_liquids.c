@@ -2,18 +2,7 @@
  * Ports BlockLiquid/BlockDynamicLiquid/BlockStaticLiquid, BlockFire, BlockPortal (+Size), BlockEndPortal,
  * BlockEndGateway and BlockEndPortalFrame from 1.12.2. */
 #include "blocks_internal.h"
-
-/* ------------------------------------------------------------------ externs (implemented elsewhere) */
-void entity_set_portal(Entity *e, int x, int y, int z);       /* Entity.setPortal */
-
-/* exported */
-int    block_portal_try_create(World *w, int x, int y, int z);
-float  liquid_height_percent(int level);
-Vec3d  liquid_flow_vector(World *w, int x, int y, int z, BState s);
-float  liquid_block_height(World *w, int x, int y, int z, const Material *m);
-double liquid_flow_direction(World *w, int x, int y, int z, const Material *m);
-Vec3d  liquid_modify_acceleration(World *w, int x, int y, int z, Entity *e, Vec3d motion);
-float  block_biome_temperature(World *w, int x, int y, int z);
+#include "gen_biome.h"
 
 enum { CAT_BLOCKS = 4 };
 enum { P_SUSPENDED = 7, P_SMOKE_NORMAL = 11, P_SMOKE_LARGE = 12, P_DRIP_WATER = 18, P_DRIP_LAVA = 19, P_PORTAL = 24, P_LAVA = 27 };
@@ -21,7 +10,6 @@ enum { ID_BOOKSHELF = 47, ID_COAL_BLOCK = 173, ID_HAY_BLOCK = 170, ID_SPRUCE_STA
        ID_JUNGLE_STAIRS = 136, ID_ACACIA_STAIRS = 163, ID_DARK_OAK_STAIRS = 164 };
 
 static const Facing PLANE[4] = {FACE_NORTH, FACE_EAST, FACE_SOUTH, FACE_WEST}; /* EnumFacing.Plane.HORIZONTAL order */
-double java_math_random(void);   /* entity.c: java.lang.Math.random() */
 
 static const char *const V_BOOL2[] = {"false", "true"};
 static const Property PROP_EYE = {"eye", 2, V_BOOL2};
@@ -63,7 +51,6 @@ static const Climate *climate(World *w, int x, int z) {
     return (id >= 0 && id < 168 && CLIMATE[id].set) ? &CLIMATE[id] : &CLIMATE[1]; /* unknown -> plains */
 }
 /* Biome.getTemperature(pos), incl. the per-column temperature noise above y=64 (gen_biome.c) */
-float gen_biome_temperature_at(int id, int x, int y, int z);
 float block_biome_temperature(World *w, int x, int y, int z) { return gen_biome_temperature_at(world_get_biome(w, x, z), x, y, z); }
 static int is_raining(World *w) { return (double)w->rain_strength > 0.2; }
 static int is_raining_at(World *w, int x, int y, int z) {
@@ -145,7 +132,7 @@ Vec3d liquid_modify_acceleration(World *w, int x, int y, int z, Entity *e, Vec3d
 double liquid_flow_direction(World *w, int x, int y, int z, const Material *m) {
     Vec3d v = flow_for(m, w, x, y, z, world_get_state(w, x, y, z));
     if (v.x == 0.0 && v.z == 0.0) return -1000.0f;
-    return (float)atan2(v.z, v.x) - 1.5707964f;
+    return (float)mh_atan2(v.z, v.x) - 1.5707964f;
 }
 
 /* BlockFluidRenderer.getFluidHeight */
@@ -203,14 +190,9 @@ static int check_for_mixing(const Block *b, World *w, int x, int y, int z, BStat
 
 static int liquid_opaque(const Block *b, BState s) { UNUSED(b, s); return 0; }
 static RenderType liquid_render_type(const Block *b, BState s) { UNUSED(b, s); return RENDER_LIQUID; }
-static int no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out) { UNUSED(b, s, w, x, y, z, out); return 0; }
 static int liquid_passable(const Block *b, World *w, int x, int y, int z) { UNUSED(w, x, y, z); return b->material != &MAT_LAVA; }
 static int liquid_can_collide(const Block *b, BState s, int hit_if_liquid) { UNUSED(b); return hit_if_liquid && bs_get(s, &PROP_LEVEL15) == 0; }
-static int zero_quantity(const Block *b, BState s, int fortune, JRandom *r) { UNUSED(b, s, fortune, r); return 0; }
-static int no_item(const Block *b, BState s, JRandom *r, int fortune) { UNUSED(b, s, r, fortune); return -1; }
 static int no_pick(const Block *b, World *w, int x, int y, int z, BState s, int *damage) { UNUSED(b, w, x, y, z, s); *damage = 0; return -1; }
-static int no_model(const Block *b, BState s, char *file, int fl, char *variant, int vl) { UNUSED(b, s, file, fl, variant, vl); return 0; }
-static FaceShape shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing f) { UNUSED(b, s, w, x, y, z, f); return SHAPE_UNDEFINED; }
 static BState liquid_from_meta(const Block *b, int meta) { return bs_with(b->default_state, &PROP_LEVEL15, meta & 15); }
 static int liquid_to_meta(const Block *b, BState s) { UNUSED(b); return bs_get(s, &PROP_LEVEL15); }
 
@@ -290,7 +272,7 @@ static void place_static_block(const Block *b, World *w, int x, int y, int z, BS
 
 static int is_blocked(World *w, int x, int y, int z) {
     const Block *b = bs_block(world_get_state(w, x, y, z));
-    if ((b->cls->java_name && !strcmp(b->cls->java_name, "BlockDoor")) || b->id == ID_STANDING_SIGN || b->id == ID_LADDER || b->id == ID_REEDS)
+    if ((block_java_kind(b) & BJK_DOOR) || b->id == ID_STANDING_SIGN || b->id == ID_LADDER || b->id == ID_REEDS)
         return 1;
     if (b->material == &MAT_PORTAL || b->material == &MAT_STRUCTURE_VOID) return 1;
     return b->material->blocks_movement;
@@ -462,10 +444,10 @@ static void static_update_tick(const Block *b, World *w, int x, int y, int z, BS
 
 #define LIQUID_COMMON \
     .state_from_meta = liquid_from_meta, .meta_from_state = liquid_to_meta, .is_opaque_cube = liquid_opaque, \
-    .is_full_cube = liquid_opaque, .render_type = liquid_render_type, .collision_box = no_collision, \
-    .should_side_render = liquid_side, .face_shape = shape_undefined, .is_passable = liquid_passable, \
-    .can_collide_check = liquid_can_collide, .model_location = no_model, .random_display_tick = liquid_display_tick, \
-    .tick_rate = liquid_tick_rate, .item_dropped = no_item, .quantity_dropped = zero_quantity
+    .is_full_cube = liquid_opaque, .render_type = liquid_render_type, .collision_box = blk_no_collision, \
+    .should_side_render = liquid_side, .face_shape = blk_shape_undefined, .is_passable = liquid_passable, \
+    .can_collide_check = liquid_can_collide, .model_location = blk_no_model, .random_display_tick = liquid_display_tick, \
+    .tick_rate = liquid_tick_rate, .item_dropped = blk_no_item, .quantity_dropped = blk_zero_quantity
 
 static const BlockClass DYNAMIC_LIQUID = {
     .java_name = "BlockDynamicLiquid", LIQUID_COMMON,
@@ -691,8 +673,8 @@ static const BlockClass FIRE = {
     .actual_state = fire_actual_state,
     .is_opaque_cube = liquid_opaque,
     .is_full_cube = liquid_opaque,
-    .collision_box = no_collision,
-    .face_shape = shape_undefined,
+    .collision_box = blk_no_collision,
+    .face_shape = blk_shape_undefined,
     .can_collide_check = never_collide,
     .model_location = fire_model,
     .can_place_at = fire_can_place,
@@ -702,7 +684,7 @@ static const BlockClass FIRE = {
     .random_tick = fire_update_tick,
     .random_display_tick = fire_display_tick,
     .tick_rate = fire_tick_rate,
-    .quantity_dropped = zero_quantity,
+    .quantity_dropped = blk_zero_quantity,
 };
 
 /* ================================================================== BlockPortal */
@@ -801,6 +783,47 @@ int block_portal_try_create(World *w, int x, int y, int z) {
     return 0;
 }
 
+/* BlockPortal.createPatternHelper. The portal's Size along X is tried first (forwards then lies on Z: north or
+ * south), then along Z (east or west); with neither valid it is the 1 x 1 x 1 helper at the block itself, facing
+ * north. A valid portal faces whichever of its two sides has fewer blocks that are not air in the layer right in
+ * front of it (translateOffset(i, j, 1) over width x height), the positive side on a tie; the front top left is the
+ * top corner from which forwards.rotateY() runs across the portal. */
+void block_portal_pattern(World *w, int x, int y, int z, PortalPattern *out) {
+    PortalSize p;
+    int facing_x = 0;                                  /* the axis forwards lies on (Z for a portal along X) */
+    portal_size_init(&p, w, x, y, z, 0);
+    if (!portal_valid(&p)) { facing_x = 1; portal_size_init(&p, w, x, y, z, 1); }
+    if (!portal_valid(&p)) {
+        out->forwards = FACE_NORTH;
+        out->top_left_x = x; out->top_left_y = y; out->top_left_z = z;
+        out->width = out->height = 1;
+        return;
+    }
+    Facing e = facing_rotate_y_ccw(p.right);
+    int e_positive = FACE_DX[e] + FACE_DZ[e] > 0;
+    int tx = p.bx, ty = p.by + p.height - 1, tz = p.bz;          /* bottomLeft.up(height - 1) */
+    int fx = tx + FACE_DX[p.right] * (p.width - 1), fz = tz + FACE_DZ[p.right] * (p.width - 1);
+    int count[2] = {0, 0};                                       /* AxisDirection.POSITIVE, NEGATIVE */
+    for (int ad = 0; ad < 2; ad++) {
+        int positive = ad == 0;
+        int cx = e_positive == positive ? tx : fx, cz = e_positive == positive ? tz : fz;
+        Facing fwd = facing_x ? (positive ? FACE_EAST : FACE_WEST) : (positive ? FACE_SOUTH : FACE_NORTH);
+        Facing palm = facing_rotate_y(fwd);                      /* forwards x up */
+        for (int i = 0; i < p.width; i++)
+            for (int j = 0; j < p.height; j++) {
+                BState s = world_get_state(w, cx + FACE_DX[palm] * i + FACE_DX[fwd], ty - j, cz + FACE_DZ[palm] * i + FACE_DZ[fwd]);
+                if (bs_block(s)->material != &MAT_AIR) count[ad]++;
+            }
+    }
+    int positive = !(count[1] < count[0]);
+    out->forwards = facing_x ? (positive ? FACE_EAST : FACE_WEST) : (positive ? FACE_SOUTH : FACE_NORTH);
+    out->top_left_x = e_positive == positive ? tx : fx;
+    out->top_left_y = ty;
+    out->top_left_z = e_positive == positive ? tz : fz;
+    out->width = p.width;
+    out->height = p.height;
+}
+
 static AABB portal_bb(const Block *b, BState s, World *w, int x, int y, int z) {
     UNUSED(b, w, x, y, z);
     return bs_get(s, &PROP_HAXIS) == 0 ? aabb(0.0, 0.0, 0.375, 1.0, 1.0, 0.625) : aabb(0.375, 0.0, 0.0, 0.625, 1.0, 1.0);
@@ -894,15 +917,15 @@ static const BlockClass PORTAL = {
     .is_opaque_cube = liquid_opaque,     /* BlockBreakable */
     .is_full_cube = liquid_opaque,
     .bounding_box = portal_bb,
-    .collision_box = no_collision,
+    .collision_box = blk_no_collision,
     .should_side_render = portal_side,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .on_entity_collision = portal_collision,
     .neighbor_changed = portal_neighbor,
     .update_tick = portal_update_tick,
     .random_tick = portal_update_tick,
     .random_display_tick = portal_display_tick,
-    .quantity_dropped = zero_quantity,
+    .quantity_dropped = blk_zero_quantity,
     .pick_item = no_pick,
 };
 
@@ -934,11 +957,11 @@ static const BlockClass END_PORTAL = {
     .bounding_box = end_portal_bb,
     .add_collision_boxes = no_boxes,
     .should_side_render = end_portal_side,
-    .face_shape = shape_undefined,
-    .model_location = no_model,
+    .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
     .on_entity_collision = end_portal_collision,
     .random_display_tick = end_portal_display_tick,
-    .quantity_dropped = zero_quantity,
+    .quantity_dropped = blk_zero_quantity,
     .pick_item = no_pick,
 };
 
@@ -975,12 +998,12 @@ static const BlockClass END_GATEWAY = {
     .is_opaque_cube = liquid_opaque,
     .is_full_cube = liquid_opaque,
     .render_type = invisible,
-    .collision_box = no_collision,
+    .collision_box = blk_no_collision,
     .should_side_render = gateway_side,
-    .face_shape = shape_undefined,
-    .model_location = no_model,
+    .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
     .random_display_tick = gateway_display_tick,
-    .quantity_dropped = zero_quantity,
+    .quantity_dropped = blk_zero_quantity,
     .pick_item = no_pick,
 };
 
@@ -1023,7 +1046,7 @@ static const BlockClass END_PORTAL_FRAME = {
     .add_collision_boxes = frame_boxes,
     .face_shape = frame_shape,
     .state_for_placement = frame_placement,
-    .item_dropped = no_item,
+    .item_dropped = blk_no_item,
     .has_comparator_output = frame_has_comparator,
     .comparator_output = frame_comparator,
 };

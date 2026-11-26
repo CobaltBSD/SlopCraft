@@ -230,8 +230,6 @@ static void clear_all(void);
 /* The scoreboard belongs to whoever owns the save: the server's overworld when one runs (which, once single
  * player goes through the loopback, is always - and net_active() is then true for the client half of the same
  * process, which is why that test only applies when no server runs), the client's own world otherwise. */
-World *server_overworld(void);   /* server_net.c; NULL when no server holds a world */
-
 static int live(void) {
     World *w = server_overworld();
     if (!w) {
@@ -370,7 +368,7 @@ int sb_slot_number(const char *s) {
     return -1;
 }
 const char *sb_slot_name(int slot) {
-    static __thread char buf[64];
+    static SC_THREAD_LOCAL char buf[64];
     if (slot == 0) return "list";
     if (slot == 1) return "sidebar";
     if (slot == 2) return "belowName";
@@ -378,7 +376,7 @@ const char *sb_slot_name(int slot) {
     return NULL;
 }
 int sb_slot_names(const char **out) {
-    static char names[16][48];
+    static SC_THREAD_LOCAL char names[16][48];   /* commands' tab completion runs on the server thread and the client's */
     out[0] = "list"; out[1] = "sidebar"; out[2] = "belowName";
     for (int i = 0; i < 16; i++) { snprintf(names[i], sizeof names[i], "sidebar.team.%s", TF[i].name); out[3 + i] = names[i]; }
     return SB_SLOTS;
@@ -860,7 +858,7 @@ void sb_clear(void) {
 const char *sb_entity_entry(const Entity *e, char *buf, size_t n) {
     if (e && e->kind == ENT_PLAYER && e->player) { snprintf(buf, n, "%s", entity_player_name(e)); return buf; }
     char u[40];
-    uuid_to_string(e ? e->uuid_most : 0, e ? e->uuid_least : 0, u);
+    uuid_format(e ? e->uuid_most : 0, e ? e->uuid_least : 0, u);
     snprintf(buf, n, "%s", u);
     return buf;
 }
@@ -894,6 +892,7 @@ int sb_can_attack_player(Entity *attacker, Entity *target) {
 /* the client mirror's view of a team (collision in multiplayer, rendering) */
 typedef struct { const void *id; int collision, nametag, see_invisibles; } TeamView;
 static const char *client_entry(Entity *e, char *buf, size_t n);
+static int client_teams_empty(void);
 static TeamView team_view(Entity *e) {
     TeamView v = {NULL, SB_ALWAYS, SB_ALWAYS, 0};
     if (!e) return v;
@@ -902,6 +901,7 @@ static TeamView team_view(Entity *e) {
         if (t) { v.id = t; v.collision = t->collision; v.nametag = t->nametag; v.see_invisibles = t->see_invisibles; }
         return v;
     }
+    if (client_teams_empty()) return v;   /* net_team_of finds no member of any team, whoever asks */
     Entity *who = e;
     if (e->kind != ENT_PLAYER && e->lv && e->lv->tamed && e->type && (e->type->flags & ETF_TAMEABLE)) {
         Entity *owner = tameable_owner(e);
@@ -1056,7 +1056,7 @@ void sb_read_entity_team(Entity *e, const Nbt *t) {
     const Nbt *v = t ? nbt_get(t, "Team") : NULL;
     if (!v || v->type != TAG_STRING || !e || !e->world || e->world->is_remote || !live()) return;
     char u[40];
-    uuid_to_string(e->uuid_most, e->uuid_least, u);
+    uuid_format(e->uuid_most, e->uuid_least, u);
     if (sb_join_team(u, v->str ? v->str : "") != 1) log_warn("Unable to add mob to team \"%s\" (that team probably doesn't exist)", v->str ? v->str : "");
 }
 
@@ -1122,12 +1122,24 @@ static const char *client_entry(Entity *e, char *buf, size_t n) {
     if (g_game.player && e == &g_game.player->e) { snprintf(buf, n, "%s", sb_player_name()); return buf; }
     if (e->kind == ENT_PLAYER) { snprintf(buf, n, "%s", e->custom_name && e->custom_name[0] ? e->custom_name : "Player"); return buf; }
     char u[40];
-    uuid_to_string(e->uuid_most, e->uuid_least, u);
+    uuid_format(e->uuid_most, e->uuid_least, u);
     snprintf(buf, n, "%s", u);
     return buf;
 }
+/* Scoreboard.getPlayersTeam on the client finds nothing for anyone while no team of the mirror has a member - the
+ * case of nearly every world - so the entry name (a UUID formatted per mob, per frame, for the name tag test) need
+ * not be made at all. The answer is the same NULL net_team_of gives; SC_TEAMFAST=0 asks it anyway. */
+static int client_teams_empty(void) {
+    static int on = -1;
+    if (on < 0) { const char *s = getenv("SC_TEAMFAST"); on = !(s && !strcmp(s, "0")); }
+    if (!on) return 0;
+    for (int i = 0; i < g_net.team_cap; i++)
+        if (g_net.teams[i].used && g_net.teams[i].member_count > 0) return 0;
+    return 1;
+}
+
 static const NetTeam *client_team(Entity *e) {
-    if (!e) return NULL;
+    if (!e || client_teams_empty()) return NULL;
     if (e->kind != ENT_PLAYER && e->lv && e->lv->tamed && e->type && (e->type->flags & ETF_TAMEABLE)) {
         Entity *owner = tameable_owner(e);
         if (owner && owner != e) return client_team(owner);

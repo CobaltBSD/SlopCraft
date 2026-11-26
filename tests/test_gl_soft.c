@@ -1,5 +1,6 @@
-/* test_gl_soft.c - src/gl_soft.c's SSE2 paths (the four-pixel span loop and the four-channel fragment stage)
- * against its portable C, pixel for pixel.
+/* test_gl_soft.c - src/gl_soft.c's vector paths (the four-pixel span loop and the four-channel fragment stage:
+ * SSE2, NEON or RVV) against its portable C, pixel for pixel. tests/run.sh's "simd" suite also builds it with the
+ * NEON and RVV paths on an x86_64 machine, against C models of their intrinsics (tests/simd_emul).
  *
  * Every scene is drawn twice into the same framebuffer size, once with cpu_force_mask(0) (the portable C) and once
  * with everything the CPU has, and the two colour buffers must be the same bytes. The scenes cover what the
@@ -216,7 +217,7 @@ int main(void) {
         for (int i = 0; i < W * H * 4; i++) diff += a[i] != b[i];
         printf("scene %2d: portable %016llx, SIMD %016llx, %d bytes differ\n", scene, (unsigned long long)ha,
                (unsigned long long)hb, diff);
-        CHECK(diff == 0, "scene %d: the SSE2 path draws different pixels", scene);
+        CHECK(diff == 0, "scene %d: the vector path draws different pixels", scene);
     }
     printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_GL_SOFT FAILED" : "TEST_GL_SOFT PASSED");
     return fails ? 1 : 0;

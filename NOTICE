@@ -1,7 +1,16 @@
-SlopCraft is licensed under the Zero-Clause BSD licence (see LICENSE). One of its
-source files contains code ported from a third-party project. That portion stays
-under its original terms, which permit the use, modification and redistribution
-SlopCraft makes of it, and the notice below is reproduced to satisfy them.
+SlopCraft is licensed under the Zero-Clause BSD licence (see LICENSE). Two of its
+source files contain code ported from third-party projects, and one header holds
+tables generated from a third-party library's data:
+
+  src/datafix.c          code ported from Gson 2.8.0 (Apache License 2.0)
+  src/gui_bidi.c         code ported from ICU4J 51.2 (ICU License)
+  src/gui_bidi_tables.h  data generated from ICU4J 51.2 (ICU License; the
+                         character data in it is Unicode's, under the
+                         Unicode data licence that ICU carries)
+
+Those portions stay under their original terms, which permit the use,
+modification and redistribution SlopCraft makes of them, and the notices below
+are reproduced to satisfy them.
 
 Separately, four modules are built on a system library and require it. Those
 libraries are not part of this repository and none of their code is copied into
@@ -16,7 +25,8 @@ They are:
   libpng (PNG Reference Library licence)    src/png.c
   libogg and libvorbis (3-clause BSD)       src/vorbis.c
 
-and, only when "make fastlibs" has built them into build/deps (optional):
+and, only when the build finds them (optional: "make fastlibs" builds them into
+build/deps, and on Unix the system's packages are used when there is none):
 
   libdeflate (MIT)                          src/compress.c, inflate and the
                                             network's deflate
@@ -45,3 +55,95 @@ Gson is distributed under the Apache License, Version 2.0:
 
 The code in src/datafix.c is a modified port of those classes, as the Apache
 License permits, and this notice records that change.
+
+================================================================================
+src/gui_bidi.c - FontRenderer.bidiReorder, the text reordering Minecraft runs
+before drawing a right-to-left language - is a port of ICU4J 51.2's
+ArabicShaping (LETTERS_SHAPE) and Bidi (the Unicode bidirectional algorithm,
+DIRECTION_DEFAULT_RIGHT_TO_LEFT with writeReordered(DO_MIRRORING)), the version
+Minecraft 1.12.2 ships as icu4j-core-mojang-51.2.jar. src/gui_bidi_tables.h
+holds the bidi class of every BMP character and the mirroring pairs, generated
+from that jar (UCharacter.getDirection and getMirror) by
+tools/gen/GenBidiTables.java and re-laid out as C range tables; it is a
+modified form of ICU's data, which ICU derives from the Unicode Character
+Database. The tests' expected strings (tests/bidi/expected.txt) are that jar's
+output too (tests/bidi/GenBidi.java).
+
+ICU4J 51.2 is distributed under the ICU License; its license.html reads:
+
+  COPYRIGHT AND PERMISSION NOTICE
+
+  Copyright (c) 1995-2013 International Business Machines Corporation and others
+
+  All rights reserved.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, and/or sell copies of the
+  Software, and to permit persons to whom the Software is furnished to do so,
+  provided that the above copyright notice(s) and this permission notice appear
+  in all copies of the Software and that both the above copyright notice(s) and
+  this permission notice appear in supporting documentation.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS. IN
+  NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE
+  LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY
+  DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+  CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+  Except as contained in this notice, the name of a copyright holder shall not
+  be used in advertising or otherwise to promote the sale, use or other dealings
+  in this Software without prior written authorization of the copyright holder.
+
+and carries, for the Unicode data in it, the Unicode, Inc. license agreement
+for data files and software, whose notice reads:
+
+  COPYRIGHT AND PERMISSION NOTICE
+
+  Copyright © 1991-2013 Unicode, Inc. All rights reserved. Distributed under the
+  Terms of Use in http://www.unicode.org/copyright.html.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of the Unicode data files and any associated documentation (the "Data Files")
+  or Unicode software and any associated documentation (the "Software") to deal
+  in the Data Files or Software without restriction, including without
+  limitation the rights to use, copy, modify, merge, publish, distribute, and/or
+  sell copies of the Data Files or Software, and to permit persons to whom the
+  Data Files or Software are furnished to do so, provided that (a) the above
+  copyright notice(s) and this permission notice appear with all copies of the
+  Data Files or Software, (b) both the above copyright notice(s) and this
+  permission notice appear in associated documentation, and (c) there is clear
+  notice in each modified Data File or in the Software as well as in the
+  documentation associated with the Data File(s) or Software that the data or
+  software has been modified.
+
+  THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+  KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD
+  PARTY RIGHTS. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN
+  THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL
+  DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+  PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+  ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE
+  DATA FILES OR SOFTWARE.
+
+  Except as contained in this notice, the name of a copyright holder shall not
+  be used in advertising or otherwise to promote the sale, use or other dealings
+  in these Data Files or Software without prior written authorization of the
+  copyright holder.
+
+The code in src/gui_bidi.c is a modified port of those classes, and the tables
+in src/gui_bidi_tables.h are modified from ICU's data, as both notices permit;
+this notice records those changes.
+
+================================================================================
+src/gui_dateformats.h - the short date and time pattern and the am/pm words of
+every locale a Java 8 runtime knows (DateFormat.SHORT, what the world list
+formats the last-played date with), as the runtime's locale data gives them,
+listed by tools/gen/DatePats.java. It is a table of format strings and contains
+no code of the runtime; it is recorded here so that where it came from is on
+record with the rest.

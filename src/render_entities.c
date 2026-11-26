@@ -18,16 +18,11 @@
 #include "render_mobs.h"
 #include "model_entity_hostile.h"
 #include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
+#include "entity_internal.h"   /* entity_is_in_opaque_block, entity_is_inside_of_material, world_light_brightness */
+#include "gen_biome.h"   /* the biome temperature and rainfall of the rain and snow */
+#include "item.h"        /* item_use_action / item_use_duration for the first person item */
 #include <stdlib.h>
 #include <string.h>
-
-int world_entity_count(World *w);
-Entity *world_entity_at(World *w, int i);
-int   entity_is_in_opaque_block(Entity *e);                          /* entity.c: Entity.isEntityInsideOpaqueBlock */
-int   entity_is_inside_of_material(Entity *e, const Material *m);    /* entity.c: Entity.isInsideOfMaterial */
-float world_light_brightness(World *w, int x, int y, int z);         /* World.getLightBrightness */
-float gen_biome_temperature_at(int id, int x, int y, int z);
-float gen_biome_rainfall(int id);
 
 static void standard_item_lighting(int on) {
     if (!on) { glDisable(GL_LIGHTING); glDisable(GL_LIGHT0); glDisable(GL_LIGHT1); glDisable(GL_COLOR_MATERIAL); return; }
@@ -105,9 +100,6 @@ static void render_item_model_side(const ItemStack *st, Entity *holder, World *w
 static void render_item_model(const ItemStack *st, Entity *holder, World *w, int slot, const float *light) {
     render_item_model_side(st, holder, w, slot, light, 0);
 }
-
-int  item_use_action(const ItemStack *s);        /* item.c: 0 none 1 eat 2 drink 3 block 4 bow */
-int  item_use_duration(const ItemStack *s);
 
 /* ItemRenderer.renderItemInFirstPerson(player, partial, pitch, hand, swing, stack, equip) for a non-empty stack */
 static void render_held_item_first_person(Game *g, Player *p, float partial, int hand, float swing, const ItemStack *st, float equip) {
@@ -555,18 +547,11 @@ void render_hand(Game *g, float partial) {
     }
     hand_projection(g, p, partial);
     glPushMatrix();
-    /* hurt camera + bobbing (same as the world camera) */
+    /* EntityRenderer.renderHand: hurtCameraEffect, then applyBobbing (as the world camera has them); the hurt tilt
+     * was missing, so the hand stayed still while the view shook */
     Entity *e = &p->e;
-    if (g_options.bob_view) {
-        float dw = e->distanceWalkedModified - e->prevDistanceWalkedModified;
-        float walked = -(e->distanceWalkedModified + dw * partial);
-        float cyaw = p->prev_camera_yaw + (p->camera_yaw - p->prev_camera_yaw) * partial;
-        float cp = e->prevCameraPitch + (e->cameraPitch - e->prevCameraPitch) * partial;
-        glTranslatef(mh_sin(walked * (float)M_PI) * cyaw * 0.5f, -fabsf(mh_cos(walked * (float)M_PI) * cyaw), 0.0f);
-        glRotatef(mh_sin(walked * (float)M_PI) * cyaw * 3.0f, 0.0f, 0.0f, 1.0f);
-        glRotatef(fabsf(mh_cos(walked * (float)M_PI - 0.2f) * cyaw) * 5.0f, 1.0f, 0.0f, 0.0f);
-        glRotatef(cp, 1.0f, 0.0f, 0.0f);
-    }
+    rw_hurt_camera(p, partial);
+    if (g_options.bob_view) rw_apply_bobbing(p, partial);
     /* ForgeHooksClient.renderFirstPersonHand: RenderHandEvent, which a handler cancels to draw the hand itself */
     if (g_rm_hand_hook && g_rm_hand_hook(-1, partial, 0.0f, 0.0f, 0.0f, NULL)) {
         glPopMatrix();
@@ -582,10 +567,12 @@ void render_hand(Game *g, float partial) {
     glRotatef(yaw, 0.0f, 1.0f, 0.0f);
     standard_item_lighting(1);
     glPopMatrix();
+    /* rotateArm: the arm lags the look by a tenth of how far the smoothed renderArmPitch / renderArmYaw trail the
+     * current (not the interpolated) rotation */
     float arm_pitch = p->prev_render_arm_pitch + (p->render_arm_pitch - p->prev_render_arm_pitch) * partial;
     float arm_yaw = p->prev_render_arm_yaw + (p->render_arm_yaw - p->prev_render_arm_yaw) * partial;
-    glRotatef((pitch - arm_pitch) * 0.1f, 1.0f, 0.0f, 0.0f);
-    glRotatef((yaw - arm_yaw) * 0.1f, 0.0f, 1.0f, 0.0f);
+    glRotatef((e->rotationPitch - arm_pitch) * 0.1f, 1.0f, 0.0f, 0.0f);
+    glRotatef((e->rotationYaw - arm_yaw) * 0.1f, 0.0f, 1.0f, 0.0f);
     float swing = e->isSwingInProgress ? ((float)e->swingProgressInt + partial) / 6.0f : 0.0f;
     if (e->isSwingInProgress && swing > 1.0f) swing = 1.0f;
     /* renderItemInFirstPerson(partial): f6 / f8, one per hand */
@@ -612,7 +599,7 @@ void render_hand(Game *g, float partial) {
     if (draw_main) {
         float s = swing_hand == 0 ? swing : 0.0f;
         glPushMatrix();
-        if (stack_empty(held)) render_arm(g, p, equip, s);
+        if (stack_empty(held)) { if (!e->invisible) render_arm(g, p, equip, s); }   /* !isInvisible() */
         else if (maps_stack_is_map(held) && stack_empty(held_off)) render_map_first_person(p, partial, pitch, equip, s, held);
         else if (maps_stack_is_map(held)) render_map_first_person_side(p, equip, g_options.main_hand_right, s, held);
         else render_held_item_first_person(g, p, partial, 0, s, held, equip);
@@ -927,12 +914,12 @@ void render_weather(Game *g, float partial) {
             if (y1 < prec) y1 = prec;
             int ly = prec < iy ? iy : prec;
             if (y0 == y1) continue;
-            jr_seed(&r, (int64_t)(x * x * 3121 + x * 45238971 ^ z * z * 418711 + z * 13761));
+            jr_seed(&r, (int64_t)((x * x * 3121 + x * 45238971) ^ (z * z * 418711 + z * 13761)));
             float t = gen_biome_temperature_at(biome, x, y0, z);
             int light = world_get_combined_light(w, x, ly, z, 0);
             if (t >= 0.15f) {
                 if (mode != 0) { if (mode >= 0) rb_end(); mode = 0; tex_bind("textures/environment/rain.png"); rb_begin(GL_QUADS); }
-                double off = -((double)((int)g->ticks + x * x * 3121 + x * 45238971 + z * z * 418711 + z * 13761 & 31) + partial) / 32.0 * (3.0 + jr_next_double(&r));
+                double off = -((double)(((int)g->ticks + x * x * 3121 + x * 45238971 + z * z * 418711 + z * 13761) & 31) + partial) / 32.0 * (3.0 + jr_next_double(&r));
                 double ddx = (double)((float)x + 0.5f) - e->posX, ddz = (double)((float)z + 0.5f) - e->posZ;
                 float dist = (float)sqrt(ddx * ddx + ddz * ddz) / (float)radius;
                 float a = ((1.0f - dist * dist) * 0.5f + 0.5f) * rain;

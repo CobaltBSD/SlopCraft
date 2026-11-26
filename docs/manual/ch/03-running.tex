@@ -3,12 +3,94 @@
 
 \section{Game directory}
 
-The client expects the vanilla layout. By default the game directory is \texttt{<root>/1.12.2}, where \texttt{root}
-is the directory containing \texttt{resources/} (the default resources) and \texttt{assets/} (the asset index),
-and the game directory holds \texttt{saves/}, \texttt{options.txt},
-\texttt{screenshots/} and the rest exactly as the Java client leaves them. \flag{--root} and \flag{--gamedir}
-override both halves, which is how the test worlds under \src{build/testgame} (\S\ref{sec:testworlds}) are kept
-separate from real saves.
+The client expects the vanilla layout, in two halves. The \emph{game directory} holds \texttt{saves/},
+\texttt{options.txt}, \texttt{resourcepacks/}, \texttt{screenshots/}, \texttt{servers.dat}, \texttt{mods/},
+\texttt{config/}, \texttt{logs/} and the rest exactly as the Java client leaves them; it is the current directory,
+the directory the client is started in, as the vanilla launcher starts the game in its \java{gameDir}, and
+\flag{--gamedir} names another. The \emph{root} is the directory containing \texttt{resources/} (the default
+resources), \texttt{assets/} (the asset index) and, for the Forge layer's full build, \texttt{libraries/}; it is only
+read, and it is found on its own (below) or named with \flag{--root}. The two are independent: a player keeps a game
+folder of their own anywhere and starts the client from it, and the test worlds under \src{build/testgame}
+(\S\ref{sec:testworlds}) are kept separate from real saves by passing \flag{--gamedir}. Started from the repository
+root, the root is also the game directory; \src{.gitignore} lists what the game creates there.
+
+\section{First run: downloading the game files}
+\label{sec:fetch-assets}
+
+The client needs the files a vanilla 1.12.2 installation has --- the default resources out of the client jar, and
+the asset index with the objects it names (sounds, the other languages) --- and the project cannot distribute them.
+Mojang hosts all of them publicly, for the launcher, and the client downloads them itself, from the same servers and
+by the same chain of manifests, into the root:
+
+\begin{lstlisting}
+make assets                          # = build/slopcraft --fetch-assets --root .
+make assets LIBRARIES=1              # = ... --fetch-libraries: the libraries too
+build/slopcraft --fetch-assets --root DIR   # into another root
+\end{lstlisting}
+
+\noindent What it reads and writes, in order (\src{src/fetch.c}):
+
+\begin{enumerate}
+\item the version manifest, \texttt{https://piston-meta.mojang.com/mc/game/version\_manifest\_v2.json}, and in it
+  the entry for 1.12.2: the URL of the version JSON and that file's SHA-1;
+\item the 1.12.2 version JSON, checked against that SHA-1. It names the client jar, the asset index (id
+  \texttt{1.12}) and the libraries, each with its SHA-1 and size;
+\item the client jar, kept as \texttt{<root>/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar}
+  --- where the Forge layer's full build looks for it (\src{java/Makefile}'s \texttt{CLIENT\_JAR}) --- and then
+  imported into \texttt{<root>/resources} exactly as \flag{--import-jar} does it (\S\ref{sec:import-jar}). The
+  import is done when the jar is new or \texttt{resources/index.txt} is missing (it is removed before an import,
+  which writes it last, so an import cut short is done again);
+\item the asset index, \texttt{<root>/assets/indexes/1.12.json}, the file \src{src/assets.c} reads;
+\item every object the index names, one per distinct hash (1305 names share 1290 objects), from
+  \texttt{https://resources.download.minecraft.net/}\textit{xx}\texttt{/}\textit{sha1} into
+  \texttt{<root>/assets/objects/}\textit{xx}\texttt{/}\textit{sha1}, eight at a time (\texttt{SC\_FETCH\_THREADS});
+\item with \flag{--fetch-libraries}, the libraries the version JSON lists for this system, into
+  \texttt{<root>/libraries/} in the launcher's Maven layout. The rules are evaluated as the launcher evaluates them
+  (Windows takes the Windows set, everything else the Linux one, which is the same jars); only the class-path jars
+  are taken, not the natives, which nothing here loads. These are the jars \src{java/Makefile}'s \texttt{LIBS} names
+  for the full shim, less the two that are Forge's rather than vanilla's (\texttt{org/ow2/asm/asm/9.6} and
+  \texttt{java3d/vecmath/1.5.2}, from Maven Central) and the optional \texttt{FORGE\_LIBS}; authlib among them is
+  also where the skin signature check reads Mojang's key (\src{src/skins.c}).
+\end{enumerate}
+
+\noindent The real run is about 140~MB in some 1300 files: the client jar is 10.2~MB, the index 143~KB, and the
+1290 objects 129.4~MB (those numbers are the 1.12 index's own); the libraries add a few dozen jars more.
+
+\paragraph{Checking.} Every file is downloaded to \texttt{<file>.part}, its SHA-1 and size are compared with the ones
+the manifest, the version JSON or the index gives for it, and only a file that matches is renamed into place. So a
+corrupted or truncated download never becomes a file the client reads: it is deleted, retried, and reported. The
+manifest is the one file with no hash above it; https --- \src{src/tls/net\_tls.c}, the certificate chain and the
+host name checked against the JRE's trust anchors or the system's (\S\ref{sec:net-resourcepacks}) --- is what vouches for it,
+and everything after it is vouched for by a hash in a file already checked.
+
+\paragraph{Skipping, retrying, resuming.} A file already in place is hashed first, and one that matches is not
+downloaded again; one that does not (a different version, a damaged disk) is downloaded again and replaced. A
+download that fails --- a refused connection, an HTTP error, a hash that does not match, no byte for 30 seconds ---
+is tried five times in all, waiting 1, 2, 4 and 8 seconds between tries. Whatever still fails is listed and the
+program exits with status~1; running it again fetches exactly what is missing, so an interrupted run (a killed
+process, a lost connection) is resumed the same way. Exit status~0 means every file is in place.
+
+\paragraph{Why in the client.} It needs nothing that is not already linked into every build: the GET is the resource
+pack downloader's (\src{src/net\_http.c}), https is the TLS client on the libssl the build requires anyway, the
+JSON parser is \src{src/json.c}, the SHA-1 \src{src/net\_crypto.c}'s and the import \src{src/assets.c}'s. A shell
+script would have had to find one of \texttt{ftp}(1), \texttt{curl} or \texttt{wget}, and one of \texttt{sha1},
+\texttt{sha1sum} or \texttt{openssl}, on each system, a JSON parser in \texttt{sh}, and a second path for Windows,
+which has none of them; this is the same code on OpenBSD, Windows, Linux and the other BSDs. On OpenBSD it does not
+run under the game's sandbox, whose root is read-only: it exits from \java{main} long before that is set up, and runs
+under one of its own instead (\src{src/sandbox.c} \texttt{sandbox\_lock\_fetch}): \texttt{pledge("stdio rpath wpath
+cpath inet dns")}, with the root unveiled \texttt{rwc} and otherwise only the resolver's files and the trust store.
+
+\paragraph{Testing it without Mojang.} \texttt{SC\_FETCH\_MANIFEST} and \texttt{SC\_FETCH\_OBJECTS} replace the
+manifest's URL and the objects' base URL, for a local stand-in only; every other URL comes from the manifests, so a
+stand-in serves a manifest and a version JSON whose URLs point back at itself. Plain \texttt{http://} is accepted
+there, as it is for any URL a manifest gives, since the hashes are checked either way. A stand-in run used for this
+section: a small Python \texttt{http.server} serving a manifest, a version JSON, a jar, an index and objects out of
+\src{build/}, with a switch to serve a route corrupted, failing (HTTP 500) for its first requests, missing, or slow.
+It showed a corrupted object refused five times and the run failing with it absent, the next run fetching only that
+object, transient 500s retried into success, a connection stalled half way through a body given up after 30
+seconds and retried, a run killed during the import and one killed during the objects both resumed, the library rules and the shared hashes
+honoured --- and, served the real 1.12 index, its 1290 objects and the real client jar from the local copies, a
+root the client then started from.
 
 \section{First run: the default resources}
 \label{sec:import-jar}
@@ -24,13 +106,20 @@ build/slopcraft --import-jar /path/to/minecraft-1.12.2-client.jar
 the resource pack screen, which \java{DefaultResourcePack.getPackImage} reads from the jar root; and
 \texttt{resources/index.txt}, the file list in the jar's entry order, which fixes the order recipes and advancements
 load in, as it does in the Java client (\src{src/assets.c}). After that the root needs only \texttt{resources/},
-\texttt{assets/} (\texttt{indexes/1.12.json} and \texttt{objects/}, copied from a vanilla installation) and the game
-directory. Without \flag{--root} the root is the first of the current directory, \texttt{..} and \texttt{../..} that
-holds \texttt{resources/index.txt} or \texttt{assets/indexes/1.12.json}, and otherwise the parent of the executable's
-directory; an installed binary (\S\ref{sec:install}) therefore wants \flag{--root} unless it is started from the tree.
+\texttt{assets/} (\texttt{indexes/1.12.json} and \texttt{objects/}, downloaded by \flag{--fetch-assets} above or copied from a
+vanilla installation) and the game
+directory. Without \flag{--root} the root is the first of these that holds \texttt{resources/index.txt} or
+\texttt{assets/indexes/1.12.json}: the current directory, \texttt{..} and \texttt{../..} (a game folder one or two
+levels inside the tree); then the directory holding the executable and its parent, so \src{build/slopcraft} finds
+the tree it was built in wherever it is started from. \texttt{argv[0]} names the executable; a bare name is looked
+up on \texttt{PATH} (on Windows the current directory first). If none of them has the files, the root is the
+executable's parent, and the client says what is missing. An installed binary (\S\ref{sec:install}) is not in a
+tree, so it wants \flag{--root} unless it is started from inside one (\src{game\_find\_root} in \src{src/game.c}; the
+dedicated server searches the same way).
 
 \begin{lstlisting}
-build/slopcraft                      # the main menu; saves in 1.12.2/saves
+build/slopcraft                      # the main menu; saves in ./saves
+cd ~/mc && ~/SlopCraft/build/slopcraft   # a game folder of your own: saves in ~/mc/saves
 build/slopcraft --world "My World"   # open a save directly
 man ./docs/slopcraft.6               # the manual page: every option, variable and exit status
 \end{lstlisting}
@@ -42,15 +131,23 @@ man ./docs/slopcraft.6               # the manual page: every option, variable a
 \textbf{Flag} & \textbf{Effect} \\
 \midrule
 \endhead
-\flag{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: found next to the executable) \\
-\flag{--gamedir DIR}         & game directory (default: \texttt{<root>/1.12.2}) \\
+\flag{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: searched for from the current directory, then beside the executable) \\
+\flag{--gamedir DIR}         & game directory (default: the current directory) \\
 \flag{--import-jar JAR}      & one-time setup: copy the default resources out of the vanilla client jar into \texttt{<root>/resources}, then exit \\
+\flag{--fetch-assets}        & one-time setup: download the client jar (and import its default resources), the
+  asset index and every asset object from Mojang's servers into the root, each checked against its SHA-1, then exit;
+  a second run fetches only what is missing (\S\ref{sec:fetch-assets}) \\
+\flag{--fetch-libraries}     & \flag{--fetch-assets}, and the client's libraries into \texttt{<root>/libraries} \\
 \flag{--username NAME}       & the session name sent when joining a server (default \texttt{Player}), as \java{net.minecraft.client.main.Main} takes it from the launcher \\
 \flag{--world NAME}          & open a save immediately instead of the main menu \\
 \flag{--connect ADDR}        & join a multiplayer server on start (\texttt{host} or \texttt{host:port}), as \java{GuiMultiplayer}'s direct connect does \\
 \flag{--new-world NAME SEED} & create a world and open it \\
 \flag{--exec "/command"}     & run a command after the world loads (repeatable) \\
 \flag{--no-server-thread}    & tick the integrated server from the frame loop instead of on a thread of its own, which is the default (\S\ref{sec:no-server-thread}). Single player always runs through the integrated server either way; this only moves its clock. Also \texttt{SC\_SERVER\_THREAD=0} \\
+\flag{--debug-render VIEWS}  & draw developer views of vanilla's \java{DebugRenderer} that no key reaches: a
+  comma-separated list of \texttt{pathfinding}, \texttt{water}, \texttt{heightmap}, \texttt{collision},
+  \texttt{neighbors}, \texttt{solidface} or \texttt{all} (Chapter~\ref{ch:rendering}, \S\ref{sec:rend-debugviews}).
+  Also \texttt{SC\_DEBUG\_RENDER} \\
 \flag{--server-thread}       & the default, spelled out: accepted so that older command lines keep working, and
   not listed by \flag{--help}. With both, the last one given wins \\
 \flag{--no-mods}             & do not load \texttt{<gamedir>/mods}, Lua or Forge: the client is then exactly vanilla \\
@@ -58,12 +155,26 @@ man ./docs/slopcraft.6               # the manual page: every option, variable a
   world, which can be played for five in-game days \\
 \flag{--look YAW PITCH}      & set the initial view direction \\
 \flag{--ultrafps}            & UltraFPS mode: trade fidelity for frame rate and memory, with the settings on Video
-  Settings' ``UltraFPS Settings'' screen and in \texttt{<gamedir>/ultrafps.txt}; worlds, servers and the simulation
-  stay vanilla, and the Forge layer does not run (Chapter~\ref{ch:ultrafps}) \\
+  Settings' ``UltraFPS Settings'' screen and in \texttt{<gamedir>/ultrafps.txt}; worlds and servers stay vanilla,
+  the simulation too unless one of its two settings is turned on (and then only in the integrated server), and the
+  Forge layer does not run (Chapter~\ref{ch:ultrafps}) \\
+\flag{--memory-profile P}    & the memory profile for this run --- \texttt{low}, \texttt{balanced} (the default) or
+  \texttt{high} --- over the one saved in \texttt{options.txt} (\S\ref{sec:memprofile}) \\
 \flag{--width N --height N}  & window size (default $854 \times 480$) \\
-\flag{--tty-mode MODE}       & terminal build only: colour --- \texttt{auto}, \texttt{truecolor}, \texttt{256} or \texttt{ascii} \\
+\flag{--tty-mode MODE}       & terminal build only: colour --- \texttt{auto}, \texttt{truecolor} (or
+  \texttt{24bit}), \texttt{256}, \texttt{16}, \texttt{8} or \texttt{ascii}; another value is a warning, not a usage
+  error \\
 \flag{--tty-size COLSxROWS}  & terminal build only: draw on that many cells instead of asking the terminal \\
 \flag{--tty-render WxH}      & terminal build only: render at that resolution and scale it down to the cells (\S\ref{sec:ttysize}) \\
+\flag{--drm-list}            & DRM build only (\S\ref{sec:drm}): list the cards, their connectors and modes, then exit \\
+\flag{--drm-device PATH}     & DRM build only: that card instead of trying \src{/dev/dri/card0} to \src{card7} \\
+\flag{--drm-connector NAME}  & DRM build only: that connector (\texttt{HDMI-A-1}, \texttt{eDP-1}, \ldots, any case;
+  default the first connected) \\
+\flag{--drm-mode WxH[@HZ]}   & DRM build only: that video mode instead of the display's preferred one \\
+\flag{--drm-render WxH}      & DRM software build only: render at that size and scale it up to the mode (default
+  $854 \times 480$) \\
+\flag{--drm-keyboard PATH}   & DRM build only: read the keyboard from that device node instead of finding one \\
+\flag{--drm-mouse PATH}      & DRM build only: read the mouse from that device node instead of finding one \\
 \flag{--frames N}            & quit after N frames, printing an fps line each second \\
 \flag{--screenshot FILE}     & write a PNG on the way out of a \flag{--frames} run \\
 \flag{--no-show}             & Windows only: draw into a window that is never shown (\S\ref{sec:noshow}) \\
@@ -75,7 +186,7 @@ man ./docs/slopcraft.6               # the manual page: every option, variable a
 
 \noindent This table, \flag{--help} and the manual page \src{docs/slopcraft.6} are the same list (less
 \flag{--server-thread}, which \flag{--help} leaves out as a no-op); an option added to \java{main} in
-\src{src/game.c} belongs in all three. The dedicated server's own, shorter list is in Chapter~\ref{ch:network}
+\src{src/game.c} belongs in all three, and \texttt{make envcheck} fails while the manual page lacks it. The dedicated server's own, shorter list is in Chapter~\ref{ch:network}
 and the manual page's DEDICATED SERVER section; besides \flag{--dir}, \flag{--root}, \flag{--port},
 \flag{--world} and \flag{--nogui} it takes \java{MinecraftServer.main}'s \flag{--demo} (the demo world, every
 player in demo mode), \flag{--bonusChest} (a new world gets the bonus chest), \flag{--singleplayer NAME} (the
@@ -188,7 +299,8 @@ build/slopcraft-tty --gamedir build/ttygame --new-world test 1234567890123
 \subsection{The pipeline}
 
 Two objects replace the bottom two layers, as they do headlessly. \src{src/platform\_tty.c} implements
-\src{platform.h} against a terminal, and beneath it sits an OpenGL that draws into a buffer rather than onto a
+\src{platform.h} against a terminal (on Unix through curses, in \src{src/tty\_curses.c}:
+\S\ref{sec:ttycurses}), and beneath it sits an OpenGL that draws into a buffer rather than onto a
 surface --- chosen when the client is built (\S\ref{sec:ttygl}), and named in the start-up log:
 
 \begin{description}[nosep]
@@ -222,14 +334,91 @@ colour, 1.57/255 per pixel on average, with 0.956 edge-map agreement. What is st
 \texttt{TTY\_GL=soft make tty} is there if EGL does not come up on a machine that has it.
 \end{warning}
 
-The picture is the framebuffer printed to stdout. A cell is about twice as tall as it is wide, so each one carries
-two stacked pixels as U+2580 \textsc{upper half block} with the upper pixel as the foreground colour and the lower
-as the background --- the best fidelity a text terminal offers, and it makes the pixel grid square. Three modes:
-24-bit SGR when \texttt{COLORTERM} says \texttt{truecolor} or \texttt{24bit} (and on Windows, where the console has
-understood them since 1703); the xterm 6$\times$6$\times$6 cube plus the grey ramp when \texttt{TERM} mentions
-\texttt{256color}; and \texttt{"~.:-=+*\#\%@"} luminance shading when there is no colour at all.
-\flag{--tty-mode}~\texttt{auto|truecolor|256|ascii} forces one. Only the cells that changed since the last frame
-are written, each run preceded by one cursor move.
+The picture is the framebuffer put on the terminal. A cell is about twice as tall as it is wide, so each one
+carries two stacked pixels as U+2580 \textsc{upper half block} with the upper pixel as the foreground colour and
+the lower as the background --- the best fidelity a text terminal offers, and it makes the pixel grid square.
+
+\subsection{curses}
+\label{sec:ttycurses}
+
+On Unix the terminal is driven through curses --- ncurses, linked by \texttt{make tty} (\S\ref{sec:ttybuild}) ---
+so that the front end is a terminal program like any other and plays over \texttt{ssh} as well as in a local
+terminal. \src{src/tty\_curses.c} holds everything that touches it (\texttt{<curses.h>} and \src{platform.h} both
+define \texttt{KEY\_UP} and its kind, so the two cannot share a file):
+
+\begin{description}[nosep]
+  \item[Setup and teardown] \texttt{newterm} on stdout and stdin with the \texttt{TERM} entry (or a sibling of
+        it, below), \texttt{raw}, \texttt{noecho}, \texttt{nonl}, \texttt{keypad}, \texttt{nodelay},
+        \texttt{curs\_set(0)} and no type-ahead check, so that a held key never cuts an update short; and
+        \texttt{endwin} at exit, on \texttt{SIGINT}/\texttt{SIGTERM}/\texttt{SIGHUP} and on a crash. The
+        alternate screen, the cursor's visibility, keypad transmit mode and the colours are each the terminfo
+        entry's own string, and a terminal that lacks one is driven without it.
+  \item[The frame] The changed cells go into \texttt{stdscr} and \texttt{doupdate} sends only what differs from
+        what the terminal shows, with the cheapest motion the entry has --- relative moves, a repeated character,
+        rewriting a couple of unchanged cells rather than moving over them. curses writes the bottom-right cell
+        without scrolling, so the picture has the whole window, one row more than the escape-sequence writer
+        dares.
+  \item[Keys and mouse] \texttt{wgetch} with keypad mode on decodes what the entry names: the arrows, the
+        function keys, their modifier forms (\texttt{kUP5}, \texttt{kf13} and the rest, looked up with
+        \texttt{key\_defined}) and the focus reports where the entry has \texttt{kxIN}. The mouse is curses' own
+        (\texttt{KEY\_MOUSE}, \texttt{getmouse}) where curses decodes the SGR~1006 form --- ncurses~6 with an entry
+        whose \texttt{XM} asks for it, which is every recent xterm-like one --- with any-motion tracking added so
+        that looking around works; with an older curses the reports arrive as bytes for the front end's own
+        parser. So does everything no entry names: the kitty keyboard protocol, the terminal's replies.
+  \item[Resizing] \texttt{SIGWINCH} (the front end's handler, with \texttt{SA\_RESTART} so a frame write is
+        never cut short), then \texttt{resizeterm} and a full repaint. \texttt{KEY\_RESIZE} is handled too.
+\end{description}
+
+\noindent Colour is curses' too, and curses colours a cell with a \emph{pair}, a numbered (foreground,
+background) slot defined with \texttt{init\_pair}. The half-block picture needs one pair per (upper, lower)
+combination on the screen, so pairs are handed out as combinations appear and recycled when no cell uses them
+any more, least recently released first --- reference counted, because curses repaints every cell of a pair that
+is redefined. What that allows:
+
+\begin{description}[nosep]
+  \item[24-bit] Only through a \emph{direct-colour} terminfo entry (\texttt{xterm-direct}, \texttt{tmux-direct},
+        \texttt{kitty-direct}, \texttt{foot-direct}~\ldots: \texttt{colors\#0x1000000}, the colour number is the
+        RGB value) and ncurses~6.1's extended pairs. When \texttt{COLORTERM} says \texttt{truecolor} or
+        \texttt{24bit} and \texttt{TERM} is not such an entry, its \texttt{-direct} sibling is used where terminfo
+        has one (\texttt{xterm-256color} becomes \texttt{xterm-direct}); \flag{--tty-mode}~\texttt{truecolor} asks
+        for it whatever \texttt{COLORTERM} says. Exact colours make nearly every changed cell a combination not
+        seen before, so pairs are recycled at the rate cells change, and each recycling has curses scan the screen
+        for the cells to repaint: 24-bit through curses costs CPU in proportion to the motion on screen. Measured
+        by replaying a capture through the cache (\texttt{tests/scripts/pgo.txt}, flying over terrain, 2158 frames
+        at 160$\times$50 cells): 2243 cells changed a frame; with exact colours 76\% of them found their
+        combination already defined, and 515 a frame (4070 at most) recycled a pair, each one a scan of the 8000
+        cells. In 256 colours the whole run defined 3515 pairs and recycled none, with 65536 pairs or 32767. Where
+        terminfo has no direct entry, or the curses is older than 6.1, the picture is 256 colours, and the log
+        says why.
+  \item[256] The xterm 6$\times$6$\times$6 cube plus the grey ramp, as before. With ncurses~6's 65536 pairs every
+        combination of the 240 colours fits at once and no pair is ever redefined; ncurses~5.7's 32767 recycle
+        occasionally. An entry with 8 colours whose name is xterm-, screen- or tmux-like gives way to its
+        \texttt{-256color} sibling, since every such terminal has 256 (the escape-sequence writer assumed as much).
+  \item[16, 8] The nearest of xterm's default sixteen or eight ANSI colours, on an entry with no more.
+  \item[ascii] \texttt{"~.:-=+*\#\%@"} luminance shading: no colours, \texttt{TERM=dumb}, or no UTF-8 locale.
+\end{description}
+
+\noindent \textbf{OpenBSD.} Its base curses is ncurses~5.7 (20081102): no direct colour, so the picture there is
+256 colours where the escape-sequence writer gave 24-bit. \texttt{TTY\_CURSES=no make tty} builds that writer
+instead (\S\ref{sec:ttybuild}) for anyone who prefers the colours to curses. The locale matters too: curses writes
+U+2580 in \texttt{LC\_CTYPE}'s encoding, and an OpenBSD session with none set --- typical over \texttt{ssh} --- is
+the ASCII C locale. A locale that is not UTF-8 is therefore replaced with \texttt{C.UTF-8} (or
+\texttt{en\_US.UTF-8}), in the environment as well, since the Forge layer's JVM resets the locale from it; the
+escape-sequence writer always sent UTF-8 regardless, so the terminal sees the same bytes.
+
+\noindent \textbf{The escape-sequence writer.} The front end's own writer is what Windows uses (no curses there;
+the console has understood VT sequences since Windows~10), what a Unix build falls back to when curses cannot
+start --- \texttt{TERM} unset, \texttt{dumb} or unknown to terminfo, logged as \texttt{platform: curses: \ldots{}
+- writing escape sequences by hand instead} --- and what writes a capture, since curses is used only when stdout
+is a terminal. Its modes: 24-bit SGR when \texttt{COLORTERM} says \texttt{truecolor} or \texttt{24bit} (and on
+Windows, where the console has understood them since 1703); the xterm cube when \texttt{TERM} mentions
+\texttt{256color}, \texttt{xterm}, \texttt{screen} or \texttt{tmux}; luminance shading otherwise. Only the cells
+that changed since the last frame are written, each run preceded by one cursor move, and the log records the bytes
+a frame came to on the way out (\texttt{platform: N frames, B bytes of escape sequences, B/N a frame}).
+\flag{--tty-mode}~\texttt{auto|truecolor|256|16|8|ascii} forces a mode either way. The start-up log says which
+writer and which mode: \texttt{platform: terminal - 200x50 cells from TIOCGWINSZ, 256-colour half-blocks, drawn
+through curses, \ldots}, preceded by \texttt{platform: curses:} lines naming the curses version, the terminfo
+entry, its colours and pairs, the mouse, the locale and the reason for any sibling entry.
 
 \subsection{Two sizes}
 \label{sec:ttysize}
@@ -264,8 +453,10 @@ neither reaches the far end of a pipe --- Git Bash and MinTTY, and the terminal 
 cursor-position report, which parks the cursor past the bottom right corner where the terminal clamps it to the
 last cell, asks for it back with \texttt{ESC[6n} and reads the row and column out of the reply; then
 \texttt{COLUMNS} and \texttt{LINES}. The grid follows \texttt{SIGWINCH}, \texttt{WINDOW\_BUFFER\_SIZE\_EVENT} and,
-on a pty, which has neither, a re-query once a second. \flag{--tty-size}~\texttt{COLSxROWS} pins it, which is what
-a reproducible capture wants:
+on a pty, which has neither, a re-query once a second; under curses the answer is passed on with
+\texttt{resizeterm}, and the grid is the whole window, where the escape-sequence writer leaves the last row empty.
+\flag{--tty-size}~\texttt{COLSxROWS} pins it --- the grid itself, never what curses is told the terminal is ---
+which is what a reproducible capture wants:
 
 \begin{lstlisting}
 build/slopcraft-tty --gamedir build/ttygame --world test --tty-size 160x101 \
@@ -281,7 +472,9 @@ already redirected it.
 The terminal goes into raw mode and stdin is parsed as VT sequences: the printable characters (UTF-8 included),
 the control characters as \texttt{Ctrl}+letter, the arrow, navigation and function keys with their xterm modifier
 parameter, SGR~1006 mouse reports under any-motion tracking, so looking around and clicking work, and focus
-reports. While the pointer is grabbed the arrow keys also turn the view, by four cells' worth of logical pixels a
+reports. Under curses (\S\ref{sec:ttycurses}) the keys and the mouse that the terminfo entry describes come
+decoded by curses instead and the rest still reaches that parser as bytes; the same key events come out either
+way. While the pointer is grabbed the arrow keys also turn the view, by four cells' worth of logical pixels a
 press, because whole-cell mouse motion is coarse to aim with. On Windows the console input records are read
 instead, which carry key-up and the real modifier state, so the keyboard there behaves as it does in the windowed
 build --- except over a pseudo-terminal, where there is no console to hold a record and the same VT parser reads
@@ -339,8 +532,14 @@ window's edge. The front end gets past it in one of two ways, logged as \texttt{
 \end{description}
 
 \noindent The terminal is restored --- the kitty keyboard flags, alternate screen, cursor,
-auto-wrap, mouse and focus reporting, \texttt{termios} or the console modes --- at exit, on
-\texttt{SIGINT}/\texttt{SIGTERM}/\texttt{SIGHUP} and on a crash.
+auto-wrap, mouse and focus reporting, \texttt{termios} or the console modes, or under curses the flags and
+reporting modes and then \texttt{endwin} for the rest --- at exit, on \texttt{SIGINT}/\texttt{SIGTERM}/\texttt{SIGHUP}
+and on a crash.
+
+\noindent \textbf{Mouse buttons.} An SGR report numbers the buttons left, middle, right; \src{platform.h} has
+\texttt{MOUSE\_RIGHT} before \texttt{MOUSE\_MIDDLE}, and the parser used to pass the number straight through, so a
+right click in the terminal picked a block and a middle click placed one. It maps them now, and the curses path
+does the same.
 
 \subsection{What it draws, and what it does not}
 
@@ -554,9 +753,9 @@ letting \src{build/slopcraft.exe} pick them up by accident.
 Which renderer actually answered is in the start-up log, on the \texttt{gl:} line:
 
 \begin{lstlisting}
-gl: ATI Technologies Inc. | AMD Radeon RX590 GME | 4.6.13596 ...   # the vendor driver
+gl: <GPU vendor> | <GPU model> | 4.6.<driver build> ...           # the vendor driver
 gl: Mesa | llvmpipe (LLVM 22.1.8, 256 bits) | 4.6 (Compatibility Profile) Mesa 26.2.1
-gl: Microsoft Corporation | D3D12 (AMD Radeon RX590 GME) | 4.2 (Compatibility Profile) Mesa 26.2.1
+gl: Microsoft Corporation | D3D12 (<GPU model>) | 4.2 (Compatibility Profile) Mesa 26.2.1
 \end{lstlisting}
 
 \noindent The third is what Mesa picks by itself on a machine that \emph{does} have a GPU: its \texttt{d3d12}
@@ -570,135 +769,515 @@ The same Mesa is what \texttt{make tty} links when it takes the EGL path, and th
 \src{build/mesa} for you.
 
 \section{Environment variables}
+\label{sec:environment}
+
+Only the first table is for anyone but a developer. Every \texttt{SC\_} variable is a development switch: a
+diagnostic log, a measuring aid, or the way back to the code path a faster one replaced, kept so that the two can be
+measured and compared out of one binary (the method of Chapter~\ref{ch:performance}). None of them is meant for
+play, and none changes saves, packets or the simulation's results; the few that change the picture or the timing
+say so. \flag{--help} does not list them; the manual page \src{docs/slopcraft.6} carries the same reference, and
+\texttt{make envcheck} (Chapter~\ref{ch:building}) fails when a variable the sources read is missing from it.
+
+Each variable is read once, at its first use (most at start-up), so a change needs a restart. How the value is read
+differs, and the \emph{Read as} column says which of these it is:
+
+\begin{description}[nosep]
+  \item[set] any value, the empty string included, turns it on; unset is off;
+  \item[0 off] the path is on unless the value is exactly \texttt{0};
+  \item[number] read with C's \texttt{atoi} (or \texttt{atof}): \texttt{0}, the empty string and anything that does
+        not start with a digit count as 0;
+  \item[set, 0 off] unset, the path is on; set, only a non-zero number keeps it on, so the empty string turns it off
+        too;
+  \item[non-empty 0 off] off only when the value is non-empty and reads as the number 0.
+\end{description}
+
+\noindent Where a variable applies: unless the table says otherwise, every client build --- the windowed one,
+\texttt{make headless} (which draws nothing, so the drawing switches change nothing there), \texttt{make tty} and
+\texttt{make drm} --- and not \src{build/slopcraft-server}. \emph{Server too} marks the ones the world and server
+code reads, which the client's integrated server and the dedicated server share.
+
+\subsection{For players and the system}
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
 \toprule
 \textbf{Variable} & \textbf{Effect} \\
 \midrule
 \endhead
-\texttt{SC\_PROFILE=1}       & log a per-frame timing breakdown every 20 frames \\
-\texttt{SC\_PROFILE\_CPU=1}  & with \texttt{SC\_PROFILE}, leave out the \texttt{glFinish} calls, so the buckets measure
-                               what the CPU spends submitting rather than what the GPU spends drawing \\
-\texttt{SC\_PROFILE\_SKY=1}  & with \texttt{SC\_PROFILE}, time the sky and the clouds separately \\
-\texttt{SC\_FRAMELOG=1}      & log the distribution of frame intervals once a second; at \texttt{2}, also each spike
-                               with the chunk renderer's phases \\
-\texttt{SC\_TICKLOG=1}       & log the tick's cost by phase once a second \\
-\texttt{SC\_PROFDUMP=N}      & keep the Shift+F3 profiler recording with no pie chart on screen and log the whole
-                               section tree every \texttt{N} seconds (default 5); the numbers are milliseconds
-                               per wall second \\
-\texttt{SC\_NO\_OCCLUSION=1} & disable VisGraph occlusion culling (\S\ref{sec:culling}) \\
-\texttt{SC\_NO\_FACEGROUPS=1}& disable back-facing quad group skipping at mesh time (\S\ref{sec:culling}) \\
-\texttt{SC\_DRAWBATCH=0/1}   & force terrain draw batching off or on (\S\ref{sec:drawbatch}); unset, it follows
-                               whether the driver has vertex buffers and \gl{glMultiDrawArrays} \\
-\texttt{SC\_FONTBATCH=0}     & bind the font texture and open a primitive block per glyph, as before the string
-                               batching of Chapter~\ref{ch:performance} \\
-\texttt{SC\_NO\_LIGHTMAP\_TEX=1} & apply the lightmap on the CPU instead of on texture unit~1 \\
-\texttt{SC\_NO\_MULTIDRAW=1} & do not resolve \texttt{glMultiDrawArrays} \\
-\texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY=1} & Windows: leave the chunk batcher threads at normal thread priority (elsewhere the pool is already left at the default priority) \\
-\texttt{SC\_ASSET\_WORKERS=N} & the threads that read and decode the model loader's default resources ahead of it
-                               (default one fewer than the cores, at most four; \texttt{0} off, \S\ref{sec:perf-threads}) \\
-\texttt{SC\_SAVE\_WORKERS=N} & the threads that compress queued chunk saves ahead of the chunk writer (default one
-                               fewer than the cores, at most four; \texttt{0}: the writer alone) \\
-\texttt{SC\_NET\_WRITER=0}   & the server frames and compresses what it sends on its own thread instead of on a
-                               writer thread per remote connection \\
-\texttt{SC\_LOG\_DEBUG=1}    & the server also prints the log lines vanilla writes at debug level, which its
-                               logging configuration hides (the legacy server-list pings) \\
-\texttt{SC\_FAST\_CLOUDS=1}  & draw the flat fast clouds even with the clouds option on Fancy \\
-\texttt{SC\_PARTICLE\_DEMO=1}& spawn a row of particle types in front of the camera, for visual checks \\
-\texttt{SC\_EGRID\_CHECK=1}  & check every entity range query against the linear scan it replaced \\
-\texttt{SC\_SERVER\_THREAD=0} & \flag{--no-server-thread}; \texttt{=1} asks for the thread explicitly,
-                               which is what it does anyway \\
-\texttt{SC\_THREADGUARD=1}   & warn once per call site when the sound engine, the particle manager, the chat
-                               buffer, the renderer or the client's own statistics are reached from a thread that
-                               is not the one drawing (\S\ref{sec:no-server-thread}) \\
-\texttt{SC\_CONVERT\_SHOT}   & a PNG path: save the first frame of the world-conversion screen \\
-\texttt{SLOPCRAFT\_USERNAME} & fallback for \flag{--username} \\
-\texttt{SC\_NO\_UNVEIL=1}    & OpenBSD: skip \texttt{unveil(2)}; \texttt{pledge(2)} still applies and cannot be turned off \\
-\midrule
-\multicolumn{2}{@{}l}{\emph{Measuring}} \\
-\texttt{SC\_GPUTIME=1}       & GPU time stamps between the stretches of the frame (sky, terrain, entities,
-                               particles, translucent, hand, GUI), the GPU milliseconds of each logged once a second;
-                               needs timer queries (OpenGL~3.3) \\
-\texttt{SC\_TERRAIN\_REPEAT=N} & draw the three opaque terrain layers \texttt{N} times a frame, over themselves, so
-                               that \texttt{SC\_GPUTIME} measures terrain with the GPU kept busy \\
-\texttt{SC\_TIMELOG=1}       & the wall-clock seconds since \texttt{main} at each step of the start-up and at the
-                               first frames, and the asset prefetch's read and wait times \\
-\texttt{SC\_STREAMLOG=1}     & one line a second while a world is open: frame rate, visible and rebuilt sections,
-                               loaded chunks, chunks generated and read from disk, chunks received, and the chunk
-                               provider's time --- the measure of how fast a world fills in \\
-\texttt{SC\_MESHLOG=1}       & the batcher threads' CPU time per chunk section meshed (cycles on Windows,
-                               microseconds elsewhere) and quads per section, every 1000 sections \\
-\texttt{SC\_EDITLAG=1}       & log how long after a block changed its section's new mesh was on screen \\
-\texttt{SC\_SOUNDLOG=1}      & one log line per sound started: event, position, volume and pitch \\
-\texttt{SC\_JNILOG=1}        & every five seconds, per call site and thread, how often the mods' code was entered
-                               and how long the bus lock was held and waited for (the Forge layer: one line per
-                               crossing into the JVM) \\
-\multicolumn{2}{@{}l}{\emph{Comparing a path with the one it replaced}} \\
-\texttt{SC\_GLOFF=name,...}  & leave the named GL fast paths off: \texttt{batch} (immediate-mode geometry
-                               collected into one array and one \gl{glDrawArrays} per batch) and
-                               \texttt{terrainshader} (with \flag{--ultrafps}, terrain drawn by the GLSL program from
-                               16-byte vertices); the script op \texttt{glpath} switches one mid-run \\
-\texttt{SC\_COLMASK=0}       & scan every section of every column for meshing candidates, as before the per-column
-                               summary masks (the candidates are the same) \\
-\texttt{SC\_CULLCHECK=1}     & audit the back-face group skipping: re-classify every quad of every rejected group,
-                               log the skipped, the wrongly skipped and the misfiled once a second (the last two
-                               must be zero); slow \\
-\texttt{SC\_TRANSVBO=0}      & the translucent layer back on the client-array path, one draw per section, instead
-                               of in its region's vertex buffer (\S\ref{sec:perf-translucent}) \\
-\texttt{SC\_REBUILD\_ALL=1}  & take every section inside the render distance as a rebuild candidate, not only the
-                               ones the visibility walk reached \\
-\texttt{SC\_MESH\_FILL=1}    & also mesh the sections the visibility walk never reached, with what the frontier
-                               leaves idle; measured and off by default (Chapter~\ref{ch:performance}) \\
-\texttt{SC\_NO\_BUILD\_NOW=1}& do not compile the dirty sections near the eye at once on the drawing thread
-                               (\java{RenderGlobal.setupTerrain}'s \texttt{updateChunkNow}); they wait for the batcher
-                               threads, and a broken block can be drawn a frame late \\
-\texttt{SC\_NO\_SHADERS=1}   & no GLSL post-processing (\java{ShaderGroup}): the glowing outline and a mod's shader
-                               are off, the three spectator views fall back to the CPU path, as on a card without
-                               shaders \\
-\texttt{SC\_SIMD=level}      & cap the SIMD paths chosen at start-up: \texttt{none} (or \texttt{0}, \texttt{c}),
-                               \texttt{sse2}, \texttt{sse41}, \texttt{avx} or \texttt{avx2}; results are identical
-                               on every level (\S\ref{sec:perf-simd}) \\
-\multicolumn{2}{@{}l}{\emph{Threads and budgets}} \\
-\texttt{SC\_GEN\_WORKERS=N}  & the worldgen threads that generate chunks ahead of the server (default 2 on four or
-                               more cores, 1 on three, none below; at most 4; \texttt{0} off) \\
-\texttt{SC\_CHUNK\_BUDGET\_MS=N} & the milliseconds per tick the server's \java{PlayerChunkMap} may spend sending
-                               and generating chunks, in place of vanilla's 50 (10 when the integrated server ticks
-                               on the frame loop); a fixed budget makes two builds' runs comparable \\
-\texttt{SC\_GEN\_YIELD=0}    & Forge layer: a mod's world generation holds the bus lock to its end instead of
-                               yielding it at safe points (found with JVMTI) \\
-\multicolumn{2}{@{}l}{\emph{Screenshots and the splash}} \\
-\texttt{SC\_NO\_ANIM=1}      & freeze every animated texture on its first frame, so two runs' screenshots differ
-                               only in what is being compared \\
-\texttt{SC\_SPLASH\_SHOTS=DIR} & save every frame of the Forge loading splash, and every loading frame drawn outside
-                               the frame loop, as PNGs in \texttt{DIR} \\
-\texttt{SC\_SPLASH\_THREAD=0} & draw the Forge loading splash on the client's thread instead of a thread of its own \\
-\multicolumn{2}{@{}l}{\emph{Terminal front end} (\S\ref{sec:tty})} \\
-\texttt{SC\_TTY\_INPUT=src}  & the keyboard source: \texttt{auto} (default), \texttt{kitty}, \texttt{x11} or
-                               \texttt{timing} \\
-\texttt{SC\_TTY\_LOG=FILE}   & where the log goes when standard error is the terminal (default
-                               \src{slopcraft-tty.log}) \\
-\midrule
-\multicolumn{2}{@{}l}{\emph{Removed: read nowhere any more, and ignored if set}} \\
-\texttt{SC\_ANIMCHECK}       & read the block atlas back after every tick to check the animated sprites' GPU copies, for one measurement of Chapter~\ref{ch:performance} \\
-\texttt{SC\_SPANBULK}        & switched the batched free-span merge of one measurement of Chapter~\ref{ch:performance} on and off; the change was taken out \\
+\texttt{SLOPCRAFT\_USERNAME} & the session name sent when joining a server when \flag{--username} was not given
+                               (default \texttt{Player}) \\
+\texttt{JAVA\_HOME}          & a Java 8 home: the Forge layer's JVM when \src{slopcraft-forge.txt} names none
+                               (before \src{<root>/tools/jdk*} and the system's; another Java is passed over with a
+                               warning), and the trust store (\texttt{cacerts}) of the https:// client; unveiled on
+                               OpenBSD \\
+\texttt{PATH}                & where a bare \texttt{argv[0]} is looked up when the root is searched for \\
+\texttt{LC\_ALL}, \texttt{LC\_CTYPE}, \texttt{LANG} & Unix: the first one set is the locale the world list's
+                               last-played dates are formatted for, as Java's \java{Locale.getDefault} (Windows asks
+                               for the user's regional format); the terminal build replaces a locale that is not
+                               UTF-8 with \texttt{C.UTF-8} or \texttt{en\_US.UTF-8} for curses (\S\ref{sec:ttycurses}) \\
+\texttt{TERM}, \texttt{COLORTERM} & terminal build on Unix: the terminfo entry, and whether to look for its
+                               direct-colour sibling (\texttt{truecolor} or \texttt{24bit}); \texttt{TERM} unset,
+                               \texttt{dumb} or unknown writes the escape sequences by hand, and \texttt{dumb} or
+                               empty means the luminance picture \\
+\texttt{COLUMNS}, \texttt{LINES} & terminal build: the size, when neither the system nor the cursor-position report
+                               answers (\S\ref{sec:ttysize}) \\
+\texttt{DISPLAY}, \texttt{WINDOWID} & terminal build on Unix: with both, key releases can come from the X server
+                               (\texttt{SC\_TTY\_INPUT=x11}) \\
+\texttt{ESCDELAY}            & curses' wait after an Escape, 25\,ms unless set \\
+\texttt{HOME}, \texttt{XAUTHORITY}, \texttt{TERMINFO}, \texttt{TERMINFO\_DIRS}, \texttt{MESA\_SHADER\_CACHE\_DIR},
+\texttt{XDG\_CACHE\_HOME} & OpenBSD: paths added to the \texttt{unveil(2)} view because a library reads them ---
+                               the X authority file (else \src{\textasciitilde/.Xauthority}), terminfo (and
+                               \src{\textasciitilde/.terminfo}), Mesa's shader cache (else \src{\textasciitilde/.cache}),
+                               sndio's cookie (\src{\textasciitilde/.sndio}); relative paths are ignored \\
+\texttt{NUMBER\_OF\_PROCESSORS} & Windows: the processor count the server's network threads are sized by (two per
+                               processor, as Netty's) \\
 \bottomrule
 \end{longtable}
 
-\noindent The four \texttt{SC\_NO\_} switches, \texttt{SC\_DRAWBATCH}, \texttt{SC\_FONTBATCH} and
-\texttt{SC\_BATCHER\_NORMAL\_PRIORITY} exist to compare a path against the one it replaced, as do the rest of their
-group above; none of them is meant for play. Most are tested only for being set, so any value --- \texttt{1},
-\texttt{0} or the empty string --- turns them on; the exceptions are \texttt{SC\_FRAMELOG} and
-\texttt{SC\_PROFDUMP}, whose values are read as a level and an interval, \texttt{SC\_ASSET\_WORKERS},
-\texttt{SC\_SAVE\_WORKERS}, \texttt{SC\_GEN\_WORKERS}, \texttt{SC\_TERRAIN\_REPEAT} and
-\texttt{SC\_CHUNK\_BUDGET\_MS}, which are numbers, \texttt{SC\_NET\_WRITER}, \texttt{SC\_GEN\_YIELD} and
-\texttt{SC\_SPLASH\_THREAD}, which only \texttt{0} turns off, \texttt{SC\_DRAWBATCH}, \texttt{SC\_FONTBATCH},
-\texttt{SC\_COLMASK}, \texttt{SC\_TRANSVBO}, \texttt{SC\_REBUILD\_ALL} and \texttt{SC\_MESH\_FILL}, which are read as a
-number where \texttt{0} means off, \texttt{SC\_SIMD}, \texttt{SC\_GLOFF} and \texttt{SC\_TTY\_INPUT}, which take the
-names listed, \texttt{SC\_CONVERT\_SHOT}, \texttt{SC\_SPLASH\_SHOTS} and \texttt{SC\_TTY\_LOG}, whose values are
-paths, and \texttt{SC\_NO\_UNVEIL}, where \texttt{0} and the empty string mean what they say and leave
-\texttt{unveil} on.
-\flag{--help} does not list them: it points at the manual page \src{docs/slopcraft.6}, which carries the same
-table.
+\subsection{Logging and measuring}
+
+\noindent Diagnostic switches: each adds lines to the log and changes nothing else, unless the entry says so.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\toprule
+\textbf{Variable} & \textbf{Read as} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{SC\_TIMELOG}         & set; server too & the wall-clock seconds since \texttt{main} (with the process's memory) at each
+                               step of the start-up and at the first frames; the asset prefetch's read and wait
+                               times, the model loader's and a resource reload's steps, the splash's frame count, how
+                               long a save took to queue and finish, and with the Forge layer each step of the Java
+                               side's loading with its heap \\
+\texttt{SC\_STREAMLOG}       & set & one line a second while a world is open: frame rate, visible and rebuilt sections,
+                               loaded chunks, chunks generated and read from disk, chunks received, and the chunk
+                               provider's time --- the measure of how fast a world fills in \\
+\texttt{SC\_FRAMELOG=N}      & number, set is on & the distribution of frame intervals, the drawing thread's CPU time
+                               and the animated sprites' upload time, once a second; at \texttt{2} also each spike
+                               with the chunk renderer's phases; \texttt{0} and non-numbers mean level 1 \\
+\texttt{SC\_FRAMEPHASE=1}    & number & with \texttt{SC\_FRAMELOG}, each stretch of the frame (events, packets, ticks, the
+                               world, the GUI, the buffer swap, the rest) as wall time and the drawing thread's own
+                               CPU time per frame (Chapter~\ref{ch:performance}) \\
+\texttt{SC\_TICKLOG}         & set; server too & the tick's cost by phase once a second (client, integrated and
+                               dedicated server), with the time spent sending and waiting for the mods' bus lock \\
+\texttt{SC\_PROFILE}         & set & a per-frame timing breakdown every 20 frames, each part ended by a \gl{glFinish} \\
+\texttt{SC\_PROFILE\_CPU}    & set & with \texttt{SC\_PROFILE}, no \gl{glFinish}: the buckets measure submission \\
+\texttt{SC\_PROFILE\_SKY}    & set & with \texttt{SC\_PROFILE}, the sky and the clouds as separate buckets \\
+\texttt{SC\_PROFDUMP=N}      & set, seconds & keep the Shift+F3 profiler recording with no pie chart on screen and log
+                               the whole section tree every \texttt{N} seconds (5 when not a positive number); the
+                               numbers are milliseconds per wall second \\
+\texttt{SC\_GPUTIME}         & set, or \texttt{cpu} & GPU time stamps between the stretches of the frame (sky, terrain,
+                               entities, particles, translucent, hand, GUI), the GPU milliseconds of each and the
+                               drawing thread's CPU time logged once a second; needs timer queries (OpenGL~3.3);
+                               \texttt{cpu} logs the CPU line alone, without the stamps \\
+\texttt{SC\_TERRAIN\_REPEAT=N} & number & draw the three opaque terrain layers \texttt{N} times a frame over themselves,
+                               so that \texttt{SC\_GPUTIME} measures terrain with the GPU kept busy (the frame time
+                               changes, the picture does not) \\
+\texttt{SC\_GLDEBUG=N}       & 1 or 2 (0 is off, others 2) & which GL call the driver rejected, where vanilla's check
+                               (a \texttt{GL ERROR} at \texttt{@ Pre render} or \texttt{@ Post render}) only says that
+                               one did: a synchronous debug callback (KHR\_debug or OpenGL~4.3, else ARB\_debug\_output)
+                               logs each error and warning in the driver's own words (Mesa's messages name the function
+                               and the argument) with the stage of the start-up or of the frame it came in, at most
+                               five times each, and after vanilla's check the stage and every error behind the one it
+                               read; \texttt{2} also reads \gl{glGetError} at the end of every stage and logs the
+                               driver's notifications (\texttt{1} does those checks too on a driver without either
+                               extension) \\
+\texttt{SC\_MESHLOG}         & set & the batcher threads' CPU time per chunk section meshed (cycles on Windows,
+                               microseconds elsewhere) and quads per section, every 1000 sections \\
+\texttt{SC\_EDITLAG}         & set & how long after a block changed its section's new mesh was on screen \\
+\texttt{SC\_SOUNDLOG}        & set & one line per sound started: event or file, position, volume and pitch \\
+\texttt{SC\_JNILOG}          & set & every five seconds, per call site and thread, how often the mods' code was
+                               entered and how long the bus lock was held and waited for (the Forge layer: one line
+                               per crossing into the JVM) \\
+\texttt{SC\_LOG\_DEBUG}      & set; server too & the server also prints the lines vanilla logs at debug level (the
+                               legacy server-list pings) \\
+\texttt{SC\_THREADGUARD}     & set & warn once per call site when the sound engine, the particle manager, the chat
+                               buffer, the renderer or the client's own statistics are reached from a thread that
+                               is not the one drawing (\S\ref{sec:no-server-thread}) \\
+\texttt{SC\_CULLCHECK}       & set & audit the back-face group skipping: re-classify every quad of every rejected group,
+                               log the skipped, the wrongly skipped and the misfiled once a second (the last two
+                               must be zero); slow \\
+\texttt{SC\_EGRID\_CHECK}    & set; server too & check every entity range query against the linear scan it replaced \\
+\texttt{SC\_COLLIDE\_CHECK}  & set; server too & gather every block collision list both ways and make the entity query
+                               where \texttt{SC\_COLLIDE\_SKIP} would skip it, logging any difference \\
+\texttt{SC\_OBSERVER\_CHECK} & set; server too & read the neighbours \texttt{SC\_OBSERVER\_SKIP} passes over too, and
+                               log an observer found there \\
+\texttt{SC\_ANIMCHECK=N}     & set, number & read every level of the block atlas back after every \texttt{N}th tick (every
+                               tick for 0 or a non-number) and log how many texels differ from the client's copy
+                               (\texttt{SC\_ANIMBAND}); the read-back stalls the pipeline \\
+\texttt{SC\_PARTICLE\_DEMO}  & set & spawn a row of particle types in front of the camera, for visual checks (changes
+                               the picture) \\
+\texttt{SC\_CONVERT\_SHOT=FILE} & path & save the first frame of the world-conversion screen as a PNG \\
+\texttt{SC\_SPLASH\_SHOTS=DIR} & path & save every frame of the Forge loading splash (\texttt{splash-NNNN.png}) and every
+                               loading frame drawn outside the frame loop (\texttt{world-NNNN.png}) in \texttt{DIR} \\
+\bottomrule
+\end{longtable}
+
+\subsection{Profiles, threads and budgets}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\toprule
+\textbf{Variable} & \textbf{Read as} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{SC\_MEMORY\_PROFILE} & name & \texttt{low}, \texttt{balanced} or \texttt{high} (anything else is ignored): the
+                               memory profile for the whole run, over \texttt{options.txt}, \flag{--memory-profile}
+                               and the settings screen alike --- for running the test suites under each
+                               (\S\ref{sec:memprofile}) \\
+\texttt{SC\_MEMORY\_MARGIN}  & number & megabytes, 0 or more: what the high memory profile leaves free for the rest of
+                               the machine, instead of a sixteenth of physical memory (512\,MB to 2\,GB) --- for trying
+                               it under pressure (\S\ref{sec:memprofile-budget}) \\
+\texttt{SC\_SERVER\_THREAD=0} & first character & \flag{--no-server-thread}; another non-empty value asks for the
+                               thread explicitly, which is what the client does anyway; the command line wins \\
+\texttt{SC\_ASSET\_WORKERS=N} & number & the threads that read and decode the model loader's default resources ahead of
+                               it (default one fewer than the processors; at most four; \texttt{0} off,
+                               \S\ref{sec:perf-threads}) \\
+\texttt{SC\_SAVE\_WORKERS=N} & number; server too & the threads that compress queued chunk saves ahead of the chunk
+                               writer (default one fewer than the processors, at most four, none below three
+                               processors; a value given is capped at eight; \texttt{0}: the writer alone) \\
+\texttt{SC\_GEN\_WORKERS=N}  & number; server too & the worldgen threads that generate chunks ahead of the server
+                               (default 2 on four or more processors, 1 on three, none below; at most 4; \texttt{0}
+                               off) \\
+\texttt{SC\_CHUNK\_BUDGET\_MS=N} & number; server too & the milliseconds per tick the server's \java{PlayerChunkMap}
+                               may spend sending and generating chunks, in place of vanilla's 50 (10 when the
+                               integrated server ticks on the frame loop); 0 or less keeps that; a fixed budget makes
+                               two builds' runs comparable \\
+\texttt{SC\_NET\_WRITER=0}   & set, 0 off; server too & the server frames and compresses what it sends on its own thread
+                               instead of on a writer thread per remote connection \\
+\texttt{SC\_THREAD\_\allowbreak{}PRIORITY=0} & non-empty 0 off; server too & Windows: the earlier thread priorities ---
+                               the chunk batchers and the save compressors below normal, the game and server threads
+                               at normal --- instead of the game and server threads above normal and the workers at
+                               normal (\S\ref{sec:perf-serverloops3}; elsewhere every thread keeps the default
+                               priority) \\
+\texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY} & set & Windows, with \texttt{SC\_THREAD\_PRIORITY=0}:
+                               leave the chunk batcher threads at normal thread priority \\
+\texttt{SC\_SIMD=level}      & name; server too & cap the SIMD paths chosen at start-up: \texttt{none} (or \texttt{0},
+                               \texttt{c}), \texttt{sse2}, \texttt{sse41} (or \texttt{sse4.1}, \texttt{sse42}),
+                               \texttt{avx} or \texttt{avx2} on x86\_64, \texttt{neon} on arm64, \texttt{rvv} on
+                               riscv64; another architecture's name means the portable C, an unknown one no cap;
+                               results are identical on every level (\S\ref{sec:perf-simd}) \\
+\bottomrule
+\end{longtable}
+
+\subsection{Comparing a rendering path with the one it replaced}
+
+\noindent Each puts back, or forces, the code a faster path replaced; the picture is the same either way unless the
+entry says otherwise.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\toprule
+\textbf{Variable} & \textbf{Read as} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{SC\_GLOFF=name,...}  & names & leave the named GL paths off (\S\ref{sec:glpaths}); an unknown name is ignored \\
+\texttt{SC\_DRAWBATCH=0/1}   & number & force terrain draw batching off or on (\S\ref{sec:drawbatch}); unset, it follows
+                               whether the driver has vertex buffers and \gl{glMultiDrawArrays} \\
+\texttt{SC\_FONTBATCH=0}     & set, 0 off & bind the font texture and open a primitive block per glyph, as before the
+                               string batching of Chapter~\ref{ch:performance} \\
+\texttt{SC\_COLMASK=0}       & set, 0 off & scan every section of every column for meshing candidates, as before the
+                               per-column summary masks (the candidates are the same) \\
+\texttt{SC\_CHUNKUPD=0}      & set, 0 off & ask the world for every column's chunk every frame and scan the whole render
+                               list for the sections near the eye, as before, and give the block entities no window of
+                               the columns' chunks (\S\ref{sec:perf-driver}) \\
+\texttt{SC\_TRANSVBO=0}      & set, 0 off & the translucent layer back on the client-array path, one draw per section,
+                               instead of in its region's vertex buffer (\S\ref{sec:perf-translucent}) \\
+\texttt{SC\_ONEBUFFER=0}     & set, 0 off & the terrain regions in buffers of their own instead of ranges of one shared
+                               buffer (\S\ref{sec:rend-regions}) \\
+\texttt{SC\_VERTEX28=0}      & set, 0 off & the region buffers in the 32-byte vertex with float light coordinates,
+                               converted on the drawing thread, instead of vanilla's 28-byte one written by the
+                               batchers (\S\ref{sec:rend-regions}; no effect on \flag{--ultrafps}'s 16-byte GLSL
+                               terrain) \\
+\texttt{SC\_FLUSHAT=mask}    & number & where the world pass calls \gl{glFlush}: 1 after the sky, 2 the opaque terrain, 4
+                               the entities, 8 the particles, 16 the translucent layer, 32 the hand, 0 nowhere
+                               (default 2 on Windows, 0 elsewhere; \texttt{SC\_GLOFF=flush} turns them off) \\
+\texttt{SC\_QUADTRI\_PATTERN=n} & number & draw the terrain's triangles with split \texttt{n} (0--3) whatever the start-up
+                               probe matched to the driver's quads (\S\ref{sec:rend-regions}); changes the picture:
+                               only for showing what the wrong diagonal costs \\
+\texttt{SC\_REBUILD\_ALL=1}  & number & take every section inside the render distance as a rebuild candidate, not only the
+                               ones the visibility walk reached \\
+\texttt{SC\_MESH\_FILL=1}    & number & also mesh the sections the visibility walk never reached, with what the frontier
+                               leaves idle; measured and off by default \\
+\texttt{SC\_MESHDIRECT=0}    & 0 off & every block and light read of a mesh build through \texttt{world\_get\_state} /
+                               \texttt{world\_get\_light\_for} instead of the section cache (\S\ref{sec:rend-chunks};
+                               the meshes are the same bytes) \\
+\texttt{SC\_LIGHTPREFILL=0}  & set, 0 off & the section cache's light read on first use instead of a section row at a
+                               time when the build starts \\
+\texttt{SC\_ANIMBAND=0}      & 0 off & no CPU copy of the atlas: the animated sprites go up one \gl{glTexSubImage2D} per
+                               sprite and level, and \texttt{glpath animband} cannot switch the rectangles back on \\
+\texttt{SC\_TSBITS=0}        & set, 0 off & the block entities' client ticks scan all 2048 state slots every frame
+                               instead of the slots in use \\
+\texttt{SC\_TEAMFAST=0}      & 0 off & ask the client's scoreboard-team lookups for every mob every frame, as vanilla
+                               does, instead of answering ``no team'' without them where the answer cannot differ \\
+\texttt{SC\_NO\_OCCLUSION}   & set & disable VisGraph occlusion culling (\S\ref{sec:culling}) \\
+\texttt{SC\_NO\_FACEGROUPS}  & set & disable back-facing quad group skipping at mesh time (\S\ref{sec:culling}) \\
+\texttt{SC\_NO\_LIGHTMAP\_TEX} & set & apply the lightmap on the CPU instead of on texture unit~1 \\
+\texttt{SC\_NO\_MULTIDRAW}   & set & do not resolve \gl{glMultiDrawArrays} \\
+\texttt{SC\_NO\_BUILD\_NOW}  & set & do not compile the dirty sections near the eye at once on the drawing thread
+                               (\java{RenderGlobal.setupTerrain}'s \texttt{updateChunkNow}); they wait for the batcher
+                               threads, and a broken block can be drawn a frame late \\
+\texttt{SC\_NO\_SHADERS}     & set & no GLSL post-processing (\java{ShaderGroup}): the glowing outline and a mod's shader
+                               are off and, under \flag{--ultrafps}, the three spectator views fall back to the CPU
+                               path, as on a card without shaders (changes the picture) \\
+\texttt{SC\_SKY\_LISTS=1}    & number & the sky planes and the stars in display lists even under ``Use VBOs'', where
+                               vanilla uses buffer objects; the same as \texttt{SC\_GLOFF=skyvbo} \\
+\texttt{SC\_FAST\_CLOUDS}    & set & the flat fast clouds even with the clouds option on Fancy (changes the picture) \\
+\texttt{SC\_SOFT\_SOA=0}     & 0 off & software rasteriser (\S\ref{sec:ultra-soft}): a span's pixels shaded one by one
+                               instead of four at a time \\
+\texttt{SC\_SOFT\_FETCH=0}   & 0 off & software rasteriser: the terrain's client arrays read through the general
+                               per-component path instead of field by field \\
+\bottomrule
+\end{longtable}
+
+\subsection{Comparing a world or server path with the one it replaced}
+
+\noindent All server too. Each gives the same world, the same packets and the same saves either way
+(Chapter~\ref{ch:performance}, \S\ref{sec:perf-serverloops}).
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\toprule
+\textbf{Variable} & \textbf{Read as} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{SC\_FASTPATH=0}      & non-empty 0 off & chunk look-ups, stored blocks and light opacities through the
+                               out-of-line calls instead of inline \\
+\texttt{SC\_CHUNKCACHE=0}    & set, 0 off & a chunk found by walking the hash chain instead of through the world's
+                               64-slot look-up cache \\
+\texttt{SC\_LIGHTWIN=0}      & set, 0 off & the light flood through the plain accessors instead of over a window of the
+                               chunks around it \\
+\texttt{SC\_COLLIDE=0}       & set, 0 off & block collision boxes gathered block by block instead of a column at a time
+                               from the chunk's sections \\
+\texttt{SC\_COLLIDE\_SKIP=0} & non-empty 0 off & always make the entity half of a collision query, even when nothing
+                               listed has a solid box and the mover has none against others \\
+\texttt{SC\_OBSERVER\_SKIP=0} & set, 0 off & read all six neighbours of every block population places for an
+                               observer, instead of passing over a loaded section that holds none \\
+\texttt{SC\_EGRID\_ONESORT=0} & non-empty 0 off & sort an entity range query's hits twice, as before \\
+\texttt{SC\_PRESIZE=0}       & non-empty 0 off & grow a chunk's NBT and packet buffers by doubling, as before, instead of
+                               sizing them first \\
+\bottomrule
+\end{longtable}
+
+\subsection{Front ends and setup}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.11\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\toprule
+\textbf{Variable} & \textbf{Read as} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{SC\_DEBUG\_RENDER}   & list & \flag{--debug-render}'s list, when the option is not given (changes the picture) \\
+\texttt{SC\_SKIN\_DOWNLOAD=0} & non-empty 0 off & never download a skin or cape a server's profile names: only the skin
+                               cache is read (vanilla downloads them; Chapter~\ref{ch:rendering}) \\
+\texttt{SC\_NO\_ANIM}        & set & freeze every animated texture on its first frame, so two runs' screenshots differ
+                               only in what is being compared (changes the picture) \\
+\texttt{SC\_SPLASH\_THREAD=0} & first character & draw the Forge loading splash on the client's thread instead of a
+                               thread of its own \\
+\texttt{SC\_GEN\_YIELD=0}    & 0 off & Forge layer: a mod's world generation holds the bus lock to its end instead of
+                               yielding it at safe points (found with JVMTI) \\
+\texttt{SC\_TTY\_INPUT=src}  & name & terminal build: where key releases come from --- \texttt{auto} or empty (the
+                               default: the best that works), \texttt{kitty}, \texttt{x11} or \texttt{timing}; another
+                               value is warned about and means \texttt{auto} (\S\ref{sec:tty}) \\
+\texttt{SC\_TTY\_LOG=FILE}   & path & terminal build: where the log goes when standard error is the terminal (default
+                               \src{slopcraft-tty.log} in the current directory) \\
+\texttt{SC\_FETCH\_THREADS=N} & number & \flag{--fetch-assets}: the downloads at once (default 8, 1 to 32) \\
+\texttt{SC\_FETCH\_MANIFEST=URL} & URL & \flag{--fetch-assets}, for testing against a local stand-in only: the version
+                               manifest's URL in place of Mojang's (\S\ref{sec:fetch-assets}) \\
+\texttt{SC\_FETCH\_OBJECTS=URL} & URL & the same for the asset objects' base URL \\
+\texttt{SC\_NO\_UNVEIL}      & non-empty, not 0; server too & OpenBSD: skip \texttt{unveil(2)}; \texttt{pledge(2)} still
+                               applies and cannot be turned off \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Removed: read nowhere any more, and ignored if set}} \\
+\texttt{SC\_SPANBULK}        & & switched the batched free-span merge of one measurement of Chapter~\ref{ch:performance}
+                               on and off; the change was taken out \\
+\bottomrule
+\end{longtable}
+
+\subsection{GL paths}
+\label{sec:glpaths}
+
+\noindent The names \texttt{SC\_GLOFF} and the script's \texttt{glpath} take (\src{src/render\_gl.h},
+\texttt{glx\_register}). A path registers when the code that uses it first runs, and only where the driver can do
+what it needs, so \texttt{glpath} on a name that has not registered yet logs a warning and does nothing. Each is on
+by default and draws what the path it replaced draws.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Name} & \textbf{The path} \\
+\midrule
+\endhead
+\texttt{batch}         & immediate-mode geometry collected into one array and one \gl{glDrawArrays} per batch \\
+\texttt{fontjoin}      & a shadowed string's two passes, and strings drawn one after the other, as one glyph run \\
+\texttt{guiclear}      & the GUI's depth clears left out where they cannot change a pixel \\
+\texttt{depthquad}     & Windows only (off elsewhere): the depth clears before the hand and the GUI made as a
+                         depth-only quad \\
+\texttt{flush}         & Windows: the \gl{glFlush} calls of \texttt{SC\_FLUSHAT} \\
+\texttt{vignettenoop}  & the vignette left out while it darkens nothing \\
+\texttt{outlineskip}   & the entity outline overlay not drawn while nothing is outlined \\
+\texttt{animpbo}       & the animated sprites' uploads through a pixel buffer object (OpenGL~2.1) \\
+\texttt{animband}      & the animated sprites written into a CPU copy of the atlas and sent as one rectangle per mip
+                         level (\S\ref{sec:perf-glround}) \\
+\texttt{animmerge}     & the animated sprites' changes as a few merged rectangles a mip level (\S\ref{sec:perf-hud}) \\
+\texttt{partvbo}       & the entity model parts from one shared vertex buffer instead of a display list each \\
+\texttt{entbatch}      & the entity pass's shadows, fire, leashes, name-tag backings and item frame, painting, arrow
+                         and XP orb quads as array batches (\S\ref{sec:perf-ents}) \\
+\texttt{modelbatch}    & \flag{--ultrafps} with Batched Models only: a model's whole render as one draw of vertices
+                         transformed on the CPU \\
+\texttt{onebuffer}     & one bind and one set of vertex pointers a terrain layer, not one a region (where
+                         \texttt{SC\_ONEBUFFER} left the shared buffer on) \\
+\texttt{stagering}     & finished meshes staged by the batcher threads in a persistently mapped ring buffer (where the
+                         driver has buffer storage) \\
+\texttt{quadtri}       & terrain drawn as indexed triangles with the split the start-up probe matched to the driver's
+                         quads \\
+\texttt{tlgroup}       & the translucent layer's sections of one region drawn together where no pixel can tell \\
+\texttt{terrainshader} & with \flag{--ultrafps}, terrain drawn by the GLSL program from 16-byte vertices
+                         (\S\ref{sec:rend-tsh}) \\
+\texttt{skyvbo}        & the sky planes and the stars from buffer objects under ``Use VBOs'', as vanilla draws them;
+                         off, display lists (\texttt{SC\_SKY\_LISTS}) \\
+\texttt{skywhite}      & the sky's untextured draws through a white texel (\S\ref{sec:perf-sky}) \\
+\texttt{sunvbo}        & the sun and moon from a vertex buffer \\
+\texttt{cloudvbo}      & the fancy clouds from vertex buffers instead of a display list \\
+\bottomrule
+\end{longtable}
+
+\subsection{Read by the build and the test programs}
+
+\noindent Not by the game:
+
+\begin{itemize}[nosep]
+  \item \src{tests/run.sh}: \texttt{CC}, \texttt{ASAN} and \texttt{ASAN\_OPTIONS} (default \texttt{detect\_leaks=0});
+  \item \src{tests/testworlds.sh}: \texttt{CC}, \texttt{SAVES} and \texttt{HALLOWEEN\_SRC};
+  \item \src{tools/deps/fetch.sh} and \src{tools/deps/fastlibs.sh}: \texttt{CC}; and \src{tools/deps/fastlibs.sh}:
+        \texttt{NINJA}, the ninja-compatible build tool CMake drives (ninja, or samurai's \texttt{samu}; the first of
+        the two on \texttt{PATH} when unset);
+  \item the Makefile, as macros or from the environment: \texttt{FORGE} (\texttt{auto}, \texttt{yes} or
+        \texttt{no}: the Forge layer in every client build) and \texttt{LLVM\_PROFDATA} (the merger of
+        \texttt{make pgo}'s profile);
+  \item \src{tools/unixcheck/archcheck.sh}: \texttt{RVCC}, a clang with the RISC-V back end;
+  \item the Makefile's recipes: \texttt{AUDIO}, \texttt{TTY\_GL}, \texttt{DRM\_GL} and \texttt{TTY\_CURSES} (its
+        header lists them with its macros, and Chapter~\ref{ch:building} says more);
+  \item \texttt{test\_deflate}: \texttt{DEFLATE\_DUMP\_DIR}, where up to five mismatching streams are written as
+        \texttt{mismatchN.bin};
+  \item \texttt{test\_luareg}: \texttt{LUAREG\_DEBUG}, which prints a biome histogram;
+  \item the generator oracle of \src{tests/oracle}: \texttt{ORACLE\_PREFETCH} (a number: the engine side prefetches
+        that many chunks ahead), \texttt{ORACLE\_WATCH} (positions \texttt{x,y,z} separated by semicolons: the Java
+        side traces every block change there) and \texttt{ORACLE\_STAGES} (set: the Java side also writes each
+        chunk's generation stages).
+\end{itemize}
+
+\section{Other hidden settings}
+\label{sec:hidden-settings}
+
+\subsection{Files of SlopCraft's own}
+
+\noindent Three files in the game directory are SlopCraft's rather than vanilla's.
+
+\paragraph{\src{options.txt}} is vanilla's, with one line added: \texttt{slopcraftMemoryProfile:low} or
+\texttt{:high}, written last and only when the memory profile is not balanced (\S\ref{sec:memprofile}); vanilla
+ignores the line and drops it.
+
+\paragraph{\src{ultrafps.txt}} holds the UltraFPS settings (Chapter~\ref{ch:ultrafps}), read and written only under
+\flag{--ultrafps}, as \texttt{key:value} lines (\texttt{true}/\texttt{false} for the switches). A missing key keeps
+its default, a range is clamped and snapped to its step, an unknown choice falls back to the default, and the
+settings screen rewrites the whole file. Every key, with the screen's label:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.44\linewidth}>{\raggedright\arraybackslash}p{0.10\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Label} & \textbf{Values} & \textbf{Default} \\
+\midrule
+\endhead
+\texttt{renderScale}      & Render Scale      & 25--100 (\%), steps of 5 & 100 \\
+\texttt{frameCap}         & Frame Cap         & 0 (Video Settings'), 15, 20, 24, 30, 40, 45, 50, 60, 72, 75, 90, 100,
+                                                120, 144, 165, 200, 240 & 0 \\
+\texttt{unfocusedFps}     & Unfocused Cap     & 0 (off), 1, 5, 10, 15, 30, 60 & 10 \\
+\texttt{chunkUploads}     & Chunk Updates     & 0 (auto), 1, 2, 4, 8, 16, 32 & 0 \\
+\texttt{builderThreads}   & Chunk Builders    & 0 (auto), 1, 2, 3, 4, 6, 8; at the next start & 0 \\
+\texttt{biomeBlend}       & Biome Blend       & true, false & true \\
+\texttt{entityDistance}   & Entity Distance   & 25--100 (\%), steps of 5 & 100 \\
+\texttt{tileDistance}     & Block Entities    & 8--64 blocks, steps of 8 & 64 \\
+\texttt{entityLod}        & Entity Detail     & 0 (Full), 8--64 blocks, steps of 8 & 0 \\
+\texttt{itemLod}          & Dropped Items     & 0 (Fancy), 1 (Fast) & 0 \\
+\texttt{particleDistance} & Particle Distance & 4--32 blocks, steps of 4 & 32 \\
+\texttt{particleLimit}    & Particle Limit    & 256, 512, 1024, 2048, 4096, 8192, 16384 & 4096 \\
+\texttt{sky}, \texttt{stars}, \texttt{sunMoon}, \texttt{fog}, \texttt{weather}, \texttt{vignette},
+\texttt{animatedTextures} & Sky, Stars, Sun \& Moon, Fog, Weather, Vignette, Animated Textures & true, false & true \\
+\texttt{lightmapRate}     & Lightmap          & every 1, 2, 3, 4, 5 or 10 ticks & 1 \\
+\texttt{textureScale}     & Textures          & 0 (Full), 1 (Half), 2 (Quarter), 3 (Eighth) & 0 \\
+\texttt{atlasLimit}       & Atlas Limit       & 0 (the driver's), 8192, 4096, 2048, 1024 & 0 \\
+\texttt{soundChannels}    & Sound Channels    & 4--28, steps of 4 & 28 \\
+\texttt{soundCacheMb}     & Sound Cache       & 0 (Unlimited), 8--256 MB, steps of 8 & 32 \\
+\texttt{meshCopies}       & Mesh Copies       & 0 (Drop), 1 (Keep) & 0 \\
+\texttt{modelBatch}       & Batched Models    & true, false & true \\
+\texttt{clouds}           & Clouds            & 0 (Video Settings'), 1 (Fast), 2 (Off) & 0; 2 in the software builds \\
+\texttt{turboWire}        & Turbo Redstone    & true, false & false \\
+\texttt{mobAiRate}        & Far Mob AI        & every 1, 2, 3 or 4 ticks & 1 \\
+\texttt{mobAiDistance}    & Far Mob Range     & 16--128 blocks, steps of 16 & 48 \\
+\bottomrule
+\end{longtable}
+
+\paragraph{\src{slopcraft-forge.txt}} holds the Forge layer's settings (Chapter~\ref{ch:forge}), one
+\texttt{key=value} a line, \texttt{\#} comments: \texttt{enabled=0} starts no Java at all; \texttt{javaHome=DIR} is
+the Java~8 to use instead of searching; \texttt{jar=PATH} is the layer's jar when it is not beside the executable;
+\texttt{jvmArgs=...} are extra JVM options separated by spaces (an unrecognised one is ignored), which is where the
+properties below go.
+
+\paragraph{\src{config/fmlModState.properties}} is FML's own file of mods' states, read by the Forge layer: a
+line \texttt{modid=false} switches that Forge mod off, as in FML. A Lua mod loads whenever it is in \src{mods}.
+
+\subsection{Java system properties of the Forge layer}
+
+\noindent Given as \texttt{-Dname=value} in \texttt{jvmArgs}; all diagnostic, all off unless given.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.36\linewidth}>{\raggedright\arraybackslash}p{0.58\linewidth}@{}}
+\toprule
+\textbf{Property (\texttt{=true} unless shown)} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{slopcraft.forge.\allowbreak{}strictStubs}    & the first call of each member the layer only stubs throws
+                                               \java{UnsupportedOperationException} instead of being logged once and
+                                               answered \\
+\texttt{slopcraft.forge.\allowbreak{}dumpRegistries} & every mod's registry entries (blocks, items, entities, biomes,
+                                               dimensions) into \src{<gamedir>/forge-registries.txt} \\
+\texttt{slopcraft.forge.\allowbreak{}listBlocks}     & log each mod block as it is handed to the engine, with its id \\
+\texttt{slopcraft.forge.\allowbreak{}traceBlocks}    & log the engine's calls into mod blocks \\
+\texttt{slopcraft.forge.\allowbreak{}traceTiles}     & log the block entities' traffic between the engine and the mods \\
+\texttt{slopcraft.forge.\allowbreak{}traceModels}    & log the model and sprite loading, with its slow steps \\
+\texttt{slopcraft.forge.\allowbreak{}traceWorldgen}  & log the time spent in mod world generation \\
+\texttt{slopcraft.forge.\allowbreak{}traceBiome}     & log the client player's biome whenever it changes \\
+\texttt{slopcraft.forge.\allowbreak{}simTrace}       & a line a second about each simulated mod entity \\
+\texttt{slopcraft.forge.\allowbreak{}dumpDraw}       & log one block-entity pass's recorded draw, op by op \\
+\texttt{slopcraft.forge.\allowbreak{}dumpItem=NAME}       & log that built-in item's recorded draw, once \\
+\texttt{slopcraft.forge.\allowbreak{}findBiome=NAME}      & once per world, log the nearest place of that biome to the player,
+                                               out to 8192 blocks \\
+\bottomrule
+\end{longtable}
+
+\noindent \texttt{slopcraft.gameDir} is set by the client itself; FML's own
+\texttt{fml.modStates} and LaunchWrapper's \texttt{legacy.debugClassLoading} are read as Forge reads them.
+
+\subsection{Compile-time switches}
+
+\noindent Given in \texttt{CFLAGS} (\texttt{make CFLAGS='... -DNAME'}); changing \texttt{CFLAGS} rebuilds
+everything. The other \texttt{-D} macros the build sets itself (\texttt{SC\_HAVE\_LUA}, \texttt{FORGE},
+\texttt{SC\_TTY}, \texttt{SC\_SERVER} and the rest) follow from the target and what the probes find.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
+\toprule
+\textbf{Macro} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{-DSLOPCRAFT\_GIT='"rev"'} & the build identifier \flag{--version} and the F3 overlay print, instead of the
+                                   compile date \\
+\texttt{-DSC\_MEMTRACK}          & count every allocation by the call stack that made it; the script's \texttt{mem}
+                                   writes them to \src{<gamedir>/memtrack.txt} for \src{tools/memtrack.py}
+                                   (\S\ref{sec:perf-memory}) \\
+\texttt{-DSC\_MATH\_OUTOFLINE}   & \java{Random}'s draws and \java{MathHelper.sin} / \java{cos} as out-of-line calls,
+                                   as before they were inlined (a measuring arm of Chapter~\ref{ch:performance}) \\
+\texttt{-DSC\_NO\_RVV}           & riscv64: leave out the vector paths; the build adds it when the compiler cannot
+                                   build them \\
+\bottomrule
+\end{longtable}
+
+\subsection{Keys}
+
+\noindent The game's keys are vanilla's. The front ends add a few that vanilla has no need of: on the DRM console
+Ctrl+Alt+Backspace quits from anywhere and Ctrl+Alt+F1 to F12 switch virtual terminal (\S\ref{sec:drm}), since the
+game holds the keyboard there; the terminal build's keys are in \S\ref{sec:tty}.
 
 \section{The scripting harness}
 \label{sec:running-script}
@@ -737,14 +1316,25 @@ was produced this way.
 \texttt{cheats}              & \texttt{0} or \texttt{1}: the world's \texttt{allowCommands} \\
 \texttt{pickup}              & an item id: gives three, as if picked up \\
 \texttt{sound}               & \texttt{<event> <dx> <dz>}: a sound beside the player \\
-\texttt{open}                & a screen with no key of its own (\texttt{credits}, \texttt{cmd}, \texttt{struct}, \texttt{cart}, \dots) \\
-\texttt{settle}              & \texttt{[sections] [timeout]}: wait until the world is on screen \\
+\texttt{open}                & a screen with no key of its own: \texttt{credits [poem]}, \texttt{cmd x y z} (a command
+  block), \texttt{struct x y z}, \texttt{structhit} (the structure block under the crosshair), \texttt{cart id}
+  (a command block minecart), \texttt{carthit}, \texttt{error}, \texttt{custompresets}, \texttt{sign x y z},
+  \texttt{memoryerror}, \texttt{demo}, \texttt{customize} and, under \flag{--ultrafps}, \texttt{ultrafps} \\
+\texttt{settle}              & \texttt{[sections] [timeout]}: wait until the world is on screen; the log line says
+  how long it waited, which times a turn's pop-in (\S\ref{sec:memprofile}) \\
 \texttt{wait}                & seconds of wall clock to hold the script for \\
 \texttt{stall}               & seconds to block the client's thread for, as a long frame would (the server's thread
   runs on) \\
 \texttt{shot}                & a PNG path \\
-\texttt{mem}                 & a label: log the process's resident, peak and committed memory, and what the section
-  meshes hold on the CPU and in the region buffers (Chapter~\ref{ch:ultrafps}) \\
+\texttt{mem}                 & a label: log the process's resident, peak and committed memory, what the section
+  meshes hold on the CPU and in the region buffers (Chapter~\ref{ch:ultrafps}), the client's chunk store and, with
+  Lua mods loaded, the Lua heap; under a memory profile other than balanced also the parked columns, and under low
+  what trimming the heap gives back then and there; a \texttt{-DSC\_MEMTRACK} build also writes the live allocations
+  by call stack (\S\ref{sec:perf-memory}) \\
+\texttt{vis}                 & a label: log how many sections are visible now, of the render distance's whole
+  (a turn's pop-in, \S\ref{sec:memprofile-measured}) \\
+\texttt{leave}              & --- : Save and Quit to Title \\
+\texttt{join}                & a save's folder name: open it, as the world list's Play button does \\
 \texttt{freeze}              & \texttt{1} or \texttt{0}: hold the world still --- the ticks and the partial tick, as
   the pause menu does --- with no screen over it \\
 \texttt{glpath}              & \texttt{NAME 1|0}: switch one of the GL fast paths of \src{src/render\_gl.h};

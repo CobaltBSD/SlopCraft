@@ -8,9 +8,10 @@
  * those with ImageIO), so the encoder is free to differ; tests/test_core.c round trips an image through both halves
  * and decodes every PNG in resources/. libpng is required: the Makefile fails the build without it.
  *
- * libspng is optional (SC_HAVE_SPNG: the Makefile's probe finds it in build/deps, which "make fastlibs" builds) and
- * decodes first when it is there: it is several times quicker than libpng per image, most of which is libpng's
- * per-image set-up on vanilla's 16x16 textures, and its inflate is zlib-ng's. Its RGBA8 output with tRNS applied
+ * libspng is optional (SC_HAVE_SPNG: the Makefile's probe finds it in build/deps, which "make fastlibs" builds, or on
+ * Unix as the system's package) and decodes first when it is there: it is several times quicker than libpng per
+ * image, most of which is libpng's per-image set-up on vanilla's 16x16 textures, and build/deps' inflates with
+ * zlib-ng. Its RGBA8 output with tRNS applied
  * is the same pixels as the libpng transforms below give - every colour type and bit depth, palette, tRNS and
  * Adam7 alike, which tests/test_png.c checks on every PNG in resources/, in the mod corpus and on generated
  * images of each kind. Gamma and sBIT are left alone by both (spng applies them only when asked). Anything spng

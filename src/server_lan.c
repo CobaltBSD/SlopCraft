@@ -211,19 +211,14 @@ static void share_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void share_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass SHARE_TO_LAN_CLASS = {"GuiShareToLan", share_init, share_draw, NULL, share_key,
-                                               share_mouse_down, NULL, NULL, NULL, share_close, 1, NULL};
+static const ScreenClass SHARE_TO_LAN_CLASS = {.name = "GuiShareToLan", .init = share_init, .draw = share_draw,
+    .key = share_key, .mouse_down = share_mouse_down, .close = share_close, .pauses_game = 1};
 
 Screen *screen_share_to_lan(void) {
     ShareData *d = xcalloc(1, sizeof *d);
     snprintf(d->game_mode, sizeof d->game_mode, "survival");
     return screen_new(&SHARE_TO_LAN_CLASS, d);
 }
-
-/* IntegratedServer.shareToLAN: a free ephemeral port (HttpUtil.getSuitableLanPort, a ServerSocket on port 0;
- * 25564 when even that fails), the listening socket, the pinger, the game mode joining players get and whether
- * they may use commands.  Returns 0 and leaves g_server.port set, or -1 with the reason in err. */
-int server_publish_split(int port, char *err, size_t errlen);   /* server_net.c */
 
 /* Single player is already an IntegratedServer (server.h), so shareToLAN only opens the socket.  With a server
  * thread the socket, the announcement and everybody's new permission level are the thread's work, so

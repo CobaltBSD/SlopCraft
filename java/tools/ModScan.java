@@ -9,8 +9,8 @@
  * resolved statically: an override it may land on at run time is not followed, so the result is a to-do list to
  * confirm by playing (the log's "unwired API reached" lines), not a proof.
  *
- *   java --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED \
- *        --add-exports java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED -cp build/java/tools ModScan \
+ *   javac -XDignore.symbol.file -d build/java/tools java/tools/ModScan.java      (the Java 8 JDK; its ASM is in rt.jar)
+ *   java -cp build/java/tools ModScan \
  *        --mcp tools/mcp --shim build/java/genout --shim build/java/real-mcp --real build/java/override-srg
  *        [--depth 3] [--engine build/java/gen] mod.jar...
  *

@@ -2,7 +2,7 @@
  * (count, tree structure, display info, tree layout), trigger matching (inventory_changed, consume_item,
  * player_killed_entity with entity type + distance predicates, placed_block, changed_dimension, location biome),
  * progress JSON round trip + file save / load, statistics naming / merging / formatting and JSON round trip.
- * Uses a throw-away flat world under build/advtest/world (never 1.12.2/saves).
+ * Uses a throw-away flat world under build/advtest/world (never the user's saves).
  *
  * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
@@ -19,6 +19,8 @@
 #include "../src/gui.h"
 #include "../src/crafting.h"   /* crafting_result_allowed */
 #include "../src/commands.h"   /* /reload */
+#include "../src/container.h"  /* the inventory's crafting grid (SlotCrafting) */
+#include "../src/stats.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -32,6 +34,32 @@ static int crit_obtained(const char *adv, const char *crit) {
     for (int i = 0; a && i < a->criteria_count; i++)
         if (!strcmp(a->criteria[i].name, crit)) return adv_player_obtained(NULL, a, i, NULL);
     return -1;
+}
+
+/* the same lines in any order. PlayerAdvancements.load sorts the advancements by their first criterion date (to the
+ * second), so a progress map whose grants straddled a second boundary out of map order comes back reordered - vanilla
+ * does the same - and a byte comparison of the first round trip failed now and then on the clock alone. */
+static int line_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static char **split_sorted(const char *s, int *n) {
+    size_t len = strlen(s);
+    char *copy = malloc(len + 1);
+    memcpy(copy, s, len + 1);
+    int cap = 1;
+    for (const char *c = s; *c; c++) cap += *c == '\n';
+    char **v = malloc(sizeof(char *) * ((size_t)cap + 1));
+    *n = 0;
+    for (char *tok = strtok(copy, "\n"); tok; tok = strtok(NULL, "\n")) v[(*n)++] = tok;
+    qsort(v, (size_t)*n, sizeof(char *), line_cmp);
+    v[*n] = copy;   /* freed by the caller through v[n] */
+    return v;
+}
+static int same_lines(const char *a, const char *b) {
+    int na, nb, same;
+    char **va = split_sorted(a, &na), **vb = split_sorted(b, &nb);
+    same = na == nb;
+    for (int i = 0; same && i < na; i++) same = !strcmp(va[i], vb[i]);
+    free(va[na]); free(vb[nb]); free(va); free(vb);
+    return same;
 }
 
 static void clear_inventory(Player *p) {
@@ -151,6 +179,8 @@ int main(int argc, char **argv) {
     Entity *zombie = entity_create(w, entity_type_by_name("minecraft:zombie"));
     entity_set_position(zombie, 3.5, 4.0, 0.5);
     DamageSource ds = ds_player(&p->e);
+    /* the kill is getAttackingEntity's (a player's hit sets attackingPlayer) */
+    entity_living(zombie)->attacking_player = &p->e;
     adv_on_death(zombie, &ds);
     CHECK("player_killed_entity: zombie -> adventure/kill_a_mob", adv_is_done(adv_get("adventure/kill_a_mob")), "%d",
           adv_is_done(adv_get("adventure/kill_a_mob")));
@@ -163,11 +193,28 @@ int main(int argc, char **argv) {
     entity_set_position(skel, 20.5, 4.0, 0.5);
     Entity *arrow = entity_create(w, entity_type_by_name("minecraft:arrow"));
     DamageSource ads = ds_arrow(arrow, &p->e);
+    entity_living(skel)->attacking_player = &p->e;
     adv_on_death(skel, &ads);
     CHECK("sniper_duel: 20 blocks is too close", !adv_is_done(adv_get("adventure/sniper_duel")), "%d", adv_is_done(adv_get("adventure/sniper_duel")));
     Entity *skel2 = entity_create(w, entity_type_by_name("minecraft:skeleton"));
     entity_set_position(skel2, 60.5, 4.0, 0.5);
+    entity_living(skel2)->attacking_player = &p->e;
     adv_on_death(skel2, &ads);
+    {
+        /* getAttackingEntity, not the damage source: a zombie the player knocked off a cliff (fall damage, no
+         * source) is still the player's kill; one nobody hit is nobody's */
+        int before = stat_get("stat.mobKills");
+        Entity *z2 = entity_create(w, entity_type_by_name("minecraft:zombie"));
+        entity_set_position(z2, 5.5, 4.0, 0.5);
+        DamageSource fall = {DMG_FALL, "fall", NULL, NULL, 0, 0.0f};
+        adv_on_death(z2, &fall);
+        int none = stat_get("stat.mobKills") - before;
+        entity_living(z2)->attacking_player = &p->e;
+        adv_on_death(z2, &fall);
+        int one = stat_get("stat.mobKills") - before;
+        CHECK("kills: getAttackingEntity's, whatever killed it", none == 0 && one == 1, "%d %d", none, one);
+        entity_free(z2);
+    }
     CHECK("sniper_duel: 60 blocks with an arrow", adv_is_done(adv_get("adventure/sniper_duel")), "%d", adv_is_done(adv_get("adventure/sniper_duel")));
 
     /* placed_block from ItemSeeds.onItemUse itself (item.c), and stat.useItem from ItemStack.onItemUse's SUCCESS */
@@ -399,7 +446,7 @@ int main(int argc, char **argv) {
         for (int k = 0; k < adv_at(i)->criteria_count; k++) crit_after += adv_player_obtained(NULL, adv_at(i), k, NULL);
     }
     char *json2 = adv_progress_to_json();
-    CHECK("progress JSON round trip", done_after == done_before && crit_after == crit_before && !strcmp(json, json2),
+    CHECK("progress JSON round trip", done_after == done_before && crit_after == crit_before && same_lines(json, json2),
           "%d entries, done %d/%d, criteria %d/%d", applied, done_after, done_before, crit_after, crit_before);
     {
         char head[200];
@@ -407,19 +454,19 @@ int main(int argc, char **argv) {
         for (char *c = head; *c; c++) if (*c == '\n') *c = '|';
         printf("    json: %s...\n", head);
     }
-    free(json2);
 
-    /* file save / load under <world>/advancements/<uuid>.json */
+    /* file save / load under <world>/advancements/<uuid>.json: the progress is in load order now, so exactly */
     advancements_save(g);
     char uuid[40], path[512];
-    uuid_to_string(p->e.uuid_most, p->e.uuid_least, uuid);
+    uuid_format(p->e.uuid_most, p->e.uuid_least, uuid);
     snprintf(path, sizeof path, "advtest/world/advancements/%s.json", uuid);
     CHECK("advancements file written", file_exists(path), "%s", path);
     adv_reset_progress();
     advancements_load(g);
     char *json3 = adv_progress_to_json();
-    CHECK("advancements file load", !strcmp(json, json3), "%zu bytes", strlen(json3));
+    CHECK("advancements file load", !strcmp(json2, json3), "%zu bytes", strlen(json3));
     free(json3);
+    free(json2);
     free(json);
     w->read_only = 1;
     adv_reset_progress();
@@ -446,6 +493,15 @@ int main(int argc, char **argv) {
             {"advtest/world/data/advancements/advtest/empty.json", ""},
             {"advtest/world/data/advancements/toplevel.json", "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:impossible\"}}}"},
             {"advtest/world/data/advancements/advtest/Sub Dir/Upper.json", "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:impossible\"}}}"},
+            /* ItemPredicate.deserialize: an unknown enchantment or potion is a JsonSyntaxException - the file is left out */
+            {"advtest/world/data/advancements/advtest/badench.json",
+             "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:inventory_changed\", \"conditions\": {\"items\": [{\"enchantments\":"
+             " [{\"enchantment\": \"minecraft:no_such_enchantment\"}]}]}}}}"},
+            {"advtest/world/data/advancements/advtest/badpotion.json",
+             "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:consume_item\", \"conditions\": {\"item\": {\"potion\": \"no_such_potion\"}}}}}"},
+            /* "durability": {} bounds nothing, yet is not MinMaxBounds.UNBOUNDED: only a damageable stack matches */
+            {"advtest/world/data/advancements/advtest/dur.json",
+             "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:inventory_changed\", \"conditions\": {\"items\": [{\"durability\": {}}]}}}}"},
         };
         remove("advtest/world/data/advancements/advtest/later.json");   /* the /reload check below adds it: a rerun starts without */
         dir_create_all("advtest/world/data/advancements/advtest/Sub Dir");
@@ -463,12 +519,26 @@ int main(int argc, char **argv) {
         Advancement *drink = adv_get("advtest:drink"), *ms = adv_get("story/mine_stone");
         char t2[256] = "";
         if (ms) adv_title(ms, t2, sizeof t2);
-        CHECK("custom: the world's advancements join the built-in ones", count == 488 + 2 && drink && adv_get("advtest:sub%20dir/upper"),
+        CHECK("custom: the world's advancements join the built-in ones", count == 488 + 3 && drink && adv_get("advtest:sub%20dir/upper"),
               "count %d, drink %p, %p", count, (void *)drink, (void *)adv_get("advtest:sub%20dir/upper"));
         CHECK("custom: a world's file overrides the built-in id", ms && !strcmp(t2, "Overridden") && ms->criteria_count == 1 &&
               !strcmp(ms->criteria[0].name, "never") && ms->parent == adv_get("story/root"), "'%s' %d", t2, ms ? ms->criteria_count : -1);
         CHECK("custom: broken, criterion-less, empty and namespace-less files are left out", !adv_get("advtest:broken") &&
               !adv_get("advtest:nocriteria") && !adv_get("advtest:empty") && !adv_get("minecraft:toplevel"), "-");
+        CHECK("custom: an unknown enchantment or potion in an item predicate leaves the file out",
+              !adv_get("advtest:badench") && !adv_get("advtest:badpotion") && adv_get("advtest:dur"), "-");
+        {
+            Advancement *dur = adv_get("advtest:dur");
+            stack_free(&p->main[1]);
+            p->main[1] = stack_make(280, 1, 0);   /* a stick: no durability to speak of */
+            adv_trigger_inventory_changed(p);
+            int stick_done = dur && adv_is_done(dur);
+            stack_free(&p->main[1]);
+            p->main[1] = stack_make(257, 1, 0);   /* an iron pickaxe */
+            adv_trigger_inventory_changed(p);
+            CHECK("custom: \"durability\": {} matches a damageable stack only", dur && !stick_done && adv_is_done(dur), "stick %d", stick_done);
+            stack_free(&p->main[1]);
+        }
         CHECK("custom: the progress file was read against the new list", had_root && adv_is_done(adv_get("story/root")), "%d", had_root);
         /* getAdvancements(): a HashMap of capacity 1024 iterated by bucket */
         int sorted = 1;
@@ -516,6 +586,52 @@ int main(int argc, char **argv) {
         /* back to the built-in list for what follows */
         advancements_server_open("", 0);
         advancements_load(g);
+    }
+
+    /* ------------------------------------------------------------ SlotCrafting.amountCrafted: a shift-click counts
+     * stat.craftItem by what went into the inventory (onSlotChange) - one of four sticks here, the other three dropped
+     * and counted for nothing - while a plain click on the result counts the whole stack */
+    {
+        int planks = item_by_name("planks")->id, stick = item_by_name("stick")->id;
+        CraftState craft;
+        memset(&craft, 0, sizeof craft);
+        craft.w = craft.h = 2;
+        craft.first_grid_slot = 1;
+        Container pc;
+        container_init(&pc, g);
+        build_player_container(&pc, p, &craft);
+        clear_inventory(p);
+        for (int i = 0; i < INV_MAIN; i++) p->main[i] = stack_make(1, 64, 0);
+        stack_free(&p->main[20]);
+        p->main[20] = stack_make(stick, 63, 0);
+        for (int pass = 0; pass < 2; pass++) {
+            for (int k = 1; k <= 3; k += 2) {
+                stack_free(&p->cursor);
+                p->cursor = stack_make(planks, 1, 0);
+                ItemStack r = container_slot_click(&pc, k, 0, CT_PICKUP);
+                stack_free(&r);
+            }
+            stack_free(&p->cursor);
+            int before = stat_get_player(p, "stat.craftItem.minecraft.stick");
+            ItemStack r = container_slot_click(&pc, 0, 0, pass == 0 ? CT_QUICK_MOVE : CT_PICKUP);
+            stack_free(&r);
+            int got = stat_get_player(p, "stat.craftItem.minecraft.stick") - before;
+            if (pass == 0)
+                CHECK("SlotCrafting: a shift-click counts stat.craftItem for the one stick that fitted, not four",
+                      got == 1 && p->main[20].count == 64 && craft.result.id == 0, "counted %d, sticks %d", got, p->main[20].count);
+            else
+                CHECK("SlotCrafting: a click on the result counts all four sticks", got == 4 && p->cursor.id == stick && p->cursor.count == 4,
+                      "counted %d, cursor %d x%d", got, p->cursor.id, p->cursor.count);
+            if (pass == 0) clear_inventory(p);
+        }
+        stack_free(&p->cursor);
+        memset(&p->cursor, 0, sizeof p->cursor);
+        clear_inventory(p);
+        for (int i = 0; i < world_entity_count(w); i++) {   /* the three sticks that were dropped */
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_ITEM) e->isDead = 1;
+        }
+        world_remove_dead_entities(w);
     }
 
     /* ------------------------------------------------------------ statistics */

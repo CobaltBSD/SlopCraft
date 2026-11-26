@@ -334,7 +334,7 @@ static int base_exists(int kind, int id) {
 static int stat_resolve(int kind, int id) {
     static const int PAIRS[][2] = {{9, 8}, {11, 10}, {91, 86}, {62, 61}, {74, 73}, {94, 93}, {150, 149}, {76, 75},
                                    {124, 123}, {43, 44}, {125, 126}, {181, 182}, {2, 3}, {60, 3}};
-    static __thread int maps[4][256], have[4];
+    static SC_THREAD_LOCAL int maps[4][256], have[4];
     if (kind == SK_PICKUP || kind == SK_DROP || id >= 256) return base_exists(kind, id) ? id : -1;
     if (id < 0 || kind < 0 || kind > SK_BREAK) return -1;
     if (!have[kind]) {
@@ -511,7 +511,7 @@ static int stats_path(Game *g, char *out, size_t n) {
     Player *p = g ? g->player : NULL;
     if (!w || !p || w->is_remote || !w->dir[0]) return 0;
     char uuid[40];
-    uuid_to_string(p->e.uuid_most, p->e.uuid_least, uuid);
+    uuid_format(p->e.uuid_most, p->e.uuid_least, uuid);
     snprintf(out, n, "%s/stats/%s.json", w->dir, uuid);
     return 1;
 }
@@ -1012,8 +1012,8 @@ static void stats_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass STATS_CLASS = {"GuiStats", stats_init, stats_draw, NULL, stats_key, stats_mouse_down, NULL, NULL,
-                                        stats_wheel, stats_close, 1, NULL};
+static const ScreenClass STATS_CLASS = {.name = "GuiStats", .init = stats_init, .draw = stats_draw, .key = stats_key,
+    .mouse_down = stats_mouse_down, .wheel = stats_wheel, .close = stats_close, .pauses_game = 1};
 
 Screen *screen_statistics(void) {
     StatsData *d = xcalloc(1, sizeof *d);

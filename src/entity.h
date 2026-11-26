@@ -17,7 +17,7 @@
  *                    villager (careers, trades), iron golem, snow golem
  *   mobs_hostile.c   zombie family, skeleton family, creeper, spiders, enderman, silverfish, endermite, witch,
  *                    blaze, ghast, slime, magma cube
- *   mobs_hostile2.c  guardians, shulker, vex, illagers + evoker fangs, wither and ender dragon (simplified), boss bars
+ *   mobs_hostile2.c  guardians, shulker, vex, illagers + evoker fangs, wither and ender dragon (dragon_fight.c), boss bars
  *   mobs_misc.c      XP orbs, boats, minecarts, hanging entities, armor stand, lightning, area effect clouds,
  *                    fireworks, end crystal, eye of ender, item-on-block entity placement
  *   village.c        villages (door scan, golem spawning, reputation, zombie sieges), saved in data/villages.dat
@@ -130,6 +130,12 @@ struct Entity {
     int custom_name_visible, silent, no_gravity, glowing, invulnerable, portal_cooldown;
     int ride_cooldown;
     int in_portal, portal_counter;   /* Entity.inPortal / portalCounter (non-players; the player's live in dimension.c) */
+    /* Entity.lastPortalPos / lastPortalVec / teleportDirection, every entity's: where Entity.setPortal (dimension.c)
+     * last saw it go into a nether portal on the server, read back by Teleporter.placeInExistingPortal on the far
+     * side. have_last_portal 0 is vanilla's null. */
+    int last_portal_x, last_portal_y, last_portal_z, have_last_portal;
+    double portal_vec_x, portal_vec_y;
+    int teleport_direction;          /* Facing: the portal pattern's forwards */
     struct Entity *riding;
     struct Entity **passengers;     /* Entity.riddenByEntities: as many as NBT / commands give it (malloc'd) */
     int passenger_count, passenger_cap;
@@ -144,6 +150,7 @@ struct Entity {
      * the list position (a counter handed out on add; list order is add order) that query results are sorted by */
     int grid_cell, grid_slot;
     unsigned list_seq;
+    int list_solid;               /* counted in its list's solid-box count (entity.c, entity_collect_collision_boxes) */
     int in_tick;
     /* EntityTrackerEntry for the local player (entity.c): 0 not sent, 1 sent to the client, 2 still tracked by the server
      * but removed on the client by an SPacketCollectItem (a partly picked-up item stays invisible until it is re-sent);
@@ -152,7 +159,7 @@ struct Entity {
     double track_x, track_y, track_z;
     int first_update_done;        /* !Entity.firstUpdate: set at the end of the first entity_base_update */
     int outside_border;           /* Entity.isOutsideBorder (World.getCollisionBoxes keeps it; not saved) */
-    void *forge;                  /* src/forge/forge_sim.c: a Forge mod's simulated entity's own state (freed with it) */
+    void *forge;                  /* src/forge/forge_sim.inc: a Forge mod's simulated entity's own state (freed with it) */
     const void *own_vt;           /* an EntityVT of this entity's own, over its type's: a vanilla kind a Forge mod's
                                    * unregistered subclass simulates (forge_sim.inc); NULL for every other entity */
 
@@ -195,8 +202,10 @@ enum { ETF_LIVING = 1, ETF_AI = 2, ETF_MONSTER = 4, ETF_ANIMAL = 8, ETF_AGEABLE 
        ETF_SCRIPTED = 16384 /* a mod type with behaviour of its own on top of its base: g_mods_entity_tick_hook */,
        ETF_JAVA = 32768,    /* a mod type with no vanilla base (a Forge Entity subclass of its own): its front end
                              * ticks it on both sides (g_mods_entity_tick_hook), saves it and draws it */
-       ETF_SIM = 65536      /* a Forge mod's class simulates it (src/forge/forge_sim.c): its type's virtual methods
-                             * are the Java object's, its tick included; the engine keeps its world state */ };
+       ETF_SIM = 65536,     /* a Forge mod's class simulates it (src/forge/forge_sim.inc): its type's virtual methods
+                             * are the Java object's, its tick included; the engine keeps its world state */
+       ETF_BODY = 131072    /* a Lua mod's body (mod_lua_body.c, sc.bodies): no vanilla base, a full orientation,
+                             * moved and synced by its own front end; only clients with the mods are sent it */ };
 
 void entity_types_init(void);                             /* idempotent; called lazily by every lookup */
 const EntityType *entity_type_by_name(const char *name);  /* "minecraft:zombie", "zombie" or "Zombie" */
@@ -314,6 +323,12 @@ void   entity_set_position(Entity *e, double x, double y, double z);
 void   entity_set_location_and_angles(Entity *e, double x, double y, double z, float yaw, float pitch);
 void   entity_set_size(Entity *e, float w, float h);
 void   entity_move(Entity *e, int move_type, double x, double y, double z);  /* Entity.move(MoverType.SELF...) */
+/* portal.h's hooks in the movement code (portal.c sets them with the first portal or region of the process, NULL
+ * before): a move's end (entity.c), the gravity multiplier where an entity is, the client's copy of an entity the
+ * server moved (entity_net.c) */
+extern void (*g_portal_move_hook)(Entity *e, double x0, double y0, double z0);
+extern double (*g_portal_gravity_hook)(Entity *e);
+extern void (*g_portal_remote_move_hook)(Entity *e, double x, double y, double z);
 void   entity_travel(Entity *e, float strafe, float vertical, float forward); /* EntityLivingBase.travel */
 void   entity_move_relative(Entity *e, float strafe, float up, float forward, float friction);
 void   entity_fall(Entity *e, float dist, float damage_multiplier);
@@ -331,12 +346,9 @@ int    entity_is_on_ladder(Entity *e);
 void   entity_set_portal(Entity *e, int x, int y, int z);   /* Entity.setPortal -> dimension_entity_in_portal */
 int    entity_portal_cooldown(const Entity *e);             /* Entity.getPortalCooldown (300 / 10 for players) */
 /* Entity.changeDimension for mobs, items and vehicles: the entity system tracks inPortal / portalCounter itself and
- * calls the existing entity_change_dimension(e, dim) (glue.c -> g_client_hooks.change_dimension) as soon as a
- * non-player has stood in a nether portal for one tick, exactly like the end-portal block already does.
- * game.c's hook_dimension currently ignores every entity but the local player, and dimension.c keeps only ONE World
- * open at a time (game_change_dimension closes the old one), so there is no destination world to move a mob into.
- * Making mob / item travel work needs one of: a second World kept open for the destination dimension, or a way to
- * append an entity's NBT to a chunk of a dimension that is not currently loaded. */
+ * calls entity_change_dimension(e, dim) (glue.c) as soon as a non-player has stood in a nether portal for one tick,
+ * as the end-portal block does. On a server world that is the server's sv_entity_change_dimension (server_players.c):
+ * every dimension is open there, and a copy of the entity is spawned in the destination WorldServer. */
 int    entity_attack(Entity *e, int damage_source, float amount);         /* DamageSource by DMG_* id */
 int    entity_attack_from(Entity *e, const DamageSource *src, float amount); /* attackEntityFrom */
 void   entity_heal(Entity *e, float amount);
@@ -379,7 +391,7 @@ void   entity_dismount(Entity *e);
 /* Counts every change to any entity's riding or passengers, in any world: what a reader of them may keep while it
  * stays the same (the Forge layer's views, Entity.sc_riding, read it through shared memory instead of asking). */
 extern volatile unsigned g_entity_riding_epoch;
-#define entity_riding_changed() ((void)__atomic_add_fetch(&g_entity_riding_epoch, 1u, __ATOMIC_RELAXED))
+#define entity_riding_changed() ((void)sc_atomic_add_fetch(&g_entity_riding_epoch, 1u, SC_ATOMIC_RELAXED))
 /* Entity.turn tail: ridingEntity.applyOrientationToEntity(this) (a boat keeps its rider within 105 degrees); call
  * after the mouse turned a riding player */
 void   entity_apply_orientation(Entity *vehicle, Entity *passenger);
@@ -533,8 +545,7 @@ const char *villager_career_name(int profession, int career);
 /* ------------------------------------------------------------------ items (projectiles.c / mobs_misc.c) */
 /* ItemBow.onPlayerStoppedUsing */
 void  entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks);
-/* EntityArrow.setPickupStatus (0 DISALLOWED, 1 ALLOWED, 2 CREATIVE_ONLY): dispensed arrows are ALLOWED */
-void  arrow_set_pickup(Entity *e, int status);
+
 /* EntityLiving.setDropChance for slot EQ_*: > 1.0 keeps the item and stops the mob swapping it (dispensed armor) */
 void  living_set_drop_chance(Entity *e, int slot, float chance);
 /* ItemFood.onFoodEaten per-item effects (golden apples, pufferfish, spider eye, rotten flesh, raw chicken,
@@ -543,7 +554,7 @@ void  entity_food_effects(Entity *player, const ItemStack *food);
 /* ItemPotion.onItemUseFinish effects (Potion + CustomPotionEffects); milk bucket (335) clears effects */
 void  entity_potion_drink(Entity *player, const ItemStack *potion);
 /* Right-click in air for entity-spawning items: snowball, egg, ender pearl, experience bottle, splash / lingering
- * potion, fishing rod, boats (ray traced placement), firework rocket while flying (not supported), ender eye.
+ * potion, fishing rod, boats (ray traced placement), firework rocket while gliding (ItemFirework), ender eye.
  * Returns 1 SUCCESS, 0 PASS, -1 FAIL; shrinks the stack like vanilla (not in creative). */
 int   entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand);
 /* ItemStack.onItemUse against a block for entity-spawning items: spawn eggs, minecarts on rails, paintings,
@@ -617,6 +628,8 @@ enum { ATTR_MAX_HEALTH, ATTR_FOLLOW_RANGE, ATTR_KNOCKBACK_RESISTANCE, ATTR_MOVEM
  * without it, as vanilla's fixed distances are */
 double player_reach_distance(const Entity *e);
 double entity_attribute(const Entity *e, int attr);         /* getAttributeValue (0 if not registered) */
+float  entity_ai_move_speed(const Entity *e);               /* EntityLivingBase / EntityPlayer.getAIMoveSpeed */
+int64_t java_new_random_seed(void);                        /* new Random()'s seed: seedUniquifier ^ nanoTime */
 double entity_attribute_base(const Entity *e, int attr);    /* getBaseValue (0 if not registered) */
 float  entity_max_health(const Entity *e);
 
@@ -637,6 +650,8 @@ void   world_play_sound(World *w, Entity *except, double x, double y, double z, 
 void   world_play_event(World *w, Entity *except, int type, int x, int y, int z, int data);
 /* World.spawnParticle: drawn by a client's world only (a server's ServerWorldEventHandler.spawnParticle is empty) */
 void   world_spawn_particle(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param);
+/* java.lang.Math.random()'s shared Random, Random.setSeed on it (entity.c; main() seeds it from the clock, as new Random()) */
+void   java_math_random_seed(int64_t seed);
 /* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed, param): one SPacketParticles to each player in
  * range (entity.c, server_send.c); nothing on a world no server owns */
 void   world_server_particles(World *w, int type, double x, double y, double z, int count, double dx, double dy, double dz,
@@ -784,8 +799,18 @@ const ItemStack *entity_display_item(const Entity *e);
 
 /* entity.c */
 void entity_set_in_web(Entity *e);
+/* java.lang.Math.random(): a shared stream separate from every World.rand */
+double java_math_random(void);
+int   world_is_raining_at(World *w, int x, int y, int z);   /* World.isRainingAt */
 
 /* glue.c */
 void entity_change_dimension(Entity *e, int dim);   /* Entity.changeDimension */
+
+/* the entity system's parts the block code calls */
+void  living_spawn_explosion_particles(Entity *e);   /* EntityLiving.spawnExplosionParticle (entity_living.c) */
+int   ench_level(const ItemStack *s, int id);        /* EnchantmentHelper.getEnchantmentLevel (combat.c) */
+int   ench_max_level_armor(Entity *e, int id);       /* the same, the highest over the armor slots */
+/* ItemLead.attachToFence: moves every mob the player is holding onto a knot at the fence. 1 = any moved (leash.c) */
+int   leash_attach_to_fence(Entity *player, World *w, int x, int y, int z);
 
 #endif

@@ -20,10 +20,12 @@ public class Loader {
         for (ModContainer c : slopcraft.forge.ModLoader.foreignContainers()) if (modid != null && modid.equals(c.getModId())) return true;
         return false;
     }
-    /** the coremods' own containers first, then the mods, as in FML's list */
+    /** the coremods' own containers first, then the mods, as in FML's list; a mod disableRequestedMods switched off
+     *  is in it too (FML's mods list keeps it), but not in getActiveModList, and isModLoaded is false for it */
     public List<ModContainer> getModList() {
         List<ModContainer> l = new ArrayList<>(slopcraft.forge.ModLoader.foreignContainers());
         l.addAll(slopcraft.forge.ModLoader.MODS);
+        l.addAll(slopcraft.forge.ModLoader.OFF);
         return l;
     }
     public List<ModContainer> getActiveModList() {

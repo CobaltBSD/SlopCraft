@@ -9,7 +9,7 @@
  *  - what is recorded with the drawing a mod does through vanilla's calls (GlStateManager, the Tessellator; GuiOps
  *    on a screen or the HUD, Draw in the world) is recorded for these calls too - the matrix stack, the state
  *    GlStateManager has calls for, immediate mode, display lists - and texture objects are the engine's textures
- *    of the mod's pixels (GLTextures): java/tools/gen_gl11.py's GL11Recorder ... GL14Recorder, which ShimGen makes
+ *    of the mod's pixels (GLTextures): tools/gen/gen_gl11.py's GL11Recorder ... GL14Recorder, which ShimGen makes
  *    the classes call;
  *  - every other call (framebuffers, buffer objects, shaders and their uniforms, the scissor and stencil tests,
  *    client arrays and glDrawArrays, glReadPixels, a texture's parameters...) reaches the driver as it would in

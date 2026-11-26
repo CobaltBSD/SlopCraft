@@ -27,7 +27,12 @@
  *   X11 tier     x11_apply, the pure half of it, with made-up keymaps: down and up with the bits, everything up
  *                when the focus is elsewhere, terminal reports become repeats, a tap shorter than a poll still
  *                comes through, and the tail of a released key does not come back as a press.
+ *   mouse        SGR button numbers (left, middle, right) map onto platform.h's MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT.
+ *   pairs        the curses half's colour pair cache (src/tty_curses.c, which compiles to just that without
+ *                SC_TTY_CURSES): reference counts, least recently released first, stealing only when every pair
+ *                is on the screen, and a long random run whose counts and definitions must always agree.
  * The dlopen / Xlib half of the X11 tier cannot run here; it is type-checked against Cygwin's real X headers.
+ * Nothing of curses itself runs here either: src/tty_curses.c is type-checked (tools/unixcheck/check_tty_curses.c).
  *
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
@@ -38,6 +43,8 @@
  */
 #define SC_TTY_TEST 1
 #include "../src/platform_tty.c"
+/* The colour pair cache of the curses half; without SC_TTY_CURSES that is all of src/tty_curses.c that compiles. */
+#include "../src/tty_curses.c"
 
 /* platform_tty.c draws through src/gl_fb.h; nothing here draws. */
 const uint8_t *glfb_pixels(int *w, int *h) { if (w) *w = 0; if (h) *h = 0; return NULL; }
@@ -153,7 +160,7 @@ static void test_kitty(void) {
     setup(TTY_IN_KITTY);
     at(0.00, "\x1b[32;1;32u");             /* space, with its text */
     at(5.00, "");                          /* nothing expires under the kitty protocol */
-    CHECK(T.keys[KEY_SPACE], "space let go with no release reported");
+    CHECK(plat_key_down(KEY_SPACE), "space let go with no release reported");
     at(5.10, "\x1b[32;1:3u");
     EXPECT("kitty space held 5 s", "+SPACE '_ -SPACE");
 
@@ -318,17 +325,17 @@ static void test_timing(void) {
         setup(TTY_IN_TIMING);
         t = 0.0;
         hold_stream('w', 0.0, 2.0, 0.66, 0.04, frame, &t);
-        CHECK(T.keys[KEY_W], "held w let go before the stream stopped (frame %.3f)", frame);
+        CHECK(plat_key_down(KEY_W), "held w let go before the stream stopped (frame %.3f)", frame);
         CHECK(ev_pos("-W") < 0, "held w stuttered (frame %.3f): [%s]", frame, g_ev);
         CHECK(!strncmp(g_ev, "+W 'w *W", 8), "held w start: [%.40s]", g_ev);
         while (t < 2.6) {
             at(t, "");
-            if (!T.keys[KEY_W]) break;
+            if (!plat_key_down(KEY_W)) break;
             t += frame;
         }
         /* the last report was sent at 1.98 s: two intervals and the margin, plus up to a frame each to be read
          * and to be noticed */
-        CHECK(!T.keys[KEY_W] && t - 1.98 <= 0.14 + 2.0 * frame + 0.001, "held w let go %.3f s after its last "
+        CHECK(!plat_key_down(KEY_W) && t - 1.98 <= 0.14 + 2.0 * frame + 0.001, "held w let go %.3f s after its last "
               "report (frame %.3f)", t - 1.98, frame);
         CHECK(T.delay_measured && T.rep_delay >= 0.64 && T.rep_delay <= 0.66 + frame + 0.001,
               "delay measured as %.3f (frame %.3f)", T.rep_delay, frame);
@@ -339,12 +346,13 @@ static void test_timing(void) {
     t = 0.0;
     hold_stream('w', 0.0, 1.0, 0.66, 0.04, 1.0 / 60.0, &t);
     hold_stream(' ', 1.02, 2.5, 0.66, 0.04, 1.0 / 60.0, &t);
-    CHECK(T.keys[KEY_W] && T.keys[KEY_SPACE], "hold W then Space: W %d, Space %d", T.keys[KEY_W], T.keys[KEY_SPACE]);
+    CHECK(plat_key_down(KEY_W) && plat_key_down(KEY_SPACE), "hold W then Space: W %d, Space %d", plat_key_down(KEY_W),
+          plat_key_down(KEY_SPACE));
     CHECK(ev_pos("-W") < 0 && ev_pos("-SPACE") < 0, "hold W then Space: something came up: [%s]", g_ev);
     while (t < 3.0) { at(t, ""); t += 1.0 / 60.0; }
     pos = ev_pos("-W");
     CHECK(pos >= 0 && ev_pos("-SPACE") >= 0, "hold W then Space: not let go after the stream stopped");
-    CHECK(!T.keys[KEY_W] && !T.keys[KEY_SPACE], "hold W then Space: still down at the end");
+    CHECK(!plat_key_down(KEY_W) && !plat_key_down(KEY_SPACE), "hold W then Space: still down at the end");
 
     /* The same, with Space only tapped: W is kept for as long as Space is, then let go (documented). */
     setup(TTY_IN_TIMING);
@@ -353,11 +361,11 @@ static void test_timing(void) {
     at(1.05, " ");
     for (t = 1.06; t < 1.7; t += 0.02) {
         at(t, "");
-        if (!T.keys[KEY_W]) break;
+        if (!plat_key_down(KEY_W)) break;
     }
-    CHECK(T.keys[KEY_W] || t > 1.05 + 0.66, "hold W, tap Space: W let go at %.3f, before Space was due", t);
+    CHECK(plat_key_down(KEY_W) || t > 1.05 + 0.66, "hold W, tap Space: W let go at %.3f, before Space was due", t);
     for (; t < 2.0; t += 0.02) at(t, "");
-    CHECK(!T.keys[KEY_W] && !T.keys[KEY_SPACE], "hold W, tap Space: not let go");
+    CHECK(!plat_key_down(KEY_W) && !plat_key_down(KEY_SPACE), "hold W, tap Space: not let go");
 
     /* A double tap of space within 300 ms: down, up, down. */
     setup(TTY_IN_TIMING);
@@ -383,9 +391,9 @@ static void test_timing(void) {
     setup(TTY_IN_TIMING);
     at(0.0, "a");
     for (t = 0.02; t < 0.70; t += 0.02) at(t, "");
-    CHECK(T.keys[KEY_A], "tap let go before its first repeat was due");
+    CHECK(plat_key_down(KEY_A), "tap let go before its first repeat was due");
     for (; t < 0.76; t += 0.02) at(t, "");
-    CHECK(!T.keys[KEY_A], "tap still down at %.2f s", t);
+    CHECK(!plat_key_down(KEY_A), "tap still down at %.2f s", t);
     EXPECT("tap", "+A 'a -A");
 
     /* The Linux console: 250 ms, 30 a second. The first hold's first repeat is taken for a new press (the delay
@@ -410,11 +418,12 @@ static void test_timing(void) {
     EXPECT("implied modifiers", "+LSHIFT +W 'W -LSHIFT +S 's +LCTRL +D -LCTRL +UP");
     /* W, S and D were interrupted before they repeated: each keeps its own deadline, UP its own */
     for (t = 0.32; t < 0.70; t += 0.02) at(t, "");
-    CHECK(T.keys[KEY_W] && T.keys[KEY_S] && T.keys[KEY_D] && T.keys[KEY_UP], "implied modifiers: let go early");
+    CHECK(plat_key_down(KEY_W) && plat_key_down(KEY_S) && plat_key_down(KEY_D) && plat_key_down(KEY_UP),
+          "implied modifiers: let go early");
     for (; t < 0.96; t += 0.02) at(t, "");
-    CHECK(!T.keys[KEY_W] && !T.keys[KEY_S] && !T.keys[KEY_D] && T.keys[KEY_UP],
-          "interrupted keys: W %d S %d D %d UP %d at 0.96 s", T.keys[KEY_W], T.keys[KEY_S], T.keys[KEY_D],
-          T.keys[KEY_UP]);
+    CHECK(!plat_key_down(KEY_W) && !plat_key_down(KEY_S) && !plat_key_down(KEY_D) && plat_key_down(KEY_UP),
+          "interrupted keys: W %d S %d D %d UP %d at 0.96 s", plat_key_down(KEY_W), plat_key_down(KEY_S),
+          plat_key_down(KEY_D), plat_key_down(KEY_UP));
     for (; t < 1.2; t += 0.02) at(t, "");
     EXPECT("implied modifiers, all let go", "+LSHIFT +W 'W -LSHIFT +S 's +LCTRL +D -LCTRL +UP -W -S -D -UP");
 
@@ -422,7 +431,7 @@ static void test_timing(void) {
     setup(TTY_IN_TIMING);
     t = 0.0;
     hold_stream('W', 0.0, 2.0, 0.66, 0.04, 1.0 / 60.0, &t);
-    CHECK(T.keys[KEY_LSHIFT] && ev_pos("-LSHIFT") < 0, "shift let go under a repeating capital: [%.60s]", g_ev);
+    CHECK(plat_key_down(KEY_LSHIFT) && ev_pos("-LSHIFT") < 0, "shift let go under a repeating capital: [%.60s]", g_ev);
 
     /* A key reported again after another key interrupted it was let go and pressed again - in its first delay,
      * and when it had been repeating, which a gap in its reports would otherwise pass for. */
@@ -567,12 +576,82 @@ static void test_edges(void) {
     CHECK(dx == 0 && dy == 0, "not grabbed: dx %d dy %d", dx, dy);
 }
 
+/* SGR mouse buttons: 0 left, 1 middle, 2 right on the wire; platform.h has MOUSE_RIGHT 1 and MOUSE_MIDDLE 2. */
+static void test_buttons(void) {
+    setup(TTY_IN_TIMING);
+    T.cols = 100;
+    T.rows = 30;
+    at(0.0, "\x1b[<0;10;10M\x1b[<0;10;10m\x1b[<1;10;10M\x1b[<1;10;10m\x1b[<2;10;10M\x1b[<2;10;10m");
+    {
+        char want[64];
+        snprintf(want, sizeof want, "M%d m%d M%d m%d M%d m%d", MOUSE_LEFT, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_MIDDLE,
+                 MOUSE_RIGHT, MOUSE_RIGHT);
+        EXPECT("SGR buttons", want);
+    }
+}
+
+/* The curses half's colour pair cache (src/tty_curses.c): reference counts, least recently released first, and
+ * stealing only when every pair is on the screen. Then a long random run against a screen of cells, checking that
+ * the counts always add up and that a pair is always defined as the colours it was handed out for. */
+static void test_pairs(void) {
+    TcPairs p;
+    int d, a, b, c, e, f, g, i, step;
+    CHECK(tcp_init(&p, 4), "tcp_init failed");
+    a = tcp_get(&p, 1, 2, &d);   CHECK(a == 1 && d == 1, "first pair %d define %d", a, d);
+    b = tcp_get(&p, 1, 2, &d);   CHECK(b == 1 && d == 0 && p.refs[1] == 2, "same colours: pair %d define %d", b, d);
+    c = tcp_get(&p, 2, 1, &d);   CHECK(c == 2 && d == 1, "swapped colours are another pair: %d", c);
+    e = tcp_get(&p, 3, 3, &d);
+    f = tcp_get(&p, 4, 4, &d);   CHECK(e == 3 && f == 4 && p.fresh == 5, "pairs 3 and 4: %d %d", e, f);
+    tcp_put(&p, c);                                              /* (2,1) unused now */
+    tcp_put(&p, e);                                              /* then (3,3) */
+    g = tcp_get(&p, 2, 1, &d);   CHECK(g == 2 && d == 0, "an unused pair found again: %d define %d", g, d);
+    g = tcp_get(&p, 9, 9, &d);   CHECK(g == 3 && d == 1 && p.recycled == 1, "recycled %d define %d", g, d);
+    g = tcp_get(&p, 3, 3, &d);   CHECK(d == 1 && p.stolen == 1, "everything on screen: stolen %ld", p.stolen);
+    tcp_put(&p, 0);                                              /* pair 0 is curses' own: ignored */
+    tcp_free(&p);
+
+    {
+        enum { CELLS = 200, NPAIRS = 300 };     /* fewer cells than pairs: nothing is ever stolen */
+        static int cell[CELLS], cfg[CELLS], cbg[CELLS];
+        unsigned rnd = 12345;
+        int bad = 0;
+        CHECK(tcp_init(&p, NPAIRS), "tcp_init(%d) failed", NPAIRS);
+        for (step = 0; step < 200000 && !bad; step++) {
+            int k, fg, bg, pr;
+            rnd = rnd * 1103515245u + 12345u;
+            k = (int)((rnd >> 8) % CELLS);
+            fg = (int)((rnd >> 20) % 20);            /* 400 combinations: more than the pairs */
+            bg = (int)((rnd >> 26) % 20);
+            pr = tcp_get(&p, fg, bg, &d);
+            tcp_put(&p, cell[k]);
+            cell[k] = pr; cfg[k] = fg; cbg[k] = bg;
+            if (step % 997 == 0) {
+                long sum = 0;
+                for (i = 1; i <= p.n; i++) sum += p.refs[i];
+                for (i = 0; i < CELLS; i++)
+                    if (cell[i] && (p.fg[cell[i]] != cfg[i] || p.bg[cell[i]] != cbg[i])) bad = 1;
+                {
+                    long cells_with_pairs = 0;
+                    for (i = 0; i < CELLS; i++) cells_with_pairs += cell[i] != 0;
+                    if (sum != cells_with_pairs) bad = 2;
+                }
+            }
+        }
+        CHECK(!bad, "pair cache inconsistent (%d) at step %d", bad, step);
+        CHECK(p.hits > 0 && p.recycled > 0 && !p.stolen, "random run: hits %ld recycled %ld stolen %ld", p.hits,
+              p.recycled, p.stolen);
+        tcp_free(&p);
+    }
+}
+
 int main(void) {
     test_kitty();
     test_query();
     test_timing();
     test_x11();
     test_edges();
+    test_buttons();
+    test_pairs();
     printf("test_tty_input: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

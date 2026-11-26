@@ -5,6 +5,7 @@
 #include "gui.h"
 #include "gui_screens.h"
 #include "render.h"
+#include "render_lod.h"   /* lod_reset: a mod's horizon goes with the world */
 #include "render_world.h"
 #include "textures.h"
 #include "particles.h"
@@ -15,7 +16,6 @@
 
 #define SECT "\xC2\xA7"
 
-Screen *screen_multiplayer(Screen *parent);
 static Screen *screen_connecting(const char *address);
 static Screen *screen_disconnected(const char *title, const char *reason);
 
@@ -708,7 +708,7 @@ static void mp_key(Screen *s, Game *g, int key, uint32_t chr) {
         }
         return;
     }
-    if (n2 >= 0 && key == KEY_RETURN) {   /* actionPerformed(buttonList.get(2)) = "Join Server" */
+    if (n2 >= 0 && (key == KEY_RETURN || key == 156)) {   /* Enter or keypad Enter: actionPerformed(buttonList.get(2)), "Join Server" */
         Button *b = bl_find(&d->buttons, 1);
         if (b && b->enabled) mp_join(g, d, n2);
         return;
@@ -716,8 +716,9 @@ static void mp_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) game_display_screen(g, screen_main_menu());
 }
 
-static const ScreenClass MULTIPLAYER_CLASS = {"GuiMultiplayer", mp_init, mp_draw, mp_tick, mp_key, mp_mouse_down, mp_mouse_up,
-                                              NULL, mp_wheel, mp_close, 1, mp_closed};
+static const ScreenClass MULTIPLAYER_CLASS = {.name = "GuiMultiplayer", .init = mp_init, .draw = mp_draw,
+    .tick = mp_tick, .key = mp_key, .mouse_down = mp_mouse_down, .mouse_up = mp_mouse_up, .wheel = mp_wheel,
+    .close = mp_close, .pauses_game = 1, .closed = mp_closed};
 
 Screen *screen_multiplayer(Screen *parent) {
     (void)parent;   /* screens are freed when replaced; "Cancel" returns to the main menu like GuiMultiplayer's parent */
@@ -975,8 +976,8 @@ static void add_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void generic_free(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass ADD_SERVER_CLASS = {"GuiScreenAddServer", add_init, add_draw, add_tick, add_key, add_mouse_down,
-                                             NULL, NULL, NULL, generic_free, 1, NULL};
+static const ScreenClass ADD_SERVER_CLASS = {.name = "GuiScreenAddServer", .init = add_init, .draw = add_draw,
+    .tick = add_tick, .key = add_key, .mouse_down = add_mouse_down, .close = generic_free, .pauses_game = 1};
 
 static Screen *screen_add_server(int edit_index, const ServerData *initial) {
     AddServerData *d = xcalloc(1, sizeof *d);
@@ -1077,8 +1078,9 @@ static void direct_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass DIRECT_CLASS = {"GuiScreenServerList", direct_init, direct_draw, direct_tick, direct_key,
-                                         direct_mouse_down, NULL, NULL, NULL, direct_close, 1, direct_closed};
+static const ScreenClass DIRECT_CLASS = {.name = "GuiScreenServerList", .init = direct_init, .draw = direct_draw,
+    .tick = direct_tick, .key = direct_key, .mouse_down = direct_mouse_down, .close = direct_close, .pauses_game = 1,
+    .closed = direct_closed};
 
 static Screen *screen_direct_connect(void) { return screen_new(&DIRECT_CLASS, xcalloc(1, sizeof(DirectData))); }
 
@@ -1124,8 +1126,8 @@ static void connecting_key(Screen *s, Game *g, int key, uint32_t chr) {
     (void)s; (void)g; (void)key; (void)chr;   /* GuiConnecting.keyTyped is empty: only the Cancel button aborts */
 }
 
-static const ScreenClass CONNECTING_CLASS = {"GuiConnecting", connecting_init, connecting_draw, NULL, connecting_key,
-                                             connecting_mouse_down, NULL, NULL, NULL, generic_free, 0, NULL};
+static const ScreenClass CONNECTING_CLASS = {.name = "GuiConnecting", .init = connecting_init, .draw = connecting_draw,
+    .key = connecting_key, .mouse_down = connecting_mouse_down, .close = generic_free, .pauses_game = 0};
 
 static Screen *screen_connecting(const char *address) {
     ConnectingData *d = xcalloc(1, sizeof *d);
@@ -1186,8 +1188,9 @@ static void disconnected_key(Screen *s, Game *g, int key, uint32_t chr) {
     (void)s; (void)g; (void)key; (void)chr;   /* GuiDisconnected.keyTyped is empty: ESC does nothing */
 }
 
-static const ScreenClass DISCONNECTED_CLASS = {"GuiDisconnected", disconnected_init, disconnected_draw, NULL, disconnected_key,
-                                               disconnected_mouse_down, NULL, NULL, NULL, generic_free, 0, NULL};
+static const ScreenClass DISCONNECTED_CLASS = {.name = "GuiDisconnected", .init = disconnected_init,
+    .draw = disconnected_draw, .key = disconnected_key, .mouse_down = disconnected_mouse_down, .close = generic_free,
+    .pauses_game = 0};
 
 static Screen *screen_disconnected(const char *title, const char *reason) {
     DisconnectedData *d = xcalloc(1, sizeof *d);
@@ -1232,6 +1235,7 @@ static void hook_world_created(Game *g, World *w) {
 
 static void hook_world_destroying(Game *g, World *w) {
     (void)g; (void)w;
+    lod_reset();        /* a mod's horizon (render_lod.h): its tiles were of this world */
     chunks_shutdown();
     particles_clear();
 }
@@ -1319,7 +1323,8 @@ static void working_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);     /* GuiScreen.keyTyped */
 }
 
-static const ScreenClass WORKING_CLASS = {"GuiScreenWorking", NULL, working_draw, NULL, working_key, NULL, NULL, NULL, NULL, NULL, 1, NULL};
+static const ScreenClass WORKING_CLASS = {.name = "GuiScreenWorking", .draw = working_draw, .key = working_key,
+    .pauses_game = 1};
 
 static void hook_resource_pack_working(Game *g) { game_display_screen(g, screen_new(&WORKING_CLASS, NULL)); }
 

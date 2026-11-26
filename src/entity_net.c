@@ -331,9 +331,13 @@ static void apply_living(Entity *e, int index, MetaValue *v, int local) {
             v->nbt = NULL;
             return;
         }
+        /* ABSORPTION and PLAYER_SCORE are the server's for the local EntityPlayerSP too: getAbsorptionAmount (the
+         * golden hearts) and getScore (GuiGameOver) read the data manager, and the client never predicts either
+         * (onNewPotionEffect applies absorption only when !world.isRemote) */
+        if (index == 11 && v->type == SER_FLOAT) { lv->absorption_amount = v->f; return; }
+        if (index == 12 && v->type == SER_VARINT) { if (e->player) e->player->score = v->i; return; }
         if (local) return;
-        if (index == 11 && v->type == SER_FLOAT) lv->absorption_amount = v->f;
-        else if (index == 14 && v->type == SER_BYTE) lv->left_handed = v->i == 0;
+        if (index == 14 && v->type == SER_BYTE) lv->left_handed = v->i == 0;
         return;
     }
     const char *n = short_name(e);
@@ -468,9 +472,14 @@ void entity_net_set_server_pos(Entity *e, double x, double y, double z) {
     e->server_pos_z = fixed_pos(z);
 }
 
+/* portal.h: the server moved this entity through a portal - carry the client's copy through the same one before it
+ * is put or interpolated there (portal.c; NULL until the first portal set) */
+void (*g_portal_remote_move_hook)(Entity *e, double x, double y, double z);
+
 void entity_net_set_position_direct(Entity *e, double x, double y, double z, float yaw, float pitch, int increments) {
     if (!e) return;
     int steps;
+    if (g_portal_remote_move_hook) g_portal_remote_move_hook(e, x, y, z);
     if (e->kind == ENT_HANGING) return;                            /* EntityPainting / item frames stay on their block */
     if (e->lv || e->kind == ENT_PLAYER) {
         if (entity_is_type(e, "shulker")) { e->interp_steps = 0; return; }   /* EntityShulker ignores moves */
@@ -635,7 +644,7 @@ static void client_item_tick(Entity *e) {
     entity_client_base_update(e);
     if (e->pickupDelay > 0 && e->pickupDelay != 32767) e->pickupDelay--;
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
-    if (!e->no_gravity) e->motionY -= (double)0.04f;
+    if (!e->no_gravity) e->motionY -= g_portal_gravity_hook ? (double)0.04f * g_portal_gravity_hook(e) : (double)0.04f;
     e->noClip = 0;
     entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
     int moved = (int)e->prevPosX != (int)e->posX || (int)e->prevPosY != (int)e->posY || (int)e->prevPosZ != (int)e->posZ;
@@ -738,7 +747,7 @@ static void tick_living(Entity *e) {
     if (f > 0.0025000002f) {
         f4 = 1.0f;
         f3 = (float)sqrt(f) * 3.0f;
-        float f5 = (float)atan2(dz, dx) * 57.295776f - 90.0f;
+        float f5 = (float)mh_atan2(dz, dx) * 57.295776f - 90.0f;   /* MathHelper.atan2's table, as the server's */
         float f6 = absf(wrapf(e->rotationYaw) - f5);
         f2 = 95.0f < f6 && f6 < 265.0f ? f5 - 180.0f : f5;
     }
@@ -791,8 +800,8 @@ static void client_tnt_tick(Entity *e) {
  * the previous ones wrapped to within 180 degrees of them, then a fifth of the way there */
 static void face_motion_smoothed(Entity *e) {
     float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-    e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * 57.29577951308232);
-    e->rotationPitch = (float)(atan2(e->motionY, (double)f) * 57.29577951308232);
+    e->rotationYaw = (float)(mh_atan2(e->motionX, e->motionZ) * 57.2957763671875);
+    e->rotationPitch = (float)(mh_atan2(e->motionY, (double)f) * 57.2957763671875);
     while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
     while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
     while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
@@ -804,8 +813,8 @@ static void face_motion_smoothed(Entity *e) {
 /* ProjectileHelper.rotateTowardsMovement(entity, 0.5) */
 static void rotate_towards_movement_half(Entity *e) {
     float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-    e->rotationYaw = (float)(atan2(e->motionZ, e->motionX) * 57.29577951308232) + 90.0f;
-    e->rotationPitch = (float)(atan2((double)f, e->motionY) * 57.29577951308232) - 90.0f;
+    e->rotationYaw = (float)(mh_atan2(e->motionZ, e->motionX) * 57.2957763671875) + 90.0f;
+    e->rotationPitch = (float)(mh_atan2((double)f, e->motionY) * 57.2957763671875) - 90.0f;
     while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
     while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
     while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;

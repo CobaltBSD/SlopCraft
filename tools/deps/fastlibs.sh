@@ -13,17 +13,23 @@
 #	zlib-ng 2.2.2		src/compress.c   the network's deflate; and the inflate inside libspng (below)
 #	libspng 0.7.4		src/png.c        PNG decoding (libpng stays for encoding, and as the fallback decoder)
 #
-# mimalloc 2.1.7 (tools/deps/src/dl_mimalloc) was measured as the process allocator beside these and did not pay:
-# more memory, no less CPU (docs/manual ch. 16, "Libraries"). It is not built here.
+# mimalloc 2.1.7 was measured as the process allocator beside these and did not pay: more memory, no less CPU
+# (docs/manual ch. 16, "Libraries"). It is neither fetched nor built.
 #
 # The sources are NOT fetched here: they are expected unpacked under tools/deps/src/dl_<name>/, which is where
 # "sh tools/deps/fetch.sh fastlibs" downloads, verifies (the SHA-256s pinned in tools/deps/manifest.txt) and
 # unpacks them. Each is configured with its own CMake and built with ninja, static, with the client's compiler -
-# nothing of theirs is run but their build. The compiler is $CC, which "make fastlibs" passes as the Makefile's
-# CC; run by hand it defaults to cc, and where there is no cc (Windows without the bundled toolchain's cc.exe) to
-# clang and then gcc, the same fallback the Makefile's windows target uses.
+# nothing of theirs is run but their build. Samurai (samu), the ninja-compatible tool the BSDs and Alpine package
+# (OpenBSD: devel/samurai), does just as well: the first of ninja and samu on PATH is used, or the one $NINJA names
+# (a name on PATH or a path; "make fastlibs NINJA=..." passes it), and is handed to CMake as CMAKE_MAKE_PROGRAM with
+# -G Ninja, since a CMake before 3.17 does not look for samu itself. The compiler is $CC, which "make fastlibs"
+# passes as the Makefile's CC; run by hand it defaults to cc, and where there is no cc (Windows without the bundled
+# toolchain's cc.exe) to clang and then gcc, the same fallback the Makefile's windows target uses.
 # Output goes to build/deps of the tree this is run from, never into tools/deps, so a checkout's libraries are its
-# own: build/deps/build/<name> holds each build tree with its configure.log and build.log.
+# own: build/deps/build/<name> holds each build tree with its configure.log and build.log. That is for an x86_64
+# compiler; one for another architecture - "make fastlibs CC=aarch64-w64-mingw32-clang", Windows on arm64 - builds
+# into build/deps/<triple> (its cc -dumpmachine) instead, laid out the same way, so the x86_64 libraries and the
+# cross compiler's live side by side and tools/gen/fastprobe.sh finds each compiler's own.
 #
 # zlib-ng is built in its native API (zng_* names, <zlib-ng.h>, libz-ng.a), not its zlib-compat mode, so it sits
 # beside the stock zlib in tools/deps rather than replacing it: saves must keep being written by stock zlib, whose
@@ -36,9 +42,6 @@ set -e
 here=`pwd -W 2>/dev/null || pwd`
 SRC=tools/deps/src
 OUT=$here/build/deps
-INC=$OUT/include
-LIB=$OUT/lib
-BLD=$OUT/build
 
 say() { echo "fastlibs: $*" >&2; }
 die() { echo "fastlibs: $*" >&2; exit 1; }
@@ -51,16 +54,54 @@ tc=`cd tools/llvm-mingw-*-ucrt-x86_64/bin 2>/dev/null && pwd -P || :`
 CC=${CC:-cc}
 command -v "$CC" >/dev/null 2>&1 || { command -v clang >/dev/null 2>&1 && CC=clang; } || \
 	{ command -v gcc >/dev/null 2>&1 && CC=gcc; } || die "no $CC, clang or gcc on PATH"
-for t in cmake ninja; do command -v $t >/dev/null 2>&1 || die "no $t on PATH"; done
+command -v cmake >/dev/null 2>&1 || die "no cmake on PATH"
+# The ninja: $NINJA, else ninja, else samu
+if [ -n "${NINJA:-}" ]; then
+	nj=`command -v "$NINJA" 2>/dev/null` || die "NINJA=$NINJA: no such program"
+else
+	nj=`command -v ninja 2>/dev/null || command -v samu 2>/dev/null` ||
+		die "no ninja or samu (samurai) on PATH - install either one (OpenBSD: pkg_add ninja, or pkg_add samurai), or name it with NINJA="
+fi
+"$nj" --version >/dev/null 2>&1 || die "$nj --version does not run: is it a ninja?"
+# CMake is a native program on Windows, so its path is given as C:/..., with the .exe a shell leaves off
+d=`dirname "$nj"`; d=`cd "$d" && { pwd -W 2>/dev/null || pwd; }`; nj=$d/`basename "$nj"`
+case "$nj" in *.exe) ;; *) [ ! -f "$nj.exe" ] || nj=$nj.exe ;; esac
+say "build tool: $nj (`"$nj" --version 2>/dev/null`)"
 AR=`command -v llvm-ar || command -v ar`
 RANLIB=`command -v llvm-ranlib || command -v ranlib`
 
+# build/deps itself belongs to one x86_64 target: the triple the compiler builds for, kept in build/deps/.host (and
+# in build/deps/<triple>/.host for the others), which the Makefile's probe compares with its own compiler's before it
+# uses anything here. A tree copied from another system
+# (the Windows checkout copied to OpenBSD) brings that system's archives and CMake trees; they are removed and every
+# library is built again, since one left behind - libz-ng.a, which spng's build reuses when it is there - would be
+# linked as a foreign archive ("archive member ... is neither ET_REL nor LLVM bitcode").
+host=`"$CC" -dumpmachine 2>/dev/null` || host=''
+[ -n "$host" ] || die "$CC -dumpmachine says nothing: cannot tell which target build/deps is for"
+cpu=`echo "$host" | sed 's/-.*//'`
+case $cpu in
+x86_64|amd64)
+	# the x86_64 libraries: build/deps itself, cleared (but for the other targets' directories) when it is another
+	# system's
+	if [ -d "$OUT/lib" ] && [ "`cat "$OUT/.host" 2>/dev/null`" != "$host" ]; then
+		say "build/deps was built for `cat "$OUT/.host" 2>/dev/null || echo 'an unrecorded target'`, not $host: removing it and building every library again"
+		rm -rf "$OUT/include" "$OUT/lib" "$OUT/build" "$OUT/zshim" "$OUT/.host"
+		set -- zlib-ng libdeflate spng
+	fi ;;
+*)	OUT=$OUT/$host
+	say "target: $host, into build/deps/$host" ;;
+esac
+INC=$OUT/include
+LIB=$OUT/lib
+BLD=$OUT/build
+
 case `uname -s` in
-  MINGW*|MSYS*|CYGWIN*|Windows_NT) sysargs='-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64' ;;
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) sysargs="-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=$cpu" ;;
   *) sysargs='' ;;
 esac
 
 mkdir -p "$INC" "$LIB" "$BLD"
+echo "$host" > "$OUT/.host"
 
 # cmake_build <name> <source dir> [extra cmake args...]: configure, build and install one library into build/deps
 cmake_build() {
@@ -69,7 +110,7 @@ cmake_build() {
 	b=$BLD/$n
 	rm -rf "$b"; mkdir -p "$b"
 	say "$n: configuring"
-	cmake -S "$s" -B "$b" -G Ninja $sysargs \
+	cmake -S "$s" -B "$b" -G Ninja -DCMAKE_MAKE_PROGRAM="$nj" $sysargs \
 		-DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" \
 		-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$OUT" \
 		-DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_INCLUDEDIR=include \
@@ -140,4 +181,4 @@ for w in $want; do
 	  *) die "unknown library $w (zlib-ng libdeflate spng)" ;;
 	esac
 done
-say "done: build/deps/include and build/deps/lib"
+say "done: $OUT/include and $OUT/lib"

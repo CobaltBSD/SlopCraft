@@ -5,7 +5,7 @@
  * Build (Git Bash, project root):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_particles.c src/particles.c \
  *     src/world.c src/region.c src/block.c src/mathx.c src/util.c src/compress.c src/zip.c src/png.c src/json.c \
- *     src/nbt.c src/blocks_liquids.c src/ultrafps.c src/render_gl.c -Itools/deps/include -o build/test_particles.exe \
+ *     src/nbt.c src/blocks_liquids.c src/ultrafps.c src/memprofile.c src/render_gl.c -Itools/deps/include -o build/test_particles.exe \
  *     -lopengl32 -lgdi32 -luser32 -Ltools/deps/lib -lpng -lz
  *   (not src/datafix.c: datafix_process is stubbed below, and linking both duplicates it)
  */
@@ -41,6 +41,7 @@ void (*gw_immediate_tick_fn)(World *w, int x, int y, int z, int block_id, JRando
 void (*gw_tile_mark_dirty_fn)(World *w, int x, int y, int z);
 /* render_gl.c's extension lookups: no GL context here, so none */
 void *plat_gl_proc(const char *name) { (void)name; return NULL; }
+void plat_get_size(int *w, int *h) { *w = *h = 0; }   /* render_gl.c's glx_clear: no window */
 Nbt *tile_get(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; return 0; }
 void tile_order_chunk_loaded(World *w, struct Chunk *c) { (void)w; (void)c; }
 void tile_spawners_chunk_read(World *w, struct Chunk *c) { (void)w; (void)c; }
@@ -57,6 +58,7 @@ double java_math_random(void) { return 0.5; }
 /* render_gl.c's GL lookups: no context here, so no optional entry point */
 #include "../src/render_shader.h"
 const GlCaps *gl_caps(void) { static GlCaps none; return &none; }
+int gl_has_extension(const char *name) { (void)name; return 0; }   /* render_gl.c's SC_GLDEBUG: no debug output */
 /* world.c: eager tile entities (Chunk.setBlockState) and the random-tick weather pass (WorldServer.updateBlocks) */
 Nbt *tile_get_or_create(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; return 0; }
 void lightning_weather_tick_chunk(World *w, struct Chunk *c, int raining, int thundering) { (void)w; (void)c; (void)raining; (void)thundering; }

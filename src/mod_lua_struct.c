@@ -35,11 +35,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-void modlua_struct_sys(lua_State *ls);
-void modlua_struct_close(void);
-
 static const char K_BOUND = 0;      /* the Random a replaced structure's generateStructure is handed (the generator's) */
-#define RAND_MT "sc.struct.random"
+static JRandom *g_bound;            /* its state */
 #define VIEW_MT "sc.struct.view"
 #define CHUNK_MT "sc.struct.chunk"
 
@@ -67,50 +64,12 @@ static World *need_world_of(lua_State *ls, int idx) {
     return w;
 }
 
-/* ================================================================== java.util.Random */
-typedef struct { JRandom r; } SRand;
+/* ================================================================== java.util.Random
+ * The Randoms are mod_lua_sys.c's (modlua_new_random), whose methods - int, float, double, bool, long, gaussian,
+ * long_parts, set_seed - are the same java.util.Random. */
 
-static JRandom *check_srand(lua_State *ls, int idx) { return &((SRand *)luaL_checkudata(ls, idx, RAND_MT))->r; }
-static int l_r_int(lua_State *ls) {
-    JRandom *r = check_srand(ls, 1);
-    if (lua_isnumber(ls, 2)) {
-        int n = (int)lua_tonumber(ls, 2);
-        if (n <= 0) return luaL_error(ls, "bound must be positive");
-        lua_pushinteger(ls, jr_next_int_n(r, n));
-    } else lua_pushinteger(ls, jr_next_int(r));
-    return 1;
-}
-static int l_r_float(lua_State *ls) { lua_pushnumber(ls, jr_next_float(check_srand(ls, 1))); return 1; }
-static int l_r_double(lua_State *ls) { lua_pushnumber(ls, jr_next_double(check_srand(ls, 1))); return 1; }
-static int l_r_bool(lua_State *ls) { lua_pushboolean(ls, jr_next_bool(check_srand(ls, 1))); return 1; }
-static int l_r_long(lua_State *ls) { lua_pushnumber(ls, (lua_Number)jr_next_long(check_srand(ls, 1))); return 1; }
-static int l_r_gaussian(lua_State *ls) { lua_pushnumber(ls, jr_next_gaussian(check_srand(ls, 1))); return 1; }
-/* a Java long as Lua has it: a number is a double, exact only to 2^53, so a long that must stay exact (a world seed,
- * a nextLong a mod seeds with) crosses as its two halves - hi signed, lo the unsigned low 32 bits */
-static void push_long_parts(lua_State *ls, int64_t v) {
-    lua_pushnumber(ls, (lua_Number)(int32_t)(uint32_t)((uint64_t)v >> 32));
-    lua_pushnumber(ls, (lua_Number)(uint32_t)(uint64_t)v);
-}
-static int64_t long_arg(lua_State *ls, int idx) {
-    if (lua_isnumber(ls, idx + 1))
-        return (int64_t)(((uint64_t)(uint32_t)(int32_t)(int64_t)luaL_checknumber(ls, idx) << 32)
-                         | (uint32_t)(int64_t)luaL_checknumber(ls, idx + 1));
-    return (int64_t)luaL_checknumber(ls, idx);
-}
-/* random:long_parts(): nextLong() exactly, as hi, lo */
-static int l_r_long_parts(lua_State *ls) { push_long_parts(ls, jr_next_long(check_srand(ls, 1))); return 2; }
-/* random:set_seed(seed | hi, lo): Random.setSeed */
-static int l_r_set_seed(lua_State *ls) { jr_seed(check_srand(ls, 1), long_arg(ls, 2)); return 0; }
-
-static SRand *new_srand(lua_State *ls) {
-    SRand *u = lua_newuserdata(ls, sizeof *u);
-    memset(u, 0, sizeof *u);
-    luaL_getmetatable(ls, RAND_MT);
-    lua_setmetatable(ls, -2);
-    return u;
-}
 /* __sys.random_new() */
-static int l_random_new(lua_State *ls) { jr_seed(&new_srand(ls)->r, 0); return 1; }
+static int l_random_new(lua_State *ls) { jr_seed(modlua_new_random(ls), 0); return 1; }
 
 /* MapGenBase.setupChunkSeed(world seed, rand, x, z), as MapGenBase.generate seeds this.rand for each chunk in range */
 static void chunk_seed(JRandom *r, int64_t seed, int cx, int cz) {
@@ -121,20 +80,20 @@ static void chunk_seed(JRandom *r, int64_t seed, int cx, int cz) {
 /* __sys.random_chunk(r, dim, cx, cz): this.rand as MapGenStructure.recursiveGenerate (and findNearestStructurePosBy-
  * Spacing) hand it to canSpawnStructureAtCoords - setupChunkSeed, then the nextInt() it draws first */
 static int l_random_chunk(lua_State *ls) {
-    JRandom *r = check_srand(ls, 1);
+    JRandom *r = modlua_check_random(ls, 1);
     chunk_seed(r, seed_of((int)luaL_checknumber(ls, 2)), (int)luaL_checknumber(ls, 3), (int)luaL_checknumber(ls, 4));
     (void)jr_next_int(r);
     return 0;
 }
 /* __sys.random_base(r, dim, cx, cz): setupChunkSeed alone (a replaced carver's recursiveGenerate) */
 static int l_random_base(lua_State *ls) {
-    chunk_seed(check_srand(ls, 1), seed_of((int)luaL_checknumber(ls, 2)), (int)luaL_checknumber(ls, 3), (int)luaL_checknumber(ls, 4));
+    chunk_seed(modlua_check_random(ls, 1), seed_of((int)luaL_checknumber(ls, 2)), (int)luaL_checknumber(ls, 3), (int)luaL_checknumber(ls, 4));
     return 0;
 }
 /* __sys.random_fml(r, dim, cx, cz): GameRegistry.generateWorld's Random for an IWorldGenerator of the chunk (note
  * Java's precedence: nextLong() >> 2 + 1 is a shift by three) */
 static int l_random_fml(lua_State *ls) {
-    JRandom *r = check_srand(ls, 1);
+    JRandom *r = modlua_check_random(ls, 1);
     int64_t seed = seed_of((int)luaL_checknumber(ls, 2));
     int cx = (int)luaL_checknumber(ls, 3), cz = (int)luaL_checknumber(ls, 4);
     jr_seed(r, seed);
@@ -144,14 +103,14 @@ static int l_random_fml(lua_State *ls) {
 }
 /* __sys.random_seed(r, dim): rand.setSeed(world.getSeed()), as MapGenBase.generate begins */
 static int l_random_seed(lua_State *ls) {
-    jr_seed(check_srand(ls, 1), seed_of((int)luaL_checknumber(ls, 2)));
+    jr_seed(modlua_check_random(ls, 1), seed_of((int)luaL_checknumber(ls, 2)));
     return 0;
 }
 /* __sys.seed(dim) -> World.getSeed as a number (exact up to 2^53), then exactly, as hi, lo */
 static int l_seed(lua_State *ls) {
     int64_t seed = seed_of((int)luaL_checknumber(ls, 1));
     lua_pushnumber(ls, (lua_Number)seed);
-    push_long_parts(ls, seed);
+    modlua_push_long_parts(ls, seed);
     return 3;
 }
 /* World.setRandomSeed(x, z, salt) */
@@ -161,7 +120,7 @@ static void world_random_seed(JRandom *r, int64_t seed, int x, int z, int salt) 
 }
 /* __sys.random_world(r, dim, x, z, salt) */
 static int l_random_world(lua_State *ls) {
-    world_random_seed(check_srand(ls, 1), seed_of((int)luaL_checknumber(ls, 2)), (int)luaL_checknumber(ls, 3),
+    world_random_seed(modlua_check_random(ls, 1), seed_of((int)luaL_checknumber(ls, 2)), (int)luaL_checknumber(ls, 3),
                       (int)luaL_checknumber(ls, 4), (int)luaL_checknumber(ls, 5));
     return 0;
 }
@@ -265,12 +224,13 @@ static int l_chunk_generated(lua_State *ls) {
 }
 
 /* ================================================================== blocks */
-/* a block as a legacy state: "name", "name@meta", or {"name", {property = value, ...}}; props_idx: a properties table
- * that follows a plain name (chunk:set's form), 0 for none. The names are kept in a small cache by their text. */
-static struct { char name[96]; uint16_t v; } g_cache[16];
+/* a block as a legacy state (modlua_legacy_of, in mod_lua_internal.h). The names are kept in a small cache by their
+ * text; the same Lua string as before (Lua interns them, and a mod's constants live as long as its code) is found by
+ * its pointer first, which then only has to be checked with one strcmp. */
+static struct { const char *ptr; char name[96]; uint16_t v; } g_cache[16];
 static int g_cache_next;
 
-static uint16_t legacy_of(lua_State *ls, int idx, int props_idx) {
+uint16_t modlua_legacy_of(lua_State *ls, int idx, int props_idx, int lenient) {
     const char *spec, *bad = NULL;
     char base[160];
     int meta = -1, own_props = 0;
@@ -283,47 +243,62 @@ static uint16_t legacy_of(lua_State *ls, int idx, int props_idx) {
         lua_rawgeti(ls, idx, 2);
         if (lua_istable(ls, -1)) own_props = lua_gettop(ls); else lua_pop(ls, 1);
     } else spec = luaL_checkstring(ls, idx);
-    if (!own_props && !props_idx)
-        for (int i = 0; i < 16; i++) if (g_cache[i].name[0] && !strcmp(g_cache[i].name, spec)) return g_cache[i].v;
+    if (!own_props && !props_idx) {
+        for (int i = 0; i < 16; i++) if (g_cache[i].ptr == spec && !strcmp(g_cache[i].name, spec)) return g_cache[i].v;
+        for (int i = 0; i < 16; i++)
+            if (g_cache[i].name[0] && !strcmp(g_cache[i].name, spec)) { g_cache[i].ptr = spec; return g_cache[i].v; }
+    }
     const char *at = strchr(spec, '@');
     snprintf(base, sizeof base, "%.*s", (int)(at ? (size_t)(at - spec) : strlen(spec)), spec);
     if (at) meta = atoi(at + 1) & 15;
     const Block *b = block_by_name(base);
-    if (!b || (b->id == 0 && strcmp(base, "air") && strcmp(base, "minecraft:air"))) { luaL_error(ls, "no such block \"%s\"", base); return 0; }
+    int no_id = b && b->id == 0 && strcmp(base, "air") && strcmp(base, "minecraft:air");
+    if (!b || (no_id && !lenient)) { luaL_error(ls, "no such block \"%s\"", base); return 0; }
     uint16_t v;
     if (meta >= 0) v = LEG(b->id, meta);
     else {
         int pidx = own_props ? own_props : props_idx;
         BState s = pidx ? modlua_with_props(ls, b->default_state, pidx, &bad) : b->default_state;
-        if (pidx && bad) { luaL_error(ls, "%s has no property or value \"%s\"", base, bad); return 0; }
+        if (pidx && bad && !lenient) { luaL_error(ls, "%s has no property or value \"%s\"", base, bad); return 0; }
         int id = 0, m = block_state_to_legacy(s, &id);
         v = LEG(id, m);
     }
     if (own_props) lua_pop(ls, 1);
-    else if (!props_idx && strlen(spec) < sizeof g_cache[0].name) {
+    else if (!props_idx && !no_id && strlen(spec) < sizeof g_cache[0].name) {
+        g_cache[g_cache_next].ptr = spec;
         snprintf(g_cache[g_cache_next].name, sizeof g_cache[0].name, "%s", spec);
         g_cache[g_cache_next].v = v;
         g_cache_next = (g_cache_next + 1) & 15;
     }
     return v;
 }
+/* a piece's view reads its blocks strictly */
+static uint16_t legacy_of(lua_State *ls, int idx, int props_idx) { return modlua_legacy_of(ls, idx, props_idx, 0); }
+
 static void push_legacy(lua_State *ls, uint16_t v) {
     const Block *b = block_by_id(LEG_ID(v));
     if (b && LEG_ID(v)) push_block_name(ls, b); else lua_pushliteral(ls, "minecraft:air");
     lua_pushinteger(ls, LEG_META(v));
 }
 
-/* ================================================================== a replaced carver's chunk (the primer) */
+/* ================================================================== a chunk primer: a mod's generator's, a replaced carver's */
 #define PIDX(x, y, z) (((x) & 15) << 12 | ((z) & 15) << 8 | ((y) & 255))
+/* the primer the method is bound to (its upvalue), while it is there */
 static uint16_t *need_primer(lua_State *ls) {
-    if (!g_primer) luaL_error(ls, "a chunk is only there while the carver runs");
-    return g_primer->data;
+    const ModLuaPrimer *p = lua_touserdata(ls, lua_upvalueindex(1));
+    if (!p->data) luaL_error(ls, "%s", p->absent);
+    return p->data;
+}
+static int primer_lenient(lua_State *ls) { return ((const ModLuaPrimer *)lua_touserdata(ls, lua_upvalueindex(1)))->lenient; }
+/* the block argument at idx: a name followed by a properties table, or one value */
+static uint16_t primer_block(lua_State *ls, int idx) {
+    return modlua_legacy_of(ls, idx, lua_type(ls, idx) == LUA_TSTRING && lua_istable(ls, idx + 1) ? idx + 1 : 0, primer_lenient(ls));
 }
 /* chunk:set(x, y, z, block [, props]) - chunk-local x, z */
 static int l_chunk_set(lua_State *ls) {
     uint16_t *p = need_primer(ls);
     int x = (int)luaL_checknumber(ls, 2), y = (int)luaL_checknumber(ls, 3), z = (int)luaL_checknumber(ls, 4);
-    uint16_t v = legacy_of(ls, 5, lua_type(ls, 5) == LUA_TSTRING && lua_istable(ls, 6) ? 6 : 0);
+    uint16_t v = primer_block(ls, 5);
     if (x >= 0 && x < 16 && z >= 0 && z < 16 && y >= 0 && y < 256) p[PIDX(x, y, z)] = v;
     return 0;
 }
@@ -339,7 +314,7 @@ static int l_chunk_fill(lua_State *ls) {
     uint16_t *p = need_primer(ls);
     int a[6];
     for (int i = 0; i < 6; i++) a[i] = (int)luaL_checknumber(ls, 2 + i);
-    uint16_t v = legacy_of(ls, 8, lua_type(ls, 8) == LUA_TSTRING && lua_istable(ls, 9) ? 9 : 0);
+    uint16_t v = primer_block(ls, 8);
     for (int x = a[0] < 0 ? 0 : a[0]; x <= a[3] && x < 16; x++)
         for (int z = a[2] < 0 ? 0 : a[2]; z <= a[5] && z < 16; z++)
             for (int y = a[1] < 0 ? 0 : a[1]; y <= a[4] && y < 256; y++) p[PIDX(x, y, z)] = v;
@@ -353,10 +328,23 @@ static int l_chunk_height(lua_State *ls) {
     lua_pushinteger(ls, -1);
     return 1;
 }
+
+void modlua_primer_methods(lua_State *ls, ModLuaPrimer *p) {
+    static const luaL_Reg M[] = {{"set", l_chunk_set}, {"get", l_chunk_get}, {"fill", l_chunk_fill}, {"height", l_chunk_height}, {NULL, NULL}};
+    for (const luaL_Reg *r = M; r->name; r++) {
+        lua_pushlightuserdata(ls, p);
+        lua_pushcclosure(ls, r->func, 1);
+        lua_setfield(ls, -2, r->name);
+    }
+}
+
+/* a replaced carver's chunk */
+static ModLuaPrimer g_carver_chunk = {NULL, "a chunk is only there while the carver runs", 0};
+
 /* chunk:vanilla(): the engine's own carver of this type on the chunk (InitMapGenEvent.getOriginalGen().generate),
  * drawing from that carver's Random as vanilla's would */
 static int l_chunk_vanilla(lua_State *ls) {
-    need_primer(ls);
+    if (!g_primer) return luaL_error(ls, "%s", g_carver_chunk.absent);
     ChunkGenerator *g = g_hook_world ? g_hook_world->generator : NULL;
     if (!g) return 0;
     if (g_primer_type == EVM_CAVE) carve_caves(g, g_primer_cx, g_primer_cz, g_primer);
@@ -685,7 +673,7 @@ static int l_view(lua_State *ls) {
     SBox bb, clip;
     if (!to_box(ls, 2, &bb) || !to_box(ls, 4, &clip)) return luaL_error(ls, "a box is {x0, y0, z0, x1, y1, z1}");
     int f = facing_of(lua_tostring(ls, 3));
-    JRandom *r = check_srand(ls, 5);
+    JRandom *r = modlua_check_random(ls, 5);
     View *v = lua_newuserdata(ls, sizeof *v);
     memset(v, 0, sizeof *v);
     v->w = w;
@@ -1066,6 +1054,7 @@ static void my_carve(World *w, int type, int cx, int cz, Primer *p) {
     int pcx = g_primer_cx, pcz = g_primer_cz, pt = g_primer_type;
     g_hook_world = w;
     g_primer = p;
+    g_carver_chunk.data = p->data;
     g_primer_cx = cx; g_primer_cz = cz; g_primer_type = type;
     if (modlua_glue_fn("struct_carve")) {
         lua_pushinteger(L, w->dimension);
@@ -1075,6 +1064,7 @@ static void my_carve(World *w, int type, int cx, int cz, Primer *p) {
         modlua_glue_call(4, 0);
     }
     g_primer = pp;
+    g_carver_chunk.data = pp ? pp->data : NULL;
     g_primer_cx = pcx; g_primer_cz = pcz; g_primer_type = pt;
     g_hook_world = prev;
     mods_unlock();
@@ -1087,15 +1077,15 @@ static int my_structure(World *w, int type, int op, JRandom *r, int cx, int cz, 
     World *prev = g_hook_world;
     g_hook_world = w;
     if (modlua_glue_fn("struct_op")) {
-        SRand *bound = NULL;
+        JRandom *bound = NULL;
         lua_pushinteger(L, w->dimension);
         lua_pushinteger(L, type);
         lua_pushinteger(L, op);
         if (r) {
             /* the generator's Random, handed over and taken back (generateStructure draws from it, as vanilla's) */
             reg_get(&K_BOUND);
-            bound = lua_touserdata(L, -1);
-            if (bound) bound->r = *r;
+            bound = g_bound;
+            if (bound) *bound = *r;
         } else lua_pushnil(L);
         lua_pushinteger(L, cx);
         lua_pushinteger(L, cz);
@@ -1104,7 +1094,7 @@ static int my_structure(World *w, int type, int op, JRandom *r, int cx, int cz, 
         lua_pushinteger(L, z);
         lua_pushboolean(L, flag);
         modlua_glue_call(10, 4);
-        if (bound && r) *r = bound->r;
+        if (bound && r) *r = *bound;
         res = lua_isnumber(L, -4) ? (int)lua_tonumber(L, -4) : lua_toboolean(L, -4);
         if (ox) *ox = (int)lua_tonumber(L, -3);
         if (oy) *oy = (int)lua_tonumber(L, -2);
@@ -1149,7 +1139,6 @@ static int l_struct_replace(lua_State *ls) {
 }
 
 /* ================================================================== install */
-static void set_fns(lua_State *ls, const luaL_Reg *r) { for (; r->name; r++) { lua_pushcfunction(ls, r->func); lua_setfield(ls, -2, r->name); } }
 
 void modlua_struct_sys(lua_State *ls) {
     static const luaL_Reg SYS[] = {
@@ -1161,29 +1150,23 @@ void modlua_struct_sys(lua_State *ls) {
         {"struct_own", l_struct_own}, {"struct_replace", l_struct_replace}, {"struct_chain", l_struct_chain},
         {"order_new", l_order_new}, {NULL, NULL}};
     static const luaL_Reg ORDER_M[] = {{"put", l_order_put}, {"list", l_order_list}, {NULL, NULL}};
-    static const luaL_Reg RAND_M[] = {
-        {"int", l_r_int}, {"float", l_r_float}, {"double", l_r_double}, {"bool", l_r_bool}, {"long", l_r_long},
-        {"gaussian", l_r_gaussian}, {"long_parts", l_r_long_parts}, {"set_seed", l_r_set_seed}, {NULL, NULL}};
     static const luaL_Reg VIEW_M[] = {
         {"set", l_v_set}, {"get", l_v_get}, {"fill", l_v_fill}, {"fill_air", l_v_fill_air},
         {"random_fill", l_v_random_fill}, {"random_place", l_v_random_place}, {"rare_fill", l_v_rare_fill},
         {"clear_up", l_v_clear_up}, {"fill_down", l_v_fill_down}, {"chest", l_v_chest}, {"dispenser", l_v_dispenser},
         {"spawner", l_v_spawner}, {"average_ground_level", l_v_average_ground}, {"liquid", l_v_liquid},
         {"inside", l_v_inside}, {"to_world", l_v_to_world}, {"offset", l_v_offset}, {NULL, NULL}};
-    static const luaL_Reg CHUNK_M[] = {
-        {"set", l_chunk_set}, {"get", l_chunk_get}, {"fill", l_chunk_fill}, {"height", l_chunk_height},
-        {"vanilla", l_chunk_vanilla}, {NULL, NULL}};
 
-    luaL_newmetatable(ls, RAND_MT);
-    lua_newtable(ls); set_fns(ls, RAND_M); lua_setfield(ls, -2, "__index");
-    lua_pop(ls, 1);
     luaL_newmetatable(ls, VIEW_MT);
     lua_newtable(ls); set_fns(ls, VIEW_M);
     lua_pushcclosure(ls, l_v_index, 1);
     lua_setfield(ls, -2, "__index");
     lua_pop(ls, 1);
     luaL_newmetatable(ls, CHUNK_MT);
-    lua_newtable(ls); set_fns(ls, CHUNK_M); lua_setfield(ls, -2, "__index");
+    lua_newtable(ls);
+    modlua_primer_methods(ls, &g_carver_chunk);
+    lua_pushcfunction(ls, l_chunk_vanilla); lua_setfield(ls, -2, "vanilla");
+    lua_setfield(ls, -2, "__index");
     lua_pop(ls, 1);
     luaL_newmetatable(ls, ORDER_MT);
     lua_newtable(ls); set_fns(ls, ORDER_M); lua_setfield(ls, -2, "__index");
@@ -1197,7 +1180,7 @@ void modlua_struct_sys(lua_State *ls) {
     lua_setmetatable(ls, -2);
     lua_setfield(ls, -2, "chunk");
     /* __sys.bound_random: the generator's Random while a replaced structure's generateStructure runs */
-    new_srand(ls);
+    g_bound = modlua_new_random(ls);
     lua_pushvalue(ls, -1);
     reg_set(&K_BOUND);
     lua_setfield(ls, -2, "bound_random");
@@ -1224,6 +1207,8 @@ void modlua_struct_close(void) {
     g_own_nw = 0;
     g_hook_world = NULL;
     g_primer = NULL;
+    g_carver_chunk.data = NULL;
+    g_bound = NULL;
     memset(g_cache, 0, sizeof g_cache);
 }
 

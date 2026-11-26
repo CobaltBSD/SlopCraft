@@ -1,5 +1,6 @@
-/* gui_inventory.c - Container.slotClick framework, GuiContainer input/drawing, ContainerPlayer + GuiInventory and
- * GuiContainerCreative (all creative tabs, search, scrolling, survival inventory tab, destroy slot). */
+/* gui_inventory.c - GuiContainer (input, drawing, the drag split and the double-click), GuiInventory over the local
+ * player's ContainerPlayer, and GuiContainerCreative (all creative tabs, search, scrolling, survival inventory tab,
+ * destroy slot). The Container framework they drive is container.c. */
 #include "gui_container.h"
 #include "mods_reg.h"   /* the Lua mods' brewing, potion types and enchantments */
 #include "advancements.h"   /* statistics + recipe book hooks */
@@ -14,555 +15,12 @@
 #include <string.h>
 #include <ctype.h>
 
-Nbt *nbt_clone(const Nbt *t);
-int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
-int  stack_is_stackable(const ItemStack *s);
-Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
-
-/* ================================================================== stack helpers */
-void st_normalize(ItemStack *s) {
-    if (s->id == 0 || s->count <= 0) {
-        stack_free(s);
-        memset(s, 0, sizeof *s);
-    }
-}
-
-ItemStack st_split(ItemStack *s, int n) {
-    if (stack_empty(s) || n <= 0) return stack_make(0, 0, 0);
-    int k = n < s->count ? n : s->count;
-    ItemStack r = stack_copy(s);
-    r.count = k;
-    s->count -= k;
-    st_normalize(s);
-    return r;
-}
-
-int st_item_equal(const ItemStack *a, const ItemStack *b) {
-    return !stack_empty(a) && !stack_empty(b) && a->id == b->id && a->damage == b->damage;
-}
-
-void st_set(ItemStack *dst, ItemStack src) {
-    if (dst->tag != src.tag) stack_free(dst);
-    *dst = src;
-    st_normalize(dst);
-}
-
 static int shift_down(void) {
     return plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT) || game_script_key_held(KEY_LSHIFT) || game_script_key_held(KEY_RSHIFT);
 }
 static int ctrl_down(void) { return plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL); }
 
-/* ================================================================== player helpers */
-Entity *player_toss_stack_entity(Player *p, ItemStack st, int trace) {
-    if (stack_empty(&st)) { stack_free(&st); return NULL; }
-    Entity *e = &p->e;
-    World *w = e->world;
-    if (!w) { stack_free(&st); return NULL; }
-    if (w->is_remote) {
-        /* EntityPlayerSP.dropItemAndGetStack returns ItemStack.EMPTY without spawning anything: on the client a
-         * drop is only the request already sent (CPacketPlayerDigging, CPacketClickWindow,
-         * CPacketCreativeInventoryAction) and the item entity is the server's, which reaches the client through
-         * the tracker. Spawned here as well it would be a second, client-only item that nothing can pick up.
-         * dropItem(stack, false, trace) still draws its motion from the player's Random: four nextFloat calls. */
-        for (int i = 0; i < 4; i++) (void)jr_next_float(&e->rand);
-        stack_free(&st);
-        return NULL;
-    }
-    Entity *it = entity_spawn_item(w, e->posX, e->posY - 0.30000001192092896 + (double)e->eyeHeight, e->posZ, st);
-    if (!it) return NULL;
-    it->pickupDelay = 40;
-    if (trace) entity_item_set_thrower(it, entity_player_name(e));   /* [entities] EntityPlayer.dropItem traceItem */
-    float f = 0.3f;
-    it->motionX = (double)(-mh_sin(e->rotationYaw * 0.017453292f) * mh_cos(e->rotationPitch * 0.017453292f) * f);
-    it->motionZ = (double)(mh_cos(e->rotationYaw * 0.017453292f) * mh_cos(e->rotationPitch * 0.017453292f) * f);
-    it->motionY = (double)(-mh_sin(e->rotationPitch * 0.017453292f) * f + 0.1f);
-    /* [entities] EntityPlayer.dropItem draws from the player's own Random (was World.rand) */
-    float a = jr_next_float(&e->rand) * 6.2831855f;
-    f = 0.02f * jr_next_float(&e->rand);
-    it->motionX += cos((double)a) * (double)f;
-    it->motionY += (double)(jr_float_diff(&e->rand) * 0.1f);
-    it->motionZ += sin((double)a) * (double)f;
-    /* ForgeHooks.onPlayerTossEvent: ItemTossEvent; a cancelled toss has no item (it leaves the world before its
-     * first tick, and the stack is gone from the player, as under Forge) */
-    if (!mods_event_item_toss(it, e)) { entity_set_dead(it); return NULL; }
-    return it;
-}
-
-void player_toss_stack(Player *p, ItemStack st, int trace) { (void)player_toss_stack_entity(p, st, trace); }
-
-void player_place_back(Player *p, ItemStack st) {
-    if (stack_empty(&st)) { stack_free(&st); return; }
-    player_add_item(p, &st);
-    if (st.count > 0) player_toss_stack(p, st, 0);
-    else stack_free(&st);
-}
-
-int equipment_slot_for(const ItemStack *st) {
-    if (stack_empty(st)) return -1;
-    if (st->id == 86 || st->id == 397) return 3;
-    const Item *it = item_by_id(st->id);
-    if (it && it->mod_handle > 0) {
-        /* a mod item's own slot (Forge's getSlotForItemStack: getEquipmentSlot, an ItemArmor's type, isShield) */
-        int ms = stack_mod_equip_slot(st, NULL);
-        if (ms >= 0) return ms == EQ_MAINHAND ? -1 : ms == EQ_OFFHAND ? 4 : ms - EQ_FEET;
-    }
-    if (it && it->kind == ITEM_ARMOR) return it->armor_slot;
-    if (st->id == 443) return 2;
-    if (st->id == 442) return 4;
-    return -1;
-}
-
-static int has_binding_curse(const ItemStack *st) {
-    Nbt *ench = st->tag ? nbt_get(st->tag, "ench") : NULL;
-    for (int i = 0; ench && i < ench->count; i++)
-        if (nbt_int(ench->children[i], "id", -1) == 10) return 1;
-    return 0;
-}
-
-/* ================================================================== slots */
-static Player *cplayer(Container *c) { return c->player ? c->player : c->g ? c->g->player : NULL; }
-
-int slot_is_valid(Container *c, int i, const ItemStack *st) {
-    const CSlot *s = &c->slots[i];
-    switch (s->kind) {
-    case SK_ARMOR: {
-        /* Forge's SlotArmor.isItemValid: Item.isValidArmor(stack, slot, player), which a mod item may answer */
-        int v = stack_empty(st) ? -1 : stack_mod_valid_armor(st, EQ_FEET + s->armor_type, NULL);
-        if (v >= 0) return v;
-        return equipment_slot_for(st) == s->armor_type;
-    }
-    case SK_CRAFT_RESULT: case SK_FURNACE_OUT: case SK_OUTPUT: return 0;
-    case SK_FURNACE_FUEL: return furnace_is_fuel(st) || (!stack_empty(st) && st->id == 325);
-    case SK_POTION: return !stack_empty(st) && (st->id == 373 || st->id == 438 || st->id == 441 || st->id == 374 ||
-                                               (mods_reg_brew_any() && mods_reg_brew_is_input(st)));   /* Forge's isValidInput */
-    case SK_BREW_INGREDIENT: return brewing_is_ingredient(st);
-    case SK_BREW_FUEL: return !stack_empty(st) && st->id == 377;
-    case SK_SHULKER: return !(st->id >= 219 && st->id <= 234);
-    case SK_BEACON_PAYMENT: return !stack_empty(st) && (st->id == 388 || st->id == 264 || st->id == 266 || st->id == 265);
-    case SK_ENCHANT_LAPIS: return !stack_empty(st) && st->id == 351 && st->damage == 4;
-    case SK_CUSTOM: return c->custom_valid ? c->custom_valid(c, i, st) : 1;
-    default: return 1;
-    }
-}
-
-static int slot_limit(Container *c, int i) {
-    switch (c->slots[i].kind) {
-    case SK_ARMOR: case SK_POTION: case SK_BEACON_PAYMENT: case SK_ENCHANT_ITEM: return 1;
-    case SK_CUSTOM: return c->custom_limit ? c->custom_limit(c, i) : 64;
-    default: return 64;
-    }
-}
-
-int slot_item_limit(Container *c, int i, const ItemStack *st) {
-    if (c->slots[i].kind == SK_FURNACE_FUEL && !stack_empty(st) && st->id == 325) return 1;
-    return slot_limit(c, i);
-}
-
-int slot_can_take(Container *c, int i) {
-    const CSlot *s = &c->slots[i];
-    Player *p = cplayer(c);
-    if (s->kind == SK_ARMOR && !stack_empty(s->st) && p && !p->is_creative && has_binding_curse(s->st)) return 0;
-    if (s->kind == SK_LOCKED && !stack_empty(s->st)) return !(s->st->tag && nbt_get(s->st->tag, "CustomCreativeLock"));
-    if (c->custom_can_take && !c->custom_can_take(c, i)) return 0;
-    return 1;
-}
-
-static void slot_changed(Container *c, int i) {
-    c->dirty = 1;
-    if (c->changed) c->changed(c, i);
-}
-
-void slot_put(Container *c, int i, ItemStack st) {
-    st_set(c->slots[i].st, st);
-    slot_changed(c, i);
-}
-
-ItemStack slot_decr(Container *c, int i, int n) {
-    CSlot *s = &c->slots[i];
-    ItemStack r;
-    if (s->kind == SK_CRAFT_RESULT) {           /* InventoryCraftResult.decrStackSize removes everything */
-        r = *s->st;
-        memset(s->st, 0, sizeof *s->st);
-    } else {
-        if (s->kind == SK_FURNACE_OUT && !stack_empty(s->st)) c->removed += n < s->st->count ? n : s->st->count;
-        r = st_split(s->st, n);
-    }
-    slot_changed(c, i);
-    return r;
-}
-
-static void slot_on_take(Container *c, int i, ItemStack *taken) {
-    c->dirty = 1;
-    if (c->on_take) c->on_take(c, i, taken);
-}
-
-/* ================================================================== Container */
-void container_init(Container *c, Game *g) {
-    memset(c, 0, sizeof *c);
-    c->g = g;
-    c->drag_mode = -1;
-}
-
-int container_add(Container *c, ItemStack *st, int inv, int index, int x, int y, int kind) {
-    if (c->count >= MAX_SLOTS) return -1;
-    CSlot *s = &c->slots[c->count];
-    memset(s, 0, sizeof *s);
-    s->st = st; s->inv = inv; s->index = index; s->x = x; s->y = y; s->kind = kind;
-    return c->count++;
-}
-
-void container_add_player_inventory(Container *c, Player *p, int x0, int y0) {
-    for (int r = 0; r < 3; r++)
-        for (int i = 0; i < 9; i++) container_add(c, &p->main[i + (r + 1) * 9], INV_PLAYER, i + (r + 1) * 9, x0 + i * 18, y0 + r * 18, SK_NORMAL);
-    for (int i = 0; i < 9; i++) container_add(c, &p->main[i], INV_PLAYER, i, x0 + i * 18, y0 + 58, SK_NORMAL);
-}
-
-int container_can_add_to_slot(Container *c, int slot, const ItemStack *st, int ignore_count) {
-    const ItemStack *cur = slot >= 0 ? c->slots[slot].st : NULL;
-    int empty = !cur || stack_empty(cur);
-    if (!empty && st_item_equal(st, cur) && stack_tags_equal(cur, st))
-        return cur->count + (ignore_count ? 0 : st->count) <= stack_max_size(st);
-    return empty;
-}
-
-void container_compute_stack_size(int n, int mode, ItemStack *st, int existing) {
-    switch (mode) {
-    case 0: st->count = (int)floor((float)st->count / (float)n); break;
-    case 1: st->count = 1; break;
-    case 2: { const Item *it = item_by_id(st->id); st->count = it ? it->max_stack : 64; break; }
-    default: break;
-    }
-    st->count += existing;
-}
-
-static void reset_drag(Container *c) {
-    c->drag_event = 0;
-    c->drag_count = 0;
-}
-
-static int drag_contains(Container *c, int slot) {
-    for (int i = 0; i < c->drag_count; i++) if (c->drag_slots[i] == slot) return 1;
-    return 0;
-}
-
-static int can_merge_slot(Container *c, int i) { return c->can_merge_slot ? c->can_merge_slot(c, i) : 1; }
-static int can_drag_into(Container *c, int i) { return c->can_drag_into ? c->can_drag_into(c, i) : 1; }
-
-int container_merge(Container *c, ItemStack *st, int start, int end, int reverse) {
-    int merged = 0;
-    int i = reverse ? end - 1 : start;
-    if (stack_is_stackable(st)) {
-        while (!stack_empty(st) && (reverse ? i >= start : i < end)) {
-            ItemStack *s2 = c->slots[i].st;
-            const Item *it = item_by_id(st->id);
-            int subtypes = it && it->cls->has_subtypes(it);
-            if (!stack_empty(s2) && s2->id == st->id && !(subtypes && st->damage != s2->damage) && stack_tags_equal(st, s2)) {
-                int total = s2->count + st->count, max = stack_max_size(st);
-                if (total <= max) {
-                    st->count = 0;
-                    s2->count = total;
-                    slot_changed(c, i);
-                    merged = 1;
-                } else if (s2->count < max) {
-                    st->count -= max - s2->count;
-                    s2->count = max;
-                    slot_changed(c, i);
-                    merged = 1;
-                }
-            }
-            i += reverse ? -1 : 1;
-        }
-    }
-    if (!stack_empty(st)) {
-        i = reverse ? end - 1 : start;
-        while (reverse ? i >= start : i < end) {
-            if (stack_empty(c->slots[i].st) && slot_is_valid(c, i, st)) {
-                int lim = slot_limit(c, i);
-                slot_put(c, i, st_split(st, st->count > lim ? lim : st->count));
-                merged = 1;
-                break;
-            }
-            i += reverse ? -1 : 1;
-        }
-    }
-    st_normalize(st);
-    return merged;
-}
-
-ItemStack container_slot_click(Container *c, int n, int n2, int type) {
-    ItemStack result = stack_make(0, 0, 0);
-    Player *p = cplayer(c);
-    if (!p) return result;
-    ItemStack *cursor = &p->cursor;
-    if (type == CT_QUICK_CRAFT) {
-        int prev = c->drag_event;
-        c->drag_event = n2 & 3;
-        if ((prev != 1 || c->drag_event != 2) && prev != c->drag_event) {
-            reset_drag(c);
-        } else if (stack_empty(cursor)) {
-            reset_drag(c);
-        } else if (c->drag_event == 0) {
-            c->drag_mode = n2 >> 2 & 3;
-            if (c->drag_mode == 0 || c->drag_mode == 1 || (c->drag_mode == 2 && p->is_creative)) {
-                c->drag_event = 1;
-                c->drag_count = 0;
-            } else {
-                reset_drag(c);
-            }
-        } else if (c->drag_event == 1) {
-            if (n >= 0 && n < c->count && container_can_add_to_slot(c, n, cursor, 1) && slot_is_valid(c, n, cursor) &&
-                (c->drag_mode == 2 || cursor->count > c->drag_count) && can_drag_into(c, n) && !drag_contains(c, n))
-                c->drag_slots[c->drag_count++] = n;
-        } else if (c->drag_event == 2) {
-            if (c->drag_count > 0) {
-                ItemStack copy = stack_copy(cursor);
-                int remaining = cursor->count;
-                for (int k = 0; k < c->drag_count; k++) {
-                    int s = c->drag_slots[k];
-                    if (!container_can_add_to_slot(c, s, cursor, 1) || !slot_is_valid(c, s, cursor) ||
-                        (c->drag_mode != 2 && cursor->count < c->drag_count) || !can_drag_into(c, s)) continue;
-                    ItemStack put = stack_copy(&copy);
-                    int existing = stack_empty(c->slots[s].st) ? 0 : c->slots[s].st->count;
-                    container_compute_stack_size(c->drag_count, c->drag_mode, &put, existing);
-                    int lim = stack_max_size(&put), il = slot_item_limit(c, s, &put);
-                    if (il < lim) lim = il;
-                    if (put.count > lim) put.count = lim;
-                    remaining -= put.count - existing;
-                    slot_put(c, s, put);
-                }
-                copy.count = remaining;
-                st_set(cursor, copy);
-            }
-            reset_drag(c);
-        } else {
-            reset_drag(c);
-        }
-    } else if (c->drag_event != 0) {
-        reset_drag(c);
-    } else if ((type == CT_PICKUP || type == CT_QUICK_MOVE) && (n2 == 0 || n2 == 1)) {
-        if (n == -999) {
-            if (!stack_empty(cursor)) {
-                if (n2 == 0) {
-                    ItemStack t = *cursor;
-                    memset(cursor, 0, sizeof *cursor);
-                    player_toss_stack(p, t, 1);
-                } else {
-                    player_toss_stack(p, st_split(cursor, 1), 1);
-                }
-            }
-        } else if (type == CT_QUICK_MOVE) {
-            if (n < 0 || n >= c->count || !slot_can_take(c, n)) return result;
-            ItemStack t = c->transfer ? c->transfer(c, n) : stack_make(0, 0, 0);
-            while (!stack_empty(&t) && st_item_equal(c->slots[n].st, &t)) {
-                stack_free(&result);
-                result = stack_copy(&t);
-                stack_free(&t);
-                t = c->transfer(c, n);
-            }
-            stack_free(&t);
-        } else {
-            if (n < 0 || n >= c->count) return result;
-            ItemStack *s7 = c->slots[n].st;
-            if (!stack_empty(s7)) result = stack_copy(s7);
-            if (stack_empty(s7)) {
-                if (!stack_empty(cursor) && slot_is_valid(c, n, cursor)) {
-                    int k = n2 == 0 ? cursor->count : 1;
-                    int lim = slot_item_limit(c, n, cursor);
-                    if (k > lim) k = lim;
-                    slot_put(c, n, st_split(cursor, k));
-                }
-            } else if (slot_can_take(c, n)) {
-                if (stack_empty(cursor)) {
-                    int k = n2 == 0 ? s7->count : (s7->count + 1) / 2;
-                    st_set(cursor, slot_decr(c, n, k));
-                    slot_on_take(c, n, cursor);
-                } else if (slot_is_valid(c, n, cursor)) {
-                    if (s7->id != cursor->id || s7->damage != cursor->damage || !stack_tags_equal(s7, cursor)) {
-                        if (cursor->count <= slot_item_limit(c, n, cursor)) {
-                            ItemStack t = *s7;
-                            *s7 = *cursor;
-                            *cursor = t;
-                            slot_changed(c, n);
-                        }
-                    } else {
-                        int k = n2 == 0 ? cursor->count : 1;
-                        if (k > slot_item_limit(c, n, cursor) - s7->count) k = slot_item_limit(c, n, cursor) - s7->count;
-                        if (k > stack_max_size(cursor) - s7->count) k = stack_max_size(cursor) - s7->count;
-                        cursor->count -= k;
-                        s7->count += k;
-                        st_normalize(cursor);
-                    }
-                } else if (s7->id == cursor->id && stack_max_size(cursor) > 1) {
-                    const Item *it = item_by_id(s7->id);
-                    int subtypes = it && it->cls->has_subtypes(it);
-                    int k = s7->count;
-                    if (!(subtypes && s7->damage != cursor->damage) && stack_tags_equal(s7, cursor) && k + cursor->count <= stack_max_size(cursor)) {
-                        cursor->count += k;
-                        ItemStack taken = slot_decr(c, n, k);
-                        stack_free(&taken);
-                        slot_on_take(c, n, cursor);
-                    }
-                }
-            }
-            slot_changed(c, n);
-        }
-    } else if (type == CT_SWAP && n2 >= 0 && n2 < 9) {
-        if (n < 0 || n >= c->count) return result;
-        ItemStack *hot = &p->main[n2];
-        ItemStack *s10 = c->slots[n].st;
-        if (!stack_empty(hot) || !stack_empty(s10)) {
-            if (stack_empty(hot)) {
-                if (slot_can_take(c, n)) {
-                    ItemStack moved = *s10;
-                    ItemStack take_copy = stack_copy(&moved);
-                    memset(s10, 0, sizeof *s10);
-                    st_set(hot, moved);
-                    slot_changed(c, n);
-                    slot_on_take(c, n, &take_copy);
-                    stack_free(&take_copy);
-                }
-            } else if (stack_empty(s10)) {
-                if (slot_is_valid(c, n, hot)) {
-                    int lim = slot_item_limit(c, n, hot);
-                    if (hot->count > lim) {
-                        slot_put(c, n, st_split(hot, lim));
-                    } else {
-                        ItemStack moved = *hot;
-                        memset(hot, 0, sizeof *hot);
-                        slot_put(c, n, moved);
-                    }
-                }
-            } else if (slot_can_take(c, n) && slot_is_valid(c, n, hot)) {
-                int lim = slot_item_limit(c, n, hot);
-                if (hot->count > lim) {
-                    ItemStack old = *s10;
-                    memset(s10, 0, sizeof *s10);
-                    slot_put(c, n, st_split(hot, lim));
-                    slot_on_take(c, n, &old);
-                    player_add_item(p, &old);
-                    if (old.count > 0) player_toss_stack(p, old, 1);
-                    else stack_free(&old);
-                } else {
-                    ItemStack old = *s10;
-                    *s10 = *hot;
-                    *hot = old;
-                    slot_changed(c, n);
-                    slot_on_take(c, n, hot);
-                }
-            }
-        }
-    } else if (type == CT_CLONE && p->is_creative && stack_empty(cursor) && n >= 0) {
-        if (n < c->count && !stack_empty(c->slots[n].st)) {
-            ItemStack t = stack_copy(c->slots[n].st);
-            t.count = stack_max_size(&t);
-            st_set(cursor, t);
-        }
-    } else if (type == CT_THROW && stack_empty(cursor) && n >= 0) {
-        if (n < c->count && !stack_empty(c->slots[n].st) && slot_can_take(c, n)) {
-            ItemStack t = slot_decr(c, n, n2 == 0 ? 1 : c->slots[n].st->count);
-            slot_on_take(c, n, &t);
-            player_toss_stack(p, t, 1);
-        }
-    } else if (type == CT_PICKUP_ALL && n >= 0) {
-        if (!(stack_empty(cursor) || (n < c->count && !stack_empty(c->slots[n].st) && slot_can_take(c, n)))) {
-            int start = n2 == 0 ? 0 : c->count - 1, step = n2 == 0 ? 1 : -1;
-            for (int pass = 0; pass < 2; pass++) {
-                for (int j = start; j >= 0 && j < c->count && cursor->count < stack_max_size(cursor); j += step) {
-                    ItemStack *s14 = c->slots[j].st;
-                    if (stack_empty(s14) || !container_can_add_to_slot(c, j, cursor, 1) || !slot_can_take(c, j) || !can_merge_slot(c, j)) continue;
-                    if (pass == 0 && s14->count == stack_max_size(s14)) continue;
-                    int k = stack_max_size(cursor) - cursor->count;
-                    if (s14->count < k) k = s14->count;
-                    ItemStack taken = slot_decr(c, j, k);
-                    cursor->count += k;
-                    slot_on_take(c, j, &taken);
-                    stack_free(&taken);
-                }
-            }
-        }
-    }
-    return result;
-}
-
-/* generic: tile slots [0, tile_slots) + player inventory after */
-ItemStack transfer_tile_then_player(Container *c, int n, int tile_slots, int check_count) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s2 = c->slots[n].st;
-    if (stack_empty(s2)) return ret;
-    ret = stack_copy(s2);
-    int ok = n < tile_slots ? container_merge(c, s2, tile_slots, c->count, 1) : container_merge(c, s2, 0, tile_slots, 0);
-    if (!ok) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s2);
-    slot_changed(c, n);
-    if (check_count) {
-        if (s2->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-        slot_on_take(c, n, s2);
-    }
-    return ret;
-}
-
-/* ================================================================== crafting grids */
-void craft_recompute(CraftState *cs) {
-    ItemStack out;
-    stack_free(&cs->result);
-    crafting_find(cs->grid, cs->w, cs->h, &out);
-    cs->result = out;
-    st_normalize(&cs->result);
-    /* Container.slotChangedCraftingGrid: the integrated server sends the result as an SPacketSetSlot */
-    if (!net_active()) tutorial_handle_set_slot(&cs->result);
-}
-
-void craft_on_take(Container *c, CraftState *cs) {
-    int n = cs->w * cs->h;
-    ItemStack remaining[9];
-    crafting_remaining(cs->grid, cs->w, cs->h, remaining);
-    Player *p = cplayer(c);
-    adv_on_crafted(p, cs->grid, cs->w, cs->h);   /* stats craftItem + recipe_unlocked */
-    for (int i = 0; i < n; i++) {
-        ItemStack *g = &cs->grid[i];
-        ItemStack *r = &remaining[i];
-        if (!stack_empty(g)) {
-            g->count--;
-            st_normalize(g);
-        }
-        if (stack_empty(r)) { stack_free(r); continue; }
-        if (stack_empty(g)) {
-            st_set(g, *r);
-            continue;
-        }
-        if (st_item_equal(g, r) && stack_tags_equal(g, r)) {
-            r->count += g->count;
-            st_set(g, *r);
-            continue;
-        }
-        if (p) {
-            player_add_item(p, r);
-            if (r->count > 0) player_toss_stack(p, *r, 0);
-            else stack_free(r);
-        } else {
-            stack_free(r);
-        }
-    }
-    /* [items] every decrStackSize / setInventorySlotContents on the matrix is InventoryCrafting's
-     * onCraftMatrixChanged: the container's slotChangedCraftingGrid, which a client's container answers with nothing
-     * (the server's SPacketSetSlot brings the result) */
-    if (c->changed) c->changed(c, cs->first_grid_slot);
-    else craft_recompute(cs);
-    c->dirty = 1;
-}
-
-void craft_return_grid(CraftState *cs, Player *p) {
-    for (int i = 0; i < cs->w * cs->h; i++) {
-        if (stack_empty(&cs->grid[i])) { stack_free(&cs->grid[i]); continue; }
-        ItemStack t = cs->grid[i];
-        memset(&cs->grid[i], 0, sizeof cs->grid[i]);
-        if (p->dead) player_toss_stack(p, t, 0);
-        else player_place_back(p, t);
-    }
-    stack_free(&cs->result);
-    memset(&cs->result, 0, sizeof cs->result);
-}
-
+/* ================================================================== the local ContainerPlayer */
 /* ContainerPlayer: EntityPlayer.inventoryContainer, one for the player's whole life. Its result and 2x2 matrix are
  * window 0's slots 0..4, which the server's SPacketSetSlot / SPacketWindowItems write (net_client.c) */
 static CraftState g_player_craft = {.w = 2, .h = 2, .first_grid_slot = 1};
@@ -580,19 +38,10 @@ void inventory_craft_reset(void) {
     memset(&g_player_craft.result, 0, sizeof g_player_craft.result);
 }
 
-/* [items] the world the container's player is in belongs to a client (a server's world, single player's
- * included): Container.slotChangedCraftingGrid returns there without computing anything */
-static int client_container(Container *c) {
-    Player *p = cplayer(c);
-    return p && p->e.world && p->e.world->is_remote;
-}
-
-static void player_container_changed(Container *c, int i) {
-    if (c->slots[i].inv == INV_CRAFT_MATRIX && !client_container(c)) craft_recompute((CraftState *)c->owner);
-}
-
 /* ContainerPlayer.onContainerClosed: the result is cleared, and the matrix goes back to the player - by the server
- * only (clearContainer is guarded by !world.isRemote); the client's matrix empties when the server's slots arrive */
+ * only (clearContainer is guarded by !world.isRemote); the client's matrix empties when the server's slots arrive.
+ * The client's world is always a WorldClient (single player's too, over the loopback), so the second half is reached
+ * only by the tests, which open the inventory over a world of their own (test_gui.c) */
 static void player_craft_closed(Game *g) {
     if (g->player && g->player->e.world && g->player->e.world->is_remote) {
         stack_free(&g_player_craft.result);
@@ -600,71 +49,6 @@ static void player_craft_closed(Game *g) {
         return;
     }
     craft_return_grid(&g_player_craft, g->player);
-}
-
-static void player_container_on_take(Container *c, int i, ItemStack *taken) {
-    (void)taken;
-    if (c->slots[i].kind == SK_CRAFT_RESULT) craft_on_take(c, (CraftState *)c->owner);
-}
-
-static int player_container_can_merge(Container *c, int i) { return c->slots[i].inv != INV_CRAFT_RESULT; }
-
-ItemStack transfer_player_inventory(Container *c, int n) {
-    ItemStack ret = stack_make(0, 0, 0);
-    ItemStack *s2 = c->slots[n].st;
-    if (stack_empty(s2)) return ret;
-    ret = stack_copy(s2);
-    int eq = equipment_slot_for(&ret);
-    int fail;
-    if (n == 0) {
-        fail = !container_merge(c, s2, 9, 45, 1);
-    } else if (n >= 1 && n < 5) {
-        fail = !container_merge(c, s2, 9, 45, 0);
-    } else if (n >= 5 && n < 9) {
-        fail = !container_merge(c, s2, 9, 45, 0);
-    } else if (eq >= 0 && eq <= 3 && stack_empty(c->slots[8 - eq].st)) {
-        fail = !container_merge(c, s2, 8 - eq, 9 - eq, 0);
-    } else if (eq == 4 && stack_empty(c->slots[45].st)) {
-        fail = !container_merge(c, s2, 45, 46, 0);
-    } else if (n >= 9 && n < 36) {
-        fail = !container_merge(c, s2, 36, 45, 0);
-    } else if (n >= 36 && n < 45) {
-        fail = !container_merge(c, s2, 9, 36, 0);
-    } else {
-        fail = !container_merge(c, s2, 9, 45, 0);
-    }
-    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
-    st_normalize(s2);
-    slot_changed(c, n);
-    if (s2->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
-    ItemStack rest = stack_copy(s2);
-    slot_on_take(c, n, s2);
-    if (n == 0) {
-        /* the leftover of the old result stack is dropped (the slot now holds a freshly crafted result) */
-        Player *p = cplayer(c);
-        if (p) player_toss_stack(p, rest, 0);
-        else stack_free(&rest);
-    } else {
-        stack_free(&rest);
-    }
-    return ret;
-}
-
-void build_player_container(Container *c, Player *p, CraftState *craft) {
-    container_add(c, &craft->result, INV_CRAFT_RESULT, 0, 154, 28, SK_CRAFT_RESULT);
-    for (int r = 0; r < 2; r++)
-        for (int i = 0; i < 2; i++) container_add(c, &craft->grid[i + r * 2], INV_CRAFT_MATRIX, i + r * 2, 98 + i * 18, 18 + r * 18, SK_NORMAL);
-    for (int k = 0; k < 4; k++) {
-        int s = container_add(c, &p->armor[3 - k], INV_PLAYER, 36 + (3 - k), 8, 8 + k * 18, SK_ARMOR);
-        c->slots[s].armor_type = 3 - k;
-    }
-    container_add_player_inventory(c, p, 8, 84);
-    container_add(c, &p->offhand, INV_PLAYER, 40, 77, 62, SK_OFFHAND);
-    c->owner = craft;
-    c->transfer = transfer_player_inventory;
-    c->changed = player_container_changed;
-    c->on_take = player_container_on_take;
-    c->can_merge_slot = player_container_can_merge;
 }
 
 /* ================================================================== drawing helpers */
@@ -702,6 +86,55 @@ void gui_draw_atlas_sprite(const char *name, int x, int y) {
 }
 
 void cs_draw_label(const char *s, int x, int y) { font_draw(s, (float)x, (float)y, 0x404040); }
+
+/* GuiInventory.drawEntityOnScreen for any living entity (mouse_x/y already relative as in the Java callers) */
+void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mouse_x, float mouse_y) {
+    render_mobs_init();
+    if (!e || !render_lookup(entity_type_name(e))) return;
+    RenderMgr saved = g_rm;
+    g_rm.world = e->world;
+    g_rm.view_entity = g->player ? &g->player->e : e;
+    g_rm.viewer = g->player;
+    g_rm.pointed = NULL;
+    g_rm.in_gui = 1;
+    g_rm.render_shadow = 0;
+    g_rm.overlay_active = 0;
+    g_rm.light[0] = g_rm.light[1] = g_rm.light[2] = 1.0f;
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glEnable(GL_COLOR_MATERIAL);
+    glPushMatrix();
+    glTranslatef((float)x, (float)y, 50.0f);
+    glScalef((float)-scale, (float)scale, (float)scale);
+    glRotatef(180.0f, 0.0f, 0.0f, 1.0f);
+    float f3 = e->renderYawOffset, f4 = e->rotationYaw, f5 = e->rotationPitch, f6 = e->prevRotationYawHead, f7 = e->rotationYawHead;
+    float pr = e->prevRenderYawOffset, py = e->prevRotationYaw, pp = e->prevRotationPitch;
+    glRotatef(135.0f, 0.0f, 1.0f, 0.0f);
+    rm_lighting(1);
+    glRotatef(-135.0f, 0.0f, 1.0f, 0.0f);
+    glRotatef(-((float)atan(mouse_y / 40.0f)) * 20.0f, 1.0f, 0.0f, 0.0f);
+    e->renderYawOffset = (float)atan(mouse_x / 40.0f) * 20.0f;
+    e->rotationYaw = (float)atan(mouse_x / 40.0f) * 40.0f;
+    e->rotationPitch = -((float)atan(mouse_y / 40.0f)) * 20.0f;
+    e->rotationYawHead = e->rotationYaw;
+    e->prevRotationYawHead = e->rotationYaw;
+    e->prevRenderYawOffset = e->renderYawOffset;
+    e->prevRotationYaw = e->rotationYaw;
+    e->prevRotationPitch = e->rotationPitch;
+    g_rm.player_view_y = 180.0f;
+    glEnable(GL_NORMALIZE);
+    rm_render_entity(e, 0.0, 0.0, 0.0, 0.0f, 1.0f, 0);
+    glDisable(GL_NORMALIZE);
+    e->renderYawOffset = f3; e->rotationYaw = f4; e->rotationPitch = f5; e->prevRotationYawHead = f6; e->rotationYawHead = f7;
+    e->prevRenderYawOffset = pr; e->prevRotationYaw = py; e->prevRotationPitch = pp;
+    glPopMatrix();
+    rm_lighting(0);
+    chunks_lightmap_texturing(0);   /* setActiveTexture(lightmapTexUnit), disableTexture2D: setBrightness turned it on */
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
+    g_rm = saved;
+}
 
 /* ================================================================== GuiContainer */
 ContainerScreen *container_screen_alloc(int kind) {
@@ -779,7 +212,7 @@ static void draw_slot(ContainerScreen *cs, Game *g, int i) {
     ItemStack *cursor = &g->player->cursor;
     if (cs->drag_splitting && split_contains(cs, i) && !stack_empty(cursor)) {
         if (cs->split_count == 1) return;
-        if (container_can_add_to_slot(&cs->c, i, cursor, 1) && can_drag_into(&cs->c, i)) {
+        if (container_can_add_to_slot(&cs->c, i, cursor, 1) && container_can_drag_into(&cs->c, i)) {
             st = *cursor;
             highlight = 1;
             container_compute_stack_size(cs->split_count, cs->drag_limit, &st, stack_empty(slot->st) ? 0 : slot->st->count);
@@ -882,7 +315,9 @@ void cs_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 void cs_default_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
     /* NetHandlerPlayServer.processClickWindow: a spectator's click is never applied; the server answers with
-     * sendAllContents, undoing the client's own slotClick. On the integrated server nothing changes at all. */
+     * sendAllContents, undoing the client's own slotClick. A game always has its connection (single player's is the
+     * loopback), so the !net_active() test here and the else below are reached only by the tests, which click in a
+     * screen with no connection at all (test_gui.c): there the click is the server's own, applied where it is made. */
     if (!net_active() && g->player && g->player->game_type == 3) return;
     ItemStack r = container_slot_click(&cs->c, slot, button, type);
     if (net_active()) net_send_click_window(0, slot, button, type, net_next_action_number(), &r);
@@ -963,7 +398,7 @@ void cs_mouse_drag(Screen *s, Game *g, int mx, int my, int button) {
     int slot = cs_slot_at(cs, mx, my);
     ItemStack *cursor = &g->player->cursor;
     if (cs->drag_splitting && slot >= 0 && !stack_empty(cursor) && (cursor->count > cs->split_count || cs->drag_limit == 2) &&
-        container_can_add_to_slot(&cs->c, slot, cursor, 1) && slot_is_valid(&cs->c, slot, cursor) && can_drag_into(&cs->c, slot) &&
+        container_can_add_to_slot(&cs->c, slot, cursor, 1) && slot_is_valid(&cs->c, slot, cursor) && container_can_drag_into(&cs->c, slot) &&
         !split_contains(cs, slot)) {
         cs->split_slots[cs->split_count++] = slot;
         update_drag_splitting(cs, g);
@@ -981,7 +416,7 @@ void cs_mouse_up(Screen *s, Game *g, int mx, int my, int button) {
     int n = slot >= 0 ? slot : -1;
     if (outside) n = -999;
     ItemStack *cursor = &g->player->cursor;
-    if (cs->double_click && slot >= 0 && button == 0 && can_merge_slot(&cs->c, slot)) {
+    if (cs->double_click && slot >= 0 && button == 0 && container_can_merge_slot(&cs->c, slot)) {
         if (shift_down()) {
             if (!stack_empty(&cs->shift_clicked)) {
                 for (int i = 0; i < cs->c.count; i++) {
@@ -1096,11 +531,11 @@ void cs_close(Screen *s, Game *g) {
 
 static void cs_wheel(Screen *s, Game *g, int delta) { (void)s; (void)g; (void)delta; }
 
-const ScreenClass CONTAINER_SCREEN_CLASS = {
-    "GuiContainer", cs_init, cs_draw, cs_tick, cs_key, cs_mouse_down, cs_mouse_up, cs_mouse_drag, cs_wheel, cs_close, 0, cs_closed};
+const ScreenClass CONTAINER_SCREEN_CLASS = {.name = "GuiContainer", .init = cs_init, .draw = cs_draw, .tick = cs_tick,
+    .key = cs_key, .mouse_down = cs_mouse_down, .mouse_up = cs_mouse_up, .mouse_drag = cs_mouse_drag,
+    .wheel = cs_wheel, .close = cs_close, .pauses_game = 0, .closed = cs_closed};
 
 /* ================================================================== GuiInventory (survival) */
-Screen *screen_creative_inventory(void);
 
 /* --- recipe book agent: GuiInventory's GuiRecipeBook (button id 10 at guiLeft + 104, height/2 - 22) --- */
 #define INV_TEXTURE "textures/gui/container/inventory.png"
@@ -1311,8 +746,6 @@ static const ModCreative *mod_creative(void) {
 }
 
 static int mod_tab_count(void) { return mod_creative()->tab_count; }
-
-Nbt *nbt_clone(const Nbt *t);   /* item.c */
 
 /* a mod's creative entry as a stack: its subtype and its tag */
 static ItemStack mod_entry_stack(const ModCreativeItem *e) {
@@ -1561,11 +994,7 @@ static void creative_detect_and_send(Game *g) {
     build_player_container(&tmp, p, &g_player_craft);
     for (int i = 0; i < tmp.count && i < 46; i++) {
         const ItemStack *st = tmp.slots[i].st;
-        const ItemStack *seen = &g_inv_seen[i];
-        int equal = stack_empty(st) ? stack_empty(seen)                               /* ItemStack.areItemStacksEqual */
-                  : !stack_empty(seen) && st->id == seen->id && st->count == seen->count && st->damage == seen->damage &&
-                    stack_tags_equal(st, seen);
-        if (equal) continue;
+        if (st_equal(st, &g_inv_seen[i])) continue;   /* ItemStack.areItemStacksEqual */
         stack_free(&g_inv_seen[i]);
         g_inv_seen[i] = stack_empty(st) ? stack_make(0, 0, 0) : stack_copy(st);
         creative_send_slot(g, &g_inv_seen[i], i);
@@ -2131,9 +1560,10 @@ static void creative_init(Screen *s, Game *g) {
     cs_init(s, g);
 }
 
-static const ScreenClass CREATIVE_SCREEN_CLASS = {
-    "GuiContainerCreative", creative_init, creative_draw, cs_tick, creative_key, creative_mouse_down, creative_mouse_up,
-    cs_mouse_drag, creative_wheel, cs_close, 0, cs_closed};
+static const ScreenClass CREATIVE_SCREEN_CLASS = {.name = "GuiContainerCreative", .init = creative_init,
+    .draw = creative_draw, .tick = cs_tick, .key = creative_key, .mouse_down = creative_mouse_down,
+    .mouse_up = creative_mouse_up, .mouse_drag = cs_mouse_drag, .wheel = creative_wheel, .close = cs_close,
+    .pauses_game = 0, .closed = cs_closed};
 
 Screen *screen_creative_inventory(void) {
     ContainerScreen *cs = container_screen_alloc(-2);

@@ -170,8 +170,8 @@ typedef struct ChatLine { char text[512]; int created_tick; int id; } ChatLine; 
 
 struct Game {
     int running;
-    char root[1024];            /* game directory root containing libraries/, assets/, 1.12.2/ */
-    char game_dir[1100];        /* <root>/1.12.2 */
+    char root[1024];            /* the data root: resources/, assets/, libraries/ (game_find_root, --root) */
+    char game_dir[1100];        /* the game directory: the current directory, or --gamedir */
     int display_width, display_height;
     int scale_factor, scaled_width, scaled_height;   /* ScaledResolution */
     int focused;

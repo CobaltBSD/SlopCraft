@@ -5,17 +5,16 @@
 #include "mods.h"   /* Forge's PlayerSleepInBedEvent / PlayerWakeUpEvent (mods agent) */
 #include "entity_internal.h"
 #include "server.h"
+#include "server_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
 ClientHooks g_client_hooks;
-int world_entity_count(World *w);
-Entity *world_entity_at(World *w, int i);
 
 static Player *as_player(Entity *e) { return e && e->kind == ENT_PLAYER ? e->player : NULL; }
 
 ItemStack *player_held_item(Entity *e, int hand) {
-    static __thread ItemStack none;
+    static SC_THREAD_LOCAL ItemStack none;
     Player *p = as_player(e);
     if (!p) { memset(&none, 0, sizeof none); return &none; }
     return hand ? &p->offhand : &p->main[p->current_item];
@@ -63,9 +62,11 @@ void player_open_sign_editor(Entity *e, int x, int y, int z) {
     if (p && g_client_hooks.open_sign_editor) g_client_hooks.open_sign_editor(g_client_hooks.ctx, p, x, y, z);
 }
 
-/* Entity.changeDimension. A player served by the integrated or dedicated server is moved by the server itself
- * (PlayerList.changePlayerDimension); the host of a LAN world and a pure single-player session fall through to
- * the client hook, which is dimension.c's game_change_dimension. */
+/* Entity.changeDimension. A player of a server world - single player's included, which is the integrated server's
+ * over the loopback - is queued for the server's own move (PlayerList.changePlayerDimension, server_players.c), and
+ * any other entity of a server world is copied into the other WorldServer (sv_entity_change_dimension). What is
+ * left is an entity of a WorldClient, whose dimension change is the server's to make: the client hook (game.c's
+ * hook_dimension) drops it, and the client waits for SPacketRespawn. */
 void entity_change_dimension(Entity *e, int dim) {
     pearl_before_change_dimension(e, dim);
     if (server_queue_dimension_change(e, dim)) return;
@@ -102,8 +103,6 @@ Entity *world_player_in_bed(World *w, int x, int y, int z) {
     return NULL;
 }
 
-int entity_is_entity_mob(const Entity *e);   /* entity.c */
-
 /* EntityPlayer.canUseCommandBlock: capabilities.isCreativeMode && canUseCommand(2, ""). In single player the owner
  * has permission level 2 exactly when cheats are allowed (PlayerList.canSendCommands). Remote worlds: the client does
  * not track the op level from SPacketEntityStatus 24..28 yet, so it is taken from allow_commands too. */
@@ -118,8 +117,6 @@ static int sleep_enemy(Entity *o, void *player) {
     if (entity_is_type(o, "zombie_pigman")) return entity_get_int(o, "pigman.anger", 0) > 0;
     return 1;
 }
-
-void player_spawn_shoulder_entities(Entity *player);        /* entity.c: EntityPlayer.spawnShoulderEntities */
 
 /* the bed's EnumFacing (BlockHorizontal.FACING) at x y z; vanilla reads it without checking the block, here a block
  * that is not a bed reads as south, the facing of a bed's default state */
@@ -136,8 +133,6 @@ static int bed_in_range(Entity *e, int x, int y, int z, Facing f) {
     int fx = x + FACE_DX[o], fz = z + FACE_DZ[o];
     return fabs(e->posX - fx) <= 3.0 && fabs(e->posY - y) <= 2.0 && fabs(e->posZ - fz) <= 3.0;
 }
-
-int player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event);
 
 /* EntityPlayer.trySleep (the server's; BlockBed.onBlockActivated returns early on a client) */
 int player_try_sleep(Entity *e, int x, int y, int z) { return player_try_sleep_ex(e, x, y, z, -1, 1); }
@@ -194,7 +189,6 @@ int player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_eve
 void player_wake_up_ex(Player *p, int immediately, int set_spawn) {
     mods_event_player_wake(&p->e, immediately, 1, set_spawn);
     int ox, oy, oz;
-    int bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);
     World *w = p->e.world;
     entity_set_size(&p->e, 0.6f, 1.8f);
     const Block *bed = block_by_name("bed");

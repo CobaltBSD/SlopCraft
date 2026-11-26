@@ -8,12 +8,14 @@
  * unlocks the "UltraFPS Settings" screen (reached from Video Settings) that sets each trade separately.
  *
  * What the mode may never change (DESIGN.md: "Compatibility/worldgen must still be identical"): saves are read and
- * written as vanilla writes them, the network protocol is untouched, servers stay fully playable, terrain generation
- * is bit-identical, and the simulation - the tick behaviour of blocks, redstone, mobs and items, on the integrated
- * server and on the client - is vanilla's. UltraFPS is a client-side and resource-side mode: every setting below
- * changes what is drawn, heard or kept in memory, never what the world does. RNG calls the client makes while
- * deciding what to draw (calculateParticleLevel's rolls, for instance) are kept in vanilla's order even where the
- * result is then thrown away, so a client-side random sequence never shifts under a setting.
+ * written as vanilla writes them, the network protocol is untouched, servers stay fully playable, and terrain
+ * generation is bit-identical. Most settings change only what is drawn, heard or kept in memory. Two change what
+ * the world does - DESIGN.md allows that under the mode ("everything else is fair game") - and they are opt-in (off
+ * by default) and act only on the integrated server, never on a server the client merely plays on: Far Mob AI (with
+ * its Far Mob Range) and Turbo Redstone (ultra_sim_* below). With them off the simulation is vanilla's.
+ * RNG calls the client makes while deciding what to draw (calculateParticleLevel's rolls, for instance) are kept in
+ * vanilla's order even where the result is then thrown away, so a client-side random sequence never shifts under a
+ * setting.
  *
  * The Forge layer does not run under UltraFPS (DESIGN.md: "compatible with the LuaJIT mod loader, but not the Forge
  * layer"): the game says so in the log and on the Mods screen and loads no .jar mod. Lua mods load as always.
@@ -49,9 +51,17 @@ typedef struct UltraSettings {
     /* resolution and memory */
     int texture_scale;       /* block atlas resolution: 0 full, 1 half, 2 quarter, 3 eighth (needs a reload) */
     int atlas_limit;         /* largest atlas side in pixels: 0 = what the driver allows, else 1024..8192 */
-    int mesh_copies;         /* 1 = keep the CPU copy of every opaque section mesh after upload (vanilla-like);
-                                0 = drop it when the GL can rebuild a region buffer without it */
+    int mesh_copies;         /* 1 = keep the CPU copy of every opaque section mesh after upload; 0 = drop it when
+                                the GL can rebuild a region buffer without it (vanilla keeps none; normal mode drops) */
     int sound_cache_mb;      /* decoded sound kept in memory, MB: 0 = unlimited (vanilla) */
+    /* drawing, continued */
+    int model_batch;         /* 1 = an entity model's parts transformed on the CPU and drawn as one array per model
+                                render; 0 = vanilla's display list and matrix calls per part */
+    int clouds;              /* 0 = Video Settings' Clouds, 1 = at most fast (flat), 2 = none */
+    /* the simulation: the integrated server only (see "The simulation" above) */
+    int mob_ai_rate;         /* a far mob's AI runs every Nth tick: 1 (vanilla) .. 4 */
+    int mob_ai_distance;     /* blocks from every player beyond which a mob is "far": 16..128 */
+    int turbo_wire;          /* 1 = redstone wire power recomputed per wire network instead of per wire */
 } UltraSettings;
 
 extern UltraSettings g_ultra;
@@ -107,6 +117,17 @@ int    ultra_entity_lod_far(double dist_sq);           /* beyond the entity deta
  * and whether the window has the focus */
 int    ultra_frame_cap(int vanilla_cap, int menu, int focused);
 int    ultra_render_scale(void);                       /* percent; 100 when off */
+int    ultra_model_batch(void);                        /* entity model parts batched (model_entity.c) */
+int    ultra_clouds(int vanilla_clouds);               /* GameSettings.clouds as drawn: 0 off, 1 fast, 2 fancy */
+
+/* The simulation settings. These change what the world does, so they act only on the integrated server of a client
+ * started with --ultrafps: the dedicated server never sets g_ultrafps (its main() has no such flag), and every hook
+ * also requires a World that is not a client's copy (World.is_remote 0), so a client playing on any other server -
+ * a dedicated one, a LAN world hosted elsewhere, a Realm - changes nothing there or in its own copy of that world.
+ * They are read by the server's thread at each use; a change on the settings screen applies from the next use. */
+int    ultra_sim_mob_ai_rate(void);                    /* 1 when off */
+double ultra_sim_mob_ai_distance_sq(void);
+int    ultra_sim_turbo_wire(void);
 
 /* the Forge layer's line on the Mods screen and in the log when --ultrafps stopped it */
 const char *ultra_forge_refusal(void);

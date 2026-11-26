@@ -5,9 +5,9 @@
  *
  * As the JRE's HttpsURLConnection does, it verifies the server: the certificate chain against the trust anchors and
  * the host name against the certificate (HostnameChecker, with SNI sent), offering TLS up to 1.2 as Java 8 does.
- * The trust anchors are the JRE's own when a JRE is on the machine: the trusted-certificate entries of its
+ * The trust anchors are the JRE's own when a Java 8 is on the machine: the trusted-certificate entries of its
  * lib/security/cacerts keystore (JKS, read without the password, which is how the default TrustManager reads it),
- * from $JAVA_HOME or the JDK/JRE under <root>/tools that the Forge layer runs on. Without one, the operating
+ * from $JAVA_HOME or the Java 8 JDK/JRE under <root>/tools that the Forge layer runs on. Without one, the operating
  * system's roots stand in (the Windows ROOT store, or the library's default CA paths elsewhere). A failure is the
  * SSLHandshakeException the download then logs. */
 #ifdef _WIN32
@@ -89,11 +89,15 @@ done:
     return added;
 }
 
+/* a Java 8 home's trust anchors; a home with the lib/modules image of Java 9 and newer is not one, and is passed over
+ * as the Forge layer passes it over (src/forge/forge_jvm.c): Java 8 is the only Java supported */
 static int try_cacerts(SSL_CTX *ctx, const char *home) {
     char path[1400];
+    snprintf(path, sizeof path, "%s/lib/modules", home);
+    if (file_exists(path)) return 0;
     snprintf(path, sizeof path, "%s/jre/lib/security/cacerts", home);   /* a Java 8 JDK */
     int n = load_jks(ctx, path);
-    if (!n) { snprintf(path, sizeof path, "%s/lib/security/cacerts", home); n = load_jks(ctx, path); }   /* a JRE, Java 9+ */
+    if (!n) { snprintf(path, sizeof path, "%s/lib/security/cacerts", home); n = load_jks(ctx, path); }   /* a Java 8 JRE */
     if (n) log_info("https: %d trusted certificates from %s", n, path);
     return n;
 }
@@ -146,12 +150,14 @@ static void load_windows_roots(SSL_CTX *ctx) {
     if (!store) return;
     X509_STORE *xs = SSL_CTX_get_cert_store(ctx);
     PCCERT_CONTEXT c = NULL;
+    int n = 0;
     while ((c = CertEnumCertificatesInStore(store, c)) != NULL) {
         const unsigned char *p = c->pbCertEncoded;
         X509 *x = d2i_X509(NULL, &p, (long)c->cbCertEncoded);
-        if (x) { X509_STORE_add_cert(xs, x); X509_free(x); }
+        if (x) { if (X509_STORE_add_cert(xs, x)) n++; X509_free(x); }
     }
     CertCloseStore(store, 0);
+    log_info("https: no Java cacerts found; %d trusted certificates from the Windows root store", n);
 }
 #endif
 
@@ -168,6 +174,7 @@ static SSL_CTX *ctx_get(void) {
         load_windows_roots(ctx);
 #else
         SSL_CTX_set_default_verify_paths(ctx);
+        log_info("https: no Java cacerts found; trusting the system's default certificate paths");
 #endif
     }
     g_ctx = ctx;
@@ -225,4 +232,4 @@ static void tls_close(void *t) {
 static const NetTlsOps TLS_OPS = {tls_open, tls_read, tls_write, tls_close};
 
 /* registered before main: the object being linked in is what makes https:// available */
-__attribute__((constructor)) static void net_tls_register(void) { g_http_tls = &TLS_OPS; }
+SC_CONSTRUCTOR static void net_tls_register(void) { g_http_tls = &TLS_OPS; }

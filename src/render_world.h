@@ -36,8 +36,13 @@ void    rw_set_view_entity(int id);
 void    rw_spectate(Player *p, Entity *target);
 void    rw_spectate_tick(Player *p);
 int     rw_spectate_click(Player *p, Entity *target);
-int     rw_view_entity_id(void);
 Entity *rw_view_entity(Player *p);
+/* render_portal.c's: the camera of a portal's view (a copy of the view entity rw_view_entity answers while it is set),
+ * the matrices that view replaces rw_setup_camera's with, and the roll of a gravity region - and the eye height, which
+ * upside down is the height of the feet above the head (NULL without portals) */
+extern Entity *g_rw_view_proxy;
+extern void  (*g_rw_camera_override)(void);
+extern float (*g_rw_roll_hook)(Player *p, float partial, float *eye);
 void    rw_view_pos(Player *p, float partial, double *x, double *y, double *z);   /* interpolated lastTickPos */
 float   rw_camera_eye_height(Player *p, float partial);   /* the -eye rw_setup_camera applies (getPositionEyes) */
 /* render_post.c: ShaderGroup for EntityRenderer.loadEntityShader (creeper / spider / enderman views, computed on the
@@ -50,13 +55,16 @@ void post_stop_shader(void);                       /* EntityRenderer.stopUseShad
 const char *post_shader_name(void);                /* the group's location, NULL with none */
 int  post_active(void);
 void post_apply(int width, int height, float partial);   /* ShaderGroup.render */
-void render_entity_outline_overlay(int width, int height);   /* render_mobs.c: renderEntityOutlineFramebuffer */
 /* GuiBossOverlay flags (1 darken sky, 2 end-boss music, 4 create fog) of the bars shown, set once per tick */
 void rw_set_boss_flags(int flags);
 /* DebugRenderer: F3+G (toggle returns the new state) and the per-frame draw after the selection box */
 int  rw_toggle_chunk_borders(void);
 int  rw_reduced_debug(World *w);                     /* Minecraft.isReducedDebug */
 void rw_render_debug(World *w, Player *p, float partial);
+/* DebugRenderer's six developer views (SC_DEBUG_RENDER / --debug-render: "pathfinding,water,heightmap,collision,
+ * neighbors,solidface" or "all"); also installs the MC|DebugPath / MC|DebugNeighborsUpdate hooks, so call it once at
+ * start-up whatever the spec (NULL: none on) */
+void rw_debug_render_init(const char *spec);
 /* EntityRenderer.displayItemActivation / renderItemActivation (the totem pop-up; rw_tick counts it down) */
 void rw_display_item_activation(const ItemStack *st);
 void rw_totem_activation(Entity *e);                  /* handleEntityStatus 35: only for the local player */

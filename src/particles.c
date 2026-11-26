@@ -19,6 +19,8 @@
 #include "audio.h"
 #include "util.h"
 #include "ultrafps.h"   /* UltraFPS: particle distance, particle limit, pool trimming */
+#include "render_mobs.h"
+#include "entity_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -101,8 +103,6 @@ typedef struct {
     struct { int type, trail, flicker, ncol, nfade; int col[FW_MAX_COL], fade[FW_MAX_COL]; } ex[FW_MAX_EXPL];
 } FwRocket;
 static FwRocket fw_rockets[32];
-
-float liquid_height_percent(int level);   /* blocks_liquids.c */
 
 /* ParticleManager.fxLayers: every live particle in one array in insertion order; the layer and depth list a particle
  * belongs to (list_of) decide the draw passes and the 16384-per-list cap. New particles wait in the queue
@@ -1371,7 +1371,9 @@ void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime) {
 
 void particles_tick(World *w) {
     thread_guard_client_only("particles_tick");
-    if (getenv("SC_PARTICLE_DEMO")) demo_spawn(w);
+    static int demo = -1;
+    if (demo < 0) demo = getenv("SC_PARTICLE_DEMO") != NULL;
+    if (demo) demo_spawn(w);
     /* ParticleManager.updateEffects: tick the lists layer by layer (depth-mask-off list first) in insertion order;
      * particles spawned meanwhile (lava smoke, huge-explosion children, drip splashes, everything the world and entity
      * ticks spawned since the last call) wait in the queue */
@@ -1560,10 +1562,7 @@ static void emit_quad(const Particle *p, const Billboard *bb, float px, float py
 }
 
 /* ---- FX layer 3 (renderLitParticles): each class binds its own texture and sets its own state */
-float world_light_brightness(World *w, int x, int y, int z);   /* World.getLightBrightness */
 /* ParticleItemPickup / ParticleMobAppearance draw an entity through the RenderManager (render_entities.c) */
-void rm_lighting_off(void);
-
 static void render_lit(World *w, const Particle *p, const Billboard *bb, double cx, double cy, double cz, float partial,
                        Entity *view) {
     switch (p->kind) {

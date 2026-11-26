@@ -320,6 +320,15 @@ static void test_commands(void) {
     CHECK("/fill 10 4 10 12 6 12 stone", !strcmp(run("fill 10 4 10 12 6 12 stone"), "27 blocks filled") && commands_last_stat(1) == 27, "%s", last());
     CHECK("/fill hollow counts only the shell", !strcmp(run("fill 10 4 10 12 6 12 glass 0 hollow"), "26 blocks filled") && world_is_air(w, 11, 5, 11), "%s", last());
     CHECK("/fill replace filter", !strcmp(run("fill 10 4 10 12 6 12 dirt 0 replace glass"), "26 blocks filled"), "%s", last());
+    /* CommandFill converts the replace predicate inside its loop, at the first block of the replaced kind: an area
+     * without one never reads it ("No blocks filled"), one with one fails on it */
+    run("fill 36 4 36 38 4 36 stone");
+    CHECK("/fill replace: a bad predicate is not read without a block to test",
+          !strcmp(run("fill 36 4 36 38 4 36 dirt 0 replace glass nope=1"), RED "No blocks filled"), "%s", last());
+    run("setblock 38 4 36 glass");
+    CHECK("/fill replace: a bad predicate fails at the first block of that kind",
+          strstr(run("fill 36 4 36 38 4 36 dirt 0 replace glass nope=1"), "nope=1") && BS_ID(world_get_state(w, 38, 4, 36)) == 20,
+          "%s", last());
     CHECK("/fill outline on unchanged shell -> failed", !strcmp(run("fill 10 4 10 12 6 12 dirt 0 outline"), RED "No blocks filled"), "%s", last());
     CHECK("/fill too big", !strcmp(run("fill 0 4 0 40 40 40 stone"), RED "Too many blocks in the specified area (62197 > 32768)"), "%s", last());
     CHECK("/testforblock", !strcmp(run("testforblock 10 4 10 dirt"), "Successfully found the block at 10, 4, 10"), "%s", last());
@@ -340,6 +349,42 @@ static void test_commands(void) {
     CHECK("/testforblocks different", !strcmp(run("testforblocks 10 4 10 12 6 12 20 4 20"), RED "Source and destination are not identical"), "%s", last());
     CHECK("/clone overlap", !strcmp(run("clone 10 4 10 12 6 12 11 4 11"), RED "Source and destination can not overlap"), "%s", last());
     CHECK("/clone masked move", !strcmp(run("clone 10 4 10 12 6 12 30 4 30 masked move"), "26 blocks cloned") && world_is_air(w, 10, 4, 10) && BS_ID(world_get_state(w, 30, 4, 30)) == 3, "%s", last());
+    {
+        /* CommandClone copies the source box's pending ticks through WorldServer.getPendingBlockUpdates, whose own
+         * test leaves out x >= maxX and z >= maxZ: a tick on the box's last x (or z) column stays behind */
+        run("fill 40 4 40 42 4 42 stone");
+        world_schedule_update(w, 41, 4, 41, block_by_id(1), 30, 0);
+        world_schedule_update(w, 42, 4, 41, block_by_id(1), 30, 0);
+        world_schedule_update(w, 41, 4, 42, block_by_id(1), 30, 0);
+        run("clone 40 4 40 42 4 42 50 4 50");
+        int inner = 0, edge_x = 0, edge_z = 0;
+        for (int i = 0; i < w->tick_count; i++) {
+            const ScheduledTick *t = &w->ticks[i];
+            if (t->y != 4) continue;
+            if (t->x == 51 && t->z == 51) inner++;
+            if (t->x == 52 && t->z == 51) edge_x++;
+            if (t->x == 51 && t->z == 52) edge_z++;
+        }
+        CHECK("/clone copies pending ticks, but not the max-x / max-z column's", inner == 1 && edge_x == 0 && edge_z == 0,
+              "%d %d %d", inner, edge_x, edge_z);
+        /* and schedules them again in the list's order: pendingTickListEntriesTreeSet's (NextTickListEntry.compareTo:
+         * time, priority, tickEntryID), not the order they were scheduled in - the copies' new tickEntryIDs follow it */
+        run("fill 44 4 44 46 4 46 stone");
+        world_schedule_update(w, 44, 4, 44, block_by_id(1), 30, 0);    /* A: last in TreeSet order */
+        world_schedule_update(w, 45, 4, 44, block_by_id(1), 10, 0);    /* B: second */
+        world_schedule_update(w, 44, 4, 45, block_by_id(1), 10, -1);   /* C: first (same time, lower priority) */
+        run("clone 44 4 44 46 4 46 56 4 56");
+        int64_t oa = -1, ob = -1, oc = -1;
+        for (int i = 0; i < w->tick_count; i++) {
+            const ScheduledTick *t = &w->ticks[i];
+            if (t->y != 4) continue;
+            if (t->x == 56 && t->z == 56) oa = t->order;
+            if (t->x == 57 && t->z == 56) ob = t->order;
+            if (t->x == 56 && t->z == 57) oc = t->order;
+        }
+        CHECK("/clone re-schedules the pending ticks in TreeSet order", oa >= 0 && ob >= 0 && oc >= 0 && oc < ob && ob < oa,
+              "C %lld B %lld A %lld", (long long)oc, (long long)ob, (long long)oa);
+    }
     run("setblock 0 4 5 chest");
     CHECK("/blockdata on a chest", strstr(run("blockdata 0 4 5 {CustomName:\"Box\"}"), "Block data updated to: {") == last() && strstr(last(), "CustomName:\"Box\""), "%s", last());
     CHECK("/blockdata unchanged", strstr(run("blockdata 0 4 5 {CustomName:\"Box\"}"), RED "The data tag did not change: {") == last(), "%s", last());
@@ -437,8 +482,14 @@ static void test_commands(void) {
     n = sel("@e[tag=moo]", o);
     CHECK("entitydata kept UUID and tag, new name", n == 1 && o[0]->custom_name && !strcmp(o[0]->custom_name, "Daisy") && cow && o[0]->uuid_most == cow->uuid_most, "n=%d", n);
     CHECK("entitydata reads into the same entity (readFromNBT: same runtime id)", n == 1 && o[0] == cow && !cow->isDead, "");
+    /* CommandEntityData merges the tag as given: setUniqueId(old) touches only the field, readFromNBT(merged) then
+     * takes the tag's UUIDMost / UUIDLeast (1.12's way of giving an entity a chosen UUID) */
+    int64_t was_most = cow ? cow->uuid_most : 0, was_least = cow ? cow->uuid_least : 0;
     run("entitydata @e[tag=moo] {UUIDMost:5L,UUIDLeast:7L,Silent:1b}");
-    CHECK("entitydata cannot change the UUID", cow->uuid_most != 5 && cow->silent, "");
+    CHECK("entitydata changes the UUID as vanilla's readFromNBT does", cow && cow->uuid_most == 5 && cow->uuid_least == 7 && cow->silent, "");
+    CHECK("entitydata with only the UUID is a change, not \"did not change\"",
+          strstr(run("entitydata @e[tag=moo] {UUIDMost:8L,UUIDLeast:9L}"), "Entity data updated to: {") == last(), "%s", last());
+    if (cow) { cow->uuid_most = was_most; cow->uuid_least = was_least; }
     CHECK("/entitydata on the player", !strcmp(run("entitydata @p {a:1}"), RED "Player is a player and cannot be changed"), "%s", last());
     G->chat_count = 0;
     CHECK("/kill @e[type=zombie] (two invocations)", commands_execute(G, "kill @e[type=zombie]") && commands_last_success() == 2 && !strcmp(last(), "Killed Bob"), "%s", last());
@@ -699,6 +750,13 @@ static void test_scoreboard(void) {
           RED "Usage: Valid values for option collisionrule are: always, pushOwnTeam, never and pushOtherTeams"), "%s", last());
     CHECK("teams option nametagVisibility", !strcmp(run("scoreboard teams option red nametagVisibility hideForOwnTeam"), "Set option nametagvisibility for team red to hideForOwnTeam") && sb_team("red")->nametag == SB_HIDE_OWN, "%s", last());
     CHECK("teams option unknown team", !strcmp(run("scoreboard teams option nope color red"), RED "No team was found by the name 'nope'"), "%s", last());
+    /* CommandKill and CommandEntityData name the entity by getDisplayName: the team's prefix and suffix around it */
+    CHECK("/entitydata on a player names it by its display name",
+          !strcmp(run("entitydata @p {a:1}"), RED "\xC2\xA7" "cPlayer\xC2\xA7r\xC2\xA7r is a player and cannot be changed"), "%s", last());
+    run("summon armor_stand ~ ~ ~ {CustomName:\"Bess\"}");
+    CHECK("teams join an armor stand", strstr(run("scoreboard teams join red @e[type=armor_stand,name=Bess]"), "Added 1") == last(), "%s", last());
+    CHECK("/kill names the entity by its display name",
+          !strcmp(run("kill @e[type=armor_stand,name=Bess]"), "Killed \xC2\xA7" "cBess\xC2\xA7r\xC2\xA7r"), "%s", last());
 
     /* selectors with teams and scores */
     CHECK("@a[team=red]", commands_match_entities(G, NULL, "@a[team=red]", o, 64) == 1, "");

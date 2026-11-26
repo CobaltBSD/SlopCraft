@@ -1,4 +1,9 @@
-/* blocks_internal.h - helpers shared by the blocks_*.c family files. Not used outside block code. */
+/* blocks_internal.h - what the block families (block.c, blocks_*.c, block_patterns.c, treegen.c) share: the vanilla
+ * block ids, the families' entry points and helpers, the class stubs. It is not private to them: entity_internal.h
+ * includes it (so the whole entity system and the server files see it), and so do the renderer's block, tile and
+ * colour code, world.c, the item and container code (crafting.c, dispense.c, enchant.c, item_use.c, player.c,
+ * tileentity.c, gui.c, gui_sign.c), dimension.c, explosion.c, glue.c, game.c and the mod front ends (mods.c,
+ * mod_lua.c) - for the ids and the families' entry points. */
 #ifndef SC_BLOCKS_INTERNAL_H
 #define SC_BLOCKS_INTERNAL_H
 
@@ -12,15 +17,32 @@
 
 /* Graphics level (Minecraft.gameSettings.fancyGraphics), toggles leaves opacity. */
 extern int g_leaves_fancy;
+/* The far ring's reduced detail (render_chunks.c, a mod's sc.view.set_far_detail): a section past 32 chunks meshed on a
+ * batcher thread that has t_leaves_lite set sees leaves as fast graphics does - opaque, no faces between two of them.
+ * g_leaves_lite_any is set once such a build may run, so that every other leaves question costs one load more. */
+extern int g_leaves_lite_any;
+extern SC_THREAD_LOCAL int t_leaves_lite;
+static inline int leaves_fancy_now(void) { return g_leaves_fancy && !(g_leaves_lite_any && t_leaves_lite); }
 
-/* Vanilla builder-style setters (Block.setHardness etc.) */
-void block_set_hardness(Block *b, float h);
-void block_set_resistance(Block *b, float r);
-void block_set_light_level(Block *b, float f);
+/* Block.setBlockUnbreakable (block_set_hardness and the other builder-style setters: block.h) */
 #define B_UNBREAKABLE(b) (block_set_hardness((b), -1.0f), (b)->flags |= BF_UNBREAKABLE)
 
-/* Unused-parameter silencer for class function stubs. */
-#define UNUSED(...) (void)(sizeof((void)0, __VA_ARGS__))
+/* Unused-parameter silencer for class function stubs: the arguments are named in an operand of sizeof, which is
+ * never evaluated (so sc_unused_args is declared and never defined), and not in a comma expression, which gcc's
+ * -Wunused-value reports once per argument. */
+int sc_unused_args(int n, ...);
+#define UNUSED(...) ((void)sizeof(sc_unused_args(0, __VA_ARGS__)))
+
+/* The class stubs several families' tables point at (block.c): an int method that answers 0 / 1, render type
+ * INVISIBLE, no collision box (Block.NULL_AABB), FaceShape UNDEFINED, no model, no item dropped (-1), no quantity. */
+int        blk_ret_false(const Block *b, BState s);
+int        blk_ret_true(const Block *b, BState s);
+RenderType blk_render_invisible(const Block *b, BState s);
+int        blk_no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out);
+FaceShape  blk_shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing side);
+int        blk_no_model(const Block *b, BState s, char *file, int flen, char *variant, int vlen);
+int        blk_no_item(const Block *b, BState s, JRandom *r, int fortune);
+int        blk_zero_quantity(const Block *b, BState s, int fortune, JRandom *r);
 
 /* Horizontal facing <-> PROP_HFACING index */
 static inline Facing hf_to_face(int idx) { return (Facing)(idx + 2); }
@@ -85,7 +107,10 @@ void block_falling_on_broken(World *w, int x, int y, int z, BState falling);
 
 /* Exported by blocks_liquids.c */
 int    block_portal_try_create(World *w, int x, int y, int z);
-float  liquid_height_percent(int level);
+/* BlockPortal.createPatternHelper: the BlockPattern.PatternHelper of the portal the block at (x, y, z) belongs to -
+ * getForwards (horizontal), getFrontTopLeft, getWidth, getHeight (depth and up are always 1 and UP) */
+typedef struct { Facing forwards; int top_left_x, top_left_y, top_left_z; int width, height; } PortalPattern;
+void   block_portal_pattern(World *w, int x, int y, int z, PortalPattern *out);
 Vec3d  liquid_flow_vector(World *w, int x, int y, int z, BState s);
 float  liquid_block_height(World *w, int x, int y, int z, const Material *m);
 double liquid_flow_direction(World *w, int x, int y, int z, const Material *m);

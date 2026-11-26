@@ -1,6 +1,6 @@
 /* test_deflate.c - compress.c's DEFLATE encoder against java.util.zip.Deflater (zlib 1.2.8 at level 6).
  *
- * Oracle: the test worlds in build/testgame/saves (NEVER 1.12.2/saves), which tools/testworlds.sh makes and
+ * Oracle: the test worlds in build/testgame/saves (NEVER the user's own saves), which tests/testworlds.sh makes and
  * tests/testworlds.h declares. In practice the oracle is the halloween copy: it is the one test world whose
  * region files a real vanilla client wrote, and that is exactly why it is a copy and not generated. Every chunk in every region file
  * (region/, DIM-1/region/, DIM1/region/: RegionFile, compression type 2 = DeflaterOutputStream, zlib wrapper) and
@@ -469,7 +469,7 @@ int main(int argc, char **argv) {
     pct("streams inflated identically by libdeflate and zlib:", S.inflate_same, S.inflate_checked);
     CHECK(S.inflate_same == S.inflate_checked, "%d streams inflate differently", S.inflate_checked - S.inflate_same);
 #endif
-    CHECK(world || S.zlib_total > 0, "no region chunks found under %s - run  sh tools/testworlds.sh", saves);
+    CHECK(world || S.zlib_total > 0, "no region chunks found under %s - run  sh tests/testworlds.sh", saves);
     CHECK(S.zlib_mismatch == 0, "%d vanilla region chunks differ", S.zlib_mismatch);
     CHECK(S.dat_mismatch == 0, "%d vanilla .dat files differ", S.dat_mismatch);
     printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_DEFLATE FAILED" : "TEST_DEFLATE PASSED");

@@ -8,8 +8,10 @@
  *
  * The player list is the tab list (NetHandlerPlayClient.getPlayerInfoMap) without spectators, sorted by UUID; in
  * single player that list only holds the local player, who is a spectator, so the category is empty and drawn
- * disabled exactly like vanilla. Teams come from the scoreboard (net.h; single player has none). Picking a player
- * sends CPacketSpectate. Input reaches this file through the game.c hooks listed in gui.h. */
+ * disabled exactly like vanilla. Teams come from the client scoreboard (net.h). Picking a player sends
+ * CPacketSpectate. Single player runs over the loopback like any server; with no connection at all (a test's
+ * in-process world) the list is the local player alone and there are no teams. Input reaches this file through the
+ * game.c hooks listed in gui.h. */
 #include "gui.h"
 #include "net.h"
 #include "skins.h"   /* rendering (rnd) */
@@ -87,7 +89,7 @@ static int collect_players(SpecPlayer *out, int max) {
             n++;
         }
     } else if (g_game.player && g_game.player->game_type != 3 && n < max) {
-        /* the integrated server's tab list holds only the local player */
+        /* no connection (a test's in-process world): the tab list would hold only the local player */
         const Entity *e = &g_game.player->e;
         snprintf(out[n].name, sizeof out[n].name, "%s", g_net.username[0] ? g_net.username : "Player");
         for (int k = 0; k < 8; k++) {
@@ -103,7 +105,7 @@ static int collect_players(SpecPlayer *out, int max) {
 /* TeleportToTeam: one TeamSelectionObject per scoreboard team, members that have a tab list entry */
 static void collect_teams(void) {
     S.team_count = 0;
-    if (!net_active()) return;   /* the single player scoreboard has no teams (no client scoreboard model) */
+    if (!net_active()) return;   /* no connection, no client scoreboard (a test's in-process world) */
     for (int t = 0; t < g_net.team_cap && S.team_count < NET_MAX_TEAMS; t++) {
         const NetTeam *nt = &g_net.teams[t];
         if (!nt->used) continue;
@@ -235,9 +237,8 @@ static void obj_select(SpecObj o) {
         break;
     }
     case SO_PLAYER:
-        /* PlayerMenuObject.selectItem: CPacketSpectate(uuid). The integrated server teleports the spectator to that
-         * player; the only single player entry would be the local player, who is never listed (spectator). */
-        if (net_active()) net_send_spectate(S.view_players[o.index].uuid);
+        /* PlayerMenuObject.selectItem: CPacketSpectate(uuid); the server teleports the spectator to that player */
+        net_send_spectate(S.view_players[o.index].uuid);
         break;
     default: break;
     }

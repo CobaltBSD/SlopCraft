@@ -26,11 +26,21 @@
 #	build/		the cmake build trees, each with its configure.log and build.log
 #	gnupg/		a keyring of this script's own, holding the three upstream signing keys and nothing else
 #	mesa/		only when "mesa" was asked for: include/ lib/ bin/ - prebuilt, see below
+#	<triple>/	include/ lib/ build/ for another target than x86_64, e.g. aarch64-w64-windows-gnu/ (below)
+#
+# ANOTHER ARCHITECTURE. CC names the compiler, as it does for the client - "make deps CC=aarch64-w64-mingw32-clang"
+# builds every library for Windows on arm64 with the bundled toolchain's arm64 compiler. The x86_64 libraries live
+# directly in include/ and lib/, where they always have; any other target's go to a directory named by the
+# compiler's triple (cc -dumpmachine), which tools/gen/frontend.sh points that compiler's build at. src/ is shared:
+# the tarballs are the same, and the three libraries built inside their own source tree (zlib, libpng, LuaJIT) are
+# unpacked afresh under <triple>/build for another target, so no object file is ever shared between two. Nothing is
+# run that the target cannot run here: libpng's pngtest and LuaJIT's self-check are skipped for a cross build, and
+# LuaJIT's build-time generators (minilua, buildvm) are compiled for this machine with the plain clang.
 #
 # Static libraries on purpose: build/slopcraft.exe then carries this code inside it and imports nothing but the
 # Windows system DLLs, so the executable runs on a machine with no zlib1.dll, no libpng16-16.dll and no MinGW
-# runtime beside it. libssl.a and libtls.a fall out of the LibreSSL build and are installed with it; the client
-# links only libcrypto.
+# runtime beside it. libtls.a falls out of the LibreSSL build and is installed with it, unused; the client links
+# libcrypto (the RSA half of the login, src/net_crypto.c) and libssl (the https:// client, src/tls/net_tls.c).
 #
 # Usage, from the top of the tree:
 #
@@ -91,10 +101,10 @@ MESA=$DEPS/mesa
 
 if [ "$1" = clean ]; then
 	# etc/ and share/ are LibreSSL's doing: its install target also lays down a CA bundle, two sample .cnf
-	# files and its manual pages. Nothing here uses them - the client links libcrypto and reads no config -
+	# files and its manual pages. Nothing here uses them - the client links libcrypto and libssl, reads no config -
 	# but they are part of what this script created, so they go too.
 	say "removing $SRC $BLD $INC $LIB $KEYRING $MESA $DEPS/etc $DEPS/share"
-	rm -rf "$SRC" "$BLD" "$INC" "$LIB" "$KEYRING" "$MESA" "$DEPS/etc" "$DEPS/share"
+	rm -rf "$SRC" "$BLD" "$INC" "$LIB" "$KEYRING" "$MESA" "$DEPS/etc" "$DEPS/share" "$DEPS"/*-w64-*
 	rm -f "$DEPS"/.built-*
 	exit 0
 fi
@@ -138,7 +148,9 @@ done
 # None of it is needed to fetch Mesa, which compiles nothing, so "fetch.sh mesa" on a machine with no compiler
 # and no cmake is a perfectly good thing to do and is not failed here.
 
+want_cc=${CC:-}
 CC=; AR=; RANLIB=
+triple=; sub=
 if [ -n "$need_cc" ]; then
 	toolchain=`CDPATH= cd -- "$ROOT/tools/llvm-mingw-20260908-ucrt-x86_64/bin" 2>/dev/null && pwd -P` || toolchain=
 	if [ -n "$toolchain" ]; then
@@ -147,7 +159,12 @@ if [ -n "$need_cc" ]; then
 		say "compiler: bundled llvm-mingw at $toolchain"
 	fi
 
-	CC=${CC:-}
+	# CC from the environment ("make deps" passes the Makefile's), when it is there; the Makefile's default cc
+	# falls back to clang and gcc like no CC at all, but a compiler named on purpose that is not there is an error
+	# rather than a silent x86_64 build
+	if [ -n "$want_cc" ] && command -v "$want_cc" >/dev/null 2>&1; then CC=$want_cc
+	elif [ -n "$want_cc" ] && [ "$want_cc" != cc ]; then die "CC=$want_cc is not on PATH"
+	fi
 	if [ -z "$CC" ] && command -v clang >/dev/null 2>&1; then CC=clang; fi
 	if [ -z "$CC" ] && command -v gcc >/dev/null 2>&1; then CC=gcc; fi
 	[ -n "$CC" ] || die "no clang or gcc on PATH. Unpack the bundled toolchain into tools/ or install one."
@@ -162,9 +179,26 @@ if [ -n "$need_cc" ]; then
 	for t in curl tar cmake make; do
 		command -v $t >/dev/null 2>&1 || die "$t is not on PATH, and is needed to build the dependencies"
 	done
+
+	# The target: x86_64 into tools/deps itself, anything else into tools/deps/<triple> (see the header)
+	triple=`"$CC" -dumpmachine 2>/dev/null` || triple=
+	case $triple in
+	x86_64-*|'') ;;
+	*)	sub=$triple
+		INC=$DEPS/$sub/include; LIB=$DEPS/$sub/lib; BLD=$DEPS/$sub/build
+		say "target: $triple, into tools/deps/$sub" ;;
+	esac
+	cpu=`echo "${triple:-x86_64}" | sed 's/-.*//'`
+	# LuaJIT's generators run here, so for another target they are built with this machine's own compiler
+	host_cc=$CC
+	if [ -n "$sub" ]; then
+		host_cc=
+		for h in clang gcc; do command -v $h >/dev/null 2>&1 && { host_cc=$h; break; }; done
+	fi
 else
 	command -v curl >/dev/null 2>&1 || die "curl is not on PATH, and is needed to download anything"
 fi
+OUTD=$DEPS${sub:+/$sub}
 
 # sha256sum is the GNU/Git-Bash name; shasum and openssl are the fallbacks elsewhere.
 sha256_of() {
@@ -284,6 +318,12 @@ obtain() {   # obtain <name>   -> sets $tarball and $tree, verified and unpacked
 
 	[ -d "$tree" ] || { say "$name: unpacking"; ( cd "$SRC" && tar xzf "$tarball" ); }
 	[ -d "$tree" ] || die "$name: $tarball did not unpack to $tree"
+	if [ -n "$sub" ]; then
+		# another target builds in a fresh tree of its own, never in one an x86_64 build left objects in
+		tree=$BLD/${dir:-$name-$version}
+		rm -rf "$tree"; ( cd "$BLD" && tar xzf "$tarball" )
+		[ -d "$tree" ] || die "$name: $tarball did not unpack to $tree"
+	fi
 }
 
 # The optional speed libraries (manifest.txt, "THE OPTIONAL SPEED LIBRARIES"): fetched, verified and unpacked
@@ -314,11 +354,11 @@ obtain_fast() {   # obtain_fast <name>
 # is what makes a version bump rebuild: nothing else in tools/deps records which version the .a came from.
 uptodate() {   # uptodate <name> <library file>
 	[ -f "$LIB/$2" ] || return 1
-	[ "`cat "$DEPS/.built-$1" 2>/dev/null`" = "`field "$1" 2`" ] || return 1
+	[ "`cat "$OUTD/.built-$1" 2>/dev/null`" = "`field "$1" 2`" ] || return 1
 	say "$1 `field "$1" 2`: already built, skipping"
 	return 0
 }
-stamp() { echo "`field "$1" 2`" > "$DEPS/.built-$1"; }
+stamp() { echo "`field "$1" 2`" > "$OUTD/.built-$1"; }
 
 # --- cmake, the way all three cmake builds want it -----------------------------------------------------------
 # A native Windows build, but announced as a cross build (CMAKE_SYSTEM_NAME plus an explicit processor), because
@@ -329,10 +369,10 @@ cmake_configure() {   # cmake_configure <build dir> <source dir> [extra args...]
 	b=$1; s=$2; shift 2
 	mkdir -p "$b"
 	( cd "$b" && cmake -G "Unix Makefiles" \
-		-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+		-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR="$cpu" \
 		-DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="`command -v $AR`" -DCMAKE_RANLIB="`command -v $RANLIB`" \
 		-DCMAKE_MAKE_PROGRAM=make -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-		-DCMAKE_PREFIX_PATH="$DEPS" -DCMAKE_INSTALL_PREFIX="$DEPS" \
+		-DCMAKE_PREFIX_PATH="$OUTD" -DCMAKE_INSTALL_PREFIX="$OUTD" \
 		"$@" "$s" >"$b/configure.log" 2>&1 ) || {
 			tail -30 "$b/configure.log" >&2
 			die "cmake failed in $b (full log: $b/configure.log)"
@@ -377,9 +417,13 @@ build_libpng() {
 		CC="$CC" LD="$CC" AR="$AR" RANLIB="$RANLIB" EXEEXT=.exe \
 		ZLIBINC="$INC" ZLIBLIB="$LIB" ) >"$tree/build.log" 2>&1 || {
 			tail -20 "$tree/build.log" >&2; die "libpng build failed (log: $tree/build.log)"; }
-	( cd "$tree" && ./pngtest.exe ) >"$tree/pngtest.log" 2>&1 || {
-		tail -20 "$tree/pngtest.log" >&2; die "libpng built but its own pngtest failed"; }
-	say "libpng: pngtest passed"
+	if [ -n "$sub" ]; then
+		say "libpng: pngtest is built for $triple, which cannot run here - not run"
+	else
+		( cd "$tree" && ./pngtest.exe ) >"$tree/pngtest.log" 2>&1 || {
+			tail -20 "$tree/pngtest.log" >&2; die "libpng built but its own pngtest failed"; }
+		say "libpng: pngtest passed"
+	fi
 	cp -f "$tree/libpng.a" "$LIB/"
 	cp -f "$tree/png.h" "$tree/pngconf.h" "$tree/pnglibconf.h" "$INC/"
 	stamp libpng
@@ -434,9 +478,10 @@ build_luajit() {
 	obtain luajit
 	# Not cmake: LuaJIT ships its own hand-written makefile and explicitly does not support any other build
 	# system. BUILDMODE=static drops the lua51.dll half, so what comes out is one libluajit.a and nothing that
-	# needs a DLL beside the client. HOST_CC is the same compiler because this is a native build: LuaJIT first
-	# builds minilua and buildvm for the host, runs them to generate the VM and the bytecode headers, and only
-	# then compiles the library - so a mismatched host compiler is the usual way this fails.
+	# needs a DLL beside the client. HOST_CC is the same compiler in an x86_64 build: LuaJIT first builds minilua
+	# and buildvm for the host, runs them to generate the VM and the bytecode headers, and only then compiles the
+	# library - so a mismatched host compiler is the usual way this fails. For another target (arm64) HOST_CC is
+	# this machine's plain clang, which is what LuaJIT's cross build wants: a 64-bit host for a 64-bit target.
 	#
 	# The install target is Unix-only (it wants symlinks and a share/luajit-2.1/jit tree), so the three files
 	# that matter are copied by hand, the same way zlib's are. The jit/*.lua modules are deliberately not
@@ -464,7 +509,7 @@ build_luajit() {
 	fi
 	rm -f "$BLD/.cet.c"
 	say "luajit: building"
-	( cd "$tree" && make -j"$jobs" CC="$CC" HOST_CC="$CC" TARGET_SYS=Windows BUILDMODE=static \
+	( cd "$tree" && make -j"$jobs" CC="$CC" HOST_CC="$host_cc" TARGET_SYS=Windows BUILDMODE=static \
 		XCFLAGS="$cet" CFLAGS="-O2 -fno-strict-aliasing" ) >"$tree/build.log" 2>&1 || {
 			tail -20 "$tree/build.log" >&2; die "luajit build failed (log: $tree/build.log)"; }
 	[ -f "$tree/src/libluajit.a" ] || die "luajit: built, but src/libluajit.a is not there"
@@ -478,7 +523,7 @@ build_luajit() {
 	# A self-check, since this one has a code generator in the middle of its build: run the interpreter it also
 	# produced and make it report that the JIT is on. A LuaJIT whose VM did not assemble correctly fails here
 	# rather than inside the client.
-	if [ -x "$tree/src/luajit.exe" ]; then
+	if [ -z "$sub" ] && [ -x "$tree/src/luajit.exe" ]; then
 		v=`"$tree/src/luajit.exe" -e 'io.write(jit.version, " jit=", tostring(jit.status()))' 2>&1` ||
 			die "luajit: built, but the interpreter it produced does not run: $v"
 		say "luajit: self-check: $v"
@@ -595,5 +640,5 @@ if [ -z "$need_cc" ]; then
 	exit 0
 fi
 
-say "done. Headers in tools/deps/include, static libraries in tools/deps/lib:"
+say "done. Headers in tools/deps${sub:+/$sub}/include, static libraries in tools/deps${sub:+/$sub}/lib:"
 ls "$LIB" | sed 's/^/deps:   /' >&2

@@ -89,7 +89,7 @@ server list icon, and the decoder sizes its allocations from numbers in that fil
 asked for --- palette to RGB, sub-8-bit grey scaled to 0--255, \texttt{tRNS} to alpha, 16-bit samples reduced to
 their high byte, grey to RGB, an opaque filler where there is no alpha, Adam7 --- are the conversions the decoder
 that used to live here spelled out by hand, and while both existed, decoding every PNG in \texttt{resources/},
-\texttt{assets/} and \texttt{1.12.2/} with each gave byte-identical RGBA for all 1545 of them. Chunk CRCs are
+\texttt{assets/} and the user's game directory with each gave byte-identical RGBA for all 1545 of them. Chunk CRCs are
 deliberately not enforced, because that decoder never checked them and packs exist that would fail. Nothing
 compares written PNGs with vanilla's --- it writes screenshots and maps with \java{ImageIO} --- so the encoder is
 free to differ, and libpng's does, by choosing filters per row.

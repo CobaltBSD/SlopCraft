@@ -43,6 +43,7 @@
 #include "forge.h"
 #include "options.h"
 #include "render_shader.h"   /* gl_caps: glActiveTexture only where the GL has multitexture */
+#include "render_gl.h"       /* gl_debug_check: SC_GLDEBUG */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -487,6 +488,7 @@ static void save_shot(int w, int h) {
 static void redraw(void) {
     GLint fbo = 0, program = 0, active = GL_TEXTURE0, bound = 0, matrix_mode = GL_MODELVIEW;
     double t0 = plat_time();
+    gl_debug_check("loading");                           /* SC_GLDEBUG: what the drain below would hide */
     while (glGetError() != GL_NO_ERROR) {}
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
@@ -501,7 +503,7 @@ static void redraw(void) {
     glGetFloatv(GL_MODELVIEW_MATRIX, model);
     glGetFloatv(GL_TEXTURE_MATRIX, tex);
     glPushAttrib(GL_ALL_ATTRIB_BITS);
-    void (*active_texture)(GLenum) = (void (*)(GLenum))gl_proc_checked(gl_caps()->version >= 13, "glActiveTexture",
+    void (*active_texture)(GLenum) = (void (*)(GLenum))(uintptr_t)gl_proc_checked(gl_caps()->version >= 13, "glActiveTexture",
                                                                        gl_caps()->multitexture, "glActiveTextureARB");
     if (active != GL_TEXTURE0) {
         if (active_texture) active_texture(GL_TEXTURE0); else active = GL_TEXTURE0;
@@ -543,6 +545,7 @@ static void redraw(void) {
     S.stale = 0;
     S.frames++;
     S.drawing = 0;
+    gl_debug_check("a loading screen frame");
 }
 
 /* SplashProgress.start's thread: a frame every SPLASH_THREAD_FRAME seconds in a context of its own, until
@@ -621,8 +624,6 @@ void splash_start(Game *g, int forge, void (*on_event)(Game *g, const Event *ev)
     }
     if (thread_is_client()) redraw();
 }
-
-int splash_active(void) { return S.active; }
 
 /* force: draw even inside the frame interval. A bar with few steps (FML's "Loading", one step per mod) moves at the
  * start of what may be a long stretch inside one mod, and that has to be on the screen through it; a bar with

@@ -95,7 +95,7 @@ static void prop_set_int(const char *key, int v) {
  * query listener first when it is on (DedicatedServer.init starts it before RCON), then the RCON listener, then one
  * per RCON connection - and their log lines carry the name, "<kind> #<n>". */
 static volatile int g_thread_counter;
-static int next_thread_number(void) { return __atomic_add_fetch(&g_thread_counter, 1, __ATOMIC_SEQ_CST); }
+static int next_thread_number(void) { return sc_atomic_add_fetch(&g_thread_counter, 1, SC_ATOMIC_SEQ_CST); }
 
 /* what the query thread reports, copied by the server thread every pass of its loop (sv_remote_poll): vanilla's
  * RConThreadQuery reads the server's fields from its own thread as they are; a copy taken between ticks is the

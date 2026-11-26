@@ -13,10 +13,9 @@
 #include "sound.h"
 #include "render.h"
 #include "net.h"
+#include "particles.h"
 #include <stdlib.h>
 #include <string.h>
-
-void particles_clear(void);            /* particles.c: particles keep sprite pointers of the old atlas */
 
 /* ================================================================== ResourcePackRepository / refreshResources */
 static int pack_listed_in(char (*names)[256], int n, const char *name) {
@@ -477,8 +476,8 @@ static void packs_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-static const ScreenClass PACKS_CLASS = {"GuiScreenResourcePacks", packs_init, packs_draw, NULL, packs_key,
-                                        packs_mouse_down, NULL, NULL, packs_wheel, packs_close, 1, NULL};
+static const ScreenClass PACKS_CLASS = {.name = "GuiScreenResourcePacks", .init = packs_init, .draw = packs_draw,
+    .key = packs_key, .mouse_down = packs_mouse_down, .wheel = packs_wheel, .close = packs_close, .pauses_game = 1};
 
 /* the incompatibility GuiYesNo: the pack moves on "Yes"; the resource pack screen comes back either way */
 static void back_to_packs(Game *g, int yes, int id, const char *arg) {

@@ -5,8 +5,8 @@
  * nodes in its next-link order. A bin of 8 that would grow in a table of at least 64 becomes a red-black tree of
  * TreeNodes, whose next-link order is not insertion order (treeify and putTreeVal move the root to the front, and
  * putTreeVal links a new node right after its parent), and chunk coordinates collide a lot (every chunk of a diagonal
- * has the same x ^ z), so the trees are the common case here. This is java.util.HashMap as Java 8's later updates and
- * every later Java have it (8u504 is the one it was checked against, operation for operation: JDK-8186171's
+ * has the same x ^ z), so the trees are the common case here. This is java.util.HashMap as Java 8's later updates have
+ * it (8u504 is the one it was checked against, operation for operation: JDK-8186171's
  * removeTreeNode, which leaves a tree whole while an iterator removes from it), ported method for method: putVal,
  * resize and TreeNode.split, treeifyBin, treeify, untreeify, putTreeVal, removeNode, removeTreeNode,
  * balanceInsertion, balanceDeletion, the rotations and moveRootToFront. The tree is ordered by the spread hash, then

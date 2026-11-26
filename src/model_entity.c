@@ -3,27 +3,30 @@
 #include "model_entity.h"
 #include "player.h"
 #include "util.h"
+#include "ultrafps.h"     /* Batched Models */
+#include "render_gl.h"    /* glx_register */
+#include "render_shader.h"   /* gl_caps, gl_proc_checked: the part buffer */
+#include <stddef.h>
+#include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <GL/gl.h>
+#include "gl_include.h"   /* <GL/gl.h>, without <windows.h> */
 
 /* ------------------------------------------------------------------ simulation-agent interface (weak) */
-const char *entity_type_name(const Entity *e) __attribute__((weak));
-int entity_get_int(const Entity *e, const char *key, int def) __attribute__((weak));
-float entity_get_float(const Entity *e, const char *key, float def) __attribute__((weak));
-const ItemStack *entity_equipment(const Entity *e, int slot) __attribute__((weak));
-const ItemStack *entity_display_item(const Entity *e) __attribute__((weak));
+const char *entity_type_name(const Entity *e) SC_WEAK;
+int entity_get_int(const Entity *e, const char *key, int def) SC_WEAK;
+float entity_get_float(const Entity *e, const char *key, float def) SC_WEAK;
+const ItemStack *entity_equipment(const Entity *e, int slot) SC_WEAK;
+const ItemStack *entity_display_item(const Entity *e) SC_WEAK;
 
 const ItemStack *ent_display_item(const Entity *e) {
     static const ItemStack empty = {0, 0, 0, NULL, 0, 0};
     const ItemStack *s = entity_display_item ? entity_display_item(e) : NULL;
     return s ? s : &empty;
 }
-const char *entity_get_string(const Entity *e, const char *key, const char *def) __attribute__((weak));
+const char *entity_get_string(const Entity *e, const char *key, const char *def) SC_WEAK;
 
 const char *ent_type(const Entity *e) {
     const char *n = entity_type_name ? entity_type_name(e) : NULL;
@@ -41,7 +44,13 @@ const char *ent_type(const Entity *e) {
 int ent_int(const Entity *e, const char *key, int def) { return entity_get_int ? entity_get_int(e, key, def) : def; }
 float ent_float(const Entity *e, const char *key, float def) { return entity_get_float ? entity_get_float(e, key, def) : def; }
 const char *ent_string(const Entity *e, const char *key) { return entity_get_string ? entity_get_string(e, key, NULL) : NULL; }
-int ent_is_child(const Entity *e) { return ent_int(e, "child", ent_int(e, "is_child", 0)) != 0; }
+/* "is_child" is asked only when nothing answers "child" (every living entity does): the look-ups have no side
+ * effects, and a renderer asks this of every mob every frame */
+int ent_is_child(const Entity *e) {
+    int v = ent_int(e, "child", INT_MIN);
+    if (v == INT_MIN) v = ent_int(e, "is_child", 0);
+    return v != 0;
+}
 
 const ItemStack *ent_equipment(const Entity *e, int slot) {
     static const ItemStack empty = {0, 0, 0, NULL, 0, 0};
@@ -152,6 +161,7 @@ MPart *mp_add_box_m(MPart *p, float x, float y, float z, int dx, int dy, int dz,
     }
     p->box_count++;
     if (p->compiled) { glDeleteLists(p->list, 1); p->compiled = 0; }
+    p->scale_set = 0;
     return p;
 }
 
@@ -159,7 +169,12 @@ MPart *mp_add_box(MPart *p, float x, float y, float z, int dx, int dy, int dz, f
     return mp_add_box_m(p, x, y, z, dx, dy, dz, delta, p->mirror);
 }
 
+static void pv_append(MPart *p, float scale);
+
 static void mp_compile(MPart *p, float scale) {
+    pv_append(p, scale);
+    p->list_scale = scale;
+    p->scale_set = 1;
     p->list = glGenLists(1);
     glNewList(p->list, GL_COMPILE);
     glBegin(GL_QUADS);
@@ -167,6 +182,7 @@ static void mp_compile(MPart *p, float scale) {
         const MQuad *q = &p->quads[i];
         glNormal3f(q->n[0], q->n[1], q->n[2]);
         for (int k = 0; k < 4; k++) {
+            if (p->vnormals) glNormal3fv(p->vnormals + (i * 4 + k) * 3);
             glTexCoord2f(q->uv[k][0], q->uv[k][1]);
             glVertex3f(q->p[k][0] * scale, q->p[k][1] * scale, q->p[k][2] * scale);
         }
@@ -176,59 +192,411 @@ static void mp_compile(MPart *p, float scale) {
     p->compiled = 1;
 }
 
+/* ---- the parts in one vertex buffer ("partvbo"). A display list per part, as ModelRenderer.compileDisplayList makes
+ * them, is a buffer of its own to this driver: every glCallList binds it and sets up its vertex format again, a
+ * cost on top of the new modelview each part draws under. The same quads also go into one shared buffer object when
+ * a part is compiled, and a part is drawn from it with glDrawArrays - the vertices, normals and texture coordinates
+ * the list holds (glNormal3f per quad is every vertex's normal), in the list's order, with no colour array, so the
+ * current colour is used as the list uses it. The arrays are set up at a render's first part and taken down when
+ * the outermost model_render / mp_render returns (nothing else is drawn inside one: model_entity*.c's render
+ * functions draw parts and change state only), and the list's side effect - the last normal and texture coordinate
+ * stay current - is made then by hand. The display lists are still compiled, for the switch (SC_GLOFF=partvbo, the
+ * script's "glpath partvbo 0|1") and for a GL without buffer objects, which keeps them. */
+typedef struct { float x, y, z, u, v, nx, ny, nz; } PvVertex;
+typedef void (APIENTRY *PFNPvGenBuffers)(GLsizei, GLuint *);
+typedef void (APIENTRY *PFNPvBindBuffer)(GLenum, GLuint);
+typedef void (APIENTRY *PFNPvBufferData)(GLenum, ptrdiff_t, const void *, GLenum);
+typedef void (APIENTRY *PFNPvBufferSubData)(GLenum, ptrdiff_t, ptrdiff_t, const void *);
+typedef void (APIENTRY *PFNPvClientActiveTexture)(GLenum);
+#define PV_ARRAY_BUFFER 0x8892
+#define PV_STATIC_DRAW 0x88E4
+static struct {
+    int ready;                  /* 0 not asked yet, 1 buffer objects usable, -1 not */
+    int on;                     /* the "partvbo" switch */
+    PFNPvGenBuffers gen;
+    PFNPvBindBuffer bind;
+    PFNPvBufferData data;
+    PFNPvBufferSubData sub;
+    PFNPvClientActiveTexture client_unit;
+    GLuint buf;
+    PvVertex *v;                /* every compiled part's vertices, in compile order */
+    int n, cap;
+    int uploaded;               /* how many of them the GL buffer holds */
+    int gl_cap;                 /* the GL buffer's size, in vertices */
+    int depth;                  /* model_render / mp_render nesting */
+    int bound;                  /* the arrays are set up */
+    int drew;                   /* a part was drawn since they were: last_* are to be made current */
+    int lists;                  /* this outermost render keeps the display lists (pv_usable said no) */
+    GLint prev_buf;             /* the GL_ARRAY_BUFFER binding found at the set-up, put back at the end */
+    float last_uv[2], last_n[3];
+} g_pv;
+
+/* the part's vertices into the buffer's copy: where it had room before (a part compiled again after a box was
+ * added), else at the end */
+static void pv_append(MPart *p, float scale) {
+    int count = p->quad_count * 4;
+    if (count > p->pv_cap) {
+        if (g_pv.n + count > g_pv.cap) {
+            while (g_pv.n + count > g_pv.cap) g_pv.cap = g_pv.cap ? g_pv.cap * 2 : 4096;
+            g_pv.v = xrealloc(g_pv.v, sizeof(PvVertex) * (size_t)g_pv.cap);
+        }
+        p->pv_first = g_pv.n;
+        p->pv_cap = count;
+        g_pv.n += count;
+    } else if (p->pv_first < g_pv.uploaded) {
+        g_pv.uploaded = p->pv_first;   /* sent again from there at the next set-up */
+    }
+    p->pv_count = count;
+    PvVertex *o = g_pv.v + p->pv_first;
+    for (int i = 0; i < p->quad_count; i++) {
+        const MQuad *q = &p->quads[i];
+        for (int k = 0; k < 4; k++, o++) {   /* the values mp_compile hands glNormal3f / glTexCoord2f / glVertex3f */
+            o->x = q->p[k][0] * scale; o->y = q->p[k][1] * scale; o->z = q->p[k][2] * scale;
+            o->u = q->uv[k][0]; o->v = q->uv[k][1];
+            o->nx = q->n[0]; o->ny = q->n[1]; o->nz = q->n[2];
+            if (p->vnormals) { const float *vn = p->vnormals + (i * 4 + k) * 3; o->nx = vn[0]; o->ny = vn[1]; o->nz = vn[2]; }
+        }
+    }
+}
+
+static int pv_wanted(void) {
+    if (!g_pv.ready) {
+        g_pv.ready = -1;
+        g_pv.on = 1;
+        glx_register("partvbo", &g_pv.on);
+        const GlCaps *caps = gl_caps();
+        if (caps->vbo) {
+            int core = caps->version >= 15;
+            g_pv.gen = (PFNPvGenBuffers)(uintptr_t)gl_proc_checked(core, "glGenBuffers", caps->vbo_arb, "glGenBuffersARB");
+            g_pv.bind = (PFNPvBindBuffer)(uintptr_t)gl_proc_checked(core, "glBindBuffer", caps->vbo_arb, "glBindBufferARB");
+            g_pv.data = (PFNPvBufferData)(uintptr_t)gl_proc_checked(core, "glBufferData", caps->vbo_arb, "glBufferDataARB");
+            g_pv.sub = (PFNPvBufferSubData)(uintptr_t)gl_proc_checked(core, "glBufferSubData", caps->vbo_arb, "glBufferSubDataARB");
+            if (caps->multitexture)
+                g_pv.client_unit = (PFNPvClientActiveTexture)(uintptr_t)gl_proc_checked(caps->version >= 13,
+                                   "glClientActiveTexture", 1, "glClientActiveTextureARB");
+            if (g_pv.gen && g_pv.bind && g_pv.data && g_pv.sub && (g_pv.client_unit || !caps->multitexture)) {
+                g_pv.gen(1, &g_pv.buf);
+                if (g_pv.buf) g_pv.ready = 1;
+            }
+        }
+    }
+    return g_pv.ready > 0 && g_pv.on;
+}
+
+/* Whether an array draw reads what the list would: only the vertex, texture coordinate and normal arrays may be
+ * on, on unit 0. Every array user in the client turns its arrays off again, but a mod's GL calls (the Forge layer)
+ * could leave one on - a colour array, or the lightmap's coordinates on unit 1 - which a display list ignores and
+ * glDrawArrays would read; such a render keeps the lists. */
+#define PV_CLIENT_ACTIVE_TEXTURE 0x84E1
+#define PV_ARRAY_BUFFER_BINDING 0x8894
+static int pv_unit1_array(void) {   /* the texture coordinate array of unit 1 (the lightmap's) on */
+    if (!g_pv.client_unit) return 0;
+    g_pv.client_unit(0x84C1);
+    int on = glIsEnabled(GL_TEXTURE_COORD_ARRAY);
+    g_pv.client_unit(0x84C0);
+    return on;
+}
+
+static int pv_usable(void) {
+    if (glIsEnabled(GL_COLOR_ARRAY) || glIsEnabled(GL_INDEX_ARRAY) || glIsEnabled(GL_EDGE_FLAG_ARRAY)) return 0;
+    if (gl_caps()->multitexture) {
+        GLint unit = 0;
+        glGetIntegerv(PV_CLIENT_ACTIVE_TEXTURE, &unit);
+        if (unit != 0x84C0) return 0;
+    }
+    return !pv_unit1_array();
+}
+
+/* the buffer bound, the vertices compiled since the last upload in it, and the three arrays set up */
+static void pv_setup(void) {
+    const GLsizei st = (GLsizei)sizeof(PvVertex);
+    g_pv.prev_buf = 0;
+    glGetIntegerv(PV_ARRAY_BUFFER_BINDING, &g_pv.prev_buf);
+    g_pv.bind(PV_ARRAY_BUFFER, g_pv.buf);
+    if (g_pv.uploaded < g_pv.n) {
+        if (g_pv.n > g_pv.gl_cap) {
+            g_pv.gl_cap = g_pv.cap;
+            g_pv.data(PV_ARRAY_BUFFER, (ptrdiff_t)(sizeof(PvVertex) * (size_t)g_pv.gl_cap), NULL, PV_STATIC_DRAW);
+            g_pv.uploaded = 0;
+        }
+        g_pv.sub(PV_ARRAY_BUFFER, (ptrdiff_t)(sizeof(PvVertex) * (size_t)g_pv.uploaded),
+                 (ptrdiff_t)(sizeof(PvVertex) * (size_t)(g_pv.n - g_pv.uploaded)), g_pv.v + g_pv.uploaded);
+        g_pv.uploaded = g_pv.n;
+    }
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_NORMAL_ARRAY);
+    glVertexPointer(3, GL_FLOAT, st, (const void *)offsetof(PvVertex, x));
+    glTexCoordPointer(2, GL_FLOAT, st, (const void *)offsetof(PvVertex, u));
+    glNormalPointer(GL_FLOAT, st, (const void *)offsetof(PvVertex, nx));
+    g_pv.bound = 1;
+}
+
+static void pv_teardown(void) {
+    if (!g_pv.bound) return;
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    g_pv.bind(PV_ARRAY_BUFFER, (GLuint)g_pv.prev_buf);
+    g_pv.bound = 0;
+    if (g_pv.drew) {   /* what glCallList of the last list drawn would have left current */
+        glTexCoord2f(g_pv.last_uv[0], g_pv.last_uv[1]);
+        glNormal3f(g_pv.last_n[0], g_pv.last_n[1], g_pv.last_n[2]);
+        g_pv.drew = 0;
+    }
+}
+
+/* 1: drawn from the buffer; 0: the caller draws the list */
+static int pv_draw(const MPart *p) {
+    if (g_pv.lists) return 0;
+    if (p->pv_count <= 0) return 1;   /* an empty list: nothing drawn, nothing made current */
+    if (!g_pv.bound) {
+        if (!pv_usable()) { g_pv.lists = 1; return 0; }
+        pv_setup();
+    }
+    glDrawArrays(GL_QUADS, p->pv_first, p->pv_count);
+    const PvVertex *last = &g_pv.v[p->pv_first + p->pv_count - 1];
+    g_pv.last_uv[0] = last->u; g_pv.last_uv[1] = last->v;
+    g_pv.last_n[0] = last->nx; g_pv.last_n[1] = last->ny; g_pv.last_n[2] = last->nz;
+    g_pv.drew = 1;
+    return 1;
+}
+
+static void pv_enter(void) { g_pv.depth++; }
+static void pv_leave(void) {
+    if (--g_pv.depth) return;
+    if (g_pv.bound) pv_teardown();
+    g_pv.lists = 0;
+}
+void mp_group_begin(void) { pv_enter(); }
+void mp_group_end(void) { pv_leave(); }
+
+/* ---- UltraFPS "Batched Models" (model_entity.h). The batch's matrix is relative to GL's modelview at mb_begin, which
+ * the batch leaves alone, so the collected vertices are drawn under it as they are. Vertices go through the matrix in
+ * float as GL's fixed-function transform does, but not necessarily in the same order of operations: a vertex can land
+ * a rounding step away from where the display list would have put it. A normal goes through the inverse transpose of
+ * the batch's 3x3, so with GL_NORMALIZE (on for every entity renderer) or no normalising at all it reaches the
+ * lighting as the display list's did; under GL_RESCALE_NORMAL a scaled part's normal would differ (nothing in the
+ * client turns that on). */
+typedef struct { float x, y, z, u, v, nx, ny, nz; } MbVertex;
+#define MB_STACK 32
+static struct {
+    int active;
+    int top;
+    float m[MB_STACK][16];      /* column major, as GL keeps it */
+    MbVertex *v;
+    int n, cap;
+    float last_uv[2], last_n[3];
+} g_mb;
+
+static void mb_mul(float *m, const float *b) {   /* m = m * b */
+    float r[16];
+    for (int c = 0; c < 4; c++)
+        for (int row = 0; row < 4; row++)
+            r[c * 4 + row] = m[row] * b[c * 4] + m[4 + row] * b[c * 4 + 1] + m[8 + row] * b[c * 4 + 2] + m[12 + row] * b[c * 4 + 3];
+    memcpy(m, r, sizeof r);
+}
+
+static void mb_begin(void) {
+    g_mb.active = 1;
+    g_mb.top = 0;
+    memset(g_mb.m[0], 0, sizeof g_mb.m[0]);
+    g_mb.m[0][0] = g_mb.m[0][5] = g_mb.m[0][10] = g_mb.m[0][15] = 1.0f;
+    g_mb.n = 0;
+}
+
+void mb_flush(void) {
+    if (!g_mb.active || g_mb.n == 0) return;
+    const GLsizei st = (GLsizei)sizeof(MbVertex);
+    const MbVertex *v = g_mb.v;
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_NORMAL_ARRAY);
+    glVertexPointer(3, GL_FLOAT, st, &v->x);
+    glTexCoordPointer(2, GL_FLOAT, st, &v->u);
+    glNormalPointer(GL_FLOAT, st, &v->nx);
+    glDrawArrays(GL_QUADS, 0, g_mb.n);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    /* glCallList leaves the list's last texture coordinate and normal current; arrays leave them undefined */
+    glTexCoord2f(g_mb.last_uv[0], g_mb.last_uv[1]);
+    glNormal3f(g_mb.last_n[0], g_mb.last_n[1], g_mb.last_n[2]);
+    g_mb.n = 0;
+}
+
+static void mb_end(void) {
+    mb_flush();
+    g_mb.active = 0;
+}
+
+void mb_push(void) {
+    if (!g_mb.active) { glPushMatrix(); return; }
+    if (g_mb.top + 1 < MB_STACK) { memcpy(g_mb.m[g_mb.top + 1], g_mb.m[g_mb.top], sizeof g_mb.m[0]); g_mb.top++; }
+}
+void mb_pop(void) {
+    if (!g_mb.active) { glPopMatrix(); return; }
+    if (g_mb.top > 0) g_mb.top--;
+}
+void mb_translate(float x, float y, float z) {
+    if (!g_mb.active) { glTranslatef(x, y, z); return; }
+    float *m = g_mb.m[g_mb.top];
+    for (int r = 0; r < 4; r++) m[12 + r] = m[r] * x + m[4 + r] * y + m[8 + r] * z + m[12 + r];
+}
+void mb_scale(float x, float y, float z) {
+    if (!g_mb.active) { glScalef(x, y, z); return; }
+    float *m = g_mb.m[g_mb.top];
+    for (int r = 0; r < 4; r++) { m[r] *= x; m[4 + r] *= y; m[8 + r] *= z; }
+}
+/* glRotatef's matrix (the OpenGL 1.1 specification's, axis normalised) */
+void mb_rotate(float deg, float x, float y, float z) {
+    if (!g_mb.active) { glRotatef(deg, x, y, z); return; }
+    float len = sqrtf(x * x + y * y + z * z);
+    if (len == 0.0f) return;
+    x /= len; y /= len; z /= len;
+    float a = deg * (float)(M_PI / 180.0), c = cosf(a), s = sinf(a), t = 1.0f - c;
+    float r[16] = { x * x * t + c,     y * x * t + z * s, x * z * t - y * s, 0.0f,
+                    x * y * t - z * s, y * y * t + c,     y * z * t + x * s, 0.0f,
+                    x * z * t + y * s, y * z * t - x * s, z * z * t + c,     0.0f,
+                    0.0f, 0.0f, 0.0f, 1.0f };
+    mb_mul(g_mb.m[g_mb.top], r);
+}
+
+/* the part's quads into the batch, through the batch's matrix */
+static void mb_emit(const MPart *p) {
+    if (p->quad_count <= 0) return;
+    const float *m = g_mb.m[g_mb.top];
+    float sc = p->list_scale;
+    /* the inverse transpose of the upper 3x3, as its cofactors over the determinant */
+    float a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+    float c00 = e * i - f * h, c01 = f * g - d * i, c02 = d * h - e * g;
+    float c10 = c * h - b * i, c11 = a * i - c * g, c12 = b * g - a * h;
+    float c20 = b * f - c * e, c21 = c * d - a * f, c22 = a * e - b * d;
+    float det = a * c00 + b * c01 + c * c02, inv = det != 0.0f ? 1.0f / det : 0.0f;
+    int need = g_mb.n + p->quad_count * 4;
+    if (need > g_mb.cap) {
+        g_mb.cap = g_mb.cap ? g_mb.cap : 1024;
+        while (g_mb.cap < need) g_mb.cap *= 2;
+        g_mb.v = xrealloc(g_mb.v, sizeof(MbVertex) * (size_t)g_mb.cap);
+    }
+    MbVertex *o = g_mb.v + g_mb.n;
+    for (int q = 0; q < p->quad_count; q++) {
+        const MQuad *mq = &p->quads[q];
+        float n0 = mq->n[0], n1 = mq->n[1], n2 = mq->n[2];
+        float nx = (c00 * n0 + c01 * n1 + c02 * n2) * inv;
+        float ny = (c10 * n0 + c11 * n1 + c12 * n2) * inv;
+        float nz = (c20 * n0 + c21 * n1 + c22 * n2) * inv;
+        if (p->vnormals) {   /* [bodies] one normal per vertex */
+            for (int k = 0; k < 4; k++, o++) {
+                const float *vn = p->vnormals + (q * 4 + k) * 3;
+                float x = mq->p[k][0] * sc, y = mq->p[k][1] * sc, z = mq->p[k][2] * sc;
+                o->x = m[0] * x + m[4] * y + m[8] * z + m[12];
+                o->y = m[1] * x + m[5] * y + m[9] * z + m[13];
+                o->z = m[2] * x + m[6] * y + m[10] * z + m[14];
+                o->u = mq->uv[k][0];
+                o->v = mq->uv[k][1];
+                o->nx = (c00 * vn[0] + c01 * vn[1] + c02 * vn[2]) * inv;
+                o->ny = (c10 * vn[0] + c11 * vn[1] + c12 * vn[2]) * inv;
+                o->nz = (c20 * vn[0] + c21 * vn[1] + c22 * vn[2]) * inv;
+            }
+            continue;
+        }
+        for (int k = 0; k < 4; k++, o++) {
+            float x = mq->p[k][0] * sc, y = mq->p[k][1] * sc, z = mq->p[k][2] * sc;
+            o->x = m[0] * x + m[4] * y + m[8] * z + m[12];
+            o->y = m[1] * x + m[5] * y + m[9] * z + m[13];
+            o->z = m[2] * x + m[6] * y + m[10] * z + m[14];
+            o->u = mq->uv[k][0];
+            o->v = mq->uv[k][1];
+            o->nx = nx; o->ny = ny; o->nz = nz;
+        }
+    }
+    const MQuad *last = &p->quads[p->quad_count - 1];
+    g_mb.last_uv[0] = last->uv[3][0]; g_mb.last_uv[1] = last->uv[3][1];
+    g_mb.last_n[0] = last->n[0]; g_mb.last_n[1] = last->n[1]; g_mb.last_n[2] = last->n[2];
+    g_mb.n = need;
+}
+
+/* the setting, and the "modelbatch" GL path switch (render_gl.h: SC_GLOFF=modelbatch, the script's "glpath modelbatch
+ * 0|1") for drawing one frame both ways; registered on the first batched render, so only under the setting */
+static int g_mb_switch = -1;
+static int mb_wanted(void) {
+    if (!ultra_model_batch()) return 0;
+    if (g_mb_switch < 0) { g_mb_switch = 1; glx_register("modelbatch", &g_mb_switch); }
+    return g_mb_switch;
+}
+
+/* the part ready to draw: its display list (vanilla), or, batched, the scale the list would have been made with */
+static void mp_prepare(MPart *p, float f) {
+    if (!g_mb.active) { if (!p->compiled) mp_compile(p, f); return; }
+    if (!p->scale_set) { p->list_scale = f; p->scale_set = 1; }
+}
+static void mp_draw(const MPart *p) {
+    if (g_mb.active) mb_emit(p);
+    else if (!pv_wanted() || !pv_draw(p)) glCallList(p->list);
+}
+
 static void mp_children(MPart *p, float scale) {
     for (int i = 0; i < p->child_count; i++) mp_render(p->children[i], scale);
 }
 
+/* ModelRenderer.render: the offset, the rotation point and the angles (Z, Y, X), the part (its display list, made by
+ * compileDisplayList on the first call, or its range of the shared part buffer) and the children */
 void mp_render(MPart *p, float f) {
     if (p->hidden || !p->show) return;
-    if (!p->compiled) mp_compile(p, f);
+    if (!g_mb.active && mb_wanted()) { mb_begin(); mp_render(p, f); mb_end(); return; }
+    pv_enter();
+    mp_prepare(p, f);
     int off = p->ox != 0.0f || p->oy != 0.0f || p->oz != 0.0f;
-    if (off) glTranslatef(p->ox, p->oy, p->oz);
+    if (off) mb_translate(p->ox, p->oy, p->oz);
     if (p->rx != 0.0f || p->ry != 0.0f || p->rz != 0.0f) {
-        glPushMatrix();
-        glTranslatef(p->rpx * f, p->rpy * f, p->rpz * f);
-        if (p->rz != 0.0f) glRotatef(p->rz * 57.295776f, 0, 0, 1);
-        if (p->ry != 0.0f) glRotatef(p->ry * 57.295776f, 0, 1, 0);
-        if (p->rx != 0.0f) glRotatef(p->rx * 57.295776f, 1, 0, 0);
-        glCallList(p->list);
+        mb_push();
+        mb_translate(p->rpx * f, p->rpy * f, p->rpz * f);
+        if (p->rz != 0.0f) mb_rotate(p->rz * 57.295776f, 0, 0, 1);
+        if (p->ry != 0.0f) mb_rotate(p->ry * 57.295776f, 0, 1, 0);
+        if (p->rx != 0.0f) mb_rotate(p->rx * 57.295776f, 1, 0, 0);
+        mp_draw(p);
         mp_children(p, f);
-        glPopMatrix();
+        mb_pop();
     } else if (p->rpx != 0.0f || p->rpy != 0.0f || p->rpz != 0.0f) {
-        glPushMatrix();
-        glTranslatef(p->rpx * f, p->rpy * f, p->rpz * f);
-        glCallList(p->list);
+        mb_push();
+        mb_translate(p->rpx * f, p->rpy * f, p->rpz * f);
+        mp_draw(p);
         mp_children(p, f);
-        glPopMatrix();
+        mb_pop();
     } else {
-        glCallList(p->list);
+        mp_draw(p);
         mp_children(p, f);
     }
-    if (off) glTranslatef(-p->ox, -p->oy, -p->oz);
+    if (off) mb_translate(-p->ox, -p->oy, -p->oz);
+    pv_leave();
 }
 
 void mp_render_with_rotation(MPart *p, float f) {
     if (p->hidden || !p->show) return;
-    if (!p->compiled) mp_compile(p, f);
-    glPushMatrix();
-    glTranslatef(p->rpx * f, p->rpy * f, p->rpz * f);
-    if (p->ry != 0.0f) glRotatef(p->ry * 57.295776f, 0, 1, 0);
-    if (p->rx != 0.0f) glRotatef(p->rx * 57.295776f, 1, 0, 0);
-    if (p->rz != 0.0f) glRotatef(p->rz * 57.295776f, 0, 0, 1);
-    glCallList(p->list);
-    glPopMatrix();
+    if (!g_mb.active && mb_wanted()) { mb_begin(); mp_render_with_rotation(p, f); mb_end(); return; }
+    pv_enter();
+    mp_prepare(p, f);
+    mb_push();
+    mb_translate(p->rpx * f, p->rpy * f, p->rpz * f);
+    if (p->ry != 0.0f) mb_rotate(p->ry * 57.295776f, 0, 1, 0);
+    if (p->rx != 0.0f) mb_rotate(p->rx * 57.295776f, 1, 0, 0);
+    if (p->rz != 0.0f) mb_rotate(p->rz * 57.295776f, 0, 0, 1);
+    mp_draw(p);
+    mb_pop();
+    pv_leave();
 }
 
 void mp_post_render(MPart *p, float f) {
     if (p->hidden || !p->show) return;
-    if (!p->compiled) mp_compile(p, f);
+    mp_prepare(p, f);
     if (p->rx != 0.0f || p->ry != 0.0f || p->rz != 0.0f) {
-        glTranslatef(p->rpx * f, p->rpy * f, p->rpz * f);
-        if (p->rz != 0.0f) glRotatef(p->rz * 57.295776f, 0, 0, 1);
-        if (p->ry != 0.0f) glRotatef(p->ry * 57.295776f, 0, 1, 0);
-        if (p->rx != 0.0f) glRotatef(p->rx * 57.295776f, 1, 0, 0);
+        mb_translate(p->rpx * f, p->rpy * f, p->rpz * f);
+        if (p->rz != 0.0f) mb_rotate(p->rz * 57.295776f, 0, 0, 1);
+        if (p->ry != 0.0f) mb_rotate(p->ry * 57.295776f, 0, 1, 0);
+        if (p->rx != 0.0f) mb_rotate(p->rx * 57.295776f, 1, 0, 0);
     } else if (p->rpx != 0.0f || p->rpy != 0.0f || p->rpz != 0.0f) {
-        glTranslatef(p->rpx * f, p->rpy * f, p->rpz * f);
+        mb_translate(p->rpx * f, p->rpy * f, p->rpz * f);
     }
 }
 
@@ -251,7 +619,14 @@ void model_copy_attributes(Model *dst, const Model *src) {
     }
 }
 
-void model_render(Model *m, Entity *e, float f, float f2, float f3, float f4, float f5, float s) { if (m->render) m->render(m, e, f, f2, f3, f4, f5, s); }
+void model_render(Model *m, Entity *e, float f, float f2, float f3, float f4, float f5, float s) {
+    if (!m->render) return;
+    /* Batched Models: the whole render is one batch, drawn when it returns */
+    if (!g_mb.active && mb_wanted()) { mb_begin(); m->render(m, e, f, f2, f3, f4, f5, s); mb_end(); return; }
+    pv_enter();   /* the part buffer stays set up across the render's parts */
+    m->render(m, e, f, f2, f3, f4, f5, s);
+    pv_leave();
+}
 void model_set_angles(Model *m, float f, float f2, float f3, float f4, float f5, float s, Entity *e) { if (m->set_angles) m->set_angles(m, f, f2, f3, f4, f5, s, e); }
 void model_living_anims(Model *m, Entity *e, float f, float f2, float p) { if (m->living_anims) m->living_anims(m, e, f, f2, p); }
 
@@ -312,17 +687,17 @@ Model *mdl_biped_new(float f, float f2, int tw, int th) {
 void mdl_biped_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelBiped *m = (ModelBiped *)mm;
     model_set_angles(mm, f, f2, f3, f4, f5, f6, e);
-    glPushMatrix();
+    mb_push();
     if (mm->is_child) {
-        glScalef(0.75f, 0.75f, 0.75f);
-        glTranslatef(0.0f, 16.0f * f6, 0.0f);
+        mb_scale(0.75f, 0.75f, 0.75f);
+        mb_translate(0.0f, 16.0f * f6, 0.0f);
         mp_render(m->head, f6);
-        glPopMatrix();
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_pop();
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
     } else if (e && entity_is_sneaking(e)) {
-        glTranslatef(0.0f, 0.2f, 0.0f);
+        mb_translate(0.0f, 0.2f, 0.0f);
     }
     if (!mm->is_child) mp_render(m->head, f6);
     mp_render(m->body, f6);
@@ -331,7 +706,7 @@ void mdl_biped_render(Model *mm, Entity *e, float f, float f2, float f3, float f
     mp_render(m->right_leg, f6);
     mp_render(m->left_leg, f6);
     mp_render(m->headwear, f6);
-    glPopMatrix();
+    mb_pop();
 }
 
 #define PI_F ((float)M_PI)
@@ -462,19 +837,19 @@ void mdl_biped_post_render_arm(Model *mm, float f, int side) {
 static void mdl_player_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelPlayer *m = (ModelPlayer *)mm;
     mdl_biped_render(mm, e, f, f2, f3, f4, f5, f6);
-    glPushMatrix();
+    mb_push();
     if (mm->is_child) {
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 24.0f * f6, 0.0f);
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 24.0f * f6, 0.0f);
     } else if (e && entity_is_sneaking(e)) {
-        glTranslatef(0.0f, 0.2f, 0.0f);
+        mb_translate(0.0f, 0.2f, 0.0f);
     }
     mp_render(m->left_legwear, f6);
     mp_render(m->right_legwear, f6);
     mp_render(m->left_armwear, f6);
     mp_render(m->right_armwear, f6);
     mp_render(m->body_wear, f6);
-    glPopMatrix();
+    mb_pop();
 }
 
 static void mdl_player_set_angles(Model *mm, float f, float f2, float f3, float f4, float f5, float f6, Entity *e) {
@@ -700,14 +1075,14 @@ static void elytra_set_angles(Model *mm, float f, float f2, float f3, float f4, 
 static void elytra_render(Model *mm, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
     ModelElytra *m = (ModelElytra *)mm;
     (void)f; (void)f2; (void)f3; (void)f4; (void)f5;
-    glDisable(GL_CULL_FACE);
+    mb_flush(); glDisable(GL_CULL_FACE);
     if (ent_is_child(e)) {
-        glPushMatrix();
-        glScalef(0.5f, 0.5f, 0.5f);
-        glTranslatef(0.0f, 1.5f, -0.1f);
+        mb_push();
+        mb_scale(0.5f, 0.5f, 0.5f);
+        mb_translate(0.0f, 1.5f, -0.1f);
         mp_render(m->left_wing, f6);
         mp_render(m->right_wing, f6);
-        glPopMatrix();
+        mb_pop();
     } else {
         mp_render(m->left_wing, f6);
         mp_render(m->right_wing, f6);
@@ -802,10 +1177,10 @@ void model_register_table(const ModelInfo *table, int count) {
     if (g_table_count < MAX_MODEL_TABLES) { g_tables[g_table_count].t = table; g_tables[g_table_count].n = count; g_table_count++; }
 }
 
-void model_entity_register_passive(void) __attribute__((weak));
-void model_entity_register_hostile(void) __attribute__((weak));
-void model_entity_register_misc(void) __attribute__((weak));
-void model_entity_register_tile(void) __attribute__((weak));
+void model_entity_register_passive(void) SC_WEAK;
+void model_entity_register_hostile(void) SC_WEAK;
+void model_entity_register_misc(void) SC_WEAK;
+void model_entity_register_tile(void) SC_WEAK;
 
 static void registry_init(void) {
     if (g_registry_init) return;

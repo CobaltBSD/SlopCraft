@@ -1,0 +1,2 @@
+This mod registers a fluid and uses the universal bucket and FluidEvent, so it needs the full shim, which has
+the vanilla classes (make -C java full full-mods). The loader-only testmods target skips it.

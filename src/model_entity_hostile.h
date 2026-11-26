@@ -61,7 +61,7 @@ typedef struct ModelDragon {
     float partial;
 } ModelDragon;
 Model *mdl_dragon_new(float delta);
-/* EntityDragon.getMovementOffsets approximation (no ring buffer exposed): extrapolates yaw / posY backwards in time */
+/* EntityDragon.getMovementOffsets: the dragon's own ring buffer (dragon_fight.c), all zeroes before its first tick */
 void dragon_movement_offsets(const Entity *e, int n, float partial, double out[3]);
 
 /* defined in model_entity_hostile.c and used elsewhere (they had no prototype) */

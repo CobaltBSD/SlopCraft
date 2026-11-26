@@ -1,6 +1,6 @@
 /* audio_win32.c - waveOut output backend. A dedicated thread keeps a small ring of buffers queued on the
  * device; whenever the driver marks one done (CALLBACK_EVENT) it is refilled from the mix callback.
- * Link with -lwinmm. */
+ * Link with -lwinmm. The threading helpers of audio.h come from audio_thread.inc. */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "audio.h"
+#include "audio_thread.inc"
 #include "util.h"   /* log_info */
 
 /* 4 x 1024 frames is ~23 ms per buffer and a ~93 ms ring at 44.1 kHz. Four buffers rather than two or three: the
@@ -22,7 +23,7 @@
 static struct {
     HWAVEOUT wo;
     HANDLE event;
-    HANDLE thread;
+    ScThread thread;
     volatile LONG quit;
     WAVEHDR hdr[NUM_BUFFERS];
     int inflight[NUM_BUFFERS];
@@ -33,7 +34,7 @@ static struct {
     int open;
 } W;
 
-static DWORD WINAPI wave_thread(LPVOID arg) {
+static void wave_thread(void *arg) {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     while (!W.quit) {
@@ -51,7 +52,6 @@ static DWORD WINAPI wave_thread(LPVOID arg) {
         }
         WaitForSingleObject(W.event, 20);
     }
-    return 0;
 }
 
 int audio_device_open(int rate, AudioMixCallback cb, void *user) {
@@ -102,8 +102,7 @@ int audio_device_open(int rate, AudioMixCallback cb, void *user) {
         }
     }
     W.open = 1;
-    W.thread = CreateThread(NULL, 0, wave_thread, NULL, 0, NULL);
-    if (!W.thread) { audio_device_close(); return 0; }
+    if (!sc_thread_start(&W.thread, wave_thread, NULL)) { W.thread = NULL; audio_device_close(); return 0; }
     return 1;
 }
 
@@ -112,8 +111,7 @@ void audio_device_close(void) {
     if (W.thread) {
         InterlockedExchange(&W.quit, 1);
         SetEvent(W.event);
-        WaitForSingleObject(W.thread, INFINITE);
-        CloseHandle(W.thread);
+        sc_thread_join(&W.thread);
     }
     waveOutReset(W.wo);
     for (int i = 0; i < NUM_BUFFERS; i++) {
@@ -123,51 +121,6 @@ void audio_device_close(void) {
     waveOutClose(W.wo);
     CloseHandle(W.event);
     memset(&W, 0, sizeof W);
-}
-
-struct AudioMutex { CRITICAL_SECTION cs; };
-
-AudioMutex *audio_mutex_create(void) {
-    AudioMutex *m = malloc(sizeof *m);
-    if (m) InitializeCriticalSection(&m->cs);
-    return m;
-}
-void audio_mutex_destroy(AudioMutex *m) { if (m) { DeleteCriticalSection(&m->cs); free(m); } }
-void audio_mutex_lock(AudioMutex *m) { EnterCriticalSection(&m->cs); }
-void audio_mutex_unlock(AudioMutex *m) { LeaveCriticalSection(&m->cs); }
-
-struct AudioThread { HANDLE h; void (*fn)(void *); void *arg; };
-
-static DWORD WINAPI thread_trampoline(LPVOID p) {
-    AudioThread *t = p;
-    t->fn(t->arg);
-    return 0;
-}
-
-AudioThread *audio_thread_start(void (*fn)(void *arg), void *arg) {
-    AudioThread *t = malloc(sizeof *t);
-    if (!t) return NULL;
-    t->fn = fn; t->arg = arg;
-    t->h = CreateThread(NULL, 0, thread_trampoline, t, 0, NULL);
-    if (!t->h) { free(t); return NULL; }
-    return t;
-}
-
-void audio_thread_join(AudioThread *t) {
-    if (!t) return;
-    WaitForSingleObject(t->h, INFINITE);
-    CloseHandle(t->h);
-    free(t);
-}
-
-void audio_sleep_ms(int ms) { Sleep((DWORD)(ms < 0 ? 0 : ms)); }
-
-double audio_time_seconds(void) {
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER now;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart / (double)freq.QuadPart;
 }
 
 #else

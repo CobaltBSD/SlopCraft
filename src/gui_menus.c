@@ -12,6 +12,7 @@
 #include "mods.h"           /* the Lua half of the Mods screen */
 #include "forge.h"          /* the Forge half; empty inline stubs in a build without it */
 #include "ultrafps.h"       /* --ultrafps: no Forge layer, and the title screen label */
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -62,31 +63,6 @@ static int dir_list_subdirs(const char *path, DirName **out) {
     closedir(d);
 #endif
     return n;
-}
-
-/* 1: a directory holding anything, 0: an empty one, -1: no directory there (missing, or a file) */
-static int dir_has_entries(const char *path) {
-#ifdef _WIN32
-    char pattern[1400];
-    snprintf(pattern, sizeof pattern, "%s\\*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    int any = 0;
-    do {
-        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) any = 1;
-    } while (!any && FindNextFileA(h, &fd));
-    FindClose(h);
-    return any;
-#else
-    DIR *d = opendir(path);
-    if (!d) return -1;
-    int any = 0;
-    struct dirent *e;
-    while (!any && (e = readdir(d))) any = strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
-    closedir(d);
-    return any;
-#endif
 }
 
 /* ================================================================== shared helpers */
@@ -360,7 +336,8 @@ static void yesno_key(Screen *s, Game *g, int key, uint32_t chr) {
 
 static void generic_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
 
-static const ScreenClass YESNO_CLASS = {"GuiYesNo", yesno_init, yesno_draw, yesno_tick, yesno_key, yesno_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
+static const ScreenClass YESNO_CLASS = {.name = "GuiYesNo", .init = yesno_init, .draw = yesno_draw, .tick = yesno_tick,
+    .key = yesno_key, .mouse_down = yesno_mouse_down, .close = generic_close, .pauses_game = 1};
 
 Screen *screen_yes_no(YesNoCallback cb, const char *line1, const char *line2, const char *yes, const char *no, int id, const char *arg, int delay) {
     YesNoData *d = xcalloc(1, sizeof *d);
@@ -609,6 +586,23 @@ static void demo_reset_confirmed(Game *g, int yes, int id, const char *arg) {
     game_display_screen(g, screen_main_menu_resume());
 }
 
+static const char *fml_text(const char *key, const char *fallback);
+
+/* String.replace(what, "").trim() */
+static void str_replace_trim(const char *src, const char *what, char *out, size_t n) {
+    size_t wl = strlen(what), o = 0;
+    for (const char *p = src; *p && o + 1 < n;) {
+        if (wl && !strncmp(p, what, wl)) { p += wl; continue; }
+        out[o++] = *p++;
+    }
+    out[o] = 0;
+    char *a = out;
+    while (*a && (unsigned char)*a <= ' ') a++;
+    size_t l = strlen(a);
+    while (l && (unsigned char)a[l - 1] <= ' ') a[--l] = 0;
+    memmove(out, a, l + 1);
+}
+
 static void main_menu_init(Screen *s, Game *g) {
     MainMenuData *d = s->data;
     if (!d->gl_warning1[0] && gl_old_card()) {
@@ -634,10 +628,19 @@ static void main_menu_init(Screen *s, Game *g) {
     } else {
         bl_add(&d->buttons, 1, s->width / 2 - 100, y, 200, 20, i18n("menu.singleplayer"));
         bl_add(&d->buttons, 2, s->width / 2 - 100, y + 24, 200, 20, i18n("menu.multiplayer"));
-        /* Forge's own main menu shrinks the Realms button to half width and puts "Mods" beside it; so does this one,
-         * for the same reason - it is the only place a player can see what loaded. */
-        bl_add(&d->buttons, 14, s->width / 2 - 100, y + 48, 98, 20, i18n("menu.online"))->enabled = 0;
-        bl_add(&d->buttons, 6, s->width / 2 + 2, y + 48, 98, 20, "Mods");
+        /* Forge's own main menu (its GuiMainMenu patch) halves the Realms button, moves it right (width / 2 + 2) and
+         * drops "Minecraft" from its label (menu.online's text with "Minecraft" replaced and trimmed), with "Mods"
+         * (fml.menu.mods) where it was; so does this one, for the same reason - it is the only place a player can see
+         * what loaded. With --no-mods, where nothing is loaded, the row is vanilla's: Realms alone, 200 wide. Realms
+         * goes where vanilla's goes for a player without a Mojang session (screen_realms_main). */
+        if (mods_disabled()) {
+            bl_add(&d->buttons, 14, s->width / 2 - 100, y + 48, 200, 20, i18n("menu.online"));
+        } else {
+            char realms[128];
+            str_replace_trim(i18n("menu.online"), "Minecraft", realms, sizeof realms);
+            bl_add(&d->buttons, 14, s->width / 2 + 2, y + 48, 98, 20, realms);
+            bl_add(&d->buttons, 6, s->width / 2 - 100, y + 48, 98, 20, fml_text("fml.menu.mods", "Mods"));
+        }
     }
     bl_add(&d->buttons, 0, s->width / 2 - 100, y + 72 + 12, 98, 20, i18n("menu.options"));
     bl_add(&d->buttons, 4, s->width / 2 + 2, y + 72 + 12, 98, 20, i18n("menu.quit"));
@@ -718,6 +721,8 @@ static void oldgl_link_confirmed(Game *g, int yes, int id, const char *arg) {
     game_display_screen(g, screen_main_menu_resume());
 }
 
+static Screen *screen_realms_main(void);
+
 static void main_menu_action(Screen *s, Game *g, Button *b) {   /* GuiMainMenu.actionPerformed */
     switch (b->id) {
     case 0: game_display_screen(g, screen_options(s)); return;
@@ -726,6 +731,7 @@ static void main_menu_action(Screen *s, Game *g, Button *b) {   /* GuiMainMenu.a
     case 4: g->running = 0; return;
     case 5: game_display_screen(g, screen_language(s)); return;
     case 6: game_display_screen(g, screen_mod_list()); return;
+    case 14: if (b->visible) game_display_screen(g, screen_realms_main()); return;   /* switchToRealms */
     case 11:
         game_display_screen(g, screen_loading(i18n("menu.loadingLevel")));
         if (!game_launch_demo(g)) game_display_screen(g, screen_main_menu());
@@ -753,6 +759,160 @@ static void main_menu_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     if (x > d->copyright_x && x < d->copyright_x + d->copyright_w && y > s->height - 10 && y < s->height)
         game_display_screen(g, screen_win_game(0, NULL));
 }
+
+/* ================================================================== Realms
+ * The main menu's "Minecraft Realms" is RealmsBridge.switchToRealms: the realms library's RealmsMainScreen in a
+ * GuiScreenRealmsProxy, whose first init starts "MCO Compatability Checker #1" (RealmsClient.clientCompatible,
+ * GET /mco/client/compatible with the session's sid/user/version cookies). Realms is an online service (DESIGN
+ * exception 1) and this client has no Mojang session, so nothing is asked of it: the checker's answer is the one
+ * such a session gets, HTTP 401, at once - RealmsGenericErrorScreen("mco.error.invalid.session.title",
+ * "mco.error.invalid.session.message") over the bridge, kept in the static realmsGenericErrorScreen, which every
+ * later RealmsMainScreen.init puts straight back up for the rest of the run. Its "Ok" is Realms.setScreen(bridge),
+ * and RealmsBridge.init shows the menu it was opened from. The library's text and textures are its jar's
+ * (assets.c, assets_import_realms_jar). RealmsNotificationsScreen, the main menu's notifications, draws nothing for
+ * such a session (its validClient stays false), so the menu has nothing of it to draw. */
+static int g_realms_compat_checked;   /* RealmsMainScreen.checkedClientCompatability */
+static int g_realms_error_screen;     /* RealmsMainScreen.realmsGenericErrorScreen != null */
+
+static Screen *screen_realms_bridge(void);
+static Screen *screen_realms_error(void);
+
+/* RealmsBridge.init: displayGuiScreen(previousScreen) - the main menu it was opened from */
+static void realms_bridge_init(Screen *s, Game *g) { (void)s; game_display_screen(g, screen_main_menu_resume()); }
+static void realms_bridge_draw(Screen *s, Game *g, int mx, int my, float partial) { (void)s; (void)g; (void)mx; (void)my; (void)partial; }
+static void realms_key_none(Screen *s, Game *g, int key, uint32_t chr) { (void)s; (void)g; (void)key; (void)chr; }   /* RealmsScreen.keyPressed */
+
+static const ScreenClass REALMS_BRIDGE_CLASS = {.name = "GuiScreenRealmsProxy", .init = realms_bridge_init,
+    .draw = realms_bridge_draw, .key = realms_key_none, .close = generic_close, .pauses_game = 1};
+
+static Screen *screen_realms_bridge(void) { return screen_new(&REALMS_BRIDGE_CLASS, xcalloc(1, 1)); }
+
+/* RealmsGenericErrorScreen(title, message, nextScreen): line1 white at 80, line2 red at 100, "Ok" (not translated) */
+typedef struct { ButtonList buttons; } RealmsErrorData;
+
+static void realms_error_init(Screen *s, Game *g) {
+    (void)g;
+    RealmsErrorData *d = s->data;
+    bl_clear(&d->buttons);
+    bl_add(&d->buttons, 10, s->width / 2 - 100, s->height - 52, 200, 20, "Ok");   /* GuiButtonRealmsProxy */
+}
+
+static void realms_error_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    (void)partial;
+    RealmsErrorData *d = s->data;
+    gui_draw_default_background(g);   /* renderBackground */
+    font_draw_centered(i18n("mco.error.invalid.session.title"), s->width / 2, 80, 0xFFFFFF);
+    font_draw_centered(i18n("mco.error.invalid.session.message"), s->width / 2, 100, 0xFF0000);
+    bl_draw(&d->buttons, mx, my);
+}
+
+static void realms_error_action(Screen *s, Game *g, Button *b) {   /* buttonClicked: Realms.setScreen(nextScreen) */
+    (void)s;
+    if (b->id == 10) game_display_screen(g, screen_realms_bridge());
+}
+
+static void realms_error_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    RealmsErrorData *d = s->data;
+    bl_press(&d->buttons, x, y, button, realms_error_action);
+}
+
+static const ScreenClass REALMS_ERROR_CLASS = {.name = "GuiScreenRealmsProxy", .init = realms_error_init,
+    .draw = realms_error_draw, .key = realms_key_none, .mouse_down = realms_error_mouse_down, .close = generic_close,
+    .pauses_game = 1};
+
+static Screen *screen_realms_error(void) { return screen_new(&REALMS_ERROR_CLASS, xcalloc(1, sizeof(RealmsErrorData))); }
+
+/* RealmsMainScreen before any answer: no parental consent checked, no servers fetched, so no buttons and an empty
+ * ServerSelectionList (a GuiClickableScrolledSelectionListProxy: width+15 wide from x -15, 32 to height-40, rows of
+ * 36), the Realms logo, the news and the invitation icons with their tooltips */
+typedef struct {
+    ScrollList list;
+    int anim_tick;
+    int checking;     /* the compatibility check started by this init, answered on the next tick */
+} RealmsMainData;
+
+static void realms_main_init(Screen *s, Game *g) {
+    RealmsMainData *d = s->data;
+    if (g_realms_error_screen) { game_display_screen(g, screen_realms_error()); return; }
+    if (!g_realms_compat_checked) { g_realms_compat_checked = 1; d->checking = 1; }
+    /* postInit: the selection list (setLeftPos(-15)) */
+    sl_init(&d->list, s->width + 15, s->height, 32, s->height - 40, 36, 220, s->width + 15 - 5);
+    d->list.left = -15;
+    d->list.right = -15 + d->list.width;
+    d->list.size = 0;
+}
+
+static void realms_main_tick(Screen *s, Game *g) {
+    RealmsMainData *d = s->data;
+    d->anim_tick++;
+    if (d->checking) {   /* the checker's RealmsServiceException(401): the invalid-session screen, kept */
+        d->checking = 0;
+        log_info("Realms: no Mojang session, so the compatibility check is answered as for an invalid session "
+                 "(401) without asking the Realms service");
+        g_realms_error_screen = 1;
+        game_display_screen(g, screen_realms_error());
+    }
+}
+
+/* RealmsMainScreen.renderMousehoverTooltip: left of the cursor when it fits, otherwise right of it */
+static void realms_tooltip(const char *tip, int mx, int my) {
+    int w = font_width(tip), x = mx - w - 5;
+    if (x < 0) x = mx + 12;
+    gui_draw_gradient(x - 3, my - 3, x + w + 3, my + 8 + 3, 0xC0000000u, 0xC0000000u);
+    font_draw_shadow(tip, (float)x, (float)my, 0xFFFFFF);
+}
+
+static void realms_main_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    (void)partial;
+    RealmsMainData *d = s->data;
+    const char *tip = NULL;
+    gui_draw_default_background(g);
+    sl_draw(&d->list, g, mx, my);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(1, 1, 1, 1);
+    /* drawRealmsLogo(width/2 - 50, 7): realms.png, 200x50, at half scale */
+    tex_bind("realms:textures/gui/title/realms.png");
+    glPushMatrix();
+    glScalef(0.5f, 0.5f, 0.5f);
+    gui_draw_tex_scaled((s->width / 2 - 50) * 2, 7 * 2 - 5, 0.0f, 0.0f, 200, 50, 200, 50, 200.0f, 50.0f);
+    glPopMatrix();
+    /* renderNews: the 20x20 icon of news_icon.png (40x20) at width - 62, 6, its right half while hovered */
+    int nx = s->width - 17 - 20 - 25;
+    int nhov = mx >= nx && mx <= nx + 20 && my >= 6 && my <= 26;
+    tex_bind("realms:textures/gui/realms/news_icon.png");
+    glColor4f(1, 1, 1, 1);
+    gui_draw_tex_scaled(nx, 6, nhov ? 20.0f : 0.0f, 0.0f, 20, 20, 20, 20, 40.0f, 20.0f);
+    if (nhov) tip = i18n("mco.news");
+    /* drawInvitationPendingIcon with no invitations: invite_icon.png (31x25), its right half while hovered, and
+     * "mco.invites.nopending" beside the cursor */
+    int ix = s->width / 2 + 50;
+    int ihov = mx >= ix && mx <= s->width / 2 + 66 && my >= 11 && my <= 23;
+    tex_bind("realms:textures/gui/realms/invite_icon.png");
+    glColor4f(1, 1, 1, 1);
+    gui_draw_tex_scaled(ix, 2, ihov ? 16.0f : 0.0f, 0.0f, 15, 25, 15, 25, 31.0f, 25.0f);
+    if (ihov) {
+        const char *t = i18n("mco.invites.nopending");
+        int tw = font_width(t), x = mx + 12;
+        gui_draw_gradient(x - 3, my - 3, x + tw + 3, my + 8 + 3, 0xC0000000u, 0xC0000000u);
+        font_draw_shadow(t, (float)x, (float)my, 0xFFFFFFFFu);
+    }
+    if (tip) realms_tooltip(tip, mx, my);
+    glDisable(GL_BLEND);
+    glColor4f(1, 1, 1, 1);
+}
+
+static void realms_main_key(Screen *s, Game *g, int key, uint32_t chr) {
+    (void)s; (void)chr;
+    if (key == KEY_ESCAPE) game_display_screen(g, screen_realms_bridge());   /* Realms.setScreen(lastScreen) */
+}
+
+static const ScreenClass REALMS_MAIN_CLASS = {.name = "GuiScreenRealmsProxy", .init = realms_main_init,
+    .draw = realms_main_draw, .tick = realms_main_tick, .key = realms_main_key, .close = generic_close,
+    .pauses_game = 1};
+
+/* GuiMainMenu.switchToRealms */
+static Screen *screen_realms_main(void) { return screen_new(&REALMS_MAIN_CLASS, xcalloc(1, sizeof(RealmsMainData))); }
 
 /* ================================================================== GuiMemoryErrorScreen
  * What Minecraft.run shows after an OutOfMemoryError (game.c): the explanation in vanilla's own English, "To title
@@ -797,8 +957,8 @@ static void memerr_mouse_down(Screen *s, Game *g, int x, int y, int button) {
 
 static void memerr_key(Screen *s, Game *g, int key, uint32_t chr) { (void)s; (void)g; (void)key; (void)chr; }   /* keyTyped: nothing */
 
-static const ScreenClass MEMORY_ERROR_CLASS = {"GuiMemoryErrorScreen", memerr_init, memerr_draw, NULL, memerr_key,
-                                               memerr_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
+static const ScreenClass MEMORY_ERROR_CLASS = {.name = "GuiMemoryErrorScreen", .init = memerr_init,
+    .draw = memerr_draw, .key = memerr_key, .mouse_down = memerr_mouse_down, .close = generic_close, .pauses_game = 1};
 
 Screen *screen_memory_error(void) { return screen_new(&MEMORY_ERROR_CLASS, xcalloc(1, sizeof(MemErrData))); }
 
@@ -858,14 +1018,15 @@ static void demo_key(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);   /* GuiScreen.keyTyped */
 }
 
-static const ScreenClass DEMO_CLASS = {"GuiScreenDemo", demo_init, demo_draw, NULL, demo_key, demo_mouse_down, NULL, NULL,
-                                       NULL, generic_close, 1, NULL};
+static const ScreenClass DEMO_CLASS = {.name = "GuiScreenDemo", .init = demo_init, .draw = demo_draw, .key = demo_key,
+    .mouse_down = demo_mouse_down, .close = generic_close, .pauses_game = 1};
 
 Screen *screen_demo(void) { return screen_new(&DEMO_CLASS, xcalloc(1, sizeof(DemoData))); }
 
 static void noop_key(Screen *s, Game *g, int key, uint32_t chr) { (void)s; (void)g; (void)key; (void)chr; }
 
-const ScreenClass MAIN_MENU_CLASS = {"GuiMainMenu", main_menu_init, main_menu_draw, NULL, noop_key, main_menu_mouse_down, NULL, NULL, NULL, generic_close, 0, NULL};
+const ScreenClass MAIN_MENU_CLASS = {.name = "GuiMainMenu", .init = main_menu_init, .draw = main_menu_draw,
+    .key = noop_key, .mouse_down = main_menu_mouse_down, .close = generic_close, .pauses_game = 0};
 
 /* Minecraft.displayGuiScreen(GuiMainMenu / GuiMultiplayer): debug info off, chat lines and sent history cleared */
 void gui_menu_displayed(Game *g) {
@@ -906,7 +1067,9 @@ Screen *screen_main_menu_resume(void) {
  * name, version, mod id and state, credits, authors, URL, child mods, and then the whole description, word-wrapped
  * to the panel and scrolled with the mouse wheel or the scrollbar. Web addresses in it are links, as
  * ForgeHooks.newChatWithLinks makes them. Where FML has a "Disable" button, which does nothing in 1.12.2, this
- * screen opens the mods folder; and with nothing installed it says where that folder is. */
+ * screen opens the mods folder; and with nothing installed it says where that folder is. A Forge mod that
+ * config/fmlModState.properties turns off is FML's ModState.DISABLED: in red, "DISABLED" under it, "Mod State:
+ * Disabled" and the line that turned it off beside it. */
 #define MOD_LIST_MAX 128
 
 typedef struct {
@@ -914,14 +1077,15 @@ typedef struct {
     char version[96];       /* its second: getDisplayVersion */
     char third[64];         /* its third: getChildModCountString, "Lua mod", or why it is not loaded */
     int ok;                 /* 0: it is in the list because it failed (drawn red, as FML's DISABLED) */
-    int kind;               /* MOD_LUA, MOD_FORGE, MOD_LUA_FAILED, MOD_JAR */
+    int kind;               /* MOD_LUA, MOD_FORGE, MOD_LUA_FAILED, MOD_JAR, MOD_SELF */
     int index;              /* mods_*_at / forge_mod_line index */
     char id[96];
     char parent[96];        /* ModMetadata.parent: listed under that mod, not on its own */
     int config;             /* a loaded Forge mod with a config screen (IModGuiFactory.hasConfigGui) */
+    int off;                /* a Forge mod config/fmlModState.properties switched off (ModState.DISABLED) */
 } ModListEntry;
 
-enum { MOD_LUA, MOD_FORGE, MOD_LUA_FAILED, MOD_JAR };
+enum { MOD_LUA, MOD_FORGE, MOD_LUA_FAILED, MOD_JAR, MOD_SELF, MOD_LUA_OFF };
 
 /* GuiScrollingList (Forge's own list, not vanilla's GuiSlot): both halves of the screen are one */
 typedef struct {
@@ -982,6 +1146,15 @@ static void forge_field(const char *line, int n, char *out, size_t len) {
 
 static void mod_list_fill(ModListData *d) {
     d->count = d->loaded = d->failed = 0;
+    /* SlopCraft itself, first, as FML lists "Minecraft Forge" before the mods: its Config is the SlopCraft Settings
+     * screen (gui_ultrafps.c), which is how normal mode reaches it without a button on a vanilla screen */
+    ModListEntry *self = mod_list_add(d);
+    self->kind = MOD_SELF;
+    self->config = 1;
+    snprintf(self->name, sizeof self->name, "SlopCraft");
+    snprintf(self->version, sizeof self->version, "%s", SLOPCRAFT_BUILD);
+    snprintf(self->id, sizeof self->id, "slopcraft");
+    snprintf(self->third, sizeof self->third, "0 child mods");
     for (int i = 0; i < mods_count(); i++) {
         ModListEntry *e = mod_list_add(d);
         if (!e) break;
@@ -992,6 +1165,21 @@ static void mod_list_fill(ModListData *d) {
         snprintf(e->id, sizeof e->id, "%s", mods_id_at(i));
         snprintf(e->third, sizeof e->third, "Lua mod");
         d->loaded++;
+    }
+    /* a Lua mod config/fmlModState.properties switched off: shown as the Forge layer's DISABLED mods are */
+    for (int i = 0; i < mods_off_count(); i++) {
+        const char *name = NULL, *version = NULL;
+        const char *id = mods_off_at(i, &name, &version);
+        ModListEntry *e = mod_list_add(d);
+        if (!e || !id) break;
+        e->ok = 0;
+        e->off = 1;
+        e->kind = MOD_LUA_OFF;
+        e->index = i;
+        snprintf(e->name, sizeof e->name, "%s", name ? name : id);
+        snprintf(e->version, sizeof e->version, "%s", version ? version : "");
+        snprintf(e->id, sizeof e->id, "%s", id);
+        snprintf(e->third, sizeof e->third, "DISABLED");
     }
     for (int i = 0; i < mods_failed_count(); i++) {
         const char *reason = NULL;
@@ -1025,6 +1213,11 @@ static void mod_list_fill(ModListData *d) {
         forge_field(line, 11, e->parent, sizeof e->parent);
         e->ok = !strcmp(state, "loaded");
         if (e->ok) e->config = forge_mod_config(e->id, 0);
+        if (!strcmp(state, "disabled")) {   /* Loader.disableRequestedMods: ModState.DISABLED, which is no error */
+            e->off = 1;
+            snprintf(e->third, sizeof e->third, "DISABLED");
+            continue;
+        }
         snprintf(e->third, sizeof e->third, "%s", e->ok ? "" : "ERRORED");
         if (e->ok) d->loaded++; else d->failed++;
     }
@@ -1222,12 +1415,14 @@ static void info_add(ModListData *d, const char *line) {
     d->lines[d->line_count++] = line ? xstrdup(line) : NULL;
 }
 
-/* Info.resizeContent: one of GuiModList's lines, linked and wrapped to the panel (NULL: a blank line) */
-static void info_line(ModListData *d, const char *text) {
+/* Info.resizeContent: one of GuiModList's lines, linked and wrapped to the panel (NULL: a blank line); links 0 for
+ * a line of SlopCraft's own that names files, which newChatWithLinks would take for web addresses */
+static void info_text(ModListData *d, const char *text, int links) {
     if (!text) { info_add(d, NULL); return; }
     size_t n = strlen(text) * 2 + 64;
     char *linked = xmalloc(n), *wrapped = xmalloc(n * 2);
-    add_links(text, linked, n);
+    if (links) add_links(text, linked, n);
+    else snprintf(linked, n, "%s", text);
     /* Info.resizeContent wraps at listWidth - 8, which runs the text 2 px under the scrollbar; 12 keeps it clear */
     font_wrap(linked, d->info.width - 12, wrapped, (int)(n * 2));
     if (!linked[0]) { free(linked); free(wrapped); return; }
@@ -1240,6 +1435,8 @@ static void info_line(ModListData *d, const char *text) {
     free(linked);
     free(wrapped);
 }
+
+static void info_line(ModListData *d, const char *text) { info_text(d, text, 1); }
 
 static void info_free(ModListData *d) {
     for (int i = 0; i < d->line_count; i++) free(d->lines[i]);
@@ -1304,7 +1501,7 @@ static void mod_list_update_cache(ModListData *d, Screen *s) {
         forge_field(ml, 7, file, sizeof file);
         forge_field(ml, 8, credits, sizeof credits);
         forge_field(ml, 12, autogen, sizeof autogen);
-        const char *mod_state = e->ok ? "Available" : "Errored";   /* Loader.getModState */
+        const char *mod_state = e->ok ? "Available" : e->off ? "Disabled" : "Errored";   /* Loader.getModState */
         if (config) { config->visible = 1; config->enabled = e->config; }
         if (autogen[0] != '1') {
             info_line(d, e->name);
@@ -1325,7 +1522,11 @@ static void mod_list_update_cache(ModListData *d, Screen *s) {
                 snprintf(line + at, sizeof line - at, "%s%s", at ? ", " : "Child mods: ", d->entries[k].name);
             }
             info_line(d, line[0] ? line : "No child mods for this mod");
-            if (!e->ok) { snprintf(line, sizeof line, "\xc2\xa7" "c%s", state); info_line(d, line); }
+            if (e->off)
+                snprintf(line, sizeof line, "\xc2\xa7" "cTurned off by the line %s=false in config/fmlModState.properties", e->id);
+            else if (!e->ok)
+                snprintf(line, sizeof line, "\xc2\xa7" "c%s", state);
+            if (!e->ok) info_text(d, line, e->off ? 0 : 1);
             info_line(d, NULL);
             size_t dl = strlen(ml) + 1;
             char *desc = xmalloc(dl);
@@ -1359,6 +1560,28 @@ static void mod_list_update_cache(ModListData *d, Screen *s) {
         info_line(d, "No child mods for this mod");
         info_line(d, NULL);
         info_line(d, mods_desc_at(e->index));
+    } else if (e->kind == MOD_LUA_OFF) {
+        info_line(d, e->name);
+        snprintf(line, sizeof line, "Version: %s (%s)", e->version, e->version);
+        info_line(d, line);
+        snprintf(line, sizeof line, "Mod ID: '%s' Mod State: Disabled", e->id);
+        info_line(d, line);
+        info_line(d, "No child mods for this mod");
+        snprintf(line, sizeof line, "\xc2\xa7" "cTurned off by the line %s=false in config/fmlModState.properties", e->id);
+        info_text(d, line, 0);
+    } else if (e->kind == MOD_SELF) {
+        if (config) { config->visible = 1; config->enabled = 1; }
+        info_line(d, e->name);
+        snprintf(line, sizeof line, "Version: %s (%s)", e->version, e->version);
+        info_line(d, line);
+        info_line(d, "Mod ID: 'slopcraft' Mod State: Available");
+        info_line(d, "No child mods for this mod");
+        info_line(d, NULL);
+        info_line(d, "Minecraft 1.12.2, reimplemented in C.");
+        info_line(d, NULL);
+        info_line(d, g_ultrafps ? "Config: the UltraFPS settings and the memory profile."
+                                : "Config: SlopCraft's own settings - the memory profile, which changes how much memory "
+                                  "the game keeps, never a world, a save or the picture.");
     } else {
         /* a mod that never loaded: what it is and why, which is the point of listing it */
         const char *reason = NULL;
@@ -1626,7 +1849,7 @@ static void mod_list_draw(Screen *s, Game *g, int mx, int my, float partial) {
         info_draw_header(d, in->top + 4 - (int)in->scroll);
         fml_list_end(in, 0);
         if (c == -2) { info_click_header(d, g, hx, hy); return; }
-    } else if (!d->count) {
+    } else if (d->count <= 1) {   /* SlopCraft's own entry alone */
         /* nothing installed: where to put mods, where FML would show a mod's information */
         int cx = (d->list.left + d->list.width + s->width) / 2, cy = s->height / 2 - 30;
         char line[1200];
@@ -1655,7 +1878,9 @@ static void mod_list_action(Screen *s, Game *g, Button *b) {   /* GuiModList.act
     }
     if (b->id == 6) { game_display_screen(g, screen_main_menu_resume()); return; }
     if (b->id == 20) {
-        if (d->selected >= 0 && d->selected < d->count && d->entries[d->selected].config)
+        if (d->selected >= 0 && d->selected < d->count && d->entries[d->selected].kind == MOD_SELF)
+            game_display_screen(g, screen_slopcraft_settings_from_mods());
+        else if (d->selected >= 0 && d->selected < d->count && d->entries[d->selected].config)
             forge_mod_config(d->entries[d->selected].id, 1);
         return;
     }
@@ -1697,13 +1922,19 @@ static void mod_list_close(Screen *s, Game *g) {
     generic_close(s, g);
 }
 
-const ScreenClass MOD_LIST_CLASS = {"GuiModList", mod_list_init, mod_list_draw, mod_list_tick, mod_list_key,
-                                    mod_list_mouse_down, NULL, NULL, mod_list_wheel, mod_list_close, 0, NULL};
+const ScreenClass MOD_LIST_CLASS = {.name = "GuiModList", .init = mod_list_init, .draw = mod_list_draw,
+    .tick = mod_list_tick, .key = mod_list_key, .mouse_down = mod_list_mouse_down, .wheel = mod_list_wheel,
+    .close = mod_list_close, .pauses_game = 0};
 
 Screen *screen_mod_list(void) {
     ModListData *d = xcalloc(1, sizeof(ModListData));
     d->selected = -1;
     return screen_new(&MOD_LIST_CLASS, d);
+}
+
+Screen *screen_mod_list_back(void) {
+    g_mod_list_pick = 0;   /* mod_list_fill's first entry is SlopCraft's own */
+    return screen_mod_list();
 }
 
 /* ================================================================== GuiWorldSelection */
@@ -2028,8 +2259,8 @@ static void world_delete_confirm(Game *g, int yes, int id, const char *folder) {
     game_display_screen(g, screen_world_select());
 }
 
-Screen *screen_world_edit(const char *folder);
-Screen *screen_create_world_copy(const char *folder);
+static Screen *screen_world_edit(const char *folder);
+static Screen *screen_create_world_copy(const char *folder);
 
 static void world_select_init(Screen *s, Game *g) {
     WorldSelectData *d = s->data;
@@ -2143,8 +2374,9 @@ static void world_select_close(Screen *s, Game *g) {
     s->data = NULL;
 }
 
-const ScreenClass WORLD_SELECT_CLASS = {"GuiWorldSelection", world_select_init, world_select_draw, NULL, world_select_key,
-                                        world_select_mouse_down, world_select_mouse_up, NULL, world_select_wheel, world_select_close, 1, NULL};
+const ScreenClass WORLD_SELECT_CLASS = {.name = "GuiWorldSelection", .init = world_select_init,
+    .draw = world_select_draw, .key = world_select_key, .mouse_down = world_select_mouse_down,
+    .mouse_up = world_select_mouse_up, .wheel = world_select_wheel, .close = world_select_close, .pauses_game = 1};
 
 Screen *screen_world_select(void) {
     WorldSelectData *d = xcalloc(1, sizeof *d);
@@ -2243,13 +2475,17 @@ static void world_edit_key(Screen *s, Game *g, int key, uint32_t chr) {
     for (char *p = t; *p; p++) if (*p != ' ') nonblank = 1;
     Button *save = bl_find(&d->buttons, 0);
     if (save) save->enabled = nonblank;
-    if ((key == KEY_RETURN) && save && save->enabled) { world_edit_save(g, d); game_display_screen(g, screen_world_select()); }
+    if ((key == KEY_RETURN || key == 156) && save && save->enabled) {   /* Enter or keypad Enter */
+        world_edit_save(g, d);
+        game_display_screen(g, screen_world_select());
+    }
 }
 
-static const ScreenClass WORLD_EDIT_CLASS = {"GuiWorldEdit", world_edit_init, world_edit_draw, world_edit_tick, world_edit_key,
-                                             world_edit_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
+static const ScreenClass WORLD_EDIT_CLASS = {.name = "GuiWorldEdit", .init = world_edit_init, .draw = world_edit_draw,
+    .tick = world_edit_tick, .key = world_edit_key, .mouse_down = world_edit_mouse_down, .close = generic_close,
+    .pauses_game = 1};
 
-Screen *screen_world_edit(const char *folder) {
+static Screen *screen_world_edit(const char *folder) {
     WorldEditData *d = xcalloc(1, sizeof *d);
     snprintf(d->folder, sizeof d->folder, "%s", folder);
     return screen_new(&WORLD_EDIT_CLASS, d);
@@ -2284,8 +2520,6 @@ void gui_create_world_set_options(const char *options) {
     snprintf(g_create_world.generator_options, sizeof g_create_world.generator_options, "%s", options ? options : "");
 }
 
-const char *gui_create_world_options(void) { return g_create_world.generator_options; }
-
 static const char ILLEGAL_FILE_CHARS[] = {'/', '\n', '\r', '\t', '\0', '\f', '`', '?', '*', '\\', '<', '>', '|', '"', ':'};
 
 static void calc_save_dir(CreateWorldData *d, Game *g) {
@@ -2313,10 +2547,9 @@ static void calc_save_dir(CreateWorldData *d, Game *g) {
         WorldInfo info;
         int exists = world_load_info(dir, &info);
         if (exists) nbt_free(info.raw);
-        /* vanilla takes any name whose level.dat does not load; a folder that holds something else (a world with a
-         * broken level.dat and its region files) is passed over as well, so a new world never mixes into it - an
-         * empty folder is still used, as vanilla would */
-        if (!exists && (!file_exists(dir) || dir_has_entries(dir) == 0)) break;
+        /* while (saveLoader.getWorldInfo(name) != null) name += "-": a folder is taken only when its level.dat (or
+         * level.dat_old) loads, so a folder without one is used as it is, whatever else it holds */
+        if (!exists) break;
         size_t n = strlen(name);
         if (n + 1 >= sizeof name) break;
         name[n] = '-';
@@ -2388,24 +2621,6 @@ static void create_world_init(Screen *s, Game *g) {
     bl_find(&d->buttons, 0)->enabled = d->name_field.text[0] != 0;
 }
 
-/* Long.parseLong: returns 1 on success */
-static int java_parse_long(const char *s, int64_t *out) {
-    const char *p = s;
-    int neg = 0;
-    if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
-    if (!*p) return 0;
-    uint64_t limit = neg ? (uint64_t)INT64_MAX + 1u : (uint64_t)INT64_MAX;
-    uint64_t v = 0;
-    for (; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
-        uint64_t d = (uint64_t)(*p - '0');
-        if (v > (limit - d) / 10u) return 0;
-        v = v * 10u + d;
-    }
-    *out = neg ? (int64_t)(0u - v) : (int64_t)v;
-    return 1;
-}
-
 static int64_t random_seed(void) {
     uint64_t a = (uint64_t)time(NULL), b = (uint64_t)(plat_time() * 1e9);
     uint64_t x = a * 0x9E3779B97F4A7C15ull ^ b ^ ((uint64_t)rand() << 32 | (uint64_t)rand());
@@ -2420,8 +2635,8 @@ static void create_world_go(Screen *s, Game *g) {
     int64_t seed = random_seed();
     const char *st = d->seed_field.text;
     if (st[0]) {
-        int64_t v;
-        if (java_parse_long(st, &v)) { if (v != 0) seed = v; }
+        long long v;
+        if (java_parse_long_range(st, LLONG_MIN, LLONG_MAX, &v)) { if (v != 0) seed = (int64_t)v; }   /* Long.parseLong */
         else seed = java_string_hash(st);
     }
     int game_type = !strcmp(d->game_mode, "creative") ? 1 : !strcmp(d->game_mode, "spectator") ? 3 : 0;
@@ -2526,7 +2741,7 @@ static void create_world_key(Screen *s, Game *g, int key, uint32_t chr) {
     }
     bl_find(&d->buttons, 0)->enabled = d->name_field.text[0] != 0;
     calc_save_dir(d, g);
-    if (key == KEY_RETURN && bl_find(&d->buttons, 0)->enabled) create_world_go(s, g);
+    if ((key == KEY_RETURN || key == 156) && bl_find(&d->buttons, 0)->enabled) create_world_go(s, g);   /* or keypad Enter */
 }
 
 static void create_world_tick(Screen *s, Game *g) {
@@ -2575,8 +2790,9 @@ static void create_world_draw(Screen *s, Game *g, int mx, int my, float partial)
 /* the state lives in g_create_world so the customize screens can return to it; nothing to free */
 static void create_world_close(Screen *s, Game *g) { (void)g; s->data = NULL; }
 
-const ScreenClass CREATE_WORLD_CLASS = {"GuiCreateWorld", create_world_init, create_world_draw, create_world_tick, create_world_key,
-                                        create_world_mouse_down, NULL, NULL, NULL, create_world_close, 1, NULL};
+const ScreenClass CREATE_WORLD_CLASS = {.name = "GuiCreateWorld", .init = create_world_init, .draw = create_world_draw,
+    .tick = create_world_tick, .key = create_world_key, .mouse_down = create_world_mouse_down,
+    .close = create_world_close, .pauses_game = 1};
 
 static CreateWorldData *create_world_data(void) {
     CreateWorldData *d = &g_create_world;
@@ -2593,7 +2809,7 @@ Screen *screen_create_world(void) { return screen_new(&CREATE_WORLD_CLASS, creat
 Screen *screen_create_world_resume(void) { return screen_new(&CREATE_WORLD_CLASS, &g_create_world); }
 
 /* GuiCreateWorld.recreateFromExistingWorld */
-Screen *screen_create_world_copy(const char *folder) {
+static Screen *screen_create_world_copy(const char *folder) {
     CreateWorldData *d = create_world_data();
     char dir[1400];
     snprintf(dir, sizeof dir, "%s/saves/%s", g_game.game_dir, folder);
@@ -2623,16 +2839,14 @@ static void pause_init(Screen *s, Game *g) {
     bl_clear(&d->buttons);
     /* the first button reads "Disconnect" unless this client runs the integrated server (isIntegratedServerRunning) */
     bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 120 - 16, 200, 20,
-           i18n(net_active() && !net_is_local() ? "menu.disconnect" : "menu.returnToMenu"));
+           i18n(net_is_local() ? "menu.returnToMenu" : "menu.disconnect"));
     bl_add(&d->buttons, 4, s->width / 2 - 100, s->height / 4 + 24 - 16, 200, 20, i18n("menu.returnToGame"));
     bl_add(&d->buttons, 0, s->width / 2 - 100, s->height / 4 + 96 - 16, 98, 20, i18n("menu.options"));
     /* GuiIngameMenu: "Open to LAN" is enabled only in single player with the world not already shared
-     * (mc.isSingleplayer() && !mc.getIntegratedServer().getPublic()) */
-    /* "single player" is not "the world is local" once the split runs single player through the loopback: the
-     * world is a WorldClient then, and net_is_local() is what tells the two apart (net.h). */
-    int single_player = g->world && (net_is_local() || (!net_active() && !g->world->is_remote));
+     * (mc.isSingleplayer() && !mc.getIntegratedServer().getPublic()). Single player is a loopback connection to
+     * the integrated server, which net_is_local() tells from any other (net.h). */
     bl_add(&d->buttons, 7, s->width / 2 + 2, s->height / 4 + 96 - 16, 98, 20, i18n("menu.shareToLan"))->enabled =
-        single_player && !server_lan_public() && (net_is_local() || !server_is_running());
+        g->world && net_is_local() && !server_lan_public();
     bl_add(&d->buttons, 5, s->width / 2 - 100, s->height / 4 + 48 - 16, 98, 20, i18n("gui.advancements"));
     bl_add(&d->buttons, 6, s->width / 2 + 2, s->height / 4 + 48 - 16, 98, 20, i18n("gui.stats"));
 }
@@ -2653,7 +2867,7 @@ static void pause_action(Screen *s, Game *g, Button *b) {   /* GuiIngameMenu.act
     case 1:
         b->enabled = 0;
         /* a loopback session is single player: "Save and Quit to Title", not "Disconnect" (net_is_local) */
-        if (net_active() && !net_is_local()) { net_disconnect(g, NULL); game_display_screen(g, screen_multiplayer(NULL)); return; }
+        if (!net_is_local()) { net_disconnect(g, NULL); game_display_screen(g, screen_multiplayer(NULL)); return; }
         game_draw_leaving_frame(g);
         game_leave_world(g);   /* saves and shows the main menu */
         return;
@@ -2675,7 +2889,8 @@ static void escape_to_game(Screen *s, Game *g, int key, uint32_t chr) {
     if (key == KEY_ESCAPE) game_display_screen(g, NULL);
 }
 
-const ScreenClass PAUSE_CLASS = {"GuiIngameMenu", pause_init, pause_draw, pause_tick, escape_to_game, pause_mouse_down, NULL, NULL, NULL, generic_close, 1, NULL};
+const ScreenClass PAUSE_CLASS = {.name = "GuiIngameMenu", .init = pause_init, .draw = pause_draw, .tick = pause_tick,
+    .key = escape_to_game, .mouse_down = pause_mouse_down, .close = generic_close, .pauses_game = 1};
 
 Screen *screen_pause(void) { return screen_new(&PAUSE_CLASS, xcalloc(1, sizeof(PauseData))); }
 
@@ -2688,8 +2903,10 @@ static void game_over_init(Screen *s, Game *g) {
     d->enable_timer = 0;
     int hardcore = g->world && g->world->info.hardcore;
     if (hardcore) {
+        /* isIntegratedServerRunning: single player is a loopback connection too, so "is there a connection" would
+         * say "Leave Server" there; net_is_local() is the integrated server's (net.h) */
         bl_add(&d->buttons, 0, s->width / 2 - 100, s->height / 4 + 72, 200, 20, i18n("deathScreen.spectate"));
-        bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 96, 200, 20, i18n(net_active() ? "deathScreen.leaveServer" : "deathScreen.deleteWorld"));
+        bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 96, 200, 20, i18n(net_is_local() ? "deathScreen.deleteWorld" : "deathScreen.leaveServer"));
     } else {
         bl_add(&d->buttons, 0, s->width / 2 - 100, s->height / 4 + 72, 200, 20, i18n("deathScreen.respawn"));
         bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 96, 200, 20, i18n("deathScreen.titleScreen"));
@@ -2726,10 +2943,11 @@ static char g_net_death_cause[512];
 
 void screen_game_over_set_cause(const char *msg) { snprintf(g_net_death_cause, sizeof g_net_death_cause, "%s", msg ? msg : ""); }
 
+/* EntityPlayerSP.respawnPlayer: CPacketClientStatus(PERFORM_RESPAWN). The server recreates the player in the
+ * overworld, and on a hardcore server makes it a spectator (server_play.c), single player included. */
 static void respawn(Game *g) {
     g_net_death_cause[0] = 0;
-    if (net_active()) { net_send_respawn(); game_display_screen(g, NULL); return; }
-    game_respawn_player(g);   /* recreatePlayerEntity(player, 0, ...): always back to the overworld */
+    net_send_respawn();
     game_display_screen(g, NULL);
 }
 
@@ -2742,16 +2960,7 @@ static void game_over_confirm(Game *g, int yes, int id, const char *arg) {
 static void game_over_action(Screen *s, Game *g, Button *b) {   /* GuiGameOver.actionPerformed */
     int hardcore = g->world && g->world->info.hardcore;
     if (b->id == 0) {
-        if (hardcore && g->player && !net_active()) {
-            /* NetHandlerPlayServer.processClientStatus(PERFORM_RESPAWN) on a hardcore server: spectator mode and
-             * spectatorsGenerateChunks false, then the normal respawn (a served client just asks, respawn below) */
-            game_respawn_player(g);
-            player_set_game_type(g->player, 3);
-            gamerule_set(g->world, "spectatorsGenerateChunks", "false");
-            game_display_screen(g, NULL);
-        } else {
-            respawn(g);
-        }
+        respawn(g);   /* "Respawn", or on a hardcore world "Spectate World" */
     } else if (b->id == 1) {
         if (hardcore) {
             /* GuiGameOver.actionPerformed: the button says "Delete World" but 1.12.2 only shows a new GuiMainMenu. The
@@ -2770,14 +2979,15 @@ static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     bl_press(&d->buttons, x, y, button, game_over_action);
 }
 
-const ScreenClass GAME_OVER_CLASS = {"GuiGameOver", game_over_init, game_over_draw, game_over_tick, noop_key, game_over_mouse_down, NULL, NULL, NULL, generic_close, 0, NULL};
+const ScreenClass GAME_OVER_CLASS = {.name = "GuiGameOver", .init = game_over_init, .draw = game_over_draw,
+    .tick = game_over_tick, .key = noop_key, .mouse_down = game_over_mouse_down, .close = generic_close,
+    .pauses_game = 0};
 
 Screen *screen_game_over(void) {
     GameOverData *d = xcalloc(1, sizeof *d);
-    /* the death message is captured when the screen opens (CombatTracker.getDeathMessage); a client of a server
-     * (single player included) has only what SPacketCombatEvent said - its own copy of the player has no tracker */
-    if (net_active()) snprintf(d->cause, sizeof d->cause, "%s", g_net_death_cause);
-    else if (g_game.player) entity_death_message(&g_game.player->e, d->cause, sizeof d->cause);
+    /* the death message is captured when the screen opens: what SPacketCombatEvent said (CombatTracker.
+     * getDeathMessage is the server's; the client's copy of the player has no tracker) */
+    snprintf(d->cause, sizeof d->cause, "%s", g_net_death_cause);
     return screen_new(&GAME_OVER_CLASS, d);
 }
 
@@ -2791,7 +3001,8 @@ static void loading_draw(Screen *s, Game *g, int mx, int my, float partial) {
     font_draw_centered(d->title, s->width / 2, s->height / 2 - 50, 0xFFFFFF);
 }
 
-static const ScreenClass LOADING_CLASS = {"GuiDownloadTerrain", NULL, loading_draw, NULL, noop_key, NULL, NULL, NULL, NULL, generic_close, 0, NULL};
+static const ScreenClass LOADING_CLASS = {.name = "GuiDownloadTerrain", .draw = loading_draw, .key = noop_key,
+    .close = generic_close, .pauses_game = 0};
 
 Screen *screen_loading(const char *title) {
     LoadingData *d = xcalloc(1, sizeof *d);
@@ -2850,8 +3061,8 @@ static void error_mouse_down(Screen *s, Game *g, int x, int y, int button) {
 }
 
 /* keyTyped is empty: ESC does not close it */
-static const ScreenClass ERROR_CLASS = {"GuiErrorScreen", error_init, error_draw, NULL, noop_key, error_mouse_down, NULL,
-                                        NULL, NULL, generic_close, 1, NULL};
+static const ScreenClass ERROR_CLASS = {.name = "GuiErrorScreen", .init = error_init, .draw = error_draw,
+    .key = noop_key, .mouse_down = error_mouse_down, .close = generic_close, .pauses_game = 1};
 
 Screen *screen_error(const char *title, const char *message) {
     ErrorData *d = xcalloc(1, sizeof *d);
@@ -2930,8 +3141,8 @@ static void mod_error_close(Screen *s, Game *g) {
     generic_close(s, g);
 }
 
-static const ScreenClass MOD_ERROR_CLASS = {"GuiModsMissing", mod_error_init, mod_error_draw, NULL, noop_key, mod_error_mouse_down,
-                                            NULL, NULL, NULL, mod_error_close, 1, NULL};
+static const ScreenClass MOD_ERROR_CLASS = {.name = "GuiModsMissing", .init = mod_error_init, .draw = mod_error_draw,
+    .key = noop_key, .mouse_down = mod_error_mouse_down, .close = mod_error_close, .pauses_game = 1};
 
 Screen *screen_mod_loading_error(int severe, const char *const *lines, int count) {
     ModErrorData *d = xcalloc(1, sizeof *d);
@@ -2940,8 +3151,6 @@ Screen *screen_mod_loading_error(int severe, const char *const *lines, int count
     for (int i = 0; i < count; i++) d->lines[d->count++] = xstrdup(lines[i] ? lines[i] : "");
     return screen_new(&MOD_ERROR_CLASS, d);
 }
-
-int screen_is_mod_loading_error(const Screen *s) { return s && s->cls == &MOD_ERROR_CLASS; }
 
 /* ================================================================== GuiConfirmation (FML's StartupQuery.confirm)
  * GuiNotification's text - its lines centred, the block centred in the space above the buttons, "..." where it
@@ -3005,8 +3214,8 @@ static void query_close(Screen *s, Game *g) {
     generic_close(s, g);
 }
 
-static const ScreenClass QUERY_CLASS = {"GuiConfirmation", query_init, query_draw, NULL, noop_key, query_mouse_down,
-                                        NULL, NULL, NULL, query_close, 1, NULL};
+static const ScreenClass QUERY_CLASS = {.name = "GuiConfirmation", .init = query_init, .draw = query_draw,
+    .key = noop_key, .mouse_down = query_mouse_down, .close = query_close, .pauses_game = 1};
 
 Screen *screen_startup_query(YesNoCallback cb, const char *text, const char *arg) {
     QueryData *d = xcalloc(1, sizeof *d);

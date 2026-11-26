@@ -1,0 +1,9 @@
+tools/unixcheck/libc - a stand-in C library, declarations only, for tools/unixcheck/archcheck.sh.
+
+The Windows build machine has the C library's headers for x86_64 and aarch64 Windows (llvm-mingw) and none for a
+Unix on arm64 or riscv64. archcheck.sh compiles the files whose code depends on the architecture (src/cpu.c,
+src/simd.c, src/gl_soft.c and the kernels' callers) for aarch64 and riscv64 Linux, FreeBSD and OpenBSD with the
+real compiler front end - real LP64 type sizes, real <arm_neon.h>, the real RVV types and intrinsic checks - and
+these headers in place of the system's. They declare what those files use with the standard (POSIX, or the BSD or
+Linux) signatures, and nothing else; a call written against the wrong prototype, or a name a system does not have,
+fails here as it would there. Nothing in them is linked into anything.

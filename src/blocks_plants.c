@@ -16,11 +16,6 @@
 #include <math.h>
 #include <stdlib.h>
 
-int treegen_generate(World *w, JRandom *rand, int x, int y, int z, int kind, int wood_variant, int notify, int param1, int param2);
-int block_try_bonemeal(World *w, int x, int y, int z, JRandom *rand);
-int block_plants_drop_with_chance(const Block *b, World *w, int x, int y, int z, BState s, float chance, int fortune);
-int block_plants_harvest(const Block *b, World *w, Entity *player, int x, int y, int z, BState s, const ItemStack *tool);
-
 /* must match treegen.c */
 enum { TREEGEN_OAK, TREEGEN_BIG_OAK, TREEGEN_BIRCH, TREEGEN_SPRUCE, TREEGEN_MEGA_PINE, TREEGEN_MEGA_JUNGLE,
        TREEGEN_SAVANNA, TREEGEN_CANOPY, TREEGEN_HUGE_MUSHROOM };
@@ -81,8 +76,6 @@ static void spawn_item(World *w, int x, int y, int z, int id, int count, int dam
 }
 
 static int f_false(const Block *b, BState s) { return 0; }
-static int no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out) { return 0; }
-static FaceShape shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing f) { return SHAPE_UNDEFINED; }
 static int always_replaceable(const Block *b, World *w, int x, int y, int z) { return 1; }
 static int base_can_place(World *w, int x, int y, int z) {
     BState s = world_get_state(w, x, y, z);
@@ -377,7 +370,7 @@ static const BlockClass SAPLING = {
     .java_name = "BlockSapling",
     .state_from_meta = sapling_from_meta, .meta_from_state = sapling_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = sapling_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = sapling_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .model_location = sapling_model,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = sapling_update_tick, .random_tick = sapling_update_tick,
@@ -391,7 +384,7 @@ static int web_item(const Block *b, BState s, JRandom *r, int fortune) { return 
 static const BlockClass WEB = {
     .java_name = "BlockWeb",
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .collision_box = no_collision, .face_shape = shape_undefined,
+    .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .on_entity_collision = web_collision, .item_dropped = web_item,
 };
 
@@ -418,7 +411,7 @@ static const BlockClass TALLGRASS = {
     .java_name = "BlockTallGrass",
     .state_from_meta = tallgrass_from_meta, .meta_from_state = tallgrass_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = sapling_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = sapling_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .is_replaceable = always_replaceable, .model_location = tallgrass_model,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = bush_update_tick, .random_tick = bush_update_tick,
@@ -437,7 +430,7 @@ static int deadbush_model(const Block *b, BState s, char *file, int flen, char *
 static const BlockClass DEADBUSH = {
     .java_name = "BlockDeadBush",
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = sapling_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = sapling_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .is_replaceable = always_replaceable, .model_location = deadbush_model,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = bush_update_tick, .random_tick = bush_update_tick,
@@ -465,7 +458,7 @@ static const BlockClass YELLOW_FLOWER = {
     .java_name = "BlockYellowFlower",
     .state_from_meta = flower_from_meta, .meta_from_state = flower_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = flower_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = flower_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .model_location = flower_model,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = bush_update_tick, .random_tick = bush_update_tick,
@@ -475,7 +468,7 @@ static const BlockClass RED_FLOWER = {
     .java_name = "BlockRedFlower",
     .state_from_meta = flower_from_meta, .meta_from_state = flower_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = flower_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = flower_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .model_location = flower_model,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = bush_update_tick, .random_tick = bush_update_tick,
@@ -523,7 +516,7 @@ static int mushroom_generate_big(const Block *b, World *w, int x, int y, int z, 
 static const BlockClass MUSHROOM = {
     .java_name = "BlockMushroom",
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = mushroom_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = mushroom_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .can_place_at = mushroom_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = mushroom_update_tick, .random_tick = mushroom_update_tick,
 };
@@ -604,7 +597,7 @@ static int crops_pick(const Block *b, World *w, int x, int y, int z, BState s, i
         .java_name = JNAME, \
         .state_from_meta = crops_from_meta, .meta_from_state = crops_to_meta, \
         .is_opaque_cube = f_false, .is_full_cube = f_false, \
-        .bounding_box = crops_bb, .collision_box = no_collision, .face_shape = shape_undefined, \
+        .bounding_box = crops_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined, \
         .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed, \
         .update_tick = TICK, .random_tick = TICK, \
         .item_dropped = crops_item, .pick_item = crops_pick, \
@@ -618,12 +611,10 @@ CROPS_CLASS(BEETROOT, "BlockBeetroot", beetroot_tick);
 static AABB farmland_bb(const Block *b, BState s, World *w, int x, int y, int z) { return aabb(0, 0, 0, 1, 0.9375, 1); }
 
 /* World.isRainingAt (entity.c: precipitation height, biome snow / canRain and temperature by height) */
-int world_is_raining_at(World *w, int x, int y, int z);
 static int is_raining_at(World *w, int x, int y, int z) { return world_is_raining_at(w, x, y, z); }
 
 /* BlockFarmland.turnToDirt (also used by BlockGrassPath.updateBlockState in blocks_shapes.c): the block becomes
  * dirt and every entity inside the top 1/16 slice is pushed up out of it. */
-int entity_is_spectator(const Entity *e);   /* entity.c */
 static int not_spectating(Entity *e, void *ctx) { (void)ctx; return !entity_is_spectator(e); }
 void block_farmland_turn_to_dirt(World *w, int x, int y, int z) {
     world_set_state(w, x, y, z, block_by_id(ID_DIRT)->default_state, SET_DEFAULT);
@@ -661,7 +652,6 @@ static void farmland_update_tick(const Block *b, World *w, int x, int y, int z, 
         farmland_turn_to_dirt(w, x, y, z);
     }
 }
-int gamerule_bool(World *w, const char *name, int def);   /* entity.c */
 static void farmland_fallen_upon(const Block *b, World *w, int x, int y, int z, Entity *e, float dist) {
     /* EntityLivingBase that is a player, or any living mob while the mobGriefing rule is on */
     if (!w->is_remote && jr_next_float(&w->rand) < dist - 0.5f &&
@@ -756,7 +746,7 @@ static const BlockClass CACTUS = {
     .java_name = "BlockCactus",
     .state_from_meta = age15_from_meta, .meta_from_state = age15_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .collision_box = cactus_collision, .face_shape = shape_undefined, .model_location = ignore_age_model,
+    .collision_box = cactus_collision, .face_shape = blk_shape_undefined, .model_location = ignore_age_model,
     .can_place_at = cactus_can_place_at, .neighbor_changed = cactus_neighbor_changed,
     .update_tick = cactus_update_tick, .random_tick = cactus_update_tick,
     .on_entity_collision = cactus_collide, .selected_box = cactus_selected_box,
@@ -804,7 +794,7 @@ static const BlockClass REED = {
     .java_name = "BlockReed",
     .state_from_meta = age15_from_meta, .meta_from_state = age15_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = reed_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = reed_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .model_location = ignore_age_model,
     .can_place_at = reed_can_place_at, .neighbor_changed = reed_neighbor_changed,
     .update_tick = reed_update_tick, .random_tick = reed_update_tick,
@@ -896,7 +886,7 @@ static const BlockClass STEM = {
     .java_name = "BlockStem",
     .state_from_meta = stem_from_meta, .meta_from_state = stem_to_meta, .actual_state = stem_actual,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = stem_bb, .collision_box = no_collision, .face_shape = shape_undefined, .model_location = stem_model,
+    .bounding_box = stem_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined, .model_location = stem_model,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = stem_update_tick, .random_tick = stem_update_tick,
     .item_dropped = stem_item, .pick_item = stem_pick,
@@ -1037,7 +1027,6 @@ static BState vine_placement(const Block *b, World *w, int x, int y, int z, Faci
     return s;
 }
 static int vine_item(const Block *b, BState s, JRandom *r, int fortune) { return -1; }
-static int zero_quantity(const Block *b, BState s, int fortune, JRandom *r) { return 0; }
 static BState vine_from_meta(const Block *b, int meta) {
     BState s = b->default_state;
     s = bs_with(s, &PROP_SOUTH, (meta & 1) > 0);
@@ -1054,11 +1043,11 @@ static const BlockClass VINE = {
     .java_name = "BlockVine",
     .state_from_meta = vine_from_meta, .meta_from_state = vine_to_meta, .actual_state = vine_actual,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = vine_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = vine_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .is_replaceable = always_replaceable,
     .can_place_on_side = vine_can_place_on_side, .state_for_placement = vine_placement,
     .neighbor_changed = vine_neighbor_changed, .update_tick = vine_update_tick, .random_tick = vine_update_tick,
-    .item_dropped = vine_item, .quantity_dropped = zero_quantity,
+    .item_dropped = vine_item, .quantity_dropped = blk_zero_quantity,
 };
 
 /* ------------------------------------------------------------------ BlockLilyPad */
@@ -1078,9 +1067,9 @@ static void lily_collision(const Block *b, World *w, int x, int y, int z, BState
 static const BlockClass LILY_PAD = {
     .java_name = "BlockLilyPad",
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = lily_bb, .collision_box = no_collision, .add_collision_boxes = lily_boxes,
+    .bounding_box = lily_bb, .collision_box = blk_no_collision, .add_collision_boxes = lily_boxes,
     .on_entity_collision = lily_collision,
-    .face_shape = shape_undefined,
+    .face_shape = blk_shape_undefined,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = bush_update_tick, .random_tick = bush_update_tick,
 };
@@ -1098,17 +1087,16 @@ static void wart_update_tick(const Block *b, World *w, int x, int y, int z, BSta
 }
 static BState age3_from_meta(const Block *b, int meta) { return bs_with(b->default_state, &PROP_AGE3, meta); }
 static int age3_to_meta(const Block *b, BState s) { return bs_get(s, &PROP_AGE3); }
-static int no_item(const Block *b, BState s, JRandom *r, int fortune) { return -1; }
 static int wart_pick(const Block *b, World *w, int x, int y, int z, BState s, int *damage) { *damage = 0; return IT_NETHER_WART; }
 
 static const BlockClass NETHER_WART = {
     .java_name = "BlockNetherWart",
     .state_from_meta = age3_from_meta, .meta_from_state = age3_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = wart_bb, .collision_box = no_collision, .face_shape = shape_undefined,
+    .bounding_box = wart_bb, .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .can_place_at = bush_can_place_at, .neighbor_changed = bush_neighbor_changed,
     .update_tick = wart_update_tick, .random_tick = wart_update_tick,
-    .item_dropped = no_item, .quantity_dropped = zero_quantity, .pick_item = wart_pick,
+    .item_dropped = blk_no_item, .quantity_dropped = blk_zero_quantity, .pick_item = wart_pick,
 };
 
 /* ------------------------------------------------------------------ BlockDragonEgg */
@@ -1125,7 +1113,6 @@ static int can_fall_through(BState s) {
     return BS_ID(s) == ID_FIRE || m == &MAT_AIR || m == &MAT_WATER || m == &MAT_LAVA;
 }
 /* BlockDragonEgg.checkFall (BlockFalling.fallInstantly is false outside world generation) */
-void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
 static void egg_update_tick(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) {
     if (!can_fall_through(st_at(w, x, y - 1, z)) || y < 0) return;
     if (world_is_area_loaded(w, x - 32, y - 32, z - 32, x + 32, y + 32, z + 32)) {
@@ -1176,7 +1163,7 @@ static int always_render_side(const Block *b, BState s, World *w, int x, int y, 
 static const BlockClass DRAGON_EGG = {
     .java_name = "BlockDragonEgg",
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = egg_bb, .should_side_render = always_render_side, .face_shape = shape_undefined,
+    .bounding_box = egg_bb, .should_side_render = always_render_side, .face_shape = blk_shape_undefined,
     .on_activated = egg_activated, .on_clicked = egg_clicked, .on_block_added = egg_added,
     .neighbor_changed = egg_neighbor_changed, .update_tick = egg_update_tick, .random_tick = egg_update_tick,
     .tick_rate = egg_tick_rate,
@@ -1240,7 +1227,7 @@ static const BlockClass COCOA = {
     .java_name = "BlockCocoa",
     .state_from_meta = cocoa_from_meta, .meta_from_state = cocoa_to_meta,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .bounding_box = cocoa_bb, .face_shape = shape_undefined,
+    .bounding_box = cocoa_bb, .face_shape = blk_shape_undefined,
     .state_for_placement = cocoa_placement, .on_placed_by = cocoa_placed_by,
     .neighbor_changed = cocoa_neighbor_changed, .update_tick = cocoa_update_tick, .random_tick = cocoa_update_tick,
     .pick_item = cocoa_pick,
@@ -1337,7 +1324,7 @@ static const BlockClass DOUBLE_PLANT = {
     .java_name = "BlockDoublePlant",
     .state_from_meta = double_plant_from_meta, .meta_from_state = double_plant_to_meta, .actual_state = double_plant_actual,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
-    .collision_box = no_collision, .face_shape = shape_undefined,
+    .collision_box = blk_no_collision, .face_shape = blk_shape_undefined,
     .is_replaceable = double_plant_replaceable, .model_location = double_plant_model,
     .can_place_at = double_plant_can_place_at, .on_placed_by = double_plant_placed_by,
     .on_harvested = double_plant_harvested,
@@ -1406,7 +1393,7 @@ static const BlockClass CHORUS_PLANT = {
     .actual_state = chorus_plant_actual,
     .is_opaque_cube = f_false, .is_full_cube = f_false,
     .bounding_box = chorus_plant_bb, .add_collision_boxes = chorus_plant_boxes,
-    .should_side_render = chorus_plant_side, .face_shape = shape_undefined, .is_passable = never_passable,
+    .should_side_render = chorus_plant_side, .face_shape = blk_shape_undefined, .is_passable = never_passable,
     .can_place_at = chorus_plant_can_place_at, .neighbor_changed = chorus_plant_neighbor_changed,
     .update_tick = chorus_plant_update_tick, .random_tick = chorus_plant_update_tick,
     .item_dropped = chorus_plant_item, .quantity_dropped = chorus_plant_quantity,
@@ -1500,10 +1487,10 @@ static int age5_to_meta(const Block *b, BState s) { return bs_get(s, &PROP_AGE5)
 static const BlockClass CHORUS_FLOWER = {
     .java_name = "BlockChorusFlower",
     .state_from_meta = age5_from_meta, .meta_from_state = age5_to_meta,
-    .is_opaque_cube = f_false, .is_full_cube = f_false, .face_shape = shape_undefined,
+    .is_opaque_cube = f_false, .is_full_cube = f_false, .face_shape = blk_shape_undefined,
     .can_place_at = chorus_flower_can_place_at, .neighbor_changed = chorus_flower_neighbor_changed,
     .update_tick = chorus_flower_update_tick, .random_tick = chorus_flower_update_tick,
-    .item_dropped = no_item,
+    .item_dropped = blk_no_item,
 };
 
 /* ------------------------------------------------------------------ IGrowable (ItemDye.applyBonemeal) */

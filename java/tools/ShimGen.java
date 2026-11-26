@@ -25,13 +25,10 @@
  * the first time a mod reaches an unwired member the log says which one - that is how the wiring is prioritised,
  * by what real mods actually call rather than by guessing. The hand-written classes are where members do things.
  *
- * Built and run by java/Makefile's "gen" step with the JDK's own ASM and javac tree API, which need
- *   --add-exports java.base/jdk.internal.org.objectweb.asm{,.tree,.commons,.signature}=ALL-UNNAMED
- *   --add-exports jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED (not needed: the public com.sun.source API is)
- * on Java 9 and newer. On Java 8 there are no modules to export from: javac needs -XDignore.symbol.file to see the
- * JDK's ASM in rt.jar (its ct.sym hides jdk.internal) and lib/tools.jar on the class path for com.sun.source, and
- * the ASM there is 5.0, whose commons lack ClassRemapper - java/tools/jdk8 has it. So this file uses no API newer
- * than Java 8's and no ASM newer than 5.0's: ASM_API below, readAll, jdkLoader.
+ * Built and run by java/Makefile's "full" target on the Java 8 JDK, with its own ASM and javac tree API: javac
+ * needs -XDignore.symbol.file to see the JDK's ASM in rt.jar (its ct.sym hides jdk.internal) and lib/tools.jar on
+ * the class path for com.sun.source, and the ASM there is 5.0, whose commons lack ClassRemapper - java/tools/jdk8
+ * has it. So this file uses Java 8's API and ASM 5.0's: ASM_API below, readAll, jdkLoader.
  */
 
 import jdk.internal.org.objectweb.asm.ClassReader;
@@ -82,10 +79,10 @@ import java.util.zip.*;
 public class ShimGen {
 
     /* The ASM API level of the visitors here. Only signature visitors use it, which behave the same at every level;
-     * 5 is the newest the ASM inside Java 8 (5.0) knows, and every later one accepts it. */
+     * 5 is the newest the ASM inside Java 8 (5.0) knows. */
     static final int ASM_API = Opcodes.ASM5;
 
-    /* InputStream.readAllBytes is Java 9 */
+    /* an InputStream's whole content (Java 8's InputStream has no readAllBytes) */
     static byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
@@ -93,20 +90,8 @@ public class ShimGen {
         return out.toByteArray();
     }
 
-    /* The JDK's own classes and nothing else: the platform class loader on Java 9 and newer, which is the system
-     * loader's parent there, and the extension loader, its parent on Java 8 (ClassLoader.getPlatformClassLoader is 9) */
+    /* The JDK's own classes and nothing else: the extension loader, the system loader's parent */
     static ClassLoader jdkLoader() { return ClassLoader.getSystemClassLoader().getParent(); }
-
-    /* MethodNode's (in)visibleAnnotableParameterCount are ASM 6: on Java 8's ASM 5 there is nothing to reset */
-    static final java.lang.reflect.Field[] ANNOTABLE_COUNTS = annotableCounts();
-    static java.lang.reflect.Field[] annotableCounts() {
-        try {
-            return new java.lang.reflect.Field[] {MethodNode.class.getField("invisibleAnnotableParameterCount"),
-                                                  MethodNode.class.getField("visibleAnnotableParameterCount")};
-        } catch (NoSuchFieldException asm5) {
-            return new java.lang.reflect.Field[0];
-        }
-    }
 
     // ------------------------------------------------------------------ options
 
@@ -280,7 +265,7 @@ public class ShimGen {
         "net/minecraftforge/client/ForgeHooksClient", "net/minecraftforge/client/ClientCommandHandler",
         "net/minecraftforge/client/GuiIngameForge", "net/minecraftforge/server/command/ForgeCommand",
         "net/minecraftforge/common/network/",
-        // EnumHelper makes enum constants through sun.reflect's accessors, which Java 9 took away: a Java 17 one
+        // EnumHelper: java/full's makes enum constants through a MethodHandle and Unsafe (slopcraft.forge.Reflect)
         "net/minecraftforge/common/util/EnumHelper",
     };
 
@@ -679,7 +664,7 @@ public class ShimGen {
      * no context, when it returns zero as a stand-in would - and a texture name it takes (glFramebufferTexture2D's
      * texture...) is made the GL texture the layer's texture id stands for (GLTextures.glName); the methods of the
      * same name and signature as a method of the class's recorder (slopcraft.forge.client.GL11Recorder ...
-     * GL14Recorder, java/tools/gen_gl11.py) call it instead: the matrix stack, the state GlStateManager has calls for,
+     * GL14Recorder, tools/gen/gen_gl11.py) call it instead: the matrix stack, the state GlStateManager has calls for,
      * immediate mode and texture objects, recorded with the drawing vanilla's calls record. The classes they need
      * around them (GLChecks, the state tracker, ContextCapabilities, the debug callbacks) come from LWJGL's jar as they
      * are. */
@@ -976,9 +961,6 @@ public class ShimGen {
         for (MethodNode mn : cn.methods) {
             mn.invisibleParameterAnnotations = null;
             mn.visibleParameterAnnotations = null;
-            for (java.lang.reflect.Field f : ANNOTABLE_COUNTS) {
-                try { f.setInt(mn, 0); } catch (IllegalAccessException e) { throw new IllegalStateException(e); }
-            }
         }
     }
 
@@ -1707,7 +1689,7 @@ public class ShimGen {
             List<Path> srcs = new ArrayList<>(byRel.values());
             JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
             StandardJavaFileManager fm = jc.getStandardFileManager(null, null, StandardCharsets.UTF_8);
-            List<File> srcFiles = new ArrayList<>();       /* getJavaFileObjectsFromPaths is Java 9 */
+            List<File> srcFiles = new ArrayList<>();       /* Java 8's file manager takes Files, not Paths */
             for (Path p : srcs) srcFiles.add(p.toFile());
             JavacTask task = (JavacTask) jc.getTask(null, fm, d -> {}, Arrays.asList("-proc:none"), null,
                                                     fm.getJavaFileObjectsFromFiles(srcFiles));
@@ -1915,7 +1897,7 @@ public class ShimGen {
                 // libraries; with the real jars on the class path they would shadow the real thing. That goes for
                 // the helpers written into those packages too (io.netty.buffer.SCHeapByteBuf).
                 // ... except LWJGL's GL and input classes: with no OpenGL context or window in the JVM the real ones
-                // throw, so the layer's stand-ins (java/tools/gen_gl11.py, gen_lwjgl_input.py) are meant to shadow them
+                // throw, so the layer's stand-ins (tools/gen/gen_gl11.py, gen_lwjgl_input.py) are meant to shadow them
                 if (libraryTypes.contains(e.getKey()) && !e.getKey().startsWith("org/lwjgl/opengl/")
                     && !e.getKey().startsWith("org/lwjgl/input/")) continue;
                 if (e.getKey().startsWith("io/netty/") || e.getKey().startsWith("com/google/common/")

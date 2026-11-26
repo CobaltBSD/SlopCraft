@@ -9,6 +9,7 @@
 #include "block.h"
 #include "item.h"
 #include "mathx.h"
+#include "assets.h"   /* assets_generation */
 #include "util.h"
 #include <stdio.h>
 #include <stdlib.h>

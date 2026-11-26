@@ -5,8 +5,6 @@
 #include "mods.h"   /* a Forge block's own dropBlockAsItemWithChance */
 #include "tile_tick.h"
 
-void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
-
 enum {
     ITEM_APPLE = 260, ITEM_COAL = 263, ITEM_DIAMOND = 264, ITEM_FLINT = 318, ITEM_REDSTONE = 331,
     ITEM_SNOWBALL = 332, ITEM_CLAY_BALL = 337, ITEM_BOOK = 340, ITEM_GLOWSTONE_DUST = 348, ITEM_DYE = 351,
@@ -18,8 +16,6 @@ enum { PT_SMOKE_LARGE = 12, PT_DRIP_WATER = 18, PT_TOWN_AURA = 22, PT_REDSTONE =
 enum { SOUND_CAT_BLOCKS = 4 };
 enum { DMG_HOT_FLOOR = 7 };   /* events.h DamageSource.HOT_FLOOR */
 enum { ENCH_FROST_WALKER_ = 9 };
-int ench_max_level_armor(Entity *e, int id);   /* combat.c: EnchantmentHelper.getMaxEnchantmentLevel over armor */
-int ench_level(const ItemStack *s, int id);     /* combat.c: EnchantmentHelper.getEnchantmentLevel */
 
 /* ------------------------------------------------------------------ properties */
 static const char *const V_STONE[] = {"stone", "granite", "smooth_granite", "diorite", "smooth_diorite", "andesite", "smooth_andesite"};
@@ -83,8 +79,6 @@ int block_can_sustain_plant_default(BState soil) {
     return id == ID_GRASS || id == ID_DIRT || id == ID_FARMLAND;
 }
 
-int gamerule_bool(World *w, const char *name, int def);   /* entity.c */
-
 /* Block.spawnAsEntity: nothing on the client, for an empty stack or with doTileDrops false (takes ownership of st) */
 void block_spawn_as_entity(World *w, int x, int y, int z, ItemStack st) {
     if (w->is_remote || stack_empty(&st) || !gamerule_bool(w, "doTileDrops", 1)) { stack_free(&st); return; }
@@ -125,17 +119,13 @@ static void drop_xp(World *w, int x, int y, int z, int n) {
     }
 }
 
-void entity_set_location_and_angles(Entity *e, double x, double y, double z, float yaw, float pitch);
-void living_spawn_explosion_particles(Entity *e);
-
-
 void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s, int fortune) {
     block_drop_as_item_with_chance(b, w, x, y, z, s, 1.0f, fortune);
 }
 
 /* Block.dropBlockAsItemWithChance and its overrides; explosions pass chance 1/size and fortune 0
  * (Explosion.doExplosionB), everything else goes through block_drop_as_item with chance 1. */
-static __thread Entity *t_harvester;
+static SC_THREAD_LOCAL Entity *t_harvester;
 void block_set_harvester(Entity *player) { t_harvester = player; }
 
 void block_drop_as_item_with_chance(const Block *b, World *w, int x, int y, int z, BState s, float chance, int fortune) {
@@ -245,14 +235,10 @@ static int v_damage(const Block *b, BState s) { return bs_get(s, VINFO(b)->var);
 static int v_model(const Block *b, BState s, char *file, int flen, char *variant, int vlen) {
     return named_model(s, VINFO(b), file, flen, variant, vlen);
 }
-static int no_model(const Block *b, BState s, char *file, int flen, char *variant, int vlen) { return 0; }
 static int drop_none(const Block *b, BState s, int fortune, JRandom *r) { return 0; }
 static int item_none(const Block *b, BState s, JRandom *r, int fortune) { return -1; }
 static int not_opaque(const Block *b, BState s) { return 0; }
 static int not_full(const Block *b, BState s) { return 0; }
-static RenderType render_invisible(const Block *b, BState s) { return RENDER_INVISIBLE; }
-static int no_collision(const Block *b, BState s, World *w, int x, int y, int z, AABB *out) { return 0; }
-static FaceShape shape_undefined(const Block *b, BState s, World *w, int x, int y, int z, Facing f) { return SHAPE_UNDEFINED; }
 static float ao_one(const Block *b, BState s) { return 1.0f; }
 static int snowy_above(World *w, int x, int y, int z) {
     int id = BS_ID(world_get_state(w, x, y + 1, z));
@@ -264,9 +250,9 @@ static int air_replaceable(const Block *b, World *w, int x, int y, int z) { retu
 static int air_collide_check(const Block *b, BState s, int liquid) { return 0; }
 
 static const BlockClass CLS_AIR = {
-    .java_name = "BlockAir", .render_type = render_invisible, .collision_box = no_collision, .is_opaque_cube = not_opaque,
+    .java_name = "BlockAir", .render_type = blk_render_invisible, .collision_box = blk_no_collision, .is_opaque_cube = not_opaque,
     .can_collide_check = air_collide_check, .is_replaceable = air_replaceable, .is_full_cube = not_full,
-    .face_shape = shape_undefined, .model_location = no_model, .item_dropped = item_none, .quantity_dropped = drop_none,
+    .face_shape = blk_shape_undefined, .model_location = blk_no_model, .item_dropped = item_none, .quantity_dropped = drop_none,
 };
 
 /* ------------------------------------------------------------------ stone, dirt, grass, mycelium */
@@ -610,9 +596,9 @@ static const BlockClass CLS_BONE = {.java_name = "BlockBone", PILLAR_FIELDS};
 static int leaf_surroundings[2][32768]; /* BlockLeaves.surroundings, one per leaves block instance */
 #define LEAF_IDX(a, b, c) (((a) + 16) * 1024 + ((b) + 16) * 32 + (c) + 16)
 
-static int leaves_opaque(const Block *b, BState s) { return !g_leaves_fancy; }
+static int leaves_opaque(const Block *b, BState s) { return !leaves_fancy_now(); }
 static int leaves_side(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
-    if (!g_leaves_fancy && BS_ID(world_get_state(w, x + FACE_DX[side], y + FACE_DY[side], z + FACE_DZ[side])) == b->id) return 0;
+    if (!leaves_fancy_now() && BS_ID(world_get_state(w, x + FACE_DX[side], y + FACE_DY[side], z + FACE_DZ[side])) == b->id) return 0;
     return block_default_should_side_render(b, s, w, x, y, z, side);
 }
 static void leaves_break(const Block *b, World *w, int x, int y, int z, BState s) {
@@ -649,7 +635,6 @@ static void leaves_tick(const Block *b, World *w, int x, int y, int z, BState s,
         world_set_air(w, x, y, z);
     }
 }
-int world_is_raining_at(World *w, int x, int y, int z);   /* entity.c: World.isRainingAt */
 /* BlockLeaves.randomDisplayTick: rain drips from the underside of leaves */
 static void leaves_display(const Block *b, BState s, World *w, int x, int y, int z, JRandom *r) {
     if (!world_is_raining_at(w, x, y + 1, z)) return;
@@ -767,7 +752,6 @@ static const BlockClass CLS_GLASS = {.java_name = "BlockGlass", BREAKABLE_FIELDS
 /* BlockBeacon.updateColorAsync: every beacon below this column that can still see the sky recomputes itself.
  * The beam colour segments themselves are recomputed by render_tile.c (TileEntityBeacon.updateSegmentColors,
  * re-run every 80 ticks), so only TileEntityBeacon.updateBeacon (levels + effects) is needed here. */
-int tile_beacon_update(World *w, int x, int y, int z);   /* tile_tick.c */
 void block_beacon_update_color(World *w, int x, int y, int z) {   /* also used by BlockStainedGlassPane */
     if (w->is_remote) return;
     for (int i = y - 1; i >= 0 && world_can_see_sky(w, x, i, z); i--)
@@ -913,15 +897,15 @@ static int power_15(const Block *b, BState s, World *w, int x, int y, int z, Fac
 static const BlockClass CLS_COMPRESSED_POWERED = {.java_name = "BlockCompressedPowered", .can_provide_power = power_true, .weak_power = power_15};
 
 static const BlockClass CLS_BARRIER = {
-    .java_name = "BlockBarrier", .render_type = render_invisible, .is_opaque_cube = not_opaque, .ao_light_value = ao_one,
-    .model_location = no_model,
+    .java_name = "BlockBarrier", .render_type = blk_render_invisible, .is_opaque_cube = not_opaque, .ao_light_value = ao_one,
+    .model_location = blk_no_model,
 };
 
 static AABB structure_void_bb(const Block *b, BState s, World *w, int x, int y, int z) { return aabb(0.3, 0.3, 0.3, 0.7, 0.7, 0.7); }
 static const BlockClass CLS_STRUCTURE_VOID = {
-    .java_name = "BlockStructureVoid", .render_type = render_invisible, .collision_box = no_collision, .bounding_box = structure_void_bb,
-    .is_opaque_cube = not_opaque, .is_full_cube = not_full, .ao_light_value = ao_one, .face_shape = shape_undefined,
-    .model_location = no_model,
+    .java_name = "BlockStructureVoid", .render_type = blk_render_invisible, .collision_box = blk_no_collision, .bounding_box = structure_void_bb,
+    .is_opaque_cube = not_opaque, .is_full_cube = not_full, .ao_light_value = ao_one, .face_shape = blk_shape_undefined,
+    .model_location = blk_no_model,
 };
 
 static void magma_walk(const Block *b, World *w, int x, int y, int z, Entity *e) {
@@ -1042,6 +1026,7 @@ void blocks_register_terrain(void) {
     Block *b;
 
     b = reg(0, "air", &CLS_AIR, &MAT_AIR, NULL);
+    g_block_air_collision_box = blk_no_collision;   /* block.h: block_collides_never */
     b->translation_key = "air";
 
     b = reg(1, "stone", &CLS_STONE, &MAT_ROCK, &VI_STONE);

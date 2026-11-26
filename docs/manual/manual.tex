@@ -84,8 +84,9 @@ SlopCraft is a reimplementation of the Minecraft 1.12.2 client in C99. It reads 
 client jar, its asset index, and vanilla save directories --- and implements the game itself from scratch: no Java,
 and no code taken from the original binary. Four system libraries are linked for the formats where a from-scratch
 parser would be a liability or a guess --- zlib, OpenSSL, libpng, libvorbis. Behaviour was ported by reading the
-decompiled, MCP-named 1.12.2 sources under \src{tools/src-mcp}, which were produced statically from the client jar
-with \src{tools/remap.py} and CFR.
+decompiled, MCP-named 1.12.2 sources under \src{tools/src-mcp}, which were produced statically from the client jar:
+renamed to MCP names and then decompiled with CFR. The renaming is \src{tests/oracle/Remap.java} today (\S\ref{sec:tree}),
+which replaced the Python remapper first used for it.
 
 This manual documents what the client does, how it is put together, and --- in as much detail as the code allows ---
 every place where it behaves differently from the Java client. Those places are marked like this:

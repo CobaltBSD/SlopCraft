@@ -4,18 +4,18 @@
  * Needs the Java side built first (it is not part of the client's build):
  *   make -C java
  *
- * Build + run from the project root (Git Bash). JH is any JDK 8 or newer - the bundled one by default; the JVM the
- * test starts is found the way the client finds one, so JAVA_HOME=<a Java 8 home> runs it on Java 8 - and JINC
- * picks up both its include/ and the one per-system subdirectory under it that holds jni_md.h (include/win32,
- * include/linux, include/openbsd), so the same two lines work everywhere:
+ * Build + run from the project root (Git Bash). JH is the Java 8 JDK the build uses (tools/gen/findjdk.sh: the
+ * bundled tools/jdk8u504-b01 by default); the JVM the test starts is found the way the client finds one, a Java 8
+ * home and nothing else - and JINC picks up both its include/ and the one per-system subdirectory under it that
+ * holds jni_md.h (include/win32, include/linux, include/openbsd), so the same two lines work everywhere:
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
- *   export JH=`echo tools/jdk-*`
+ *   export JH=`sh tools/gen/findjdk.sh`
  *   export JOS="win32 linux openbsd netbsd freebsd darwin"
  *   export JINC=`printf -- '-I%s ' "$JH/include"; for o in $JOS; do [ -d "$JH/include/$o" ] && printf -- '-I%s ' "$JH/include/$o"; done`
  *   export SRC="tests/test_forge.c src/forge/forge_main.c src/forge/forge_jvm.c src/util.c src/nbt.c src/compress.c"
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Itools/deps/include -DFORGE $JINC $SRC \
  *     -o build/test_forge.exe -Ltools/deps/lib -lz && ./build/test_forge.exe
- * On Unix drop -Itools/deps/include, -Ltools/deps/lib and the .exe, and JAVA_HOME does for JH.
+ * On Unix drop -Itools/deps/include, -Ltools/deps/lib and the .exe.
  *
  * The test skips itself, loudly but successfully, when there is no JDK and when build/slopcraft-forge.jar or
  * build/testmods/hellomod.jar is missing: a machine with no Java is exactly the case the layer has to survive. */
@@ -58,11 +58,21 @@ int main(int argc, char **argv) {
     dir_create_all(path);
     snprintf(path, sizeof path, "%s/mods/hellomod.jar", gamedir);
     CHECK(copy_file(jar, path));
+    /* Loader.disableRequestedMods: a second mod, switched off by FML's own file - listed as DISABLED, never
+     * constructed, and not counted among the loaded */
+    char stub[1200];
+    snprintf(stub, sizeof stub, "%s/build/testmods/stubtest.jar", root);
+    int with_off = file_exists(stub);
+    snprintf(path, sizeof path, "%s/mods/stubtest.jar", gamedir);
+    if (with_off) CHECK(copy_file(stub, path)); else remove(path);
     /* a stale result from an earlier run must not be able to pass the test */
     snprintf(path, sizeof path, "%s/config", gamedir);
     dir_create_all(path);
     snprintf(path, sizeof path, "%s/config/hellomod-stages.txt", gamedir);
     remove(path);
+    snprintf(path, sizeof path, "%s/config/fmlModState.properties", gamedir);
+    const char *states = "# FML's file of mod states\nstubtest=false\nhellomod=true\n";
+    CHECK(file_write(path, states, strlen(states)));
 
     int n = forge_boot(root, gamedir);
     if (n == -1) {
@@ -73,12 +83,17 @@ int main(int argc, char **argv) {
     CHECK(n == 1);
     if (n != 1) { fprintf(stderr, "test_forge: %d mod(s) loaded, expected 1\n", n); return 1; }
 
-    /* the mods screen sees it between preInit and init, with its mcmod.info metadata */
-    CHECK(forge_mod_count() == 1);
+    /* the mods screen sees it between preInit and init, with its mcmod.info metadata, and the switched-off one after
+     * it */
+    CHECK(forge_mod_count() == 1 + with_off);
     const char *line = forge_mod_line(0);
     CHECK(line && !strncmp(line, "hellomod\tHello Mod\t1.0.0\t", 25));
     CHECK(line && strstr(line, "\tloaded\t") != NULL);
-    CHECK(forge_mod_line(1) == NULL && forge_mod_line(-1) == NULL);
+    if (with_off) {
+        const char *off = forge_mod_line(1);
+        CHECK(off && !strncmp(off, "stubtest\t", 9) && strstr(off, "\tdisabled\t") != NULL);
+    }
+    CHECK(forge_mod_line(1 + with_off) == NULL && forge_mod_line(-1) == NULL);
 
     forge_finish_loading();
     forge_loading_complete();         /* the client calls it after its model bake: FMLLoadCompleteEvent */
@@ -96,7 +111,7 @@ int main(int argc, char **argv) {
     }
 
     /* still one mod, still loaded: nothing threw during init, IMC, postInit or loadComplete */
-    CHECK(forge_mod_count() == 1);
+    CHECK(forge_mod_count() == 1 + with_off);
     line = forge_mod_line(0);
     CHECK(line && strstr(line, "\tloaded\t") != NULL);
     if (line && !strstr(line, "\tloaded\t")) fprintf(stderr, "test_forge: %s\n", line);

@@ -54,8 +54,9 @@ generator: no chunk is read), \texttt{ctx:biomes\_viable(x, z, radius, biomes)},
 separation, salt [, averaged])}, \texttt{ctx:random\_for(x, z, salt)} (\java{World.setRandomSeed}) and
 \texttt{ctx:sea\_level()}. A Random here has \texttt{:int([n])}, \texttt{:float()}, \texttt{:double()},
 \texttt{:bool()}, \texttt{:long()} and \texttt{:gaussian()}, and \texttt{:long\_parts()} (\java{nextLong} exactly, as
-its two halves) and \texttt{:set\_seed(seed | hi, lo)}; \texttt{sc.random(seed | hi, lo)} is a \java{new Random(seed)}
-of the mod's own.
+its two halves) and \texttt{:set\_seed(seed | hi, lo)} (no seed: 0); \texttt{sc.random(seed | hi, lo)} is a
+\java{new Random(seed)} of the mod's own. These, \texttt{sc.random}'s and the one a loot function or condition gets
+are one userdata type, whose metatable the registry has as both \texttt{sc.sys.random} and \texttt{sc.struct.random}.
 
 \paragraph{When it generates.} A Forge mod with no chunk generator of its own builds its \java{MapGenStructure} from
 an \java{IWorldGenerator}; so does the engine, and runs it where Forge runs one: at the end of the chunk's own
