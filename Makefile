@@ -150,7 +150,7 @@
 #                  statically on Linux and the BSDs, so the binary needs only the system's libc, X11, GL and
 #                  audio libraries - what the prebuilt releases use; empty or no: as the system links them.
 #                  Windows always links them statically (tools/deps). The libraries those need in turn
-#                  come from pkg-config --static
+#                  come from pkg-config --static; on OpenBSD, LuaJIT's unwinder from base's libc++abi
 #   LDEXTRA        extra flags for the link line, appended last; empty (see below)
 #   TLS_OBJ        the https:// client, src/tls/net_tls.o (see below)
 #   FORGE          the optional Forge compatibility layer, the same for every client front end: auto (the
@@ -745,6 +745,7 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	       case `uname -s` in \
 	         MINGW*|MSYS*|CYGWIN*|Windows*) ;; \
 	         Linux) liblibs=" -Wl,-Bstatic$$liblibs$$extra -Wl,-Bdynamic -ldl -lpthread -lm" ;; \
+	         OpenBSD) liblibs=" -Wl,-Bstatic$$liblibs$$extra -Wl,-Bdynamic -lc++abi -lpthread -lm" ;; \
 	         *) liblibs=" -Wl,-Bstatic$$liblibs$$extra -Wl,-Bdynamic -lpthread -lm" ;; \
 	       esac ;; \
 	  *) echo "make: STATIC_LIBS=$(STATIC_LIBS) is not yes or no" >&2; exit 1 ;; \
