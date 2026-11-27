@@ -1355,8 +1355,9 @@ make docs             # cd docs/manual && make does the same, without the TeX Li
 and which is POSIX make like the one at the root. It writes \src{docs/manual/manual.pdf}, running latexmk when it
 is installed and pdflatex twice otherwise; LaTeX's auxiliary files go to \src{docs/manual/build/}. On Windows the \texttt{docs} recipe appends a
 per-user TeX Live (\src{AppData/Local/Programs/texlive/*/bin/windows}) to \texttt{PATH}. The \texttt{ch/gen-*.tex} tables are
-generated from the parity reports in \src{docs/parity} by \src{tools/gen/parity\_to\_tex.py} and are kept in the
-repository, so Python is only needed after a report changes.
+generated from the parity reports in \src{docs/parity} by \src{tools/gen/parity\_to\_tex.py} when a report has
+changed, so the manual needs Python~3 as well (\texttt{python3}, else \texttt{python}; \texttt{PYTHON=} names
+another). Like every generated file they are not kept in the repository.
 
 Typewriter text is set without the fonts' hyphen ligatures, so a command-line option written \verb|\flag{--gamedir}|
 (or inside \verb|\texttt|) prints as the two hyphens it is typed with, while \verb|--| in running text is still the
@@ -1407,8 +1408,10 @@ linking it with every object, so they link on any system the client does.
 \subsection{The generators}
 \label{sec:generators}
 
-These write files that are checked in; the build never runs them, and they are run by hand when their input
-changes. Each one's header gives its command line. The first six were run again on 2026-11-24, from the inputs
+Generated files are not kept in the repository, with one exception: these generators read inputs that are not in
+it and may not be (Mojang's and LWJGL's jars, the decompiled source, a JDK's or Python's data, the toolchain's
+header), so the build could not run them, and what they write is checked in as source. They are run by hand
+when their input changes. Each one's header gives its command line. The first six were run again on 2026-11-24, from the inputs
 named here, and reproduced the checked-in files byte for byte:
 
 \begin{center}
@@ -1425,14 +1428,17 @@ Generator (\src{tools/gen/}) & Writes & From \\
 \src{gen\_item\_models.py}  & \src{src/item\_models.c}                  & \src{tools/src-mcp} \\
 \src{forge\_init.py}, \src{forge\_log4j.py} & \src{java/src}'s \java{init} classes and logger & \src{tools/src-mcp} \\
 \src{gen\_nogl.py}, \src{gen\_softgl.py} & \src{src/headless/GL/gl.h}, \src{src/soft/GL/gl.h} & the toolchain's \texttt{GL/gl.h} \\
-\src{parity\_to\_tex.py}    & \src{docs/manual/ch/gen-*.tex}            & \src{docs/parity/*.md} \\
 \bottomrule
 \end{tabular}
 \end{center}
 
 \noindent (\src{parity\_cite.py} keeps the parity reports' source citations current and its state in
-\src{parity\_cite.json}; \src{lua2inc.sh} is the one generator the build itself runs, writing
-\src{src/mod\_lua\_sys\_lua.inc} again whenever a \src{src/*.lua} file it is made of changes.)
+\src{parity\_cite.json}.) The generators whose inputs are in the repository are run by the build, and what they
+write is not kept in it: \src{lua2inc.sh} writes \src{src/mod\_lua\_sys\_lua.inc} and
+\src{src/mod\_lua\_body\_lua.inc} from the \src{src/*.lua} files they are made of, \src{parity\_to\_tex.py}
+the manual's \src{ch/gen-*.tex} tables from \src{docs/parity/*.md} (\texttt{make docs}), and
+the \src{make\_textures.py} of the \src{vehicles} and \src{noneuclid} examples those mods' textures, in the
+copy \texttt{make example-mods} installs.
 \src{tests/oracle/Remap.java}, which renames the client jar to MCP names for the oracle, is also how the
 decompiled sources under \src{tools/src-mcp} are made again (with CFR); it replaced the Python remapper that made
 them first.

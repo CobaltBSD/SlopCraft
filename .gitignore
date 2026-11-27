@@ -59,3 +59,12 @@ __pycache__/
 /config/
 /logs/
 /crash-reports/
+
+# Generated files are not kept in the repository; the build writes them again (docs/manual/ch/02-building.tex,
+# "The generators"): the Lua halves of the mod API (tools/gen/lua2inc.sh), the manual's parity tables
+# (tools/gen/parity_to_tex.py, make docs) and the textures two example mods draw with their make_textures.py
+# (make example-mods runs them in the copy it installs)
+/src/*_lua.inc
+/docs/manual/ch/gen-*.tex
+/docs/examples/mods/vehicles/assets/textures/
+/docs/examples/mods/noneuclid/assets/textures/

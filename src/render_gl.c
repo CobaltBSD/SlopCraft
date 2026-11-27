@@ -255,9 +255,15 @@ static void APIENTRY gld_message(GLenum source, GLenum type, GLuint id, GLenum s
 /* every error pending now, against the stage that has just ended */
 static int gld_drain(const char *stage) {
     int n = 0;
-    for (GLenum e; n < 16 && (e = glGetError()) != GL_NO_ERROR; n++)
+    /* the banner vanilla's checkGLError prints too, so an error this drains before "Pre render" reads it is still
+     * seen in the same form - with the stretch of the start-up or the frame it was raised in */
+    for (GLenum e; n < 16 && (e = glGetError()) != GL_NO_ERROR; n++) {
+        log_warn("########## GL ERROR ##########");
+        log_warn("@ %s", stage);
+        log_warn("%u: %s", (unsigned)e, gld_error_name(e));
         log_warn("gldebug: GL error %u (%s) pending at the end of %s (raised since %s)", (unsigned)e,
                  gld_error_name(e), stage, g_gld_stage);
+    }
     g_gld_stage = stage;
     return n;
 }

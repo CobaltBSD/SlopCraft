@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-# vehicles_textures.py - the textures of the example mod docs/examples/mods/vehicles, drawn from nothing:
+# make_textures.py - the textures of this example mod (vehicles), drawn from nothing:
 #
-#     python tools/gen/vehicles_textures.py [mod directory]     (default docs/examples/mods/vehicles)
+#     python make_textures.py [mod directory]     (default: the directory this script is in)
+#
+# "make example-mods" runs it in the copy it installs; the textures are not kept in the repository.
 #
 # writes assets/textures/entity/vehicles.png, the one atlas every vehicle's mesh is textured from - 128 x 128, an
 # 8 x 8 grid of 16 x 16 cells, each a material (paint, glass, rubber, a tyre's tread, a rim, lights, wood, ...) whose
@@ -14,7 +16,7 @@ import struct
 import sys
 import zlib
 
-MOD = sys.argv[1] if len(sys.argv) > 1 else os.path.join("docs", "examples", "mods", "vehicles")
+MOD = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
 
 
 def png(path, w, h, px):

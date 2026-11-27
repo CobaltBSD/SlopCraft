@@ -198,7 +198,10 @@ build that made the full shim (chapter~\ref{ch:forge}):
   ./build/slopcraft --gamedir build/forgegame
 \end{lstlisting}
 
-\noindent By hand it is the same thing: a Lua mod is a plain directory, and the client also takes it zipped.
+\noindent By hand it is the same thing: a Lua mod is a plain directory, and the client also takes it zipped. Two of
+them, \src{vehicles} and \src{noneuclid}, draw their textures with a script rather than keep them in the
+repository: the target runs their \src{make\_textures.py} (Python~3) in the copy, and by hand it is
+\texttt{python3 \textasciitilde/mc/mods/vehicles/make\_textures.py} after the copy.
 
 \begin{lstlisting}
   cp -r docs/examples/mods/examplemod ~/mc/mods/

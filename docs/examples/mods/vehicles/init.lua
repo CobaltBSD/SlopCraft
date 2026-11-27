@@ -46,7 +46,7 @@
 -- cockpit.
 --
 -- The models and textures are this mod's own: the meshes are built below, the textures drawn by
--- tools/gen/vehicles_textures.py.
+-- make_textures.py (make example-mods runs it).
 
 local PH = sc.physics
 local sqrt, abs, min, max, floor = math.sqrt, math.abs, math.min, math.max, math.floor
@@ -72,7 +72,7 @@ for k, v in pairs(KEYS) do CONTROLS[k] = v end
 -- ---------------------------------------------------------------- meshes
 -- A mesh is what sc.bodies' model parts take: flat vertex, uv and normal arrays and 1-based quads / triangles.
 -- Every face gets vertices of its own (a face has one normal; a cylinder's sides share theirs, shaded smooth).
--- The texture is one 128 x 128 atlas of 16 x 16 cells (tools/gen/vehicles_textures.py); a face takes a whole cell.
+-- The texture is one 128 x 128 atlas of 16 x 16 cells (make_textures.py); a face takes a whole cell.
 
 local CELL = {tyre = 0, tread = 1, rim = 2, chrome = 3, trim = 4, glass = 5, headlight = 6, taillight = 7, interior = 8,
               seat = 9, plate = 10, grille = 11, wood = 12, white = 13, red = 14, yellow = 15, blue = 16, crimson = 17,

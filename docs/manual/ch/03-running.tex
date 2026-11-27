@@ -879,7 +879,8 @@ code reads, which the client's integrated server and the dedicated server share.
                                five times each, and after vanilla's check the stage and every error behind the one it
                                read; \texttt{2} also reads \gl{glGetError} at the end of every stage and logs the
                                driver's notifications (\texttt{1} does those checks too on a driver without either
-                               extension) \\
+                               extension); an error one of those checks reads is logged with the same
+                               \texttt{GL ERROR} banner, named after its stage rather than \texttt{@ Pre render} \\
 \texttt{SC\_MESHLOG}         & set & the batcher threads' CPU time per chunk section meshed (cycles on Windows,
                                microseconds elsewhere) and quads per section, every 1000 sections \\
 \texttt{SC\_EDITLAG}         & set & how long after a block changed its section's new mesh was on screen \\

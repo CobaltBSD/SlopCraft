@@ -166,7 +166,8 @@
 #   ASAN           make check: 1 runs them under AddressSanitizer (empty: not)
 #   SAVES          make testworlds: your game directory's saves/ folder; HALLOWEEN_SRC: the save itself
 #   UNIXCHECK_CC   make unixcheck: the clang to check with (clang)
-#   PYTHON         make envcheck: the Python 3 to run it with (python3, else python)
+#   PYTHON         make envcheck, make docs, make example-mods: the Python 3 to run their scripts with (python3,
+#                  else python)
 #   LLVM_PROFDATA  make pgo with clang: the llvm-profdata to merge the profile with (otherwise the first that reads
 #                  the compiler's profiles of: the one beside it, llvm-profdata-<major>, /usr/local/llvm<major>/bin
 #                  on OpenBSD, PATH's); in the environment or on the command line
@@ -1375,7 +1376,7 @@ docs: FORCE
 	  [ -d "$$tex" ] && PATH="$$PATH:$$tex"; \
 	done; \
 	export PATH; \
-	cd docs/manual && $(MAKE)
+	cd docs/manual && $(MAKE) PYTHON='$(PYTHON)'
 
 # --- the dependencies, for Windows only -----------------------------------------------------------------------
 # zlib, libpng, libogg + libvorbis and LibreSSL's libcrypto and libssl have to be there before the client will
@@ -1455,6 +1456,18 @@ example-mods:
 	  name=`basename "$$m"`; \
 	  rm -rf "$$d/$$name"; \
 	  cp -r "$$m" "$$d/$$name"; \
+	  if [ -f "$$d/$$name/make_textures.py" ]; then \
+	    py='$(PYTHON)'; \
+	    if [ -z "$$py" ]; then \
+	      for p in python3 python; do \
+	        if command -v $$p >/dev/null 2>&1 && $$p -c 'import sys; sys.exit(sys.version_info[0] < 3)' 2>/dev/null; then \
+	          py=$$p; break; \
+	        fi; \
+	      done; \
+	    fi; \
+	    if [ -n "$$py" ]; then "$$py" "$$d/$$name/make_textures.py" "$$d/$$name" >/dev/null; \
+	    else echo "mods: no Python 3 on PATH (PYTHON=) to draw $$name's textures: it runs without them" >&2; fi; \
+	  fi; \
 	  echo "mods: installed $$d/$$name (Lua)"; \
 	done; \
 	if [ -f build/testmods/hellomod.jar ]; then \
@@ -1509,7 +1522,7 @@ uninstall:
 # in the recipe, but a strict POSIX make takes a # in a command line as the start of a comment.) Nor are build/deps
 # ("make fastlibs-clean" removes it), build/tmp and build/oracle (the tests' logs and work files: rm -rf them).
 clean:
-	rm -f $(OBJS)
+	rm -f $(OBJS) src/mod_lua_sys_lua.inc src/mod_lua_body_lua.inc
 	rm -f src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o
 	rm -f $(TLS_OBJ)
 	rm -f src/platform_x11.o src/platform_win32.o src/platform_headless.o src/gl_null.o

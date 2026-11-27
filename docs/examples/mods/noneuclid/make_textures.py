@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Draws this mod's one texture, assets/textures/items/portal_wand.png: a 16 x 16 wand - a dark rod with a ring at its tip
-whose inside shows a second, smaller ring (a portal seen in a portal). Run from anywhere: python make_textures.py.
+whose inside shows a second, smaller ring (a portal seen in a portal). Run from anywhere: python make_textures.py ("make example-mods" runs it in the copy it installs; the texture is
+not kept in the repository).
 Nothing is copied from anywhere; the picture is these few lines."""
 import os, struct, zlib
 
@@ -30,6 +31,7 @@ def png(path):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
     data = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 6, 0, 0, 0)) +
             chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'wb') as f:
         f.write(data)
 

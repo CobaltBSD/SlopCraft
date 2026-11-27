@@ -1097,6 +1097,10 @@ GL), logging each pending error against its stage, and logs the driver's notific
 extension
 .B 1
 makes those checks as well.
+An error one of those checks reads is logged with the same
+.B GL ERROR
+banner, named after its stage rather than
+.BR "@ Pre render" .
 Vanilla's own report is logged as before; off, the GL sees no call more.
 .TP
 .B SC_MESHLOG
