@@ -37,7 +37,7 @@ build/slopcraft --fetch-assets --root DIR   # into another root
   \texttt{1.12}) and the libraries, each with its SHA-1 and size;
 \item the client jar, kept as \texttt{<root>/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar}
   --- where the Forge layer's full build looks for it (\src{java/Makefile}'s \texttt{CLIENT\_JAR}) --- and then
-  imported into \texttt{<root>/resources} exactly as \flag{--import-jar} does it (\S\ref{sec:import-jar}). The
+  its default resources imported into \texttt{<root>/resources} (\S\ref{sec:import-jar}). The
   import is done when the jar is new or \texttt{resources/index.txt} is missing (it is removed before an import,
   which writes it last, so an import cut short is done again);
 \item the asset index, \texttt{<root>/assets/indexes/1.12.json}, the file \src{src/assets.c} reads;
@@ -95,26 +95,30 @@ root the client then started from.
 \section{First run: the default resources}
 \label{sec:import-jar}
 
-The default resources are imported once from a vanilla \texttt{minecraft-1.12.2-client.jar}. That is the only time
-a jar is read, and only the files under \texttt{assets/} and the root \texttt{pack.png} are copied --- no classes:
+The default resources come out of the vanilla \texttt{minecraft-1.12.2-client.jar} that \flag{--fetch-assets}
+downloads (\S\ref{sec:fetch-assets}): it is the only time a jar is read, and only the files under \texttt{assets/}
+and the root \texttt{pack.png} are copied --- no classes. There is no other way in: the jar is always Mojang's, as
+its SHA-1 in Mojang's version JSON proves, so the import never meets a modified or unknown one.
 
 \begin{lstlisting}
-build/slopcraft --import-jar /path/to/minecraft-1.12.2-client.jar
+build/slopcraft --fetch-assets
 \end{lstlisting}
 
-\noindent It writes \texttt{<root>/resources/assets/\dots}; \texttt{resources/pack.png}, the Default entry's icon in
+\noindent The import writes \texttt{<root>/resources/assets/\dots}; \texttt{resources/pack.png}, the Default entry's icon in
 the resource pack screen, which \java{DefaultResourcePack.getPackImage} reads from the jar root; and
 \texttt{resources/index.txt}, the file list in the jar's entry order, which fixes the order recipes and advancements
 load in, as it does in the Java client (\src{src/assets.c}). After that the root needs only \texttt{resources/},
-\texttt{assets/} (\texttt{indexes/1.12.json} and \texttt{objects/}, downloaded by \flag{--fetch-assets} above or copied from a
-vanilla installation) and the game
+\texttt{assets/} (\texttt{indexes/1.12.json} and \texttt{objects/}, downloaded in the same run) and the game
 directory. Without \flag{--root} the root is the first of these that holds \texttt{resources/index.txt} or
 \texttt{assets/indexes/1.12.json}: the current directory, \texttt{..} and \texttt{../..} (a game folder one or two
 levels inside the tree); then the directory holding the executable and its parent, so \src{build/slopcraft} finds
 the tree it was built in wherever it is started from. \texttt{argv[0]} names the executable; a bare name is looked
-up on \texttt{PATH} (on Windows the current directory first). If none of them has the files, the root is the
-executable's parent, and the client says what is missing. An installed binary (\S\ref{sec:install}) is not in a
-tree, so it wants \flag{--root} unless it is started from inside one (\src{game\_find\_root} in \src{src/game.c}; the
+up on \texttt{PATH} (on Windows the current directory first). If none of them has the files yet, the root is where \flag{--fetch-assets} puts them: the executable's
+parent when that is a source tree (\src{build/slopcraft} in a checkout, whose \src{libraries/} the Forge layer's
+build reads), and otherwise the executable's own directory --- an unpacked release keeps everything inside its
+own folder and writes nothing beside it. Without the files the client says what is missing and how to get them.
+An installed binary (\S\ref{sec:install}) in a directory it cannot write wants \flag{--root} unless it is
+started from inside a root (\src{game\_find\_root} in \src{src/game.c}; the
 dedicated server searches the same way).
 
 \begin{lstlisting}
@@ -133,10 +137,10 @@ man ./docs/slopcraft.6               # the manual page: every option, variable a
 \endhead
 \flag{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: searched for from the current directory, then beside the executable) \\
 \flag{--gamedir DIR}         & game directory (default: the current directory) \\
-\flag{--import-jar JAR}      & one-time setup: copy the default resources out of the vanilla client jar into \texttt{<root>/resources}, then exit \\
 \flag{--fetch-assets}        & one-time setup: download the client jar (and import its default resources), the
   asset index and every asset object from Mojang's servers into the root, each checked against its SHA-1, then exit;
-  a second run fetches only what is missing (\S\ref{sec:fetch-assets}) \\
+  needed once before the first run, and a second run fetches only what is missing (\S\ref{sec:fetch-assets});
+  the dedicated server takes it too \\
 \flag{--fetch-libraries}     & \flag{--fetch-assets}, and the client's libraries into \texttt{<root>/libraries} \\
 \flag{--username NAME}       & the session name sent when joining a server (default \texttt{Player}), as \java{net.minecraft.client.main.Main} takes it from the launcher \\
 \flag{--world NAME}          & open a save immediately instead of the main menu \\

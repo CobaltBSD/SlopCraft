@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     const char *root = argc > 1 ? argv[1] : "..";
     blocks_init();
     item_init();
-    if (!assets_init(root)) { printf("no default resources under %s (import them with --import-jar)\n", root); return 1; }
+    if (!assets_init(root)) { printf("no default resources under %s (download them with --fetch-assets)\n", root); return 1; }
     i18n_load("en_us");
 
     /* ------------------------------------------------------------ registry */

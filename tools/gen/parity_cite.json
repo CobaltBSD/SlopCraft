@@ -6425,7 +6425,7 @@
 "off": 0,
 "text": "static void main_menu_init(Screen *s, Game *g) {"
 },
-"gui.md|`net.minecraft.client.gui.GuiMemoryErrorScreen`|src/game.c|3979": {
+"gui.md|`net.minecraft.client.gui.GuiMemoryErrorScreen`|src/game.c|3980": {
 "kind": "func",
 "name": "run_frame",
 "occ": 0,
@@ -9967,7 +9967,7 @@
 "off": 0,
 "text": "int commands_execute_remote(Game *g, ServerPlayer *sp, const char *line) {"
 },
-"network.md|`net.minecraft.server.dedicated.DedicatedServer` / `MinecraftServer.run`|src/server_main.c|159": {
+"network.md|`net.minecraft.server.dedicated.DedicatedServer` / `MinecraftServer.run`|src/server_main.c|160": {
 "kind": "func",
 "name": "main",
 "occ": 0,
@@ -12998,14 +12998,14 @@
 "off": 0,
 "text": "static int wire_turbo_network(const Block *b, World *w, int x0, int y0, int z0) {"
 },
-"ultrafps.md|`net.minecraft.client.Minecraft` (Forge's FMLClientHandler.beginMinecraftLoading)|src/game.c|3812": {
+"ultrafps.md|`net.minecraft.client.Minecraft` (Forge's FMLClientHandler.beginMinecraftLoading)|src/game.c|3813": {
 "kind": "func",
 "name": "start_engine",
 "occ": 0,
 "off": 36,
 "text": "update_scaled(g);"
 },
-"ultrafps.md|`net.minecraft.client.Minecraft` (getLimitFramerate)|src/game.c|4174": {
+"ultrafps.md|`net.minecraft.client.Minecraft` (getLimitFramerate)|src/game.c|4175": {
 "kind": "func",
 "name": "run_frame",
 "occ": 0,
@@ -13233,7 +13233,7 @@
 "kind": "macro",
 "name": "CONSOLE_QUEUE",
 "occ": 0,
-"off": -40,
+"off": -41,
 "text": "/* server_main.c - DedicatedServer: main(), the console and the 20 Hz tick loop of build/slopcraft-server."
 },
 "ultrafps.md|`net.minecraft.tileentity.TileEntity` (getMaxRenderDistanceSquared)|src/render_tile.c|1365": {

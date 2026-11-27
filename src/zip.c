@@ -1,4 +1,4 @@
-/* zip.c - zip archive access: reading (the one-time --import-jar of the default resources and zip resource packs),
+/* zip.c - zip archive access: reading (the one-time import of the default resources by --fetch-assets and zip resource packs),
  * and writing a folder into a new one (zip_write_dir: FML's world backup). */
 #include "util.h"
 #include <stdio.h>

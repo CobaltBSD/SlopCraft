@@ -146,6 +146,11 @@
 #   LIBFLAGS       the -I for the required system libraries; empty means "look for them"
 #   LIBLIBS        their link flags; empty means the same. Either one given skips the whole search, the
 #                  optional libraries' included, and is used verbatim
+#   STATIC_LIBS    yes: link those libraries (zlib, OpenSSL/LibreSSL, libpng, libvorbis, LuaJIT, the fast ones)
+#                  statically on Linux and the BSDs, so the binary needs only the system's libc, X11, GL and
+#                  audio libraries - what the prebuilt releases use; empty or no: as the system links them.
+#                  Windows always links them statically (tools/deps). The libraries those need in turn
+#                  come from pkg-config --static
 #   LDEXTRA        extra flags for the link line, appended last; empty (see below)
 #   TLS_OBJ        the https:// client, src/tls/net_tls.o (see below)
 #   FORGE          the optional Forge compatibility layer, the same for every client front end: auto (the
@@ -254,6 +259,7 @@ EXE = build/slopcraft
 # uses exactly what is given.
 LIBFLAGS =
 LIBLIBS =
+STATIC_LIBS =
 
 # The TLS client behind https:// resource pack downloads (src/tls/net_tls.c, on libssl). It is linked into every
 # program this Makefile builds, but kept out of OBJS - and out of src/*.o - so the unit tests, which link those,
@@ -729,6 +735,20 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	  echo "" >&2; \
 	  exit 1; \
 	fi; \
+	case '$(STATIC_LIBS)' in \
+	  ''|no) ;; \
+	  yes) extra=''; \
+	       for f in `$${pc:-pkg-config} --static --libs-only-l zlib openssl libpng vorbisfile luajit 2>/dev/null`; do \
+	         case $$f in -lm|-ldl|-lpthread|-lrt|-lc) ;; *) extra="$$extra $$f" ;; esac; \
+	       done; \
+	       [ -n "$$extra" ] || extra=' -lvorbis -logg -lz'; \
+	       case `uname -s` in \
+	         MINGW*|MSYS*|CYGWIN*|Windows*) ;; \
+	         Linux) liblibs=" -Wl,-Bstatic$$liblibs$$extra -Wl,-Bdynamic -ldl -lpthread -lm" ;; \
+	         *) liblibs=" -Wl,-Bstatic$$liblibs$$extra -Wl,-Bdynamic -lpthread -lm" ;; \
+	       esac ;; \
+	  *) echo "make: STATIC_LIBS=$(STATIC_LIBS) is not yes or no" >&2; exit 1 ;; \
+	esac; \
 	echo "make: system libraries:$$liblibs" >&2
 
 # The Forge compatibility layer, probed for the way LuaJIT above is probed for and for the same reason: it is
@@ -1273,7 +1293,7 @@ check: FORCE
 	ASAN='$(ASAN)' sh tests/run.sh $(SUITES)
 
 # The game files, which the project cannot distribute: what a vanilla 1.12.2 installation has - the client jar (its
-# default resources imported into resources/, as --import-jar does), the asset index and every asset object -
+# default resources imported into resources/), the asset index and every asset object -
 # downloaded from Mojang's public servers into this tree by the client just built (--fetch-assets, src/fetch.c),
 # every file checked against its SHA-1. A second run downloads only what is missing or does not match, so it also
 # resumes an interrupted one. LIBRARIES=1 adds the client's libraries under libraries/, which the Forge layer's full

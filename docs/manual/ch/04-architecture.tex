@@ -35,7 +35,7 @@ keeps objects alive --- \java{ChunkCache} holding live \java{Chunk} references a
 case --- this client has to make the lifetime explicit instead.
 
 \src{src/game.c} holds \texttt{main}, in its phases: \texttt{parse\_command\_line}, \texttt{early\_setup} (the root,
-and the one-time \flag{--import-jar} and \flag{--fetch-assets} runs, which exit there), \texttt{open\_game\_dir},
+and the one-time \flag{--fetch-assets} run, which exit there), \texttt{open\_game\_dir},
 \texttt{start\_engine} (\java{Minecraft.init}: the mods, the registries, the resources, the window and the loading
 screen), \texttt{open\_first\_world}, then \texttt{run\_frame} until the game stops. \texttt{run\_frame} is the main
 loop's body, a direct port of \java{Minecraft.runGameLoop}. Each iteration:

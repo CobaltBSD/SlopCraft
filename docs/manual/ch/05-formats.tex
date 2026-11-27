@@ -49,14 +49,14 @@ is sent: a different stream of the same size at the same level 6.
 \section{Default resources}
 
 The Java client loads its default resources from its own jar. This client reads no jar at run time: the resources
-are imported once with \flag{--import-jar <minecraft-1.12.2-client.jar>}, which uses \src{zip.c} (it reads the
+are imported once from the client jar \flag{--fetch-assets} downloads, with \src{zip.c} (it reads the
 central directory and inflates entries; the jar is never modified) to copy every entry under \texttt{assets/} ---
 no classes --- into \texttt{<root>/resources/}, and writes \texttt{resources/index.txt}, the list of copied files in
 the order the jar stores them. The jar's root \texttt{pack.png} is copied as well: it is not under
 \texttt{assets/}, but \texttt{DefaultResourcePack.getPackImage} reads it from the classpath root, and it is the
 icon the \emph{Default} entry shows in the resource pack screen. A \texttt{resources/} tree imported before that
-clause existed has no \texttt{pack.png}; \src{assets.c} warns about this at startup, and the fix is to run
-\flag{--import-jar} again.
+clause existed has no \texttt{pack.png}; \src{assets.c} warns about this at startup, and the fix is to delete
+\texttt{resources/index.txt} and run \flag{--fetch-assets} again, which imports the jar it already has.
 
 Resource packs stack over the default resources as \java{ResourcePackRepository} stacks them: the zip files and
 folders in \texttt{<gamedir>/resourcepacks} that hold a \texttt{pack.mcmeta} are listed by the resource pack

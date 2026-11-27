@@ -9,9 +9,6 @@ slopcraft \- a Minecraft 1.12.2 client written in C99
 .B slopcraft
 .RI [ option " ...]"
 .br
-.B slopcraft \-\-import-jar
-.I minecraft-1.12.2-client.jar
-.br
 .B slopcraft
 .BR \-\-fetch-assets | \-\-fetch-libraries
 .RB [ \-\-root
@@ -46,8 +43,7 @@ and the asset index and its objects \(em have to be put under the root once: dow
 servers with
 .B \-\-fetch-assets
 .RB ( "make assets"
-in the source tree), or the resources imported out of a client jar already at hand with
-.BR \-\-import-jar .
+in the source tree).
 .PP
 Some options exist only for automated testing
 .RB ( \-\-script ,
@@ -139,24 +135,6 @@ Default: the current directory, the one the program is started in, as the vanill
 game directory.
 A player keeps a game folder anywhere and starts the program from it; it need not be inside the root.
 .TP
-.BI \-\-import-jar " JAR"
-One-time setup.
-Copy the default resources out of a vanilla
-.I minecraft-1.12.2-client.jar
-into
-.IR <root>/resources ,
-then exit without starting the game.
-Only the files under the jar's
-.I assets/
-and the root
-.I pack.png
-are copied; no classes are read.
-A file list is written to
-.I <root>/resources/index.txt
-in the jar's order, which fixes the order recipes and advancements load in, as in the Java client.
-Honours
-.BR \-\-root .
-.TP
 .B \-\-fetch-assets
 One-time setup, with nothing but the program itself: download from Mojang's public servers what a vanilla 1.12.2
 installation has, into the root, then exit without starting the game.
@@ -164,11 +142,16 @@ It reads the version manifest
 .RI ( https://piston-meta.mojang.com/mc/game/version_manifest_v2.json ),
 the 1.12.2 version JSON it names, and from that the client jar (kept as
 .IR <root>/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar ,
-and imported into
-.I <root>/resources
-as
-.B \-\-import-jar
-does) and the asset index
+and its default resources imported into
+.IR <root>/resources :
+only the files under the jar's
+.I assets/
+and its root
+.I pack.png
+are copied, no classes, and the file list
+.I <root>/resources/index.txt
+is written in the jar's order, which fixes the order recipes and advancements load in, as in the Java client)
+and the asset index
 .RI ( <root>/assets/indexes/1.12.json ),
 then every object the index names, from
 .IR https://resources.download.minecraft.net/ xx / sha1 ,
@@ -702,6 +685,10 @@ Where
 is, if the search the client does (see
 .B \-\-root
 above) would not find it. The server needs the loot tables, the recipes and the language file.
+.TP
+.B \-\-fetch-assets
+As the client's: download the game files from Mojang's servers into the root, each checked against its SHA-1,
+then exit. Needed once before the first run of a server that has no client beside it.
 .TP
 .BR \-p ", " \-\-port " " \fIn\fR
 Listen on this port for this run instead of the
@@ -1784,8 +1771,6 @@ The root holds the game data the client reads and never writes:
 .TP
 .I <root>/resources/
 The default resources written by
-.B \-\-import-jar
-or
 .BR \-\-fetch-assets :
 textures, models, blockstates, loot tables and recipes.
 .TP
@@ -1980,8 +1965,6 @@ The game ran and exited normally, or
 or
 .B \-\-version
 printed and exited, or
-.B \-\-import-jar
-imported the resources, or
 .B \-\-fetch-assets
 has every file in place.
 .TP
@@ -1989,8 +1972,6 @@ has every file in place.
 A fatal error: no window could be created, no default resources were found under
 .IR <root>/resources ,
 model loading failed, or
-.B \-\-import-jar
-could not read the jar; or
 .B \-\-fetch-assets
 could not download or verify some file (run it again to retry just those).
 The reason is logged with a
@@ -2007,17 +1988,6 @@ Download the game files from Mojang's servers into the root, once, before the fi
 .RS
 .nf
 slopcraft \-\-fetch-assets \-\-root ~/slopcraft
-.fi
-.RE
-.PP
-Or, with a vanilla installation already there, import the default resources out of its client jar (the asset index
-and objects are then copied from its
-.I assets/
-directory):
-.PP
-.RS
-.nf
-slopcraft \-\-import-jar ~/.minecraft/versions/1.12.2/1.12.2.jar
 .fi
 .RE
 .PP

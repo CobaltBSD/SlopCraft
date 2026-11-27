@@ -29,6 +29,7 @@
 #include "util.h"
 #include "mods.h"   /* [luaent] the Lua mods */
 #include "sandbox.h"
+#include "fetch.h"   /* --fetch-assets */
 #include <signal.h>
 #include <time.h>
 #include <stdio.h>
@@ -144,6 +145,8 @@ static void print_usage(const char *prog) {
     printf("      --singleplayer <name>  the server's owner (MinecraftServer.setServerOwner)\n");
     printf("      --universe <dir>       the folder the world is in (default: the server directory)\n");
     printf("      --no-mods       do not load the Lua mods in <dir>/mods\n");
+    printf("      --fetch-assets  download the game files the server reads from Mojang's servers into the\n");
+    printf("                      root, each checked against its SHA-1, then exit; needed once\n");
     printf("  -h, --help          this text\n");
     printf("  -V, --version\n\n");
     printf("server.properties is written with the defaults on the first run.  online-mode must be false:\n");
@@ -164,6 +167,7 @@ int main(int argc, char **argv) {
                           (int64_t)time(NULL) * 1000000007LL);
     memset(g, 0, sizeof *g);
     const char *dir_arg = NULL, *root_arg = NULL, *world_arg = NULL;
+    int fetch = 0;                 /* --fetch-assets */
     int port_arg = -1;
     const char *prog = prog_of(argv[0]);
     for (int i = 1; i < argc; i++) {
@@ -179,6 +183,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--singleplayer") && i + 1 < argc) server_set_owner(argv[++i]);   /* setServerOwner */
         else if (!strcmp(argv[i], "--universe") && i + 1 < argc) server_set_universe(argv[++i]);    /* the worlds' folder */
         else if (!strcmp(argv[i], "--no-mods")) mods_disable();
+        else if (!strcmp(argv[i], "--fetch-assets")) fetch = 1;   /* as the client: the game files, then exit */
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { print_usage(prog); return 0; }
         else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V")) {
             printf("SlopCraft server %s %dbit\n", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
@@ -191,6 +196,11 @@ int main(int argc, char **argv) {
     }
     if (root_arg) snprintf(g->root, sizeof g->root, "%s", root_arg);
     else game_find_root(g->root, sizeof g->root, argv[0]);
+    if (fetch) {
+        sandbox_unveil_dir(g->root);
+        sandbox_lock_fetch();
+        return fetch_game_files(g->root, 0) ? 0 : 1;
+    }
     snprintf(g->game_dir, sizeof g->game_dir, "%s", dir_arg ? dir_arg : ".");
 
     sv_log("Starting minecraft server version 1.12.2");
@@ -204,8 +214,8 @@ int main(int argc, char **argv) {
     portal_init();          /* portal.h: a save's portals are read as its worlds open */
     /* the server needs the loot tables, the recipes and the language file, which all live in resources/ */
     if (!assets_init(g->root)) {
-        fprintf(stderr, "%s: no default resources under %s/resources - import them once with\n", prog, g->root);
-        fprintf(stderr, "    slopcraft --import-jar <minecraft-1.12.2-client.jar>\n");
+        fprintf(stderr, "%s: no default resources under %s/resources - download them once with\n", prog, g->root);
+        fprintf(stderr, "    %s --fetch-assets\n", prog);
         return 1;
     }
     assets_set_game_dir(g->game_dir);   /* as the client: the assets' game directory is the server directory */

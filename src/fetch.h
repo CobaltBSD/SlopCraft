@@ -6,7 +6,7 @@
 /* Downloads into root, verifying every file's SHA-1 and size against Mojang's manifests and skipping the files that
  * are already there and valid:
  *   libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar   the client jar, then imported into
- *                                                                       resources/ as --import-jar does
+ *                                                                       resources/ (assets_import_jar)
  *   assets/indexes/1.12.json, assets/objects/xx/<sha1>                  the asset index and every object in it
  *   libraries/<path>                                                    with libraries set: the version's libraries
  * Returns 1 when every file is in place. Blocking, and multi-threaded inside; logs its progress. */

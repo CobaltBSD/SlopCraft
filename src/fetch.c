@@ -13,8 +13,8 @@
  *
  * Nothing here is new transport: the GET is net_http.c's (the resource pack downloader's), https is src/tls/net_tls.c
  * on the libssl every build links, the JSON parser is json.c and the SHA-1 is net_crypto.c's, so no curl, ftp(1),
- * Python or sha1sum is needed on any system. The client jar is imported with assets_import_jar, exactly as
- * --import-jar does it, and kept at the path the Forge layer's build reads it from (java/Makefile CLIENT_JAR).
+ * Python or sha1sum is needed on any system. The client jar's default resources are imported with
+ * assets_import_jar, and the jar is kept at the path the Forge layer's build reads it from (java/Makefile CLIENT_JAR).
  *
  * Two environment variables point it somewhere else, for testing against a local stand-in only: SC_FETCH_MANIFEST
  * (the manifest's URL) and SC_FETCH_OBJECTS (the objects' base URL); the rest of the URLs come from the manifests
@@ -417,7 +417,7 @@ int fetch_game_files(const char *root, int libraries) {
     remove(version_path);
     if (!version) { flog(1, "fetch: the %s version JSON does not parse", FETCH_VERSION); goto out; }
 
-    /* 3. the client jar, then its default resources into resources/ (--import-jar) when the jar is new or they
+    /* 3. the client jar, then its default resources into resources/ (assets_import_jar) when the jar is new or they
      *    were never imported. resources/index.txt is removed first and the import writes it last, so an import cut
      *    short leaves none, and is done again on the next run. */
     memset(&f, 0, sizeof f);

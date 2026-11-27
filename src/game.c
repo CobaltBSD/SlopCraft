@@ -3397,7 +3397,10 @@ static int exe_dir(char *out, size_t n, const char *argv0) {
  *      or two levels below a root;
  *   2. the directory holding the executable, then its parent: build/slopcraft finds the repository root from
  *      wherever it is started, so a player can run it from a game folder of their own anywhere;
- *   3. otherwise the executable's parent, unchecked, so the warning about missing resources names a path.
+ *   3. otherwise, nothing having been fetched yet, the directory --fetch-assets fills: the executable's parent
+ *      when that is a SlopCraft source tree (build/slopcraft in a checkout: the Forge layer's build reads the
+ *      client jar from the repository's libraries/), else the executable's own directory - an unpacked release
+ *      keeps its game files inside its own folder and never writes beside it.
  * The game directory (saves/, options.txt, ...) is not derived from the root: it is the current directory, or
  * --gamedir. */
 void game_find_root(char *out, size_t n, const char *argv0) {
@@ -3406,8 +3409,11 @@ void game_find_root(char *out, size_t n, const char *argv0) {
         if (is_root(candidates[i])) { snprintf(out, n, "%s", candidates[i]); return; }
     char exe[1024];
     if (!exe_dir(exe, sizeof exe, argv0)) { snprintf(out, n, "."); return; }
-    if (is_root(exe)) snprintf(out, n, "%s", exe);
-    else snprintf(out, n, "%s/..", exe);
+    if (is_root(exe)) { snprintf(out, n, "%s", exe); return; }
+    char probe[1100];
+    snprintf(probe, sizeof probe, "%s/../src/game.c", exe);
+    if (file_exists(probe)) snprintf(out, n, "%s/..", exe);
+    else snprintf(out, n, "%s", exe);
 }
 
 /* OpenBSD: restrict the process once the window, the GL context and the audio device are up and every run-time
@@ -3419,8 +3425,8 @@ void game_find_root(char *out, size_t n, const char *argv0) {
  *              first: on a first run it does not exist yet, and unveil of a missing path fails with ENOENT.
  *   shot_arg   --screenshot names a file that is written at the end of the run; its directory has to be in.
  *
- * --script is not unveiled: script_load has already read the whole file by the time this runs. --import-jar
- * never reaches here, it exits from main long before; so does --fetch-assets, under a sandbox of its own (the root
+ * --script is not unveiled: script_load has already read the whole file by the time this runs. --fetch-assets
+ * never reaches here, it exits from main long before, under a sandbox of its own (the root
  * writable, the network and the trust store: sandbox_lock_fetch). */
 static void drop_privileges(const Game *g, const char *shot_arg) {
     sandbox_unveil(g->root, "r");
@@ -3447,11 +3453,10 @@ static const struct cli_option {
     { NULL,           NULL, NULL,        "  ../.., the executable's directory and its parent that has them)" },
     { "--gamedir",    NULL, "DIR",       "game directory: saves/, resourcepacks/, options.txt and the rest" },
     { NULL,           NULL, NULL,        "  (default: the current directory)" },
-    { "--import-jar", NULL, "JAR",       "copy the default resources out of a vanilla 1.12.2 client jar into" },
-    { NULL,           NULL, NULL,        "  <root>/resources, then exit; needed once before the first run" },
     { "--fetch-assets", NULL, "",        "download the 1.12.2 client jar, import its default resources, and" },
     { NULL,           NULL, NULL,        "  download the asset index and objects from Mojang's servers into" },
-    { NULL,           NULL, NULL,        "  <root>, checking every SHA-1, then exit; a second run resumes" },
+    { NULL,           NULL, NULL,        "  <root>, checking every SHA-1, then exit; needed once before the" },
+    { NULL,           NULL, NULL,        "  first run, and a second run resumes" },
     { "--fetch-libraries", NULL, "",     "--fetch-assets, plus the client's libraries into <root>/libraries" },
     { NULL,           NULL, NULL,        "  (what the Forge layer's full build and skin signatures read)" },
     { NULL, NULL, NULL, "Startup" },
@@ -3533,7 +3538,6 @@ static const struct cli_option *cli_find(const char *arg) {
 
 static void print_usage(const char *prog) {
     printf("Usage: %s [option ...]\n", prog);
-    printf("       %s --import-jar minecraft-1.12.2-client.jar\n", prog);
     printf("       %s --fetch-assets\n", prog);
     printf("\nA reimplementation of the Minecraft 1.12.2 client in C99. With no options it opens the\n");
     printf("main menu on the saves and settings in the current directory.\n");
@@ -3601,7 +3605,7 @@ static void splash_event(Game *g, const Event *ev) { handle_event(g, ev); }
 /* the command line, as parse_command_line leaves it */
 typedef struct {
     const char *world_arg, *root_arg, *shot_arg;
-    const char *gamedir_arg, *new_world_arg, *new_seed_arg, *import_arg;
+    const char *gamedir_arg, *new_world_arg, *new_seed_arg;
     const char *connect_arg;
     const char *exec_args[16];
     int exec_count;
@@ -3615,7 +3619,7 @@ typedef struct {
 /* -1 to go on, or the status main exits with: 0 after --help or --version, 2 for a usage error */
 static int parse_command_line(int argc, char **argv, const char *prog, CommandLine *a) {
     const char *world_arg = NULL, *root_arg = NULL, *shot_arg = NULL;
-    const char *gamedir_arg = NULL, *new_world_arg = NULL, *new_seed_arg = NULL, *import_arg = NULL;
+    const char *gamedir_arg = NULL, *new_world_arg = NULL, *new_seed_arg = NULL;
     const char *connect_arg = NULL;
     const char *exec_args[16];
     int exec_count = 0;
@@ -3654,7 +3658,6 @@ static int parse_command_line(int argc, char **argv, const char *prog, CommandLi
          * named earlier on the line having been read first */
         else if (!strcmp(argv[i], "--script") && i + 1 < argc) script_arg = argv[++i];
         else if (!strcmp(argv[i], "--gamedir") && i + 1 < argc) gamedir_arg = argv[++i];
-        else if (!strcmp(argv[i], "--import-jar") && i + 1 < argc) import_arg = argv[++i];
         else if (!strcmp(argv[i], "--fetch-assets")) { if (fetch_arg < 1) fetch_arg = 1; }
         else if (!strcmp(argv[i], "--fetch-libraries")) fetch_arg = 2;
         else if (!strcmp(argv[i], "--new-world") && i + 2 < argc) { new_world_arg = argv[++i]; new_seed_arg = argv[++i]; }
@@ -3693,7 +3696,7 @@ static int parse_command_line(int argc, char **argv, const char *prog, CommandLi
         }
     }
     a->world_arg = world_arg; a->root_arg = root_arg; a->shot_arg = shot_arg;
-    a->gamedir_arg = gamedir_arg; a->new_world_arg = new_world_arg; a->new_seed_arg = new_seed_arg; a->import_arg = import_arg;
+    a->gamedir_arg = gamedir_arg; a->new_world_arg = new_world_arg; a->new_seed_arg = new_seed_arg;
     a->connect_arg = connect_arg;
     for (int i = 0; i < exec_count; i++) a->exec_args[i] = exec_args[i];
     a->exec_count = exec_count;
@@ -3706,7 +3709,7 @@ static int parse_command_line(int argc, char **argv, const char *prog, CommandLi
 
 /* the script, the user name and the root; then the one-time setup runs, which exit: -1 to go on, or main's status */
 static int early_setup(Game *g, const CommandLine *a, char **argv) {
-    const char *script_arg = a->script_arg, *root_arg = a->root_arg, *import_arg = a->import_arg;
+    const char *script_arg = a->script_arg, *root_arg = a->root_arg;
     int fetch_arg = a->fetch_arg;
     if (script_arg) script_load(script_arg);
     if (!g_net.username[0]) {
@@ -3716,9 +3719,7 @@ static int early_setup(Game *g, const CommandLine *a, char **argv) {
     if (root_arg) snprintf(g->root, sizeof g->root, "%s", root_arg);
     else game_find_root(g->root, sizeof g->root, argv[0]);
     snprintf(g_http_java_root, sizeof g_http_java_root, "%s", g->root);   /* https: the JRE's cacerts (net_http.c) */
-    /* one-time setup: copy the default resources out of the vanilla client jar, then exit */
-    if (import_arg) return assets_import_jar(import_arg, g->root) ? 0 : 1;
-    /* one-time setup, the other way: the client jar, the resources and the asset objects from Mojang's servers
+    /* one-time setup: the client jar, the resources and the asset objects from Mojang's servers
      * (fetch.c), under a sandbox that can write only the root, then exit */
     if (fetch_arg) {
         sandbox_unveil_dir(g->root);
@@ -3793,7 +3794,7 @@ static int start_engine(Game *g, const CommandLine *a) {
      * construction, pre-initialisation and the registry events. Does nothing at all in a build without FORGE, and
      * nothing on a machine with no mods or no Java. */
     if (!assets_init(g->root))
-        fatal("no default resources under %s/resources: import them once with --import-jar <minecraft-1.12.2-client.jar>",
+        fatal("no default resources under %s/resources: download them once with --fetch-assets",
               g->root);
     assets_set_game_dir(g->game_dir);   /* --gamedir: level:// and server-resource-packs/ live under it */
     /* the model loader's files, read and decoded on workers while the window, the mods and the sounds come up

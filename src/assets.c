@@ -1,5 +1,5 @@
 /* assets.c - resource manager: the client's default resources as loose files under <root>/resources (extracted
- * once from the vanilla client jar by assets_import_jar), then the asset index objects directory, with the selected
+ * once from the vanilla client jar by assets_import_jar, which --fetch-assets runs), then the asset index objects directory, with the selected
  * resource packs of <gamedir>/resourcepacks stacked on top, and above those the pack a server sent
  * (assets_set_server_pack, ResourcePackRepository.serverPackInstance). No jar is read at run time. */
 #include "assets.h"
@@ -75,13 +75,13 @@ int assets_init(const char *root) {
     while (rl > 1 && (A.root[rl - 1] == '/' || A.root[rl - 1] == '\\')) A.root[--rl] = 0;
     snprintf(A.game_dir, sizeof A.game_dir, ".");   /* Minecraft.gameDir: the current directory until --gamedir */
     int ok = load_resource_list();
-    if (!ok) log_warn("assets: no default resources under %s/resources (run once with --import-jar <client jar>)", A.root);
+    if (!ok) log_warn("assets: no default resources under %s/resources (run once with --fetch-assets)", A.root);
     else {
         /* DefaultResourcePack.getPackImage: the jar root's pack.png, which an assets-only import never copied */
         char pp[1300];
         snprintf(pp, sizeof pp, "%s/resources/pack.png", A.root);
         if (!file_exists(pp))
-            log_warn("assets: %s is missing, so the Default resource pack has no icon (re-run --import-jar)", pp);
+            log_warn("assets: %s is missing, so the Default resource pack has no icon (re-run --fetch-assets)", pp);
         /* resources imported before the realms library was: its assets once, from the launcher's copy */
         if (!strmap_get(&A.file_set, "assets/realms/lang/en_us.lang") && assets_import_realms_jar(A.root)) {
             for (int i = 0; i < A.file_count; i++) free(A.files[i]);
