@@ -1024,7 +1024,8 @@ static int l_register(lua_State *ls) {
     bt->collidable = tbool(ls, 1, "collidable", 1);
     bt->sync_every = (int)tnum(ls, 1, "sync_every", 1);
     bt->shadow = (float)tnum(ls, 1, "shadow", 0.0);
-#define FAIL(...) do { free(bt); return luaL_error(ls, __VA_ARGS__); } while (0)
+/* the message is built before bt goes: it may quote bt's own strings (luaL_error's text is "where" + the message) */
+#define FAIL(...) do { luaL_where(ls, 1); lua_pushfstring(ls, __VA_ARGS__); lua_concat(ls, 2); free(bt); return lua_error(ls); } while (0)
     if (!bt->name[0]) FAIL("a body needs a name");
     if (type_by_name(bt->full)) FAIL("a body called %s is already registered", bt->full);
     /* boxes */

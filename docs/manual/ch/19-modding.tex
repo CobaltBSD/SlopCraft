@@ -1779,10 +1779,12 @@ next frame takes in, never the renderer's state. Every one returns what is in fo
 \paragraph{The horizon.} \texttt{sc.lod.enable([opts])} turns it on with the options given over those in force
 (\texttt{distance} 2048 blocks, 256..16384; \texttt{detail} 2, 1..4; \texttt{generator} and \texttt{saves} true) and
 returns them as a table with \texttt{enabled}. The horizon is terrain out to \texttt{distance} blocks in tiles of 128
-blocks, each a grid of cells 2, 4, 8, 16 or 32 blocks wide in rings: cells of $2^k$ blocks out to $128 \cdot
-\textit{detail} \cdot 2^{k-1}$ blocks, so detail 2 has 2-block cells to 256 blocks, 4 to 512, 8 to 1024, 16 to 2048 and
-32 beyond. A cell is a block of one height and one colour --- the highest top block among its columns and the average
-of their colours --- from, best first, the chunks the client holds, the save's region files (\texttt{saves}, single
+blocks, each a grid of cells 1, 2, 4, 8, 16 or 32 blocks wide in rings counted from the edge of the loaded chunks:
+cells of $2^k$ blocks out to $48 \cdot \textit{detail} \cdot 2^k$ blocks past it, so detail 2 has 1-block cells for the
+first 96 blocks past the terrain, 2 to 192, 4 to 384, 8 to 768, 16 to 1536 and 32 beyond (past render distance 32 it
+begins at 2). A cell is a block of one height and one colour --- its columns' top as high as all but a sixteenth of
+them, the colour of what is at that height, water at its level where half the cell is water (chapter~\ref{ch:rendering},
+\emph{The horizon}) --- from, best first, the chunks the client holds, the save's region files (\texttt{saves}, single
 player) and the world generator's height and biome at the cell's centre (\texttt{generator}, single player; nothing
 is generated or written, and the Nether, the End and a mod's own generator have none). It is drawn only where the
 chunk renderer draws nothing, under the same fog and through the same lightmap as the terrain. On a server it has

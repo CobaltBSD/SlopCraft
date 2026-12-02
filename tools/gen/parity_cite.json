@@ -20,7 +20,7 @@
 "off": 1,
 "text": ".java_name = \"BlockAnvil\","
 },
-"blocks.md|`net.minecraft.block.BlockBanner`|src/blocks_containers.c|1184": {
+"blocks.md|`net.minecraft.block.BlockBanner`|src/blocks_containers.c|1185": {
 "kind": "func",
 "name": "banner_pick_tag",
 "occ": 0,
@@ -55,7 +55,7 @@
 "off": 0,
 "text": "#define PLATE_COMMON \\"
 },
-"blocks.md|`net.minecraft.block.BlockBeacon`|src/blocks_containers.c|803": {
+"blocks.md|`net.minecraft.block.BlockBeacon`|src/blocks_containers.c|804": {
 "kind": "data",
 "name": "BEACON",
 "occ": 0,
@@ -69,7 +69,7 @@
 "off": 0,
 "text": "void tile_prepare_save(Nbt *list) {"
 },
-"blocks.md|`net.minecraft.block.BlockBed`|src/blocks_containers.c|1030": {
+"blocks.md|`net.minecraft.block.BlockBed`|src/blocks_containers.c|1031": {
 "kind": "data",
 "name": "BED",
 "occ": 0,
@@ -104,7 +104,7 @@
 "off": 0,
 "text": "static int breakable_side(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {"
 },
-"blocks.md|`net.minecraft.block.BlockBrewingStand`|src/blocks_containers.c|589": {
+"blocks.md|`net.minecraft.block.BlockBrewingStand`|src/blocks_containers.c|590": {
 "kind": "data",
 "name": "BREWING_STAND",
 "occ": 0,
@@ -167,21 +167,21 @@
 "off": 0,
 "text": "CROPS_CLASS(CARROT, \"BlockCarrot\", crops_tick);"
 },
-"blocks.md|`net.minecraft.block.BlockCauldron`|src/blocks_containers.c|675": {
+"blocks.md|`net.minecraft.block.BlockCauldron`|src/blocks_containers.c|676": {
 "kind": "func",
 "name": "cauldron_activated",
 "occ": 0,
 "off": 0,
 "text": "static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *p, int hand, Facing f, float hx, float hy, float hz) {"
 },
-"blocks.md|`net.minecraft.block.BlockChest`|src/blocks_containers.c|271": {
+"blocks.md|`net.minecraft.block.BlockChest`|src/blocks_containers.c|272": {
 "kind": "data",
 "name": "CHEST",
 "occ": 0,
 "off": 1,
 "text": ".java_name = \"BlockChest\","
 },
-"blocks.md|`net.minecraft.block.BlockChest`|src/tile_tick.c|1437": {
+"blocks.md|`net.minecraft.block.BlockChest`|src/tile_tick.c|1480": {
 "kind": "func",
 "name": "chest_update",
 "occ": 0,
@@ -377,7 +377,7 @@
 "off": 0,
 "text": "static const BlockClass CLS_EMPTY_DROPS = {.java_name = \"BlockEmptyDrops\", .quantity_dropped = drop_none, .item_dropped = item_none};"
 },
-"blocks.md|`net.minecraft.block.BlockEnchantmentTable`|src/blocks_containers.c|540": {
+"blocks.md|`net.minecraft.block.BlockEnchantmentTable`|src/blocks_containers.c|541": {
 "kind": "data",
 "name": "ENCHANTING_TABLE",
 "occ": 0,
@@ -419,7 +419,7 @@
 "off": 1,
 "text": ".java_name = \"BlockEndRod\","
 },
-"blocks.md|`net.minecraft.block.BlockEnderChest`|src/blocks_containers.c|328": {
+"blocks.md|`net.minecraft.block.BlockEnderChest`|src/blocks_containers.c|329": {
 "kind": "data",
 "name": "ENDER_CHEST",
 "occ": 0,
@@ -482,7 +482,7 @@
 "off": 1,
 "text": ".java_name = \"BlockFire\","
 },
-"blocks.md|`net.minecraft.block.BlockFlowerPot`|src/blocks_containers.c|1329": {
+"blocks.md|`net.minecraft.block.BlockFlowerPot`|src/blocks_containers.c|1330": {
 "kind": "data",
 "name": "FLOWER_POT",
 "occ": 0,
@@ -503,7 +503,7 @@
 "off": 1,
 "text": "if ((jr_next_int_n(r, 3) == 0 || frosted_count_neighbors(b, w, x, y, z) < 4) &&"
 },
-"blocks.md|`net.minecraft.block.BlockFurnace`|src/blocks_containers.c|425": {
+"blocks.md|`net.minecraft.block.BlockFurnace`|src/blocks_containers.c|426": {
 "kind": "data",
 "name": "FURNACE",
 "occ": 0,
@@ -629,7 +629,7 @@
 "off": 0,
 "text": "static const BlockClass CLS_ICE = {"
 },
-"blocks.md|`net.minecraft.block.BlockJukebox`|src/blocks_containers.c|484": {
+"blocks.md|`net.minecraft.block.BlockJukebox`|src/blocks_containers.c|485": {
 "kind": "data",
 "name": "JUKEBOX",
 "occ": 0,
@@ -706,7 +706,7 @@
 "off": 0,
 "text": "static const BlockClass CLS_MELON = {.java_name = \"BlockMelon\", .quantity_dropped = melon_quantity, .item_dropped = melon_item};"
 },
-"blocks.md|`net.minecraft.block.BlockMobSpawner`|src/blocks_containers.c|497": {
+"blocks.md|`net.minecraft.block.BlockMobSpawner`|src/blocks_containers.c|498": {
 "kind": "data",
 "name": "MOB_SPAWNER",
 "occ": 0,
@@ -1042,7 +1042,7 @@
 "off": 0,
 "text": "static const BlockClass CLS_SEA_LANTERN = {.java_name = \"BlockSeaLantern\", .quantity_dropped = sea_lantern_quantity, .item_dropped = sea_lantern_item};"
 },
-"blocks.md|`net.minecraft.block.BlockShulkerBox`|src/blocks_containers.c|870": {
+"blocks.md|`net.minecraft.block.BlockShulkerBox`|src/blocks_containers.c|871": {
 "kind": "data",
 "name": "SHULKER_BOX",
 "occ": 0,
@@ -1056,7 +1056,7 @@
 "off": 0,
 "text": "Nbt *tile_client_nbt(World *w, int x, int y, int z) {"
 },
-"blocks.md|`net.minecraft.block.BlockSign`|src/blocks_containers.c|1088": {
+"blocks.md|`net.minecraft.block.BlockSign`|src/blocks_containers.c|1089": {
 "kind": "macro",
 "name": "SIGN_COMMON",
 "occ": 0,
@@ -1077,7 +1077,7 @@
 "off": 0,
 "text": "static const BlockClass CLS_SILVERFISH = {"
 },
-"blocks.md|`net.minecraft.block.BlockSkull`|src/blocks_containers.c|1133": {
+"blocks.md|`net.minecraft.block.BlockSkull`|src/blocks_containers.c|1134": {
 "kind": "func",
 "name": "skull_break",
 "occ": 0,
@@ -1168,7 +1168,7 @@
 "off": 1,
 "text": ".java_name = \"BlockStairs\","
 },
-"blocks.md|`net.minecraft.block.BlockStandingSign`|src/blocks_containers.c|1094": {
+"blocks.md|`net.minecraft.block.BlockStandingSign`|src/blocks_containers.c|1095": {
 "kind": "data",
 "name": "STANDING_SIGN",
 "occ": 0,
@@ -1280,7 +1280,7 @@
 "off": 1,
 "text": ".java_name = \"BlockVine\","
 },
-"blocks.md|`net.minecraft.block.BlockWallSign`|src/blocks_containers.c|1101": {
+"blocks.md|`net.minecraft.block.BlockWallSign`|src/blocks_containers.c|1102": {
 "kind": "data",
 "name": "WALL_SIGN",
 "occ": 0,
@@ -1308,7 +1308,7 @@
 "off": 0,
 "text": "static const BlockClass SLAB_WOOD = { .java_name = \"BlockSlabWood\", SLAB_COMMON, .damage_dropped = slab_damage, .model_location = slab_model };"
 },
-"blocks.md|`net.minecraft.block.BlockWorkbench`|src/blocks_containers.c|353": {
+"blocks.md|`net.minecraft.block.BlockWorkbench`|src/blocks_containers.c|354": {
 "kind": "data",
 "name": "WORKBENCH",
 "occ": 0,
@@ -1553,7 +1553,7 @@
 "off": 60,
 "text": "if (w->dimension != 0) c->queued_light_checks = 0;"
 },
-"blocks.md|`net.minecraft.client.multiplayer.WorldClient.updateEntities (tile entities)`|src/tile_tick.c|1859": {
+"blocks.md|`net.minecraft.client.multiplayer.WorldClient.updateEntities (tile entities)`|src/tile_tick.c|1902": {
 "kind": "func",
 "name": "tile_entities_tick_client",
 "occ": 0,
@@ -1588,14 +1588,14 @@
 "off": 0,
 "text": "typedef struct {"
 },
-"blocks.md|`net.minecraft.tileentity.MobSpawnerBaseLogic`|src/tile_tick.c|1083": {
+"blocks.md|`net.minecraft.tileentity.MobSpawnerBaseLogic`|src/tile_tick.c|1126": {
 "kind": "func",
 "name": "spawner_pots_count",
 "occ": 0,
 "off": 0,
 "text": "static int spawner_pots_count(const Nbt *t) {"
 },
-"blocks.md|`net.minecraft.tileentity.MobSpawnerBaseLogic`|src/tile_tick.c|1188": {
+"blocks.md|`net.minecraft.tileentity.MobSpawnerBaseLogic`|src/tile_tick.c|1231": {
 "kind": "func",
 "name": "spawner_update",
 "occ": 0,
@@ -1609,7 +1609,7 @@
 "off": 0,
 "text": "ItemStack tile_banner_item(World *w, int x, int y, int z) {"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityBeacon`|src/tile_tick.c|987": {
+"blocks.md|`net.minecraft.tileentity.TileEntityBeacon`|src/tile_tick.c|1030": {
 "kind": "func",
 "name": "beacon_tick",
 "occ": 0,
@@ -1630,7 +1630,7 @@
 "off": 0,
 "text": "static void brewing_update(World *w, int x, int y, int z) {"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityChest`|src/tile_tick.c|1437": {
+"blocks.md|`net.minecraft.tileentity.TileEntityChest`|src/tile_tick.c|1480": {
 "kind": "func",
 "name": "chest_update",
 "occ": 0,
@@ -1651,7 +1651,7 @@
 "off": 0,
 "text": "static int cmp_get(World *w, int x, int y, int z) { return tile_int_field(w, x, y, z, \"OutputSignal\", 0); }"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityDaylightDetector`|src/tile_tick.c|1267": {
+"blocks.md|`net.minecraft.tileentity.TileEntityDaylightDetector`|src/tile_tick.c|1310": {
 "kind": "func",
 "name": "daylight_tick",
 "occ": 0,
@@ -1679,7 +1679,7 @@
 "off": 0,
 "text": "static void enchant_tick(TileState *t) {"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityEndGateway`|src/tile_tick.c|1273": {
+"blocks.md|`net.minecraft.tileentity.TileEntityEndGateway`|src/tile_tick.c|1316": {
 "kind": "func",
 "name": "gateway_update",
 "occ": 0,
@@ -1693,7 +1693,7 @@
 "off": 5,
 "text": "{116, \"minecraft:enchanting_table\", 0}, {119, \"minecraft:end_portal\", 0}, {209, \"minecraft:end_gateway\", 0},"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityEnderChest`|src/tile_tick.c|1437": {
+"blocks.md|`net.minecraft.tileentity.TileEntityEnderChest`|src/tile_tick.c|1480": {
 "kind": "func",
 "name": "chest_update",
 "occ": 0,
@@ -1721,7 +1721,7 @@
 "off": 0,
 "text": "static int tile_items_same(const Nbt *tile, const ItemStack *slots, int count) {"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityHopper`|src/tile_tick.c|874": {
+"blocks.md|`net.minecraft.tileentity.TileEntityHopper`|src/tile_tick.c|917": {
 "kind": "func",
 "name": "hopper_update",
 "occ": 0,
@@ -1742,7 +1742,7 @@
 "off": 0,
 "text": "int tile_try_open(World *w, int x, int y, int z, Entity *player) {"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityMobSpawner`|src/tile_tick.c|1188": {
+"blocks.md|`net.minecraft.tileentity.TileEntityMobSpawner`|src/tile_tick.c|1231": {
 "kind": "func",
 "name": "spawner_update",
 "occ": 0,
@@ -1770,7 +1770,7 @@
 "off": 0,
 "text": "static TileRt *rt_get_current(World *w, int x, int y, int z) {"
 },
-"blocks.md|`net.minecraft.tileentity.TileEntityShulkerBox`|src/tile_tick.c|1527": {
+"blocks.md|`net.minecraft.tileentity.TileEntityShulkerBox`|src/tile_tick.c|1570": {
 "kind": "func",
 "name": "shulker_update",
 "occ": 0,
@@ -1861,14 +1861,14 @@
 "off": 0,
 "text": "void world_update_comparator_output(World *w, int x, int y, int z, const Block *nb) {"
 },
-"blocks.md|`net.minecraft.world.World.updateEntities (tile entities)`|src/tile_tick.c|1727": {
+"blocks.md|`net.minecraft.world.World.updateEntities (tile entities)`|src/tile_tick.c|1770": {
 "kind": "func",
 "name": "tick_scan",
 "occ": 0,
 "off": 0,
 "text": "static void tick_scan(World *w, TileRtTable *t, int client) {"
 },
-"blocks.md|`net.minecraft.world.World.updateEntities (tile entities)`|src/tile_tick.c|1822": {
+"blocks.md|`net.minecraft.world.World.updateEntities (tile entities)`|src/tile_tick.c|1865": {
 "kind": "func",
 "name": "tile_entities_tick",
 "occ": 0,
@@ -2008,7 +2008,7 @@
 "off": 0,
 "text": "static void chunk_on_tick(World *w, Chunk *c) {"
 },
-"commands.md|`net.minecraft.advancements.FunctionManager`|src/commands.c|3590": {
+"commands.md|`net.minecraft.advancements.FunctionManager`|src/commands.c|3592": {
 "kind": "func",
 "name": "funcs_load",
 "occ": 0,
@@ -2029,210 +2029,210 @@
 "off": 0,
 "text": "void net_tab_overlay_draw(Game *g) {"
 },
-"commands.md|`net.minecraft.command.AdvancementCommand`|src/commands.c|1825": {
+"commands.md|`net.minecraft.command.AdvancementCommand`|src/commands.c|1827": {
 "kind": "func",
 "name": "c_advancement",
 "occ": 0,
 "off": 0,
 "text": "static void c_advancement(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandBase`|src/commands.c|1172": {
+"commands.md|`net.minecraft.command.CommandBase`|src/commands.c|1174": {
 "kind": "func",
 "name": "p_state",
 "occ": 0,
 "off": 5,
 "text": "return block_state_from_meta(b->id, meta);   /* block.getStateFromMeta(i) */"
 },
-"commands.md|`net.minecraft.command.CommandBase`|src/commands.c|1660": {
+"commands.md|`net.minecraft.command.CommandBase`|src/commands.c|1662": {
 "kind": "func",
 "name": "entity_by_uuid",
 "occ": 0,
 "off": 0,
 "text": "static Entity *entity_by_uuid(World *w, int64_t most, int64_t least) {"
 },
-"commands.md|`net.minecraft.command.CommandBase`|src/commands.c|960": {
+"commands.md|`net.minecraft.command.CommandBase`|src/commands.c|962": {
 "kind": "func",
 "name": "p_int",
 "occ": 0,
 "off": 0,
 "text": "static int p_int(X *x, const char *s) {"
 },
-"commands.md|`net.minecraft.command.CommandBlockData`|src/commands.c|2484": {
+"commands.md|`net.minecraft.command.CommandBlockData`|src/commands.c|2486": {
 "kind": "func",
 "name": "tile_vanilla_nbt",
 "occ": 0,
 "off": 0,
 "text": "static Nbt *tile_vanilla_nbt(World *w, const Nbt *in, int x, int y, int z, X *process_signs, int *known) {"
 },
-"commands.md|`net.minecraft.command.CommandBlockData`|src/commands.c|2734": {
+"commands.md|`net.minecraft.command.CommandBlockData`|src/commands.c|2736": {
 "kind": "func",
 "name": "c_blockdata",
 "occ": 0,
 "off": 0,
 "text": "static void c_blockdata(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandClearInventory`|src/commands.c|2804": {
+"commands.md|`net.minecraft.command.CommandClearInventory`|src/commands.c|2806": {
 "kind": "func",
 "name": "c_clear",
 "occ": 0,
 "off": 0,
 "text": "static void c_clear(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandClone`|src/commands.c|2844": {
+"commands.md|`net.minecraft.command.CommandClone`|src/commands.c|2846": {
 "kind": "func",
 "name": "c_clone",
 "occ": 0,
 "off": 0,
 "text": "static void c_clone(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandCompare`|src/commands.c|2959": {
+"commands.md|`net.minecraft.command.CommandCompare`|src/commands.c|2961": {
 "kind": "func",
 "name": "c_testforblocks",
 "occ": 0,
 "off": 0,
 "text": "static void c_testforblocks(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandDebug`|src/commands.c|3125": {
+"commands.md|`net.minecraft.command.CommandDebug`|src/commands.c|3127": {
 "kind": "func",
 "name": "c_debug",
 "occ": 0,
 "off": 0,
 "text": "static void c_debug(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandDefaultGameMode`|src/commands.c|3197": {
+"commands.md|`net.minecraft.command.CommandDefaultGameMode`|src/commands.c|3199": {
 "kind": "func",
 "name": "c_defaultgamemode",
 "occ": 0,
 "off": 0,
 "text": "static void c_defaultgamemode(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandDifficulty`|src/commands.c|3205": {
+"commands.md|`net.minecraft.command.CommandDifficulty`|src/commands.c|3207": {
 "kind": "func",
 "name": "c_difficulty",
 "occ": 0,
 "off": 0,
 "text": "static void c_difficulty(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandEffect`|src/commands.c|3225": {
+"commands.md|`net.minecraft.command.CommandEffect`|src/commands.c|3227": {
 "kind": "func",
 "name": "c_effect",
 "occ": 0,
 "off": 0,
 "text": "static void c_effect(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandEnchant`|src/commands.c|3264": {
+"commands.md|`net.minecraft.command.CommandEnchant`|src/commands.c|3266": {
 "kind": "func",
 "name": "c_enchant",
 "occ": 0,
 "off": 0,
 "text": "static void c_enchant(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandEntityData`|src/commands.c|3333": {
+"commands.md|`net.minecraft.command.CommandEntityData`|src/commands.c|3335": {
 "kind": "func",
 "name": "c_entitydata",
 "occ": 0,
 "off": 0,
 "text": "static void c_entitydata(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandException`|src/commands.c|592": {
+"commands.md|`net.minecraft.command.CommandException`|src/commands.c|594": {
 "kind": "func",
 "name": "xthrowv",
 "occ": 0,
 "off": 0,
 "text": "static void xthrowv(X *x, int usage, const char *key, int n, va_list ap) {"
 },
-"commands.md|`net.minecraft.command.CommandExecuteAt`|src/commands.c|3359": {
+"commands.md|`net.minecraft.command.CommandExecuteAt`|src/commands.c|3361": {
 "kind": "func",
 "name": "c_execute",
 "occ": 0,
 "off": 0,
 "text": "static void c_execute(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandFill`|src/commands.c|3407": {
+"commands.md|`net.minecraft.command.CommandFill`|src/commands.c|3409": {
 "kind": "func",
 "name": "c_fill",
 "occ": 0,
 "off": 0,
 "text": "static void c_fill(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandFunction`|src/commands.c|3669": {
+"commands.md|`net.minecraft.command.CommandFunction`|src/commands.c|3671": {
 "kind": "func",
 "name": "c_function",
 "occ": 0,
 "off": 0,
 "text": "static void c_function(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandGameMode`|src/commands.c|3179": {
+"commands.md|`net.minecraft.command.CommandGameMode`|src/commands.c|3181": {
 "kind": "func",
 "name": "c_gamemode",
 "occ": 0,
 "off": 0,
 "text": "static void c_gamemode(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandGameRule`|src/commands.c|3703": {
+"commands.md|`net.minecraft.command.CommandGameRule`|src/commands.c|3699": {
 "kind": "func",
 "name": "c_gamerule",
 "occ": 0,
 "off": 0,
 "text": "static void c_gamerule(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandGive`|src/commands.c|3766": {
+"commands.md|`net.minecraft.command.CommandGive`|src/commands.c|3762": {
 "kind": "func",
 "name": "c_give",
 "occ": 0,
 "off": 0,
 "text": "static void c_give(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandHandler`|src/commands.c|6283": {
+"commands.md|`net.minecraft.command.CommandHandler`|src/commands.c|6279": {
 "kind": "func",
 "name": "run_line",
 "occ": 0,
 "off": 0,
 "text": "static int run_line(Sender *s, const char *line) {"
 },
-"commands.md|`net.minecraft.command.CommandHelp`|src/commands.c|3809": {
+"commands.md|`net.minecraft.command.CommandHelp`|src/commands.c|3805": {
 "kind": "func",
 "name": "c_help",
 "occ": 0,
 "off": 0,
 "text": "static void c_help(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandKill`|src/commands.c|3859": {
+"commands.md|`net.minecraft.command.CommandKill`|src/commands.c|3855": {
 "kind": "func",
 "name": "c_kill",
 "occ": 0,
 "off": 0,
 "text": "static void c_kill(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandLocate`|src/commands.c|3873": {
+"commands.md|`net.minecraft.command.CommandLocate`|src/commands.c|3869": {
 "kind": "func",
 "name": "c_locate",
 "occ": 0,
 "off": 0,
 "text": "static void c_locate(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandParticle`|src/commands.c|4026": {
+"commands.md|`net.minecraft.command.CommandParticle`|src/commands.c|4022": {
 "kind": "func",
 "name": "c_particle",
 "occ": 0,
 "off": 0,
 "text": "static void c_particle(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandPlaySound`|src/commands.c|4057": {
+"commands.md|`net.minecraft.command.CommandPlaySound`|src/commands.c|4053": {
 "kind": "func",
 "name": "c_playsound",
 "occ": 0,
 "off": 0,
 "text": "static void c_playsound(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandReload`|src/commands.c|4188": {
+"commands.md|`net.minecraft.command.CommandReload`|src/commands.c|4184": {
 "kind": "func",
 "name": "c_reload",
 "occ": 0,
 "off": 0,
 "text": "static void c_reload(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandReplaceItem`|src/commands.c|4280": {
+"commands.md|`net.minecraft.command.CommandReplaceItem`|src/commands.c|4276": {
 "kind": "func",
 "name": "c_replaceitem",
 "occ": 0,
@@ -2246,112 +2246,112 @@
 "off": 0,
 "text": "Nbt *sv_tile_update_tag(const Nbt *te) {"
 },
-"commands.md|`net.minecraft.command.CommandResultStats`|src/commands.c|932": {
+"commands.md|`net.minecraft.command.CommandResultStats`|src/commands.c|934": {
 "kind": "func",
 "name": "set_stat",
 "occ": 0,
 "off": 0,
 "text": "static void set_stat(Sender *s, int type, int v) {"
 },
-"commands.md|`net.minecraft.command.CommandSenderWrapper`|src/commands.c|3659": {
+"commands.md|`net.minecraft.command.CommandSenderWrapper`|src/commands.c|3661": {
 "kind": "func",
 "name": "func_sender",
 "occ": 0,
 "off": 0,
 "text": "static Sender func_sender(const Sender *s) {"
 },
-"commands.md|`net.minecraft.command.CommandServerKick`|src/commands.c|6042": {
+"commands.md|`net.minecraft.command.CommandServerKick`|src/commands.c|6038": {
 "kind": "data",
 "name": "COMMANDS",
 "occ": 0,
 "off": 0,
 "text": "static const Cmd COMMANDS[] = {"
 },
-"commands.md|`net.minecraft.command.CommandSetPlayerTimeout`|src/commands.c|6042": {
+"commands.md|`net.minecraft.command.CommandSetPlayerTimeout`|src/commands.c|6038": {
 "kind": "data",
 "name": "COMMANDS",
 "occ": 0,
 "off": 0,
 "text": "static const Cmd COMMANDS[] = {"
 },
-"commands.md|`net.minecraft.command.CommandSetSpawnpoint`|src/commands.c|4959": {
+"commands.md|`net.minecraft.command.CommandSetSpawnpoint`|src/commands.c|4955": {
 "kind": "func",
 "name": "c_spawnpoint",
 "occ": 0,
 "off": 0,
 "text": "static void c_spawnpoint(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandShowSeed`|src/commands.c|4983": {
+"commands.md|`net.minecraft.command.CommandShowSeed`|src/commands.c|4979": {
 "kind": "func",
 "name": "c_seed",
 "occ": 0,
 "off": 0,
 "text": "static void c_seed(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandSpreadPlayers`|src/commands.c|5010": {
+"commands.md|`net.minecraft.command.CommandSpreadPlayers`|src/commands.c|5006": {
 "kind": "func",
 "name": "c_spreadplayers",
 "occ": 0,
 "off": 0,
 "text": "static void c_spreadplayers(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandStats`|src/commands.c|5126": {
+"commands.md|`net.minecraft.command.CommandStats`|src/commands.c|5122": {
 "kind": "func",
 "name": "c_stats",
 "occ": 0,
 "off": 0,
 "text": "static void c_stats(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandStopSound`|src/commands.c|4088": {
+"commands.md|`net.minecraft.command.CommandStopSound`|src/commands.c|4084": {
 "kind": "func",
 "name": "c_stopsound",
 "occ": 0,
 "off": 0,
 "text": "static void c_stopsound(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandTP`|src/commands.c|5261": {
+"commands.md|`net.minecraft.command.CommandTP`|src/commands.c|5257": {
 "kind": "func",
 "name": "c_tp",
 "occ": 0,
 "off": 0,
 "text": "static void c_tp(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandTime`|src/commands.c|5380": {
+"commands.md|`net.minecraft.command.CommandTime`|src/commands.c|5376": {
 "kind": "func",
 "name": "c_time",
 "occ": 0,
 "off": 0,
 "text": "static void c_time(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandTitle`|src/commands.c|5411": {
+"commands.md|`net.minecraft.command.CommandTitle`|src/commands.c|5407": {
 "kind": "func",
 "name": "c_title",
 "occ": 0,
 "off": 0,
 "text": "static void c_title(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandToggleDownfall`|src/commands.c|5468": {
+"commands.md|`net.minecraft.command.CommandToggleDownfall`|src/commands.c|5464": {
 "kind": "func",
 "name": "c_toggledownfall",
 "occ": 0,
 "off": 0,
 "text": "static void c_toggledownfall(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandTrigger`|src/commands.c|5491": {
+"commands.md|`net.minecraft.command.CommandTrigger`|src/commands.c|5487": {
 "kind": "func",
 "name": "c_trigger",
 "occ": 0,
 "off": 0,
 "text": "static void c_trigger(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandWeather`|src/commands.c|5473": {
+"commands.md|`net.minecraft.command.CommandWeather`|src/commands.c|5469": {
 "kind": "func",
 "name": "c_weather",
 "occ": 0,
 "off": 0,
 "text": "static void c_weather(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.CommandWorldBorder`|src/commands.c|5516": {
+"commands.md|`net.minecraft.command.CommandWorldBorder`|src/commands.c|5512": {
 "kind": "func",
 "name": "c_worldborder",
 "occ": 0,
@@ -2365,84 +2365,84 @@
 "off": 0,
 "text": "WorldBorder *world_border(World *w) {"
 },
-"commands.md|`net.minecraft.command.CommandXP`|src/commands.c|5603": {
+"commands.md|`net.minecraft.command.CommandXP`|src/commands.c|5599": {
 "kind": "func",
 "name": "c_xp",
 "occ": 0,
 "off": 0,
 "text": "static void c_xp(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.EntitySelector`|src/commands.c|1465": {
+"commands.md|`net.minecraft.command.EntitySelector`|src/commands.c|1467": {
 "kind": "func",
 "name": "sel_match",
 "occ": 0,
 "off": 0,
 "text": "static int sel_match(X *x, const char *str, int cls, Entity **out, int max) {"
 },
-"commands.md|`net.minecraft.command.RecipeCommand`|src/commands.c|4137": {
+"commands.md|`net.minecraft.command.RecipeCommand`|src/commands.c|4133": {
 "kind": "func",
 "name": "c_recipe",
 "occ": 0,
 "off": 0,
 "text": "static void c_recipe(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.ServerCommandManager`|src/commands.c|888": {
+"commands.md|`net.minecraft.command.ServerCommandManager`|src/commands.c|890": {
 "kind": "func",
 "name": "notify",
 "occ": 0,
 "off": 0,
 "text": "static void notify(X *x, int flags, const char *key, int n, ...) {"
 },
-"commands.md|`net.minecraft.command.server.CommandBanIp`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandBanIp`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandBanPlayer`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandBanPlayer`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandBroadcast`|src/commands.c|3900": {
+"commands.md|`net.minecraft.command.server.CommandBroadcast`|src/commands.c|3896": {
 "kind": "func",
 "name": "c_say",
 "occ": 0,
 "off": 0,
 "text": "static void c_say(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandDeOp`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandDeOp`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandEmote`|src/commands.c|3894": {
+"commands.md|`net.minecraft.command.server.CommandEmote`|src/commands.c|3890": {
 "kind": "func",
 "name": "c_me",
 "occ": 0,
 "off": 0,
 "text": "static void c_me(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandListBans`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandListBans`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandListPlayers`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandListPlayers`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandMessageRaw`|src/commands.c|4004": {
+"commands.md|`net.minecraft.command.server.CommandMessageRaw`|src/commands.c|4000": {
 "kind": "func",
 "name": "c_tellraw",
 "occ": 0,
@@ -2456,140 +2456,140 @@
 "off": 0,
 "text": "JVal *json_parse_gson(const char *text, int lenient, char *err, size_t errlen) {"
 },
-"commands.md|`net.minecraft.command.server.CommandMessage`|src/commands.c|3906": {
+"commands.md|`net.minecraft.command.server.CommandMessage`|src/commands.c|3902": {
 "kind": "func",
 "name": "c_tell",
 "occ": 0,
 "off": 0,
 "text": "static void c_tell(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandOp`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandOp`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandPardonIp`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandPardonIp`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandPardonPlayer`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandPardonPlayer`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandPublishLocalServer`|src/commands.c|5576": {
+"commands.md|`net.minecraft.command.server.CommandPublishLocalServer`|src/commands.c|5572": {
 "kind": "func",
 "name": "c_publish",
 "occ": 0,
 "off": 0,
 "text": "static void c_publish(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandSaveAll`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandSaveAll`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandSaveOff`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandSaveOff`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandSaveOn`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandSaveOn`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandScoreboard`|src/commands.c|4878": {
+"commands.md|`net.minecraft.command.server.CommandScoreboard`|src/commands.c|4874": {
 "kind": "func",
 "name": "c_scoreboard",
 "occ": 0,
 "off": 0,
 "text": "static void c_scoreboard(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandSetBlock`|src/commands.c|4913": {
+"commands.md|`net.minecraft.command.server.CommandSetBlock`|src/commands.c|4909": {
 "kind": "func",
 "name": "c_setblock",
 "occ": 0,
 "off": 0,
 "text": "static void c_setblock(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandSetDefaultSpawnpoint`|src/commands.c|4972": {
+"commands.md|`net.minecraft.command.server.CommandSetDefaultSpawnpoint`|src/commands.c|4968": {
 "kind": "func",
 "name": "c_setworldspawn",
 "occ": 0,
 "off": 0,
 "text": "static void c_setworldspawn(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandStop`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandStop`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.command.server.CommandSummon`|src/commands.c|5186": {
+"commands.md|`net.minecraft.command.server.CommandSummon`|src/commands.c|5182": {
 "kind": "func",
 "name": "c_summon",
 "occ": 0,
 "off": 0,
 "text": "static void c_summon(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandTeleport`|src/commands.c|5290": {
+"commands.md|`net.minecraft.command.server.CommandTeleport`|src/commands.c|5286": {
 "kind": "func",
 "name": "c_teleport",
 "occ": 0,
 "off": 0,
 "text": "static void c_teleport(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandTestForBlock`|src/commands.c|5325": {
+"commands.md|`net.minecraft.command.server.CommandTestForBlock`|src/commands.c|5321": {
 "kind": "func",
 "name": "c_testforblock",
 "occ": 0,
 "off": 0,
 "text": "static void c_testforblock(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandTestFor`|src/commands.c|5308": {
+"commands.md|`net.minecraft.command.server.CommandTestFor`|src/commands.c|5304": {
 "kind": "func",
 "name": "c_testfor",
 "occ": 0,
 "off": 0,
 "text": "static void c_testfor(X *x, int argc, char **argv) {"
 },
-"commands.md|`net.minecraft.command.server.CommandWhitelist`|src/commands.c|6145": {
+"commands.md|`net.minecraft.command.server.CommandWhitelist`|src/commands.c|6141": {
 "kind": "func",
 "name": "cmd_find",
 "occ": 0,
 "off": 7,
 "text": "return NULL;"
 },
-"commands.md|`net.minecraft.nbt.JsonToNBT`|src/commands.c|388": {
+"commands.md|`net.minecraft.nbt.JsonToNBT`|src/commands.c|390": {
 "kind": "func",
 "name": "commands_parse_snbt",
 "occ": 0,
 "off": 0,
 "text": "Nbt *commands_parse_snbt(const char *text, char *err, int errlen) {"
 },
-"commands.md|`net.minecraft.nbt.NBTTagCompound`|src/commands.c|421": {
+"commands.md|`net.minecraft.nbt.NBTTagCompound`|src/commands.c|423": {
 "kind": "func",
 "name": "nbt_str",
 "occ": 0,
 "off": 0,
 "text": "static void nbt_str(SB *s, const Nbt *t) {"
 },
-"commands.md|`net.minecraft.nbt.NBTUtil`|src/commands.c|500": {
+"commands.md|`net.minecraft.nbt.NBTUtil`|src/commands.c|502": {
 "kind": "func",
 "name": "nbt_template_match",
 "occ": 0,
@@ -2645,21 +2645,21 @@
 "off": 0,
 "text": "static void *mirror_slot(void **arr, int *cap, size_t elem) {"
 },
-"commands.md|`net.minecraft.server.MinecraftServer` (getTabCompletions)|src/commands.c|6663": {
+"commands.md|`net.minecraft.server.MinecraftServer` (getTabCompletions)|src/commands.c|6659": {
 "kind": "func",
 "name": "commands_tab_complete_at",
 "occ": 0,
 "off": 0,
 "text": "int commands_tab_complete_at(Game *g, const char *line, int has_target_block, const int *target, char out[][64], int max) {"
 },
-"commands.md|`net.minecraft.tileentity.CommandBlockBaseLogic` (command execution)|src/commands.c|6356": {
+"commands.md|`net.minecraft.tileentity.CommandBlockBaseLogic` (command execution)|src/commands.c|6352": {
 "kind": "func",
 "name": "commands_run_logic",
 "occ": 0,
 "off": 0,
 "text": "int commands_run_logic(World *w, Entity *entity, double x, double y, double z, const char *command, char *out, int out_len) {"
 },
-"commands.md|`net.minecraft.tileentity.TileEntitySign` (executeCommand)|src/commands.c|6417": {
+"commands.md|`net.minecraft.tileentity.TileEntitySign` (executeCommand)|src/commands.c|6413": {
 "kind": "func",
 "name": "sign_command_run",
 "occ": 0,
@@ -2764,7 +2764,7 @@
 "off": 0,
 "text": "float entity_get_eye_height(const Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.Entity.getEyeHeight` (non-living)|src/mobs_misc.c|2513": {
+"entities.md|`net.minecraft.entity.Entity.getEyeHeight` (non-living)|src/mobs_misc.c|2420": {
 "kind": "func",
 "name": "hang_eye",
 "occ": 0,
@@ -2785,7 +2785,7 @@
 "off": -1,
 "text": "/* Entity.setLocationAndAngles: position, prevPos and lastTickPos, the rotation (not prevRotation), setPosition */"
 },
-"entities.md|`net.minecraft.entity.Entity.setLocationAndAngles`|src/mobs_misc.c|2266": {
+"entities.md|`net.minecraft.entity.Entity.setLocationAndAngles`|src/mobs_misc.c|2173": {
 "kind": "func",
 "name": "hanging_set_position",
 "occ": 0,
@@ -2855,7 +2855,7 @@
 "off": 0,
 "text": "void living_travel_flying(Entity *e, float strafe, float vertical, float forward) {"
 },
-"entities.md|`net.minecraft.entity.EntityHanging.setPosition`|src/mobs_misc.c|2266": {
+"entities.md|`net.minecraft.entity.EntityHanging.setPosition`|src/mobs_misc.c|2173": {
 "kind": "func",
 "name": "hanging_set_position",
 "occ": 0,
@@ -2869,7 +2869,7 @@
 "off": 45,
 "text": "if (IS(n, \"item_frame\")) { *type = 71; *data = entity_get_int(e, \"hanging.hindex\", 2); *hanging = 1; return 1; }"
 },
-"entities.md|`net.minecraft.entity.EntityHanging`|src/mobs_misc.c|2285": {
+"entities.md|`net.minecraft.entity.EntityHanging`|src/mobs_misc.c|2192": {
 "kind": "func",
 "name": "hang_valid_surface",
 "occ": 0,
@@ -2883,7 +2883,7 @@
 "off": 0,
 "text": "int leash_attach_to_fence(Entity *player, World *w, int x, int y, int z) {"
 },
-"entities.md|`net.minecraft.entity.EntityLeashKnot`|src/mobs_misc.c|2391": {
+"entities.md|`net.minecraft.entity.EntityLeashKnot`|src/mobs_misc.c|2298": {
 "kind": "func",
 "name": "knot_at_filter",
 "occ": 0,
@@ -3016,7 +3016,7 @@
 "off": 0,
 "text": "int entity_spawn_placement(const EntityType *t) {"
 },
-"entities.md|`net.minecraft.entity.EntityTrackerEntry.sendMetadata`|src/server_track.c|1010": {
+"entities.md|`net.minecraft.entity.EntityTrackerEntry.sendMetadata`|src/server_track.c|1011": {
 "kind": "func",
 "name": "send_metadata",
 "occ": 0,
@@ -3877,7 +3877,7 @@
 "off": 0,
 "text": "const EntityVT LIGHTNING_VT = { .tick = bolt_tick, .get_int = bolt_get_int, .set_int = bolt_set_int, .can_be_collided_with = no_collide };"
 },
-"entities.md|`net.minecraft.entity.item.EntityArmorStand`|src/mobs_misc.c|2538": {
+"entities.md|`net.minecraft.entity.item.EntityArmorStand`|src/mobs_misc.c|2445": {
 "kind": "func",
 "name": "stand_construct",
 "occ": 0,
@@ -3898,21 +3898,21 @@
 "off": 18,
 "text": "double motion_y_before = e->motionY;"
 },
-"entities.md|`net.minecraft.entity.item.EntityEnderCrystal`|src/mobs_misc.c|3006": {
+"entities.md|`net.minecraft.entity.item.EntityEnderCrystal`|src/mobs_misc.c|2913": {
 "kind": "func",
 "name": "crystal_attack_from",
 "occ": 0,
 "off": 0,
 "text": "static int crystal_attack_from(Entity *e, const DamageSource *s, float amount) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityEnderEye`|src/mobs_misc.c|3061": {
+"entities.md|`net.minecraft.entity.item.EntityEnderEye`|src/mobs_misc.c|2968": {
 "kind": "func",
 "name": "ender_eye_trail",
 "occ": 0,
 "off": 0,
 "text": "void ender_eye_trail(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityEnderEye`|src/mobs_misc.c|3084": {
+"entities.md|`net.minecraft.entity.item.EntityEnderEye`|src/mobs_misc.c|2991": {
 "kind": "func",
 "name": "eye_tick",
 "occ": 0,
@@ -3947,14 +3947,14 @@
 "off": -2,
 "text": "* trace, World.mayPlace(block, pos, true, UP) on the block material, TileEntityData merge, BlockFalling.onEndFalling /"
 },
-"entities.md|`net.minecraft.entity.item.EntityFireworkRocket`|src/mobs_misc.c|2820": {
+"entities.md|`net.minecraft.entity.item.EntityFireworkRocket`|src/mobs_misc.c|2727": {
 "kind": "func",
 "name": "firework_status_explode",
 "occ": 0,
 "off": -1,
 "text": "* from world_set_entity_state, entity_living.c) */"
 },
-"entities.md|`net.minecraft.entity.item.EntityItemFrame`|src/mobs_misc.c|2418": {
+"entities.md|`net.minecraft.entity.item.EntityItemFrame`|src/mobs_misc.c|2325": {
 "kind": "func",
 "name": "hang_interact",
 "occ": 0,
@@ -3996,14 +3996,14 @@
 "off": 0,
 "text": "static void cart_command_trigger(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartCommandBlock`|src/mobs_misc.c|1978": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartCommandBlock`|src/mobs_misc.c|1885": {
 "kind": "func",
 "name": "cart_interact",
 "occ": 0,
 "off": 14,
 "text": "case MC_COMMAND: {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartCommandBlock`|src/mobs_misc.c|2023": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartCommandBlock`|src/mobs_misc.c|1930": {
 "kind": "func",
 "name": "minecart_command_nbt",
 "occ": 0,
@@ -4038,21 +4038,21 @@
 "off": 0,
 "text": "static void cart_apply_drag(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartContainer`|src/mobs_misc.c|2045": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartContainer`|src/mobs_misc.c|1952": {
 "kind": "func",
 "name": "cart_read",
 "occ": 0,
 "off": 0,
 "text": "static void cart_read(Entity *e, const Nbt *t) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartContainer`|src/mobs_misc.c|2110": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartContainer`|src/mobs_misc.c|2017": {
 "kind": "func",
 "name": "cart_write",
 "occ": 0,
 "off": 14,
 "text": "if ((d->mtype == MC_CHEST || d->mtype == MC_HOPPER) && d->loot_table[0]) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartEmpty`|src/mobs_misc.c|1964": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartEmpty`|src/mobs_misc.c|1871": {
 "kind": "func",
 "name": "cart_interact",
 "occ": 0,
@@ -4066,21 +4066,21 @@
 "off": 0,
 "text": "static void cart_client_tick(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartFurnace`|src/mobs_misc.c|1985": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartFurnace`|src/mobs_misc.c|1892": {
 "kind": "func",
 "name": "cart_interact",
 "occ": 0,
 "off": 21,
 "text": "case MC_FURNACE: {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartHopper`|src/mobs_misc.c|1700": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartHopper`|src/mobs_misc.c|1622": {
 "kind": "func",
-"name": "cart_hopper_pull",
+"name": "cart_hopper_tick",
 "occ": 0,
-"off": 23,
-"text": "one.count = 1;"
+"off": 0,
+"text": "static void cart_hopper_tick(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecartMobSpawner`|src/mobs_misc.c|1830": {
+"entities.md|`net.minecraft.entity.item.EntityMinecartMobSpawner`|src/mobs_misc.c|1737": {
 "kind": "func",
 "name": "cart_tick_body",
 "occ": 0,
@@ -4108,14 +4108,14 @@
 "off": 0,
 "text": "static void cart_client_tick(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityMinecart`|src/mobs_misc.c|1756": {
+"entities.md|`net.minecraft.entity.item.EntityMinecart`|src/mobs_misc.c|1663": {
 "kind": "func",
 "name": "cart_tick_body",
 "occ": 0,
 "off": 0,
 "text": "static void cart_tick_body(Entity *e) {"
 },
-"entities.md|`net.minecraft.entity.item.EntityPainting`|src/mobs_misc.c|3260": {
+"entities.md|`net.minecraft.entity.item.EntityPainting`|src/mobs_misc.c|3167": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -5214,7 +5214,7 @@
 "off": 0,
 "text": "void player_attack_entity(Player *p, Entity *target) {"
 },
-"entities.md|`net.minecraft.entity.player.EntityPlayer.attackTargetEntityWithCurrentItem` (a player victim, refused hits)|src/server_track.c|1241": {
+"entities.md|`net.minecraft.entity.player.EntityPlayer.attackTargetEntityWithCurrentItem` (a player victim, refused hits)|src/server_track.c|1242": {
 "kind": "func",
 "name": "server_send_own_velocity",
 "occ": 0,
@@ -5375,7 +5375,7 @@
 "off": 0,
 "text": "void cs_default_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {"
 },
-"entities.md|`net.minecraft.entity.player.EntityPlayer` (interactOn, spectators)|src/mobs_misc.c|2007": {
+"entities.md|`net.minecraft.entity.player.EntityPlayer` (interactOn, spectators)|src/mobs_misc.c|1914": {
 "kind": "func",
 "name": "minecart_spectator_open",
 "occ": 0,
@@ -6054,7 +6054,7 @@
 "off": 0,
 "text": "static void spawn_state_process(DFight *f, int state, int n) {"
 },
-"entities.md|`net.minecraft.world.end.DragonSpawnManager`|src/mobs_misc.c|3299": {
+"entities.md|`net.minecraft.world.end.DragonSpawnManager`|src/mobs_misc.c|3206": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -6425,7 +6425,7 @@
 "off": 0,
 "text": "static void main_menu_init(Screen *s, Game *g) {"
 },
-"gui.md|`net.minecraft.client.gui.GuiMemoryErrorScreen`|src/game.c|3980": {
+"gui.md|`net.minecraft.client.gui.GuiMemoryErrorScreen`|src/game.c|3983": {
 "kind": "func",
 "name": "run_frame",
 "occ": 0,
@@ -7496,7 +7496,7 @@
 "off": 48,
 "text": "if (color && color->type == TAG_INT) {"
 },
-"gui.md|`net.minecraft.util.TabCompleter`|src/commands.c|6663": {
+"gui.md|`net.minecraft.util.TabCompleter`|src/commands.c|6659": {
 "kind": "func",
 "name": "commands_tab_complete_at",
 "occ": 0,
@@ -7510,7 +7510,7 @@
 "off": 0,
 "text": "static void tabcomp_set(TabCompleter *tc, TextField *t, char words_in[][64], int n_in) {"
 },
-"items.md|#Coverage|src/mobs_misc.c|3197": {
+"items.md|#Coverage|src/mobs_misc.c|3104": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -7692,7 +7692,7 @@
 "off": -1,
 "text": "* ItemSimpleFoiled (nether star) overrides */"
 },
-"items.md|`net.minecraft.item.ItemArmorStand`|src/mobs_misc.c|3277": {
+"items.md|`net.minecraft.item.ItemArmorStand`|src/mobs_misc.c|3184": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -7930,7 +7930,7 @@
 "off": -1,
 "text": "/* Item.getRarity(stack).color as a formatting code char: 'f' COMMON, 'e' UNCOMMON, 'b' RARE, 'd' EPIC */"
 },
-"items.md|`net.minecraft.item.ItemEndCrystal`|src/mobs_misc.c|3299": {
+"items.md|`net.minecraft.item.ItemEndCrystal`|src/mobs_misc.c|3206": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -8070,7 +8070,7 @@
 "off": 9,
 "text": "case 374: {   /* ItemGlassBottle: a dragon's breath cloud first; otherwise fall through to the item's water filling */"
 },
-"items.md|`net.minecraft.item.ItemHangingEntity`|src/mobs_misc.c|3252": {
+"items.md|`net.minecraft.item.ItemHangingEntity`|src/mobs_misc.c|3159": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -8091,7 +8091,7 @@
 "off": 6,
 "text": "if (list && list->type == TAG_LIST) {"
 },
-"items.md|`net.minecraft.item.ItemLead`|src/mobs_misc.c|3233": {
+"items.md|`net.minecraft.item.ItemLead`|src/mobs_misc.c|3140": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -8147,7 +8147,7 @@
 "off": 0,
 "text": "void maps_on_crafted(World *w, ItemStack *st) {"
 },
-"items.md|`net.minecraft.item.ItemMinecart`|src/mobs_misc.c|3239": {
+"items.md|`net.minecraft.item.ItemMinecart`|src/mobs_misc.c|3146": {
 "kind": "func",
 "name": "entity_item_use_on_block",
 "occ": 0,
@@ -8161,28 +8161,28 @@
 "off": 0,
 "text": "char *item_display_name(const ItemStack *st, char *out, int len) {"
 },
-"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3130": {
+"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3037": {
 "kind": "func",
 "name": "spawn_egg_creature",
 "occ": 0,
 "off": 0,
 "text": "static Entity *spawn_egg_creature(World *w, ItemStack *stack, double x, double y, double z) {"
 },
-"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3166": {
+"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3073": {
 "kind": "func",
 "name": "spawner_set_entity_id",
 "occ": 0,
 "off": 0,
 "text": "static void spawner_set_entity_id(World *w, int x, int y, int z, const ItemStack *stack) {"
 },
-"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3182": {
+"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3089": {
 "kind": "func",
 "name": "spawn_egg_right_click",
 "occ": 0,
 "off": 0,
 "text": "int spawn_egg_right_click(World *w, Entity *player, ItemStack *stack) {"
 },
-"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/tile_tick.c|1150": {
+"items.md|`net.minecraft.item.ItemMonsterPlacer`|src/tile_tick.c|1193": {
 "kind": "func",
 "name": "tile_spawner_set_entity_id",
 "occ": 0,
@@ -8427,7 +8427,7 @@
 "off": 0,
 "text": "int item_extra_right_click(const Item *it, World *w, Entity *player, int hand) {"
 },
-"items.md|`net.minecraft.item.ItemWrittenBook`|src/commands.c|3960": {
+"items.md|`net.minecraft.item.ItemWrittenBook`|src/commands.c|3956": {
 "kind": "func",
 "name": "commands_book_page",
 "occ": 0,
@@ -9036,7 +9036,7 @@
 "off": 0,
 "text": "int sv_lan_ping_response(const char *motd, const char *ad, char *out, size_t n) {"
 },
-"network.md|`net.minecraft.client.multiplayer.WorldClient` (World.updateEntities: tickable tile entities)|src/tile_tick.c|1859": {
+"network.md|`net.minecraft.client.multiplayer.WorldClient` (World.updateEntities: tickable tile entities)|src/tile_tick.c|1902": {
 "kind": "func",
 "name": "tile_entities_tick_client",
 "occ": 0,
@@ -9953,21 +9953,21 @@
 "off": 0,
 "text": "void server_set_difficulty_for_all_worlds(int difficulty) {"
 },
-"network.md|`net.minecraft.server.MinecraftServer` as an `ICommandSender` (the console)|src/commands.c|6481": {
+"network.md|`net.minecraft.server.MinecraftServer` as an `ICommandSender` (the console)|src/commands.c|6477": {
 "kind": "func",
 "name": "commands_execute_console_in",
 "occ": 0,
 "off": 0,
 "text": "int commands_execute_console_in(Game *g, World *w, const char *line) {"
 },
-"network.md|`net.minecraft.server.MinecraftServer` as an `ICommandSender` (the console)|src/commands.c|6526": {
+"network.md|`net.minecraft.server.MinecraftServer` as an `ICommandSender` (the console)|src/commands.c|6522": {
 "kind": "func",
 "name": "commands_execute_remote",
 "occ": 0,
 "off": 0,
 "text": "int commands_execute_remote(Game *g, ServerPlayer *sp, const char *line) {"
 },
-"network.md|`net.minecraft.server.dedicated.DedicatedServer` / `MinecraftServer.run`|src/server_main.c|160": {
+"network.md|`net.minecraft.server.dedicated.DedicatedServer` / `MinecraftServer.run`|src/server_main.c|162": {
 "kind": "func",
 "name": "main",
 "occ": 0,
@@ -11143,14 +11143,14 @@
 "off": 0,
 "text": "int blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth) {"
 },
-"rendering.md|`net.minecraft.client.renderer.BlockRendererDispatcher`|src/render_chunks.c|1650": {
+"rendering.md|`net.minecraft.client.renderer.BlockRendererDispatcher`|src/render_chunks.c|1672": {
 "kind": "func",
 "name": "build_section",
 "occ": 0,
-"off": 15,
-"text": "for (int lx = 0; lx < 16; lx++) {"
+"off": 4,
+"text": "int ox = cx * 16, oy = sy * 16, oz = cz * 16;"
 },
-"rendering.md|`net.minecraft.client.renderer.ChunkRenderContainer`|src/render_chunks.c|4551": {
+"rendering.md|`net.minecraft.client.renderer.ChunkRenderContainer`|src/render_chunks.c|4650": {
 "kind": "func",
 "name": "chunks_draw_layer",
 "occ": 0,
@@ -11164,14 +11164,14 @@
 "off": 0,
 "text": "void post_load_entity_shader(const Entity *e) {"
 },
-"rendering.md|`net.minecraft.client.renderer.EntityRenderer.renderWorldPass`|src/game.c|2335": {
+"rendering.md|`net.minecraft.client.renderer.EntityRenderer.renderWorldPass`|src/game.c|2338": {
 "kind": "func",
 "name": "render_world_pass",
 "occ": 0,
 "off": 0,
 "text": "static void render_world_pass(Game *g, float partial, int pass) {"
 },
-"rendering.md|`net.minecraft.client.renderer.EntityRenderer.renderWorld` (3D anaglyph)|src/game.c|2477": {
+"rendering.md|`net.minecraft.client.renderer.EntityRenderer.renderWorld` (3D anaglyph)|src/game.c|2480": {
 "kind": "func",
 "name": "render_world_pass",
 "occ": 0,
@@ -11213,7 +11213,7 @@
 "off": 1,
 "text": "if (gl_caps()->nv_fog_distance) glFogi(0x855A, 0x855B);"
 },
-"rendering.md|`net.minecraft.client.renderer.EntityRenderer.updateLightmap`|src/render_chunks.c|1432": {
+"rendering.md|`net.minecraft.client.renderer.EntityRenderer.updateLightmap`|src/render_chunks.c|1465": {
 "kind": "func",
 "name": "chunks_set_lightmap",
 "occ": 0,
@@ -11290,12 +11290,12 @@
 "off": 0,
 "text": "void rw_draw_selection(World *w, Player *p, const RayHit *hit, float partial) {"
 },
-"rendering.md|`net.minecraft.client.renderer.RenderGlobal.getRenderedChunks` / `getDebugInfoRenders`|src/render_chunks.c|2642": {
+"rendering.md|`net.minecraft.client.renderer.RenderGlobal.getRenderedChunks` / `getDebugInfoRenders`|src/render_chunks.c|2664": {
 "kind": "func",
 "name": "chunks_update",
 "occ": 0,
-"off": 317,
-"text": "g_timing.runs = g_timing.regions = 0;"
+"off": 305,
+"text": "far_update(cam_x, cam_y, cam_z);"
 },
 "rendering.md|`net.minecraft.client.renderer.RenderGlobal.playEvent` (particle events)|src/game.c|719": {
 "kind": "func",
@@ -11304,7 +11304,7 @@
 "off": 81,
 "text": "case 2000: {   /* dispenser smoke */"
 },
-"rendering.md|`net.minecraft.client.renderer.RenderGlobal.renderBlockLayer`|src/render_chunks.c|3776": {
+"rendering.md|`net.minecraft.client.renderer.RenderGlobal.renderBlockLayer`|src/render_chunks.c|3826": {
 "kind": "func",
 "name": "chunks_debug_settle",
 "occ": 0,
@@ -11367,7 +11367,7 @@
 "off": 0,
 "text": "void render_world_border(Game *g, float partial) {"
 },
-"rendering.md|`net.minecraft.client.renderer.RenderGlobal.setupTerrain`|src/render_chunks.c|3055": {
+"rendering.md|`net.minecraft.client.renderer.RenderGlobal.setupTerrain`|src/render_chunks.c|3094": {
 "kind": "func",
 "name": "setup_terrain",
 "occ": 0,
@@ -11381,14 +11381,14 @@
 "off": -3,
 "text": "/* RenderGlobal.calculateParticleLevel: \"decreased\" drops one particle in three, \"minimal\" drops them all - but for"
 },
-"rendering.md|`net.minecraft.client.renderer.RenderGlobal` (the rebuild set prefetched, memory profile high)|src/render_chunks.c|3279": {
+"rendering.md|`net.minecraft.client.renderer.RenderGlobal` (the rebuild set prefetched, memory profile high)|src/render_chunks.c|3319": {
 "kind": "func",
 "name": "prefetch_queue",
 "occ": 0,
 "off": 0,
 "text": "static int prefetch_queue(double cam_x, double cam_y, double cam_z, int queue_max) {"
 },
-"rendering.md|`net.minecraft.client.renderer.RenderGlobal`|src/render_chunks.c|2325": {
+"rendering.md|`net.minecraft.client.renderer.RenderGlobal`|src/render_chunks.c|2359": {
 "kind": "func",
 "name": "chunks_update",
 "occ": 0,
@@ -11444,14 +11444,14 @@
 "off": 0,
 "text": "static const char *cached_texture(const char *hash, int is_skin, int placeholder) {"
 },
-"rendering.md|`net.minecraft.client.renderer.ViewFrustum` (columns leaving the view, memory profile high)|src/render_chunks.c|1113": {
+"rendering.md|`net.minecraft.client.renderer.ViewFrustum` (columns leaving the view, memory profile high)|src/render_chunks.c|1146": {
 "kind": "func",
 "name": "col_park",
 "occ": 0,
 "off": 0,
 "text": "static void col_park(Column *c) {"
 },
-"rendering.md|`net.minecraft.client.renderer.ViewFrustum`|src/render_chunks.c|1055": {
+"rendering.md|`net.minecraft.client.renderer.ViewFrustum`|src/render_chunks.c|1088": {
 "kind": "func",
 "name": "col_reach",
 "occ": 0,
@@ -11549,28 +11549,28 @@
 "off": 24,
 "text": "JVal *mp = json_get(j, \"multipart\");"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.updateChunkNow`|src/render_chunks.c|2162": {
+"rendering.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.updateChunkNow`|src/render_chunks.c|2184": {
 "kind": "func",
 "name": "collect_one",
 "occ": 0,
-"off": 40,
-"text": "g_fw_built++;                       /* the far walk can pass through it now */"
+"off": 29,
+"text": "ring_done(j->ring_rec, 1);"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher`|src/render_chunks.c|1783": {
+"rendering.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher`|src/render_chunks.c|1816": {
 "kind": "func",
 "name": "ring_frame",
 "occ": 0,
 "off": 2,
 "text": "if (g_ring_copied) {"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.ChunkRenderWorker`|src/render_chunks.c|1995": {
+"rendering.md|`net.minecraft.client.renderer.chunk.ChunkRenderWorker`|src/render_chunks.c|2017": {
 "kind": "func",
-"name": "chunks_debug_group",
+"name": "chunks_debug_vertex",
 "occ": 0,
-"off": -1,
-"text": "/* Face group of the last debug build: start/count are vertex indices, plane the face coordinate range. */"
+"off": 0,
+"text": "int chunks_debug_vertex(int layer, int index, float out[10]) {"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.CompiledChunk`|src/render_chunks.c|1635": {
+"rendering.md|`net.minecraft.client.renderer.chunk.CompiledChunk`|src/render_chunks.c|1668": {
 "kind": "func",
 "name": "build_section",
 "occ": 0,
@@ -11584,14 +11584,14 @@
 "off": 0,
 "text": "void frustum_from_gl(Frustum *f) {"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.RenderChunk` (CPU copies of the meshes, memory profile low)|src/render_chunks.c|1011": {
+"rendering.md|`net.minecraft.client.renderer.chunk.RenderChunk` (CPU copies of the meshes, memory profile low)|src/render_chunks.c|1044": {
 "kind": "func",
 "name": "mesh_drop_cpu",
 "occ": 0,
 "off": 0,
 "text": "static void mesh_drop_cpu(Column *c, Section *s, int l) {"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.RenderChunk`|src/render_chunks.c|1635": {
+"rendering.md|`net.minecraft.client.renderer.chunk.RenderChunk`|src/render_chunks.c|1668": {
 "kind": "func",
 "name": "build_section",
 "occ": 0,
@@ -11605,14 +11605,14 @@
 "off": 0,
 "text": "void frustum_from_gl(Frustum *f) {"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.VisGraph`|src/render_chunks.c|1519": {
+"rendering.md|`net.minecraft.client.renderer.chunk.VisGraph`|src/render_chunks.c|1552": {
 "kind": "func",
 "name": "compute_visibility",
 "occ": 0,
 "off": 0,
 "text": "static uint64_t compute_visibility(const ChunkSection *cs) {"
 },
-"rendering.md|`net.minecraft.client.renderer.chunk.VisGraph`|src/render_chunks.c|2701": {
+"rendering.md|`net.minecraft.client.renderer.chunk.VisGraph`|src/render_chunks.c|2736": {
 "kind": "func",
 "name": "visible_facings",
 "occ": 0,
@@ -11640,7 +11640,7 @@
 "off": 0,
 "text": "int item_stack_color_multiplier(const ItemStack *st, int tint_index) {"
 },
-"rendering.md|`net.minecraft.client.renderer.culling.ClippingHelper`|src/render_chunks.c|2801": {
+"rendering.md|`net.minecraft.client.renderer.culling.ClippingHelper`|src/render_chunks.c|2838": {
 "kind": "func",
 "name": "section_in_frustum",
 "occ": 0,
@@ -11654,7 +11654,7 @@
 "off": 0,
 "text": "void frustum_from_gl(Frustum *f) {"
 },
-"rendering.md|`net.minecraft.client.renderer.culling.Frustum`|src/render_chunks.c|2801": {
+"rendering.md|`net.minecraft.client.renderer.culling.Frustum`|src/render_chunks.c|2838": {
 "kind": "func",
 "name": "section_in_frustum",
 "occ": 0,
@@ -12830,7 +12830,7 @@
 "off": 0,
 "text": "static int cart_riding_sound_update(void *ctx, SoundTickState *st) {"
 },
-"sound.md|`net.minecraft.client.audio.MovingSoundMinecartRiding`|src/mobs_misc.c|1747": {
+"sound.md|`net.minecraft.client.audio.MovingSoundMinecartRiding`|src/mobs_misc.c|1654": {
 "kind": "func",
 "name": "cart_sounds",
 "occ": 0,
@@ -12998,14 +12998,14 @@
 "off": 0,
 "text": "static int wire_turbo_network(const Block *b, World *w, int x0, int y0, int z0) {"
 },
-"ultrafps.md|`net.minecraft.client.Minecraft` (Forge's FMLClientHandler.beginMinecraftLoading)|src/game.c|3813": {
+"ultrafps.md|`net.minecraft.client.Minecraft` (Forge's FMLClientHandler.beginMinecraftLoading)|src/game.c|3816": {
 "kind": "func",
 "name": "start_engine",
 "occ": 0,
 "off": 36,
 "text": "update_scaled(g);"
 },
-"ultrafps.md|`net.minecraft.client.Minecraft` (getLimitFramerate)|src/game.c|4175": {
+"ultrafps.md|`net.minecraft.client.Minecraft` (getLimitFramerate)|src/game.c|4178": {
 "kind": "func",
 "name": "run_frame",
 "occ": 0,
@@ -13082,7 +13082,7 @@
 "off": 9,
 "text": "if (!UF_ON(weather)) return;   /* UltraFPS \"Weather: OFF\": no rain or snow drawn; the splashes and the sound stay */"
 },
-"ultrafps.md|`net.minecraft.client.renderer.EntityRenderer` (renderWorld, render scale)|src/game.c|2573": {
+"ultrafps.md|`net.minecraft.client.renderer.EntityRenderer` (renderWorld, render scale)|src/game.c|2576": {
 "kind": "func",
 "name": "ultra_upscale",
 "occ": 0,
@@ -13159,21 +13159,21 @@
 "off": 17,
 "text": "/* UltraFPS \"Particle Distance\": after vanilla's checks, so its rolls above are made all the same */"
 },
-"ultrafps.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher` (batcher threads)|src/render_chunks.c|1896": {
+"ultrafps.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher` (batcher threads)|src/render_chunks.c|1918": {
 "kind": "func",
 "name": "pool_start",
 "occ": 0,
-"off": 11,
-"text": "n = ultra_builder_threads(n);   /* UltraFPS \"Chunk Builders\" */"
-},
-"ultrafps.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher` (runChunkUploads)|src/render_chunks.c|2171": {
-"kind": "func",
-"name": "collect_built",
-"occ": 0,
 "off": 0,
-"text": "static int collect_built(double budget_seconds, double t0) {"
+"text": "static void pool_start(void) {"
 },
-"ultrafps.md|`net.minecraft.client.renderer.chunk.RenderChunk` (CPU copies of the meshes)|src/render_chunks.c|1011": {
+"ultrafps.md|`net.minecraft.client.renderer.chunk.ChunkRenderDispatcher` (runChunkUploads)|src/render_chunks.c|2193": {
+"kind": "func",
+"name": "collect_one",
+"occ": 0,
+"off": 38,
+"text": "* quarter of the frame rate. */"
+},
+"ultrafps.md|`net.minecraft.client.renderer.chunk.RenderChunk` (CPU copies of the meshes)|src/render_chunks.c|1044": {
 "kind": "func",
 "name": "mesh_drop_cpu",
 "occ": 0,
@@ -13243,7 +13243,7 @@
 "off": 54,
 "text": "/* getMaxRenderDistanceSquared: 65536 for beacons and end gateways, 4096 for the rest */"
 },
-"ultrafps.md|`net.minecraft.world.biome.BiomeColorHelper`|src/render_chunks.c|1227": {
+"ultrafps.md|`net.minecraft.world.biome.BiomeColorHelper`|src/render_chunks.c|1260": {
 "kind": "func",
 "name": "apply_settings",
 "occ": 0,

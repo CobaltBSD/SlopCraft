@@ -24,7 +24,7 @@ struct Chunk;
 typedef struct LodSettings {
     int enabled;
     int distance;          /* blocks from the camera the horizon reaches, LOD_MIN_DISTANCE..LOD_MAX_DISTANCE */
-    int detail;            /* 1..4: ring k (cells 2^k blocks wide) reaches 128 * detail * 2^(k-1) blocks */
+    int detail;            /* 1..4: ring k (cells 2^k blocks wide) reaches 48 * detail * 2^k blocks past the loaded square */
     int generator;         /* fill never-generated land from the world generator (single player only) */
     int saves;             /* read the save's region files for chunks the client has not got (single player only) */
 } LodSettings;
@@ -79,5 +79,8 @@ int  lod_debug_vertex(int i, float out[6]);
 /* the colour a top block gets on the horizon: the average of its up face's sprite (lod_debug_set_sprite_avg sets
  * one by hand for the tests) times its tint (0xRRGGBB, or -1 none) */
 uint32_t lod_debug_top_color(uint32_t sprite_avg_rgb, int tint_rgb);
+/* a cell `cell` blocks wide from its columns' heights and colours (row-major, cell * cell of each; water[i] marks a water
+ * column, or NULL): its height into *h_out, its colour returned - the reduction tiles go through (reduce_cells) */
+uint32_t lod_debug_reduce(int cell, const uint16_t *heights, const uint32_t *rgb, const uint8_t *water, uint16_t *h_out);
 
 #endif

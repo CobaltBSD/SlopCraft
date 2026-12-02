@@ -260,7 +260,9 @@ static Nbt *sp_type(const char *s) {
     char body[128];
     long long v;
     char last = n ? (char)tolower((unsigned char)s[n - 1]) : 0;
-    if (n > 1 && n < (int)sizeof body) { memcpy(body, s, (size_t)n - 1); body[n - 1] = 0; } else body[0] = 0;
+    size_t bn = n > 1 && n < (int)sizeof body ? (size_t)n - 1 : 0;
+    memcpy(body, s, bn);
+    body[bn] = 0;
     const char *b = body[0] == '+' ? body + 1 : body;
     if (last == 'f' && m_decimal(s, n - 1, 0)) { Nbt *t = nbt_of(TAG_FLOAT); t->v.d = (float)strtod(body, NULL); return t; }
     if (last == 'b' && m_integer(s, n - 1) && java_parse_long_range(b, -128, 127, &v)) { Nbt *t = nbt_of(TAG_BYTE); t->v.i = v; return t; }
@@ -3685,13 +3687,7 @@ static void c_function(X *x, int argc, char **argv) {
         if (!setjmp(y.jb)) {
             Entity *l[1];
             found = get_entity_list(&y, argv[2], l, 1) > 0;
-        } else if (strncmp(y.key, "commands.generic.entity.", 24)) {   /* only EntityNotFoundException is swallowed */
-            memcpy(x->key, y.key, sizeof x->key);
-            memcpy(x->args, y.args, sizeof x->args);
-            x->nargs = y.nargs;
-            x->usage = y.usage;
-            longjmp(x->jb, 1);
-        }
+        } else if (strncmp(y.key, "commands.generic.entity.", 24)) xrethrow(x, &y);   /* only EntityNotFoundException is swallowed */
         if (want != found) xfail(x, "commands.function.skipped", 1, rl);
     }
     Sender fs = func_sender(x->s);
@@ -6174,7 +6170,7 @@ static int command_keys(const char **out, const Cmd **cmds) {
         if (all[i]->alias1) { keys[n] = all[i]->alias1; owner[n++] = all[i]; }
         if (all[i]->alias2) { keys[n] = all[i]->alias2; owner[n++] = all[i]; }
     }
-    int32_t h[ALL_COMMAND_MAX * 3];
+    int32_t h[ALL_COMMAND_MAX * 3] = {0};
     int idx[ALL_COMMAND_MAX * 3];
     for (int i = 0; i < n; i++) h[i] = sb_java_hash(keys[i]);
     sb_java_order_hashes(h, n, idx);

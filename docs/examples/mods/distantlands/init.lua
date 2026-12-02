@@ -4,8 +4,8 @@
 --
 --   sc.lod.enable{distance = blocks, detail = 1..4, generator = true, saves = true}
 --                         the horizon on: terrain out to `distance` blocks (256..16384) in tiles of 128 blocks,
---                         each a grid of cells 2, 4, 8, 16 or 32 blocks wide - finer near the camera, coarser away
---                         from it, the rings' radii 128 * detail * 2^(k-1) blocks. A cell is a block of one height
+--                         each a grid of cells 1, 2, 4, 8, 16 or 32 blocks wide - 1 block next to the loaded chunks,
+--                         coarser away from them, ring k 48 * detail * 2^k blocks deep. A cell is a block of one height
 --                         and one colour, from the chunks the client holds, then the save's region files (single
 --                         player), then the world generator's height and biome at the cell's centre (single player:
 --                         nothing is generated or written). Drawn behind the loaded chunks and under one fog with

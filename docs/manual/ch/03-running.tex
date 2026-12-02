@@ -1130,6 +1130,8 @@ by default and draws what the path it replaced draws.
 \texttt{quadtri}       & terrain drawn as indexed triangles with the split the start-up probe matched to the driver's
                          quads \\
 \texttt{tlgroup}       & the translucent layer's sections of one region drawn together where no pixel can tell \\
+\texttt{runcache}      & the opaque layers' draw ranges kept from one frame to the next while the walk, the
+                         buffers and the eye are unchanged (\S\ref{sec:perf-runcache}) \\
 \texttt{terrainshader} & with \flag{--ultrafps}, terrain drawn by the GLSL program from 16-byte vertices
                          (\S\ref{sec:rend-tsh}) \\
 \texttt{skyvbo}        & the sky planes and the stars from buffer objects under ``Use VBOs'', as vanilla draws them;

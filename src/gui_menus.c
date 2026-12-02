@@ -1205,7 +1205,7 @@ static void mod_list_fill(ModListData *d) {
         e->index = i;
         forge_field(line, 0, e->id, sizeof e->id);
         forge_field(line, 1, e->name, sizeof e->name);
-        if (!e->name[0]) snprintf(e->name, sizeof e->name, "%s", e->id);
+        if (!e->name[0]) forge_field(line, 0, e->name, sizeof e->name);   /* no name: the id */
         forge_field(line, 2, e->version, sizeof e->version);
         forge_field(line, 10, disp, sizeof disp);
         if (disp[0]) snprintf(e->version, sizeof e->version, "%s", disp);
@@ -1528,7 +1528,7 @@ static void mod_list_update_cache(ModListData *d, Screen *s) {
                 snprintf(line, sizeof line, "\xc2\xa7" "c%s", state);
             if (!e->ok) info_text(d, line, e->off ? 0 : 1);
             info_line(d, NULL);
-            size_t dl = strlen(ml) + 1;
+            size_t dl = (ml ? strlen(ml) : 0) + 1;   /* forge_field takes a missing line as empty fields */
             char *desc = xmalloc(dl);
             forge_field(ml, 4, desc, dl);
             info_line(d, desc);

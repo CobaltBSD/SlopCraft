@@ -3519,7 +3519,7 @@ static void forge_event_ex(JNIEnv *env, ModEvent *ev, World *w) {
         ev->d0 = GD(f_ge_d0); ev->d1 = GD(f_ge_d1); ev->d2 = GD(f_ge_d2); ev->f0 = GF(f_ge_f0);
         break;
     case MOD_EV_NOTE_PLAY: ev->i0 = GI(f_ge_i0); ev->i1 = GI(f_ge_i1); break;
-    case MOD_EV_HARVEST_DROPS: ev->f0 = GF(f_ge_f0); /* fall through: and the drops */
+    case MOD_EV_HARVEST_DROPS: ev->f0 = GF(f_ge_f0); /* fall through - and the drops */
     case MOD_EV_LIVING_DROPS: case MOD_EV_ANVIL_UPDATE: case MOD_EV_USE_ITEM_FINISH: {
         jbyteArray a = (jbyteArray)(*env)->GetStaticObjectField(env, g, f_ge_stacks);
         if (a) { stacks_from_java(env, ev, a); (*env)->DeleteLocalRef(env, a); }

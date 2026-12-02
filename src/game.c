@@ -2278,7 +2278,9 @@ static void smooth_camera_tick(void) {
 static void render_far_pass(Game *g, World *w, Player *p, float partial, double cx, double cy, double cz) {
     prof_end_start("farterrain");
     int lod = lod_active();
-    if (lod) lod_frame(w, cx, cy, cz);
+    /* the player's view alone moves the horizon: a portal's view (render_portal.c) draws what it has, or every such
+     * view would centre it on another column and have its tiles listed again, twice a frame */
+    if (lod && !g_rw_view_proxy) lod_frame(w, cx, cy, cz);
     int rd = g_options.render_distance, nr = rd < 32 ? rd : 32;
     double zn = nr * 16 * 0.25;
     if (zn > 64.0) zn = 64.0;
@@ -2300,6 +2302,7 @@ static void render_far_pass(Game *g, World *w, Player *p, float partial, double 
     glMatrixMode(GL_MODELVIEW);
     Frustum ff;
     frustum_from_gl(&ff);
+    if (g_rw_view_proxy && g_portal_frustum_hook) g_portal_frustum_hook(&ff);   /* a portal's view: as the near terrain's */
     rw_setup_fog(w, p, 0, partial);
     glShadeModel(GL_SMOOTH);
     glColor4f(1, 1, 1, 1);

@@ -1,10 +1,11 @@
 /* render_lod.c - the level-of-detail horizon past the loaded chunks, for mods (render_lod.h; sc.lod in
  * mod_lua_view.c). Nothing here runs until a mod turns it on: lod_active is 0 and every entry point returns at once.
  *
- * WHAT IT DRAWS. The world in tiles of LOD_TILE (128) blocks, 8 x 8 chunks, each tile a grid of cells 2, 4, 8, 16 or 32
- * blocks wide - finer near the camera, coarser away from it, in rings whose radii double (128 * detail * 2^(k-1)
- * blocks for cells of 2^k). A cell is one height and one colour: the highest top block among its columns and the
- * average of their colours. It is meshed as a block of that height - a top face, and a wall down to each lower
+ * WHAT IT DRAWS. The world in tiles of LOD_TILE (128) blocks, 8 x 8 chunks, each tile a grid of cells 1, 2, 4, 8, 16 or
+ * 32 blocks wide - finer next to the loaded chunks, coarser away from them, in rings counted from the loaded square's
+ * edge (want_level: cells of 2^k to 48 * detail * 2^k blocks past it). A cell is one height and one colour (see
+ * reduce_cells: the 15/16 quantile of its columns' tops, the colour of what is at that height, water at its level
+ * where half the cell is water). It is meshed as a block of that height - a top face, and a wall down to each lower
  * neighbour - so the horizon has Minecraft's shape, with the faces shaded as vanilla shades a block's (top 1.0, north
  * and south 0.8, east and west 0.6) and lit through the same lightmap texture at full sky light, so day, night and
  * the sky's colour reach it exactly as they reach the terrain. Only the cells of chunks the chunk renderer does not
@@ -55,6 +56,9 @@ int (*g_lod_sampler_hook)(int x, int z, int cell, int *height, uint32_t *rgb);
 static ScMutex g_cfg_lock;
 static int g_cfg_lock_ready;
 static LodSettings g_cfg = {0, 2048, 2, 1, 1};
+/* g_cfg.enabled for the frame's own question (lod_active): one word, written under the lock and read without it, so
+ * a frame with no horizon costs a load and a branch, not a lock and a copy of the settings */
+static volatile int g_cfg_enabled;
 static LodSettings g_run;               /* what this frame runs with (the client's thread) */
 
 void lod_defaults(LodSettings *out) {
@@ -81,6 +85,7 @@ void lod_configure(const LodSettings *s) {
     n.saves = n.saves != 0;
     cfg_lock();
     g_cfg = n;
+    g_cfg_enabled = n.enabled;
     sc_mutex_unlock(&g_cfg_lock);
 }
 
@@ -228,7 +233,7 @@ typedef struct LodVert { float x, y, z; uint8_t r, g, b, a; } LodVert;   /* 16 b
 typedef struct LodTile {
     int tx, tz;
     int state, level, want;             /* level: of the data (and of the mesh being made); want: the ring's now */
-    int mesh_level;                     /* of the mesh drawn now (0: none) */
+    int mesh_level;                     /* the level of the mesh drawn now, plus one (0: none) */
     int n;                              /* cells per side of the data */
     uint16_t *h;                        /* n*n heights (0xFFFF: unknown) */
     uint32_t *rgb;
@@ -259,7 +264,7 @@ typedef struct LodJob {
     uint32_t *rgb;
     int from_region, from_gen;
     /* mesh */
-    int border[4 * 64];                 /* -z row, +z row, -x column, +x column; -1 unknown */
+    int border[4 * LOD_TILE];           /* -z row, +z row, -x column, +x column; -1 unknown */
     LodVert *verts;
     int nverts, slots, slot_first[64], slot_count[64], hmin, hmax;
     double ms;
@@ -428,6 +433,10 @@ static void job_free(LodJob *j) {
 }
 
 /* ======================================================================== sampling */
+/* a column's colour with this bit is water (or ice on it): reduce_cells keeps a lake at its level */
+#define COL_WATER 0x80000000u
+static int leg_is_water(uint16_t leg) { int id = leg >> 4; return id == 8 || id == 9 || id == 79; }
+
 /* the columns of a saved chunk into the job's full-resolution grid: HeightMap gives the top, the sections the block
  * under it (and a snow layer on it), Biomes the tint */
 static int sample_region(LodJob *j, int cx, int cz) {
@@ -474,7 +483,7 @@ static int sample_region(LodJob *j, int cx, int cz) {
             if (c == NO_COLOR) continue;
             int k = (bz + lz) * LOD_TILE + bx + lx;
             j->ch[k] = (uint16_t)(y + 1);
-            j->crgb[k] = c;
+            j->crgb[k] = c | (leg_is_water(top) ? COL_WATER : 0);
         }
     nbt_free(root);
     return 1;
@@ -501,30 +510,86 @@ static void sample_client(LodJob *j, Chunk *c) {
             if (col == NO_COLOR) continue;
             int k = (bz + lz) * LOD_TILE + bx + lx;
             j->ch[k] = (uint16_t)(y + 1);
-            j->crgb[k] = col;
+            j->crgb[k] = col | (leg_is_water(top) ? COL_WATER : 0);
         }
 }
 
-/* the cells from the full-resolution columns: the highest top, the average colour; 0xFFFF where none is known */
+/* The cells from the full-resolution columns. A cell of one column is that column. A larger one is:
+ *   - water, at the water's own level, when at least half its columns are water - a lake or a river keeps its
+ *     surface instead of vanishing under the highest bank of the cell;
+ *   - otherwise a block whose height is the 15/16 quantile of its columns' tops - the highest but for a sixteenth -
+ *     so that a single column far above the rest (a pole, a lone tree on a plain, a pillar, a stray block) does not
+ *     raise the whole cell into a tower: a cell of 16 blocks over a plain with one such column was a 16-block-wide
+ *     column of that height on the horizon. The ridge of a hill, a mountain and a forest's canopy cover more than a
+ *     sixteenth of their cells and keep their height;
+ *   - coloured by the columns whose tops are within 3 blocks of that height: what is seen from above - a forest's
+ *     cell is its leaves' colour, a plain's its grass, with no average of both that neither has.
+ * 0xFFFF where no column is known. */
+
+static int cmp_u16(const void *a, const void *b) { return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b; }
+
 static void reduce_cells(LodJob *j) {
     int c = 1 << j->level, n = j->n;
+    uint16_t hs[32 * 32], ws[32 * 32];
     for (int cz = 0; cz < n; cz++)
         for (int cx = 0; cx < n; cx++) {
-            int hmax = -1, cnt = 0;
-            uint32_t r = 0, g = 0, b = 0;
+            int cnt = 0, wn = 0, i = cz * n + cx;
             for (int z = cz * c; z < cz * c + c; z++)
                 for (int x = cx * c; x < cx * c + c; x++) {
                     int k = z * LOD_TILE + x;
                     if (j->ch[k] == 0xFFFF) continue;
-                    if (j->ch[k] > hmax) hmax = j->ch[k];
-                    r += j->crgb[k] >> 16 & 255; g += j->crgb[k] >> 8 & 255; b += j->crgb[k] & 255;
-                    cnt++;
+                    hs[cnt++] = j->ch[k];
+                    if (j->crgb[k] & COL_WATER) ws[wn++] = j->ch[k];
                 }
-            int i = cz * n + cx;
             if (!cnt) { j->h[i] = 0xFFFF; j->rgb[i] = 0; continue; }
-            j->h[i] = (uint16_t)hmax;
-            j->rgb[i] = (r / (uint32_t)cnt) << 16 | (g / (uint32_t)cnt) << 8 | (b / (uint32_t)cnt);
+            int water = wn * 2 >= cnt, h;
+            if (water) {
+                qsort(ws, (size_t)wn, sizeof *ws, cmp_u16);
+                h = ws[wn / 2];
+            } else {
+                qsort(hs, (size_t)cnt, sizeof *hs, cmp_u16);
+                h = hs[cnt - 1 - cnt / 16];
+            }
+            uint32_t r = 0, g = 0, b = 0, m = 0;
+            for (int z = cz * c; z < cz * c + c; z++)
+                for (int x = cx * c; x < cx * c + c; x++) {
+                    int k = z * LOD_TILE + x;
+                    if (j->ch[k] == 0xFFFF) continue;
+                    if (water ? !(j->crgb[k] & COL_WATER) : (j->ch[k] > h || j->ch[k] + 3 < h)) continue;
+                    r += j->crgb[k] >> 16 & 255; g += j->crgb[k] >> 8 & 255; b += j->crgb[k] & 255;
+                    m++;
+                }
+            if (!m) m = 1;
+            j->h[i] = (uint16_t)h;
+            j->rgb[i] = (r / m) << 16 | (g / m) << 8 | (b / m);
         }
+}
+
+uint32_t lod_debug_reduce(int cell, const uint16_t *heights, const uint32_t *rgb, const uint8_t *water, uint16_t *h_out) {
+    LodJob j;
+    memset(&j, 0, sizeof j);
+    int level = 0;
+    while ((1 << level) < cell && level < MAX_LEVEL) level++;
+    j.level = level;
+    j.n = 1;
+    j.ch = xmalloc(sizeof(uint16_t) * TILE_COLS);
+    j.crgb = xmalloc(sizeof(uint32_t) * TILE_COLS);
+    memset(j.ch, 0xFF, sizeof(uint16_t) * TILE_COLS);
+    int c = 1 << level;
+    for (int z = 0; z < c; z++)
+        for (int x = 0; x < c; x++) {
+            j.ch[z * LOD_TILE + x] = heights[z * c + x];
+            j.crgb[z * LOD_TILE + x] = rgb[z * c + x] | (water && water[z * c + x] ? COL_WATER : 0);
+        }
+    uint16_t h;
+    uint32_t col;
+    j.h = &h;
+    j.rgb = &col;
+    reduce_cells(&j);
+    free(j.ch);
+    free(j.crgb);
+    *h_out = h;
+    return col;
 }
 
 /* The generator for the cells nothing else filled: one point at each cell's centre. A biome that grows trees gets a
@@ -532,13 +597,16 @@ static void reduce_cells(LodJob *j) {
  * top - since the cells from real chunks have their trees in the height map and the colours, and the two meet. */
 static void sample_generator(LodJob *j, ChunkGenerator *gen) {
     int c = 1 << j->level, n = j->n, cnt = 0;
-    int *xs = xmalloc(sizeof(int) * (size_t)(n * n)), *zs = xmalloc(sizeof(int) * (size_t)(n * n)), *idx = xmalloc(sizeof(int) * (size_t)(n * n));
-    for (int i = 0; i < n * n; i++) {
-        if (j->h[i] != 0xFFFF) continue;
-        int cx = i % n, cz = i / n;
-        xs[cnt] = j->tx * LOD_TILE + cx * c + c / 2;
-        zs[cnt] = j->tz * LOD_TILE + cz * c + c / 2;
-        idx[cnt++] = i;
+    /* cells finer than the generator's own 4-block grid share its point: one point per 4 x 4 blocks at most */
+    int step = c < 4 ? 4 : c, per = step / c, gn = LOD_TILE / step;
+    int *xs = xmalloc(sizeof(int) * (size_t)(gn * gn)), *zs = xmalloc(sizeof(int) * (size_t)(gn * gn)), *idx = xmalloc(sizeof(int) * (size_t)(gn * gn));
+    for (int gi = 0; gi < gn * gn; gi++) {
+        int gx = gi % gn, gz = gi / gn, unknown = 0;
+        for (int k = 0; k < per * per && !unknown; k++) unknown = j->h[(gz * per + k / per) * n + gx * per + k % per] == 0xFFFF;
+        if (!unknown) continue;
+        xs[cnt] = j->tx * LOD_TILE + gx * step + step / 2;
+        zs[cnt] = j->tz * LOD_TILE + gz * step + step / 2;
+        idx[cnt++] = gi;
     }
     if (cnt) {
         int *hs = xmalloc(sizeof(int) * (size_t)cnt), *bs = xmalloc(sizeof(int) * (size_t)cnt);
@@ -564,8 +632,13 @@ static void sample_generator(LodJob *j, ChunkGenerator *gen) {
                     if (trees >= 5) h += 5;
                 }
                 if (h > 256) h = 256;
-                j->h[idx[p]] = (uint16_t)h;
-                j->rgb[idx[p]] = col;
+                int gx = idx[p] % gn, gz = idx[p] / gn;
+                for (int k = 0; k < per * per; k++) {
+                    int i = (gz * per + k / per) * n + gx * per + k % per;
+                    if (j->h[i] != 0xFFFF) continue;
+                    j->h[i] = (uint16_t)h;
+                    j->rgb[i] = col;
+                }
             }
             j->from_gen += cnt;
         }
@@ -623,7 +696,11 @@ static int mesh_cells(int level, int n, const uint16_t *h, const uint32_t *rgb, 
                 nb[3] = cx < n - 1 ? h[i + 1] : border[3 * n + cz];
                 for (int f = 0; f < 4; f++) {
                     int hn = nb[f];
-                    if (hn == 0xFFFF || hn < 0 || hn >= h[i]) continue;
+                    /* unknown (no data, or the next tile not made yet): a skirt as deep as the cell is wide, so the
+                     * top never floats over the gap and a coarser tile beside it meets it */
+                    if (hn == 0xFFFF || hn < 0) hn = h[i] - (c > 4 ? c : 4);
+                    if (hn < 0) hn = 0;
+                    if (hn >= h[i]) continue;
                     float yb = (float)hn;
                     if (f == 0) { const float q[4][3] = {{x1, y, z0}, {x1, yb, z0}, {x0, yb, z0}, {x0, y, z0}}; push_quad(out, &nv, &cap, q, rgb[i], 0.8f); }
                     else if (f == 1) { const float q[4][3] = {{x0, y, z1}, {x0, yb, z1}, {x1, yb, z1}, {x1, y, z1}}; push_quad(out, &nv, &cap, q, rgb[i], 0.8f); }
@@ -790,12 +867,19 @@ void lod_reset(void) {
 /* ======================================================================== the client's side */
 /* the ring a tile at distance d (blocks, centre to camera) wants: cells of 2^level, with 32 blocks of hysteresis
  * around a ring's edge for a tile that has one already */
-static int want_level(double d, int cur) {
-    int lv = 1;
-    while (lv < MAX_LEVEL && d >= 128.0 * g_run.detail * (double)(1 << (lv - 1))) lv++;
-    if (cur > 0 && cur != lv) {
-        double edge = 128.0 * g_run.detail * (double)(1 << ((lv < cur ? lv : cur) - 1));
-        if (fabs(d - edge) < 32.0) return cur;
+/* The ring a tile wants: cells of 2^level blocks, by e, the distance (blocks) from the edge of the square of loaded
+ * chunks to the tile's nearest point - 1-block cells right against the terrain (when the render distance is 32 or
+ * less: past it the ring would be thousands of tiles), each ring 48 * detail * 2^level blocks deep, so the horizon
+ * begins at the terrain's own resolution and coarsens away from it. 24 blocks of hysteresis at a ring's edge for a
+ * tile that has a level already (cur >= 0). A tile wholly inside the square only stands in for chunks not loaded
+ * yet: 8-block cells. */
+static int want_level(double e, int inside, int cur) {
+    if (inside) return 3;
+    int lv = g_options.render_distance > 32 ? 1 : 0;
+    while (lv < MAX_LEVEL && e >= 48.0 * g_run.detail * (double)(1 << lv)) lv++;
+    if (cur >= 0 && cur != lv && cur <= MAX_LEVEL) {
+        double edge = 48.0 * g_run.detail * (double)(1 << (lv < cur ? lv : cur));
+        if (fabs(e - edge) < 24.0) return cur;
     }
     return lv;
 }
@@ -886,7 +970,7 @@ static void finish_job(LodJob *j) {
         memcpy(t->slot_first, j->slot_first, sizeof t->slot_first);
         memcpy(t->slot_count, j->slot_count, sizeof t->slot_count);
         t->hmin = j->hmin; t->hmax = j->hmax;
-        t->mesh_level = j->level;
+        t->mesh_level = j->level + 1;
         if (g_vbo == 2 && t->verts) {
             int dx = t->tx * LOD_TILE - g_ox, dz = t->tz * LOD_TILE - g_oz;
             for (int i = 0; i < t->verts; i++) { j->verts[i].x += (float)dx; j->verts[i].z += (float)dz; }
@@ -941,9 +1025,7 @@ static void run_lua(LodTile *t, double deadline) {
 static double g_far_plane;
 
 int lod_active(void) {
-    LodSettings s;
-    lod_get_settings(&s);
-    if (!s.enabled) {
+    if (!g_cfg_enabled) {
         if (g_tile_n || g_pool_ready) lod_reset();
         g_lod_fog_far = 0.0f;
         return 0;
@@ -974,7 +1056,7 @@ static void lod_frame_body(World *w, double cam_x, double cam_y, double cam_z) {
     lod_get_settings(&s);
     if (!s.enabled) return;
     if (w != g_world || w->dimension != g_dim) { lod_reset(); g_world = w; g_dim = w->dimension; }
-    if (s.detail != g_run.detail) for (int i = 0; i < TILE_BUCKETS; i++) for (LodTile *t = g_tiles[i]; t; t = t->next) t->want = 0;
+    if (s.detail != g_run.detail) for (int i = 0; i < TILE_BUCKETS; i++) for (LodTile *t = g_tiles[i]; t; t = t->next) t->want = -1;
     g_run = s;
     if (!world_dimension_is_surface(w->dimension)) { g_lod_fog_far = 0.0f; g_far_plane = 0.0; return; }
     g_lod_fog_far = (float)s.distance;
@@ -1015,11 +1097,15 @@ static void lod_frame_body(World *w, double cam_x, double cam_y, double cam_z) {
                 double ox = tx * LOD_TILE + LOD_TILE / 2 - cam_x, oz = tz * LOD_TILE + LOD_TILE / 2 - cam_z;
                 double d = sqrt(ox * ox + oz * oz);
                 if (d > s.distance + LOD_TILE) continue;
-                /* every chunk of it well inside the render distance: the terrain has it all */
+                /* every chunk of it inside the render distance: it only stands in for chunks not loaded yet */
                 int c0x = tx * TILE_CHUNKS, c0z = tz * TILE_CHUNKS;
-                if (c0x >= ccx - rd + 1 && c0x + TILE_CHUNKS - 1 <= ccx + rd - 1 && c0z >= ccz - rd + 1 &&
-                    c0z + TILE_CHUNKS - 1 <= ccz + rd - 1)
-                    continue;
+                int inside = c0x >= ccx - rd && c0x + TILE_CHUNKS - 1 <= ccx + rd && c0z >= ccz - rd &&
+                             c0z + TILE_CHUNKS - 1 <= ccz + rd;
+                /* the distance from the loaded square's edge to the tile's nearest point, in blocks */
+                double nx = cam_x < tx * LOD_TILE ? tx * LOD_TILE - cam_x : cam_x > (tx + 1) * LOD_TILE ? cam_x - (tx + 1) * LOD_TILE : 0;
+                double nz = cam_z < tz * LOD_TILE ? tz * LOD_TILE - cam_z : cam_z > (tz + 1) * LOD_TILE ? cam_z - (tz + 1) * LOD_TILE : 0;
+                double e = (nx > nz ? nx : nz) - rd * 16.0;
+                if (e < 0) e = 0;
                 LodTile *t = tile_find(tx, tz);
                 if (!t) {
                     t = xcalloc(1, sizeof *t);
@@ -1031,7 +1117,7 @@ static void lod_frame_body(World *w, double cam_x, double cam_y, double cam_z) {
                     g_tile_n++;
                 }
                 t->stamp = g_stamp;
-                int lv = want_level(d, t->want);
+                int lv = want_level(e, inside, t->mesh_level || t->state != T_NEW ? t->want : -1);
                 t->want = lv;
                 if (nw == want_cap) { want_cap = want_cap ? want_cap * 2 : 1024; want = xrealloc(want, sizeof *want * (size_t)want_cap); }
                 want[nw].t = t;
@@ -1057,6 +1143,9 @@ static void lod_frame_body(World *w, double cam_x, double cam_y, double cam_z) {
             if (t->state != T_READY || t->resample) continue;
             int c0x = t->tx * TILE_CHUNKS, c0z = t->tz * TILE_CHUNKS;
             if (c0x > ccx + rd + 1 || c0x + TILE_CHUNKS - 1 < ccx - rd - 1 || c0z > ccz + rd + 1 || c0z + TILE_CHUNKS - 1 < ccz - rd - 1)
+                continue;
+            /* wholly inside the square: drawn only where a chunk is missing, and a chunk that came is the terrain's */
+            if (c0x >= ccx - rd && c0x + TILE_CHUNKS - 1 <= ccx + rd && c0z >= ccz - rd && c0z + TILE_CHUNKS - 1 <= ccz + rd)
                 continue;
             for (int sl = 0; sl < 64 && !t->resample; sl++)
                 if (!(t->client_mask >> sl & 1) && world_get_chunk_if_loaded(w, c0x + (sl & 7), c0z + (sl >> 3))) t->resample = 1;

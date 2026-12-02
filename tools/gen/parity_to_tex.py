@@ -5,6 +5,8 @@ Each report lists vanilla classes under '## Exact', '## Simplified' and '## Miss
 
     - `net.minecraft.block.BlockAnvil` — src/blocks_shapes.c:1200 — full port incl. fall damage.
 
+An indented line under a bullet (a wrapped line, or a sub-bullet of notes) is part of that entry's prose.
+
 Run from the project root:  python tools/gen/parity_to_tex.py
 Writes docs/manual/ch/gen-<domain>.tex, one file per report, each defining \\paritytables{<domain>}.
 """
@@ -136,7 +138,12 @@ def parse(path):
             continue
         if line.startswith('#'):
             continue
-        if current and line.strip().startswith(('-', '*')):
+        if current and line[:1].isspace() and line.strip() and out[current]:
+            # an indented line under an entry - a wrapped line, or a sub-bullet of its notes - belongs to that
+            # entry's prose: it is not a vanilla class of its own, and counting it as one inflated the totals
+            name, where, prose = out[current][-1]
+            out[current][-1] = (name, where, prose + ' ' + re.sub(r'^[-*]\s+', '', line.strip()))
+        elif current and line.strip().startswith(('-', '*')):
             out[current].append(split_entry(line))
         elif mode == 'coverage' and line.strip():
             coverage.append(line.strip())

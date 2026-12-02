@@ -465,8 +465,14 @@ static int inv_open_block(Inv *inv, World *w, int x, int y, int z) {
         /* EnumFacing.Plane.HORIZONTAL: north, east, south, west; west / north neighbours are the upper inventory */
         static const int DIRS[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
         int other = -1;
-        for (int i = 0; i < 4; i++)
-            if (BS_ID(world_get_state(w, x + DIRS[i][0], y, z + DIRS[i][1])) == id) { other = i; break; }
+        for (int i = 0; i < 4; i++) {
+            if (BS_ID(world_get_state(w, x + DIRS[i][0], y, z + DIRS[i][1])) != id) continue;
+            /* getContainer's loop asks isBlocked of the neighbouring chest whatever allowBlocking says, and answers
+             * null: a hopper or a dropper finds no inventory at a chest whose other half has a solid block or a
+             * sitting cat on it (its own half may be covered), and goes on to the minecarts and item entities */
+            if (chest_is_blocked(w, x + DIRS[i][0], y, z + DIRS[i][1])) { inv->kind = IK_NONE; return 0; }
+            if (other < 0) other = i;
+        }
         if (other == 3 || other == 0) {
             inv_add_tile(inv, x + DIRS[other][0], y, z + DIRS[other][1]);
             inv_add_tile(inv, x, y, z);
@@ -821,11 +827,26 @@ static int hopper_transfer_out(World *w, Inv *self, int x, int y, int z, int fac
 
 /* TileEntityHopper.pullItems: getSourceInventory is the inventory at the hopper's centre moved up a block; without
  * one, the item entities in getCaptureItems' box */
-static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
+/* the IHopper's own slots: a hopper tile's are open already; a hopper minecart's are opened at the first stack put
+ * into them, as EntityMinecartContainer.getStackInSlot's addLoot(null) is reached - a cart with nothing to take
+ * does not roll its loot table */
+static void hopper_self_open(World *w, Inv *self, Entity *cart) {
+    if (!cart || self->size) return;
+    int count = 0;
+    ItemStack *items = minecart_inventory(cart, &count);
+    memset(self, 0, sizeof *self);
+    self->w = w;
+    self->kind = IK_CART;
+    self->cart = cart;
+    self->per = self->size = items ? count : 0;
+    for (int i = 0; i < self->size; i++) self->slots[i] = stack_copy(&items[i]);
+}
+
+/* pullItems for the IHopper whose getXPos / getYPos / getZPos are (hx, hy, hz): a hopper tile's centre, or a hopper
+ * minecart's posX, posY + 0.5, posZ (cart != NULL, self not opened yet) */
+static int hopper_pull_at(World *w, Inv *self, Entity *cart, double hx, double hy, double hz) {
     Inv src;
-    int modded = hopper_extract_mod(w, self, x, y + 1, z);
-    if (modded >= 0) return modded;
-    if (inv_at(&src, w, x + 0.5, y + 1.5, z + 0.5)) {
+    if (inv_at(&src, w, hx, hy + 1.0, hz)) {
         int ok = 0;
         if (!inv_empty_for(&src, FACE_DOWN)) {
             int slots[54];
@@ -836,6 +857,7 @@ static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
                 ItemStack *s = &src.slots[k];
                 if (stack_empty(s) || !inv_can_extract(&src, s, k, FACE_DOWN)) continue;   /* pullItemFromSlot */
                 ItemStack copy = stack_copy(s);
+                hopper_self_open(w, self, cart);
                 ItemStack rest = put_stack_all_slots(&src, self, inv_decr_one(&src, k), -1);
                 if (stack_empty(&rest)) {
                     inv_mark_dirty(&src, -1);
@@ -853,9 +875,10 @@ static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
     /* getCaptureItems: AABB(x - 0.5, y, z - 0.5, x + 0.5, y + 1.5, z + 0.5) around the hopper centre */
     Entity *local[256], **items;
     int n, took = 0;
-    items = world_entities_in_aabb_alloc(w, NULL, aabb(x, y + 0.5, z, x + 1.0, y + 2.0, z + 1.0), item_entity_alive, NULL, local, 256, &n);
+    items = world_entities_in_aabb_alloc(w, NULL, aabb(hx - 0.5, hy, hz - 0.5, hx + 0.5, hy + 1.5, hz + 0.5), item_entity_alive, NULL, local, 256, &n);
     for (int i = 0; i < n && !took; i++) {
         Entity *e = items[i];
+        hopper_self_open(w, self, cart);
         ItemStack rest = put_stack_all_slots(NULL, self, stack_copy(&e->item), -1);
         if (stack_empty(&rest)) {
             stack_free(&rest);
@@ -868,6 +891,26 @@ static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
     }
     if (items != local) free(items);
     return took;
+}
+
+static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
+    int modded = hopper_extract_mod(w, self, x, y + 1, z);
+    if (modded >= 0) return modded;
+    return hopper_pull_at(w, self, NULL, x + 0.5, y + 0.5, z + 0.5);
+}
+
+/* EntityMinecartHopper.captureDroppedItems' TileEntityHopper.pullItems(this), after Forge's extract hook (the cart's
+ * own, mobs_misc.c): the same code as a hopper tile's, from the inventory at the cart's position a block up - a
+ * double chest's upper (west or north) half first and none when its other half is blocked, a furnace's or brewing
+ * stand's DOWN slots through canExtractItem, a minecart's above picked with World.rand, the tile's loot rolled and
+ * its markDirty run - else the item entities of getCaptureItems' box. 1 when an item moved. */
+int tile_hopper_cart_pull(Entity *cart) {
+    if (!cart || !cart->world) return 0;
+    Inv self;
+    memset(&self, 0, sizeof self);
+    int moved = hopper_pull_at(cart->world, &self, cart, cart->posX, cart->posY + 0.5, cart->posZ);
+    if (self.size) inv_close(&self);
+    return moved;
 }
 
 /* TileEntityHopper.update + updateHopper */

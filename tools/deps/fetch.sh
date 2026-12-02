@@ -365,10 +365,18 @@ stamp() { echo "`field "$1" 2`" > "$OUTD/.built-$1"; }
 # that is the only way to stop cmake looking for MSVC when it is run from a POSIX shell. The processor has to be
 # spelled out: naming the system makes cmake treat this as a cross compile, and it then leaves
 # CMAKE_SYSTEM_PROCESSOR empty, which LibreSSL uses to pick crypto/arch/<arch>.
+#
+# -ffile-prefix-map: a library that reports errors by __FILE__ (LibreSSL does, in every file) would otherwise
+# carry the absolute path of this checkout - and with it the builder's user name - into every client linked
+# against it. The source tree is mapped to its own name, in both spellings a Windows path has here.
 cmake_configure() {   # cmake_configure <build dir> <source dir> [extra args...]
 	b=$1; s=$2; shift 2
 	mkdir -p "$b"
+	sn=`basename "$s"`
+	sw=`cd "$s" && { pwd -W 2>/dev/null || pwd; }`
+	sp=`cd "$s" && pwd`
 	( cd "$b" && cmake -G "Unix Makefiles" \
+		-DCMAKE_C_FLAGS="-ffile-prefix-map=$sw=$sn -ffile-prefix-map=$sp=$sn" \
 		-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR="$cpu" \
 		-DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="`command -v $AR`" -DCMAKE_RANLIB="`command -v $RANLIB`" \
 		-DCMAKE_MAKE_PROGRAM=make -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \

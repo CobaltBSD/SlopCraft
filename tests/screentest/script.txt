@@ -54,4 +54,7 @@
 290 cmd screentestgui
 295 wait 3
 310 key 1
+312 cmd screentestgui empty
+314 wait 3
+316 key 1
 320 quit

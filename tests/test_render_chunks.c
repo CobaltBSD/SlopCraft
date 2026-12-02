@@ -787,16 +787,49 @@ int main(void) {
         CHECK(fs.built[1] == rd - 32);
         CHECK(fs.walks > 0 && fs.lite == 0);
         CHECK(chunks_column_covered(0, -100) == 1 && chunks_column_covered(1, -100) == 0 && chunks_column_covered(0, 100) == 0);
+        /* inside the per-frame walk's square every loaded chunk is the terrain's, built or not (an edge column of the
+         * strip is never built): the horizon must not draw over it; a chunk not loaded is the horizon's */
+        CHECK(chunks_column_covered(1, -10) == 1 && chunks_column_covered(0, 10) == 1 && chunks_column_covered(5, 0) == 0);
         /* reduced detail: the far ring is built again so, the near square is not */
         chunks_set_far_detail(1);
         chunks_debug_settle(8.0, 100.0, 8.0, 4000);
         chunks_far_stats(&fs);
         printf("far ring, reduced detail: %d of %d far sections reduced\n", fs.lite, fs.built[1]);
         CHECK(fs.lite == rd - 32 && fs.built[1] == rd - 32);
+        /* A portal's view (render_portal.c) from column (0, -100), in the far ring: what its walk reaches is near ITS
+         * camera, so it is built again in full as the near walk's sections are - the 61 from z -128 to -68, 32 chunks
+         * around it - a few a frame (the columns beside the strip's middle can never be built, and must not keep the
+         * buildable ones out of the view's candidates) */
+        {
+            int seeds[1][3] = {{0, 0, -100}}, rounds = 0, reach = 0;
+            for (; rounds < 40; rounds++) {
+                reach = chunks_debug_portal_walk((const int (*)[3])seeds, 1, 8.0, 100.0, 8.0 - 16 * 100);
+                chunks_debug_settle(8.0, 100.0, 8.0, 4000);
+                chunks_far_stats(&fs);
+                if (fs.lite == rd - 32 - 61) break;
+            }
+            printf("far ring, a portal view at z -100: %d sections in its walk, %d far sections still reduced after %d "
+                   "rounds\n", reach, fs.lite, rounds + 1);
+            CHECK(reach == 61 && fs.lite == rd - 32 - 61);
+        }
         chunks_set_far_detail(0);
         chunks_debug_settle(8.0, 100.0, 8.0, 4000);
         chunks_far_stats(&fs);
         CHECK(fs.lite == 0);
+        /* and one from column (0, 100), behind the camera and so outside the far walk's cone: the columns its walk
+         * makes are no far walk's, and far_sweep - which frees the far ring's columns that no walk has reached for a
+         * while - leaves them alone while the view shows them (the low profile's while is two seconds: not timed here) */
+        {
+            int seeds[1][3] = {{0, 0, 100}}, reach = 0, freed0 = fs.freed;
+            for (int i = 0; i < 40 && reach != 61; i++) {   /* its sections are built a few a frame */
+                reach = chunks_debug_portal_walk((const int (*)[3])seeds, 1, 8.0, 100.0, 8.0 + 16 * 100);
+                chunks_debug_settle(8.0, 100.0, 8.0, 4000);
+            }
+            chunks_far_stats(&fs);
+            printf("far ring, a portal view at z 100: %d sections in its walk, %d columns swept\n", reach, fs.freed - freed0);
+            CHECK(reach == 61);
+            CHECK(memp_get() == MEMP_LOW || fs.freed == freed0);
+        }
         /* a hundred chunks towards -z: what is now more than 129 behind goes */
         chunks_debug_settle(8.0, 100.0, 8.0 - 16 * 100, 4000);
         chunks_far_stats(&fs);

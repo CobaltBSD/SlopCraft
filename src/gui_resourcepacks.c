@@ -27,7 +27,7 @@ static int pack_listed_in(char (*names)[256], int n, const char *name) {
  * not 3 and that is not in incompatibleResourcePacks is dropped from the option (with a warning) */
 void resourcepacks_init(Game *g) {
     assets_packs_rescan(g->game_dir);
-    AssetPack *active[OPT_MAX_PACKS];
+    AssetPack *active[OPT_MAX_PACKS] = {0};
     int n = 0;
     for (int i = 0; i < g_options.resource_pack_count; i++) {
         const char *name = g_options.resource_packs[i];
@@ -70,7 +70,7 @@ void game_refresh_resources(Game *g) {
     /* the model loader's default files, read on workers while the meshing stops and the listeners before it run
      * (assets.c): the default resources do not depend on which packs are selected */
     assets_prefetch_models();
-    AssetPack *active[OPT_MAX_PACKS];
+    AssetPack *active[OPT_MAX_PACKS] = {0};
     int n = assets_active_pack_count();
     for (int i = 0; i < n && i < OPT_MAX_PACKS; i++) active[i] = assets_active_pack_at(i);
     chunks_quiesce();                     /* no section is being meshed with what is about to be freed */
@@ -411,7 +411,7 @@ static void packs_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 /* the selected packs (bottom first) become the repository entries and options.txt's lists, then everything reloads */
 static void packs_apply(Game *g, PacksState *st) {
-    AssetPack *active[OPT_MAX_PACKS];
+    AssetPack *active[OPT_MAX_PACKS] = {0};
     int n = 0;
     for (int i = st->n_sel - 1; i >= 0; i--)
         if (st->sel[i].kind == ENTRY_FOUND && n < OPT_MAX_PACKS) active[n++] = st->sel[i].pk;

@@ -52,6 +52,7 @@ extern void (*g_mods_tile_item_extract_hook)(World *w, int x, int y, int z, int 
                                              ItemStack *out);
 
 /* BlockBeacon.neighborChanged -> TileEntityBeacon.updateBeacon (levels + effects). Returns 0 without a beacon. */
+int  tile_hopper_cart_pull(Entity *cart);   /* TileEntityHopper.pullItems(EntityMinecartHopper), vanilla's half */
 int  tile_beacon_update(World *w, int x, int y, int z);
 
 /* TileEntityBeacon.isBeaconEffect: potion id if valid for a beacon, else 0 */

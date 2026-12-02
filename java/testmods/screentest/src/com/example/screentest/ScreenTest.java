@@ -28,7 +28,10 @@
  *   force <mod> <x> <z> / unforce <mod> <x> <z>                            each ticket event
  *   options.post <list size> <first id> <has 200> / options.pre <id> <label> / options.post.action <id>
  *   open <screen's class or null>                                          each GuiOpenEvent (GuiBox: the one
- *                                                                          /screentestgui opens through FML's OpenGui)
+ *                                                                          /screentestgui opens through FML's OpenGui;
+ *                                                                          GuiEmpty: "/screentestgui empty"'s)
+ *   server.empty <the player's openContainer is it> <it has a window id>   after "/screentestgui empty" opened a
+ *                                                                          Container with no slots
  *   beacon.init <size> <first id> <second id> / beacon.draw <size> <ids> / beacon.pre <id> <size> /
  *   beacon.post <id> <size>                                                GuiBeacon's buttonList
  *   late.pre <same gui> <same buttons> <Mod4 in it> <currentScreen>       Late's Pre on the closed pause menu
@@ -118,12 +121,25 @@ public class ScreenTest {
         @Override protected void drawGuiContainerBackgroundLayer(float partialTicks, int mouseX, int mouseY) {}
     }
 
+    /* The same with a Container that has no slots at all (a mod's screen of buttons and text whose server half only
+     * says who may keep it open): FML opens it like any other */
+    public static final int GUI_EMPTY = 8;
+
+    public static class Empty extends net.minecraft.inventory.Container {
+        @Override public boolean canInteractWith(net.minecraft.entity.player.EntityPlayer p) { return true; }
+    }
+
+    public static class GuiEmpty extends net.minecraft.client.gui.inventory.GuiContainer {
+        public GuiEmpty() { super(new Empty()); }
+        @Override protected void drawGuiContainerBackgroundLayer(float partialTicks, int mouseX, int mouseY) {}
+    }
+
     public static class BoxHandler implements net.minecraftforge.fml.common.network.IGuiHandler {
         @Override public Object getServerGuiElement(int id, net.minecraft.entity.player.EntityPlayer p, World w, int x, int y, int z) {
-            return id == GUI_BOX ? new Box(p.inventory) : null;
+            return id == GUI_BOX ? new Box(p.inventory) : id == GUI_EMPTY ? new Empty() : null;
         }
         @Override public Object getClientGuiElement(int id, net.minecraft.entity.player.EntityPlayer p, World w, int x, int y, int z) {
-            return id == GUI_BOX ? new GuiBox(p.inventory) : null;
+            return id == GUI_BOX ? new GuiBox(p.inventory) : id == GUI_EMPTY ? new GuiEmpty() : null;
         }
     }
 
@@ -131,12 +147,14 @@ public class ScreenTest {
     public void serverStarting(net.minecraftforge.fml.common.event.FMLServerStartingEvent e) {
         e.registerServerCommand(new net.minecraft.command.CommandBase() {
             @Override public String getName() { return "screentestgui"; }
-            @Override public String getUsage(net.minecraft.command.ICommandSender s) { return "/screentestgui"; }
+            @Override public String getUsage(net.minecraft.command.ICommandSender s) { return "/screentestgui [empty]"; }
             @Override public int getRequiredPermissionLevel() { return 0; }
             @Override public void execute(net.minecraft.server.MinecraftServer server, net.minecraft.command.ICommandSender sender,
                                           String[] args) throws net.minecraft.command.CommandException {
                 net.minecraft.entity.player.EntityPlayerMP p = getCommandSenderAsPlayer(sender);
-                p.openGui(ScreenTest.instance, GUI_BOX, p.world, (int) p.posX, (int) p.posY, (int) p.posZ);
+                boolean empty = args.length > 0 && args[0].equals("empty");
+                p.openGui(ScreenTest.instance, empty ? GUI_EMPTY : GUI_BOX, p.world, (int) p.posX, (int) p.posY, (int) p.posZ);
+                if (empty) log("server.empty " + (p.openContainer instanceof Empty) + " " + (p.openContainer.windowId > 0));
             }
         });
     }

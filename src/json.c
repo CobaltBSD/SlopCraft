@@ -570,7 +570,7 @@ static int gr_do_peek(GR *g) {
     switch (c) {
     case ']':
         if (ps == GS_EMPTY_ARRAY) return g->peeked = GP_END_ARRAY;
-        /* fall through: ",]" */
+        /* fall through - ",]" */
     case ';': case ',':
         if (ps == GS_EMPTY_ARRAY || ps == GS_NONEMPTY_ARRAY) {   /* lenient: an empty element is null */
             gr_check_lenient(g);

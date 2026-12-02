@@ -4896,6 +4896,83 @@ path can share: folding the matrices into the vertices is UltraFPS's batched mod
 nothing in view the \texttt{ents} stretch is the frame's \gl{glFlush} and the validation after it, about 0.1\,ms that
 belong to the flush wherever it stands.
 
+\section{The opaque ranges standing still, and the engine's newer features unused}
+\label{sec:perf-runcache}
+
+A sweep after four engine features for mods had landed --- the view past 32 chunks, the horizon, bodies and portals
+--- asking two things of the benchmark scene with no mod installed (\S\ref{sec:benchmark}, render distance~16,
+standing still, off-screen, \texttt{SC\_FRAMELOG=1 SC\_TICKLOG=1 SC\_GPUTIME=cpu}): do those features cost anything
+unused, and what is left of the frame and of the tick.
+
+\paragraph{The features, unused.} Every per-frame and per-tick path they touch was read. All but two are a pointer
+or a flag test: the portals' hooks in \src{entity.c}, \src{entity\_net.c}, \src{server\_play.c}, \src{server\_net.c}
+and the frame (\texttt{g\_portal\_*\_hook}, NULL until a portal set exists), a body's \texttt{solid\_boxes} and
+\texttt{dismount\_at} (a table entry no vanilla type has, behind the list's own \texttt{nsolid} test) and its
+\texttt{ETF\_BODY} flag in the tracker, the far ring's \texttt{g\_far\_on} in \src{render\_chunks.c}, the server's
+release of chunks past the simulation distance (\texttt{view <= g\_view\_sim}: one compare a tick). The two that did
+work: \texttt{lod\_active}, asked once a pass to decide whether the far pass runs, took the horizon's settings lock
+and copied the settings to read one field of them --- it reads a word now, written under the lock --- and
+\texttt{chunks\_update} read the clock twice around a far walk that was not running. Neither is measurable in the
+frame rate; they are fixed because the rule is a flag test.
+
+\paragraph{Where the frame and the tick were.} The drawing thread's stretches, milliseconds a frame: \texttt{terrain}
+0.27 (the three opaque layers), \texttt{ents} 0.21, \texttt{swap} 0.18, \texttt{translucent} 0.11, \texttt{skydome}
+0.11, \texttt{pre} 0.11, \texttt{hand} 0.05, the block entities 0.04, \texttt{gui} 0.03 --- 1.3\,ms in all. The
+server's tick, 3.6\,ms for the thousand mobs the reference world holds: \texttt{entities} 2.5, \texttt{track} 0.54,
+\texttt{randomTicks} 0.20, \texttt{tiles} 0.16, \texttt{net} 0.09. A sampling profiler outside the process (it
+suspends a thread a few hundred times a second and reads where it is) split those further, with one trap worth
+writing down: a sampler that sleeps a millisecond between samples wakes on the timer's tick, and so does a thread
+that sleeps until its next tick --- the server's --- so the first hundred microseconds of every server tick were
+sampled over and over, and the function that happens to run there looked like an eighth of the tick. A random
+wait after each wake-up removes it. With that, half of \texttt{terrain} was the client's own: collecting, every
+frame, the vertex ranges of each listed section's visible face groups, a visit to every listed
+\texttt{Section} of each layer (745 sections in view here), spread over memory, to hand the driver the arrays it was
+handed the frame before.
+
+\paragraph{The ranges kept.} What an opaque layer submits is a function of the draw lists (the walk), of where each
+section's vertices are in its region's buffer, of the eye's position (the per-facing skip reads nothing else; the
+direction of the view enters only through the walk) and of the bridging mode. \src{render\_chunks.c} now keeps
+each opaque layer's ranges, per region, with the walk's number, a counter of every change to a section's place in
+a buffer (an upload, a release, a repack, a rebuilt section swapped in, a recolour) and the eye; the next frame
+draws from them when all of it is unchanged, through the same \texttt{draw\_region\_runs} in the same order. A
+frame in which anything was uploaded while the ranges were collected keeps nothing. Moving or turning, the ranges
+are collected as before (and copied, a few kilobytes). It is not used with the per-vertex lightmap of the
+OpenGL~1.1 path, in a portal's view or under \texttt{SC\_CULLCHECK}; \texttt{SC\_GLOFF=runcache} (or
+\texttt{glpath runcache 0}) turns it off.
+
+Two builds, three pairs of runs with the order alternated, each figure the median of a run's settled seconds:
+
+\begin{longtable}{@{}lrr@{}}
+\toprule
+ & \textbf{before} & \textbf{after} \\
+\midrule
+\endhead
+\texttt{terrain}, CPU a frame & 0.263 / 0.268 / 0.268\,ms & 0.133 / 0.135 / 0.139\,ms \\
+the drawing thread's CPU a frame & 1.32 / 1.35 / 1.36\,ms & 1.19 / 1.15 / 1.12\,ms \\
+frame rate, 90th percentile of the seconds & 935 / 907 / 926\,fps & 1053 / 1051 / 1089\,fps \\
+\texttt{track}, a server tick & 0.54 / 0.54 / 0.53\,ms & 0.44 / 0.43 / 0.49\,ms \\
+\bottomrule
+\end{longtable}
+
+\noindent The last row is a second change: \texttt{send\_metadata}'s look for changed attributes
+(\java{AttributeMap.getDirtyInstances}, compared by what would be written for each) allocated and freed a buffer
+per watched attribute per entity per look, and sorted modifier lists of none or one; it writes into one kept
+buffer now. The same bytes are hashed, so the same packets go out.
+
+\paragraph{The picture.} One process per scene, the game frozen (\texttt{freeze 1}), a shot with the ranges kept, one
+with \texttt{glpath runcache 0}, one with them kept again: the benchmark camera; the same after two
+\texttt{/fill}s in view (a rebuilt section must show, and does); after travelling and stopping; after a turn of
+135 degrees once the new view had settled. All four: 0 pixels differ in any pair.
+
+\paragraph{Left.} In the frame, what remains is the driver's: the terrain's and the entities' draws and the swap. In
+the tick, \texttt{entities} is the mobs' movement (gathering block collision boxes is about a quarter of the
+tick's samples) and their AI; \texttt{track} still builds every entity's metadata to compare it, which is what
+having no watcher to mark dirty costs (Chapter~\ref{ch:differences}); and \texttt{tiles} is mostly the pass over every
+loaded chunk asking whether its block entity list changed. That last one, and the block entity renderer's walk
+over every chunk of the view each frame (0.03\,ms here, more with many block entities in view), would both go
+with one counter of list changes per world; they were left because every writer of a list would have to be shown
+to bump it.
+
 \section{Things that were tried and did not pay}
 \label{sec:negative}
 

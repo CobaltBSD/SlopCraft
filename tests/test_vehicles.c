@@ -290,11 +290,14 @@ static void test_collisions(void) {
 
     /* a pig in the road */
     Entity *pig = world_spawn_mob_at(g_w, "minecraft:pig", -40.5, g, 60.5);
+    int pig_id = pig ? pig->id : -1;
     id = spawn("car", -40.5, g + 0.3, 0.5, 0);
     tick(10);
     cmd("vehicles drive %d 1 0 0 300", id);
     tick(300);
-    CHECK(pig && (pig->isDead || pig->health < 10.0f || fabs(pig->posX + 40.5) > 0.6 || pig->posZ > 64),
+    /* looked up again, not kept: a pig the car killed has left the world by now and its Entity is freed */
+    pig = pig_id >= 0 ? world_entity_by_id(g_w, pig_id) : NULL;
+    CHECK(pig_id >= 0 && (!pig || pig->isDead || pig->health < 10.0f || fabs(pig->posX + 40.5) > 0.6 || pig->posZ > 64),
           "the pig was pushed or hurt (health %.1f at %.1f %.1f)", pig ? pig->health : 0, pig ? pig->posX : 0, pig ? pig->posZ : 0);
     cmd("vehicles clear");
     tick(1);

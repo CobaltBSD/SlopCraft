@@ -194,6 +194,7 @@ static int chest_blocked(World *w, int x, int y, int z) {
     Entity *list[4];
     return world_entities_in_aabb(w, NULL, aabb(x, y + 1, z, x + 1.0, y + 2.0, z + 1.0), sitting_ocelot, NULL, list, 4) > 0;
 }
+int chest_is_blocked(World *w, int x, int y, int z) { return chest_blocked(w, x, y, z); }
 
 /* getContainer(..., false) != null */
 static int chest_container_available(const Block *b, World *w, int x, int y, int z) {

@@ -304,6 +304,7 @@ void block_set_hardness(Block *b, float h);
 
 /* the block families' entry points the rest of the engine calls */
 void  furnace_set_lit(World *w, int x, int y, int z, int lit);   /* BlockFurnace.setState (blocks_containers.c) */
+int   chest_is_blocked(World *w, int x, int y, int z);           /* BlockChest.isBlocked: a solid block or a sitting cat above */
 void  jukebox_insert_record(World *w, int x, int y, int z, BState s, const ItemStack *record);   /* BlockJukebox.insertRecord */
 void  cauldron_fill_with_rain(World *w, int x, int y, int z);   /* BlockCauldron.fillWithRain */
 /* BlockBed.getSafeExitLocation: 1 and the position, or 0 */

@@ -870,8 +870,8 @@ static jint JNICALL n_open_window(JNIEnv *env, jclass c, jint dim, jint player, 
     jsize n = layout ? (*env)->GetArrayLength(env, layout) : 0;
     int lay[MAX_SLOTS];
     (void)c;
-    if (!sp || n <= 0 || n > MAX_SLOTS) return -1;
-    (*env)->GetIntArrayRegion(env, layout, 0, n, buf);
+    if (!sp || n > MAX_SLOTS) return -1;    /* (no slots at all is a Container like any other to FML's openGui) */
+    if (n > 0) (*env)->GetIntArrayRegion(env, layout, 0, n, buf);
     for (jsize i = 0; i < n; i++) lay[i] = buf[i];
     return sv_window_open_forge(sp, handle, jcopy(env, mod, m, sizeof m), gui, x, y, z, lay, (int)n);
 }

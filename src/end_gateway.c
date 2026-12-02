@@ -131,7 +131,7 @@ static int gateway_find_exit_portal(World *w, int x, int y, int z, int *ox, int 
         vz += nz * 16.0;
     }
     int cx = floor_i(vx / 16.0), cz = floor_i(vz / 16.0);
-    int px, py, pz;
+    int px = 0, py = 0, pz = 0;
     if (!find_spawnpoint_in_chunk(w, cx, cz, &px, &py, &pz)) {
         px = floor_i(vx + 0.5);
         py = 75;

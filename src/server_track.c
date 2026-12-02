@@ -808,7 +808,7 @@ static void write_property(Buf *body, const Attr *at, const char *name) {
     for (int k = 0; k < at->mod_count; k++) mods[k] = &at->mods[k];
     prop_mod_cap = 16;
     while (at->mod_count > prop_mod_cap * 3 / 4) prop_mod_cap *= 2;
-    qsort(mods, (size_t)at->mod_count, sizeof mods[0], prop_mod_cmp);
+    if (at->mod_count > 1) qsort(mods, (size_t)at->mod_count, sizeof mods[0], prop_mod_cmp);
     pw_varint(body, at->mod_count);
     for (int k = 0; k < at->mod_count; k++) {
         pw_i64(body, mods[k]->uuid_most);
@@ -1006,6 +1006,7 @@ static void update_player_entities(SvTracker *t, SvTrackEntry *en) {
  * rather than allocated and freed some fifteen times an entity a tick. When the set changed it is swapped with the
  * entry's, whose buffers come here for the next build. sv_track_free gives them back. */
 static MetaSet g_meta_scratch;
+static Buf g_attr_scratch;   /* send_metadata's attribute signatures (the tracker's thread) */
 
 static void send_metadata(SvTrackEntry *en) {
     Entity *e = en->e;
@@ -1043,10 +1044,10 @@ static void send_metadata(SvTrackEntry *en) {
             int a = WATCHED_ATTRS[i];
             uint64_t sig = 1469598103934665603ULL;
             if (e->lv->attr[a].registered) {
-                Buf one = {0};
-                write_property(&one, &e->lv->attr[a], "");
-                for (size_t k = 0; k < one.len; k++) sig = (sig ^ one.data[k]) * 1099511628211ULL;
-                buf_free(&one);
+                Buf *one = &g_attr_scratch;   /* written, hashed and written over: no allocation per attribute */
+                one->len = 0;
+                write_property(one, &e->lv->attr[a], "");
+                for (size_t k = 0; k < one->len; k++) sig = (sig ^ one->data[k]) * 1099511628211ULL;
             }
             if (!en->attr_known || sig != en->attr_sig[a]) dirty_attrs[nd++] = a;
             en->attr_sig[a] = sig;
@@ -1357,6 +1358,7 @@ void sv_track_init(World *w) {
 
 void sv_track_free(World *w) {
     meta_clear(&g_meta_scratch);   /* send_metadata's buffers (made again when a set is next built) */
+    buf_free(&g_attr_scratch);
     for (int i = 0; i < SV_MAX_TRACKERS; i++) {
         SvTracker *t = g_trackers[i];
         if (!t || t->w != w) continue;

@@ -1578,73 +1578,6 @@ static void cart_hopper_insert(Entity *e, ItemStack *src) {
     }
 }
 
-/* TileEntityHopper.getSourceInventory: the block inventory above the hopper. The slots a hopper below may pull are
- * ISidedInventory.getSlotsForFace(DOWN) filtered by canExtractItem. Double chests are handled; the shared block
- * inventory machinery itself lives in tile_tick.c (see the note at the bottom of this section). */
-static int hopper_source_slots(World *w, int x, int y, int z, int pos[2][3], int *ntile, int *per, int *allowed, int *nallowed) {
-    int id = BS_ID(world_get_state(w, x, y, z));
-    *ntile = 1; pos[0][0] = x; pos[0][1] = y; pos[0][2] = z;
-    if (id == ID_CHEST || id == ID_TRAPPED_CHEST) {
-        *per = 27;
-        static const int DIRS[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
-        for (int i = 0; i < 4; i++)
-            if (BS_ID(world_get_state(w, x + DIRS[i][0], y, z + DIRS[i][1])) == id) {
-                pos[1][0] = x + DIRS[i][0]; pos[1][1] = y; pos[1][2] = z + DIRS[i][1];
-                *ntile = 2;
-                break;
-            }
-    } else if (id == ID_HOPPER) {
-        *per = 5;
-    } else if (id == 23 || id == 158) {       /* dispenser / dropper */
-        *per = 9;
-    } else if (id >= ID_WHITE_SHULKER_BOX && id <= ID_BLACK_SHULKER_BOX) {
-        *per = 27;
-    } else if (id == ID_FURNACE || id == ID_LIT_FURNACE) {
-        *per = 3; allowed[0] = 2; allowed[1] = 1; *nallowed = 2;
-        return 1;
-    } else if (id == 117) {                   /* brewing stand */
-        *per = 5; allowed[0] = 0; allowed[1] = 1; allowed[2] = 2; allowed[3] = 3; *nallowed = 4;
-        return 1;
-    } else {
-        return 0;
-    }
-    *nallowed = *per * *ntile;
-    for (int i = 0; i < *nallowed; i++) allowed[i] = i;
-    return 1;
-}
-
-/* IInventory.canExtractItem for the sided inventories above (face DOWN) */
-static int hopper_can_extract(int block_id, int slot, const ItemStack *s) {
-    if (block_id == ID_FURNACE || block_id == ID_LIT_FURNACE) return slot != 1 || s->id == 325;   /* empty bucket */
-    if (block_id == 117) return slot != 3 || s->id == 374;                                        /* glass bottle */
-    if (block_id >= ID_WHITE_SHULKER_BOX && block_id <= ID_BLACK_SHULKER_BOX)
-        return !(s->id >= ID_WHITE_SHULKER_BOX && s->id <= ID_BLACK_SHULKER_BOX);
-    return 1;
-}
-
-static void hopper_tile_items_load(const Nbt *t, ItemStack *out, int per) {
-    const Nbt *items = t ? nbt_get(t, "Items") : NULL;
-    for (int i = 0; items && i < items->count; i++) {
-        int slot = (int)(nbt_int(items->children[i], "Slot", 0) & 0xFF);
-        if (slot >= 0 && slot < per) out[slot] = stack_from_nbt(items->children[i]);
-    }
-}
-static void hopper_tile_items_save(Nbt *t, const ItemStack *in, int per) {
-    Nbt *l = nbt_list("Items", TAG_COMPOUND);
-    for (int i = 0; i < per; i++) {
-        if (stack_empty(&in[i])) continue;
-        Nbt *c = stack_to_nbt(&in[i], NULL);
-        Nbt *o = nbt_new(TAG_COMPOUND, NULL);
-        Nbt *slot = nbt_new(TAG_BYTE, "Slot");
-        slot->v.i = i;
-        nbt_add(o, slot);
-        for (int k = 0; k < c->count; k++) nbt_add(o, nbt_clone(c->children[k]));
-        nbt_free(c);
-        nbt_add(l, o);
-    }
-    nbt_add(t, l);
-}
-
 /* VanillaInventoryCodeHooks.extractHook(IHopper), which TileEntityHopper.pullItems asks first: a tile entity above
  * with an item handler on its DOWN side (a Forge machine's IItemHandler, a Lua mod's tile entity with items) gives
  * the first item one of the cart's five slots has room for. -1 when there is no such handler (vanilla's code runs). */
@@ -1677,37 +1610,11 @@ static int cart_hopper_pull_mod(Entity *e, World *w, int x, int y, int z) {
 static int cart_hopper_pull(Entity *e) {
     World *w = e->world;
     int x = floor_i(e->posX), y = floor_i(e->posY + 0.5) + 1, z = floor_i(e->posZ);
-    if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return 0;
-    int modded = cart_hopper_pull_mod(e, w, x, y, z);
-    if (modded >= 0) return modded;
-    int block_id = BS_ID(world_get_state(w, x, y, z));
-    int pos[2][3] = {{0, 0, 0}, {0, 0, 0}}, ntile = 0, per = 0, allowed[54], nallowed = 0;
-    if (!hopper_source_slots(w, x, y, z, pos, &ntile, &per, allowed, &nallowed)) return 0;
-    for (int k = 0; k < ntile; k++) {
-        Nbt *t = tile_get(w, pos[k][0], pos[k][1], pos[k][2]);
-        if (!t) continue;
-        ItemStack slots[54] = {{0}};
-        hopper_tile_items_load(t, slots, per);
-        int moved = 0;
-        for (int a = 0; a < nallowed && !moved; a++) {
-            int s = allowed[a];
-            /* double chest: slots of the second tile are indices per..2*per-1 in vanilla's concatenated inventory */
-            int local = ntile == 2 ? (s >= per ? s - per : s) : s;
-            if (ntile == 2 && ((k == 0) != (s < per))) continue;
-            if (local < 0 || local >= per || stack_empty(&slots[local])) continue;
-            if (!hopper_can_extract(block_id, local, &slots[local])) continue;
-            ItemStack one = stack_copy(&slots[local]);
-            one.count = 1;
-            cart_hopper_insert(e, &one);
-            if (!stack_empty(&one)) { stack_free(&one); continue; }   /* cart full: nothing moved */
-            if (--slots[local].count <= 0) { stack_free(&slots[local]); memset(&slots[local], 0, sizeof slots[local]); }
-            moved = 1;
-        }
-        if (moved) hopper_tile_items_save(t, slots, per);
-        for (int i = 0; i < per; i++) stack_free(&slots[i]);
-        if (moved) return 1;
+    if (y >= 0 && y < 256 && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
+        int modded = cart_hopper_pull_mod(e, w, x, y, z);
+        if (modded >= 0) return modded;
     }
-    return 0;
+    return tile_hopper_cart_pull(e);   /* vanilla's pullItems: the block inventories' own code (tile_tick.c) */
 }
 
 /* EntityMinecartHopper.onUpdate + captureDroppedItems. lastPosition is BlockPos.ORIGIN in 1.12.2 and never updated,

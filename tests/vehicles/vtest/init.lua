@@ -102,6 +102,10 @@ local PROBE = sc.bodies.register {
     end,
 }
 assert(PROBE == "vtest:probe", "register answers the type's name")
+-- the same name again is refused, and the message names it (it is made before the refused type is freed)
+ok, err = pcall(sc.bodies.register, {name = "probe"})
+assert(not ok and tostring(err):find("a body called vtest:probe is already registered", 1, true),
+       "a second body of one name is refused: " .. tostring(err))
 local found = false
 for _, n in ipairs(sc.bodies.types()) do if n == PROBE then found = true end end
 assert(found, "sc.bodies.types lists it")

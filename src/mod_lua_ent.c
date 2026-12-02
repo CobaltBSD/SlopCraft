@@ -83,7 +83,7 @@ static ItemStack arg_stack_t(lua_State *ls, int idx) {
         char name[160];
         const char *spec = luaL_checkstring(ls, idx), *at = strchr(spec, '@');
         size_t n = at ? (size_t)(at - spec) : strlen(spec);
-        if (n >= sizeof name) luaL_error(ls, "item name too long");
+        if (n >= sizeof name) { luaL_error(ls, "item name too long"); return stack_make(0, 0, 0); }
         memcpy(name, spec, n);
         name[n] = 0;
         it = item_by_name(name);

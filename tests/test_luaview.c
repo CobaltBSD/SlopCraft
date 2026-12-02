@@ -127,15 +127,41 @@ static void test_sampler(void) {
     CHECK(g_lod_sampler_hook == NULL, "sc.lod.sampler(nil) takes it away");
 }
 
+/* ------------------------------------------------------------------ the frame's question
+ * lod_active is asked every frame, mod or no mod: it reads one word that lod_configure keeps beside the settings */
+static void test_switch(void) {
+    LodSettings was, s;
+    lod_get_settings(&was);
+    s = was;
+    s.enabled = 0;
+    lod_configure(&s);
+    CHECK(lod_active() == 0, "no horizon switched on: the frame's test says no");
+    s.enabled = 1;
+    lod_configure(&s);
+    CHECK(lod_active() == 1, "switched on: the frame's test follows the settings");
+    s.enabled = 0;
+    lod_configure(&s);
+    CHECK(lod_active() == 0, "and off again");
+    lod_configure(&was);
+}
+
 /* ------------------------------------------------------------------ the mesher */
 static void test_mesher(void) {
     enum { N = 8 };                     /* cells of 16 blocks: 8 x 8 a tile */
     uint8_t h[N * N];
     uint32_t rgb[N * N];
-    int border[4 * N];
+    int border[4 * 128];
     for (int i = 0; i < N * N; i++) { h[i] = 70; rgb[i] = 0x7FB238; }
     for (int i = 0; i < 4 * N; i++) border[i] = -1;
     uint32_t h1 = 0, h2 = 0;
+    /* the tiles round it unknown: a skirt along each edge, as deep as a cell is wide, so no top floats over a gap */
+    int v0 = lod_debug_mesh(16, h, rgb, border, &h1);
+    CHECK(v0 == (N * N + 4 * N) * 6, "a flat tile among unknown ones: its tops and an edge of skirts: %d vertices", v0);
+    float sk[6];
+    int skirt_low = 0;
+    for (int i = 0; i < v0; i++) { lod_debug_vertex(i, sk); skirt_low += sk[1] == 54.0f; }
+    CHECK(skirt_low == 4 * N * 3, "the skirts reach 16 blocks down: %d corners at 54", skirt_low);
+    for (int i = 0; i < 4 * N; i++) border[i] = 70;       /* the tiles round it as high: no walls at all */
     int v1 = lod_debug_mesh(16, h, rgb, border, &h1);
     CHECK(v1 == N * N * 6, "a flat tile is its tops alone: %d vertices", v1);
     /* one cell raised by 10: four walls round it, north/south shaded 0.8 and east/west 0.6 */
@@ -166,21 +192,55 @@ static void test_mesher(void) {
     uint32_t h4 = 0;
     int v4 = lod_debug_mesh(16, h, rgb, border, &h4);
     CHECK(v4 == v2 + N * 6, "walls down to a lower tile across the edge, none up to a higher: %d", v4);
-    /* unknown cells are not drawn */
-    for (int i = 0; i < 4 * N; i++) border[i] = -1;
+    /* an unknown cell is not drawn, and its two neighbours skirt down beside it */
+    for (int i = 0; i < 4 * N; i++) border[i] = 70;
     h[0] = 255;
     int v5 = lod_debug_mesh(16, h, rgb, border, NULL);
-    CHECK(v5 == v2 - 6, "an unknown cell has no top and no walls: %d", v5);
+    CHECK(v5 == v2 + 6, "an unknown cell: no top of its own, a skirt from each of its two neighbours: %d", v5);
     /* finer cells: 2 blocks, 64 x 64 a tile */
     uint8_t *hf = xmalloc(64 * 64);
     uint32_t *cf = xmalloc(sizeof(uint32_t) * 64 * 64);
     for (int i = 0; i < 64 * 64; i++) { hf[i] = (uint8_t)(64 + (i % 64) / 8); cf[i] = 0x808080; }
-    int bf[4 * 64];
+    int bf[4 * 128];
     for (int i = 0; i < 4 * 64; i++) bf[i] = -1;
     int vf = lod_debug_mesh(2, hf, cf, bf, NULL);
-    CHECK(vf == (64 * 64 + 7 * 64) * 6, "2-block cells, terraced in x: %d vertices", vf);
+    CHECK(vf == (64 * 64 + 7 * 64 + 4 * 64) * 6, "2-block cells, terraced in x, skirted: %d vertices", vf);
+    /* 1-block cells: 128 x 128 a tile, next to the loaded terrain */
+    uint8_t *h1b = xmalloc(128 * 128);
+    uint32_t *c1b = xmalloc(sizeof(uint32_t) * 128 * 128);
+    for (int i = 0; i < 128 * 128; i++) { h1b[i] = 64; c1b[i] = 0x808080; }
+    for (int i = 0; i < 4 * 128; i++) bf[i] = 64;
+    int v1b = lod_debug_mesh(1, h1b, c1b, bf, NULL);
+    CHECK(v1b == 128 * 128 * 6, "1-block cells: one top each: %d vertices", v1b);
+    free(h1b);
+    free(c1b);
     free(hf);
     free(cf);
+}
+
+/* ------------------------------------------------------------------ a cell from its columns
+ * What the user saw: on a plain, a horizon cell 16 blocks wide as high as the one tall column in it - a grey tower
+ * reaching past the top of the screen. A cell is now as high as its columns but for the highest sixteenth, coloured
+ * by what is at that height, and water when half of it is. */
+static void test_reduce(void) {
+    uint16_t hs[256];
+    uint32_t cs[256];
+    uint8_t ws[256];
+    uint16_t h = 0;
+    for (int i = 0; i < 256; i++) { hs[i] = 70; cs[i] = 0x7FB238; ws[i] = 0; }
+    hs[37] = 200; cs[37] = 0x7D7D7D;                     /* one pillar of stone */
+    uint32_t c = lod_debug_reduce(16, hs, cs, ws, &h);
+    CHECK(h == 70 && c == 0x7FB238, "one tall column does not raise a 16-block cell: %d %06x", h, (unsigned)c);
+    for (int i = 0; i < 40; i++) { hs[i * 6] = 76; cs[i * 6] = 0x3F6B2A; }   /* a wood: 40 canopy columns */
+    c = lod_debug_reduce(16, hs, cs, ws, &h);
+    CHECK(h == 76 && c == 0x3F6B2A, "a canopy over a sixteenth of the cell is its height and its colour: %d %06x", h, (unsigned)c);
+    for (int i = 0; i < 256; i++) { hs[i] = i < 160 ? 63 : 70; cs[i] = i < 160 ? 0x3F76E4 : 0x7FB238; ws[i] = i < 160; }
+    c = lod_debug_reduce(16, hs, cs, ws, &h);
+    CHECK(h == 63 && c == 0x3F76E4, "a lake over half the cell keeps its level and its colour: %d %06x", h, (unsigned)c);
+    uint16_t one = 91;
+    uint32_t onec = 0x123456;
+    c = lod_debug_reduce(1, &one, &onec, NULL, &h);
+    CHECK(h == 91 && c == 0x123456, "a 1-block cell is its column: %d %06x", h, (unsigned)c);
 }
 
 /* ------------------------------------------------------------------ the seam's colours */
@@ -255,6 +315,8 @@ int main(int argc, char **argv) {
         test_sampler();
     }
     test_mesher();
+    test_switch();
+    test_reduce();
     test_colours();
     test_generator_heights();
 

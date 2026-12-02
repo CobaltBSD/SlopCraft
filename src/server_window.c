@@ -1652,7 +1652,7 @@ void sv_window_creative(ServerPlayer *sp, int slot, ItemStack st) {
  * (EntityPlayerMP.getNextWindowId, then its own packet to the client) under the id it already has */
 static int open_forge(ServerPlayer *sp, const SvForgeWindowHooks *hooks, int handle, const char *mod, int gui_id,
                       int x, int y, int z, const int *layout, int n, int window_id) {
-    if (!sp || !sp->p || n <= 0 || n > MAX_SLOTS) return -1;
+    if (!sp || !sp->p || n < 0 || n > MAX_SLOTS) return -1;   /* n 0: a Container with no slots, which FML opens too */
     SvWindow *w = window_open(sp, GUI_FORGE, "forge:gui", "");
     w->fh = hooks;
     if (window_id > 0) {

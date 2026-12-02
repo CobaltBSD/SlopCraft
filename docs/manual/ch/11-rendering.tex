@@ -1228,7 +1228,7 @@ the near path (section~\ref{sec:rend-regions}); the translucent layer goes regio
 
 \paragraph{Keeping it.} Columns of the far ring that no walk has reached for a while --- the camera turned away, or
 something now hides them --- are freed, meshes, region-buffer space and the column itself: after two seconds in the
-low memory profile, twenty in the balanced one. The high profile walks every direction (no cone) and keeps everything
+low memory profile, a minute in the balanced one (the horizon, when it is on, stands in for them meanwhile). The high profile walks every direction (no cone) and keeps everything
 while the machine has memory to spare (\rid{mesh_room}); short of it, it frees what no walk has reached for two seconds. A freed column is made
 and meshed again from its chunk, which the client still holds, when a walk reaches it again. The column table grows
 with the distance (4096 buckets at 32, 65\,536 at 128) so that a look-up stays a column or two long; the column drop
@@ -1271,8 +1271,8 @@ frame, mean / p50 / p99 (last 30\,s)          & 2.8 / 2.5 / 5.8\,ms & 15.4 / 13.
 \end{longtable}
 
 \noindent (The far ring with reduced detail, the farsight mod's default. At 64 and 128 the frames are the GPU's: 3.8 and
-4.2~million quads. The worst single frames while streaming, 0.1--0.6\,s, are the shared region buffer doubling on the
-GPU once it is past a gigabyte.) Without a mod nothing of this runs: the benchmark scene at render distance 12, the
+4.2~million quads. The worst single frames while streaming, 0.1--0.6\,s, were the shared region buffer doubling on the
+GPU once it was past a gigabyte; see \emph{The shared buffer past a gigabyte} below.) Without a mod nothing of this runs: the benchmark scene at render distance 12, the
 main tree's client against this one, interleaved, four rounds with the order alternated each round, 32 one-second
 windows each: 1.166 against 1.134\,ms a frame (render 0.958 against 0.933\,ms), the spread of either arm covering
 the other.
@@ -1284,17 +1284,43 @@ not in the resident figure. Streaming is the integrated server's pace: generatin
 70--130 chunks a second here, so a 128-chunk view takes ten minutes and more to fill in from a fresh world, nearest
 first; the server's tick is behind while it does (the generation budget is vanilla's 50\,ms a tick).
 
+\paragraph{The shared buffer past a gigabyte.} The region buffers' shared buffer (\emph{onebuffer},
+section~\ref{sec:rend-regions}) grows on the GPU when no free range fits. It doubled: at render distance 32 that ends
+near half a gigabyte, but past it, a mod's, it went from 1 to 2~GB --- a size a driver may refuse, and nothing
+looked: a refused \gl{glBufferData} left the new buffer without storage while the terrain's ranges were copied into
+it and drawn from it, every block of the world gone at once. That is the likeliest cause of the ``all blocks
+invisible'' a player reported at render distances 64 and 128 on a Mesa driver (the Windows driver these figures were
+taken on gave 2~GB, so it was not seen here). Past 512\,MB the buffer now grows by half, and each growth asks
+\gl{glGetError} for \texttt{GL\_OUT\_OF\_MEMORY}: a refusal keeps the old buffer and every range in it, says so once in
+the log, and the section that asked is left undrawn until it is built again (no larger growth is tried after that).
+A repack that cannot get its new range leaves its region as it was, and the far sweep then frees what no walk reached
+for two seconds, whatever the memory profile, so that ranges come back to the near terrain. A refusal simulated at
+64\,MB, less than the near square alone needs at render distance 64, shows the limit of this: the far terrain and
+the water stay, but much of the near ground is missing --- sections meshed after the refusal find no room. What the
+patch removes is the loss of every block at once; a driver that refuses at a gigabyte or two leaves far more room.
+
 \subsection{The horizon}
 
 \paragraph{What it is.} \src{render\_lod.c} divides the world into tiles of 128 blocks (8 by 8 chunks). A tile is a
-grid of cells 2, 4, 8, 16 or 32 blocks wide, by its distance from the camera: cells of $2^k$ blocks out to $128 \cdot
-\textit{detail} \cdot 2^{k-1}$ blocks, with 32 blocks of hysteresis at each ring's edge. A cell is one height --- the
-highest top block among its columns --- and one colour, their average, and it is meshed as a block: a top face, and a
-wall down to each neighbour that is lower (across a tile's edge from that tile's cells), shaded as vanilla shades a
-block's faces --- top 1.0, north and south 0.8, east and west 0.6. The vertices are grouped by chunk, so the draw can
-leave out with one range each the chunks the chunk renderer draws (\rid{chunks_column_covered}: it has the column and
-the topmost section with blocks in it is built); tiles every chunk of which is well inside the render distance are not
-made at all. The faces are pairs of triangles of 16-byte vertices (three floats and a colour), every tile's in one
+grid of cells 1, 2, 4, 8, 16 or 32 blocks wide, by how far the tile is past the edge of the square of loaded chunks:
+cells of $2^k$ blocks out to $48 \cdot \textit{detail} \cdot 2^k$ blocks past it, with 24 blocks of hysteresis at each
+ring's edge --- so the horizon begins at the terrain's own resolution, one block, right where the terrain ends, and
+coarsens away from it (past render distance 32 it begins at 2 blocks: a ring of 1-block cells round a square that
+large would be thousands of tiles). A tile wholly inside the square stands in only for chunks not loaded yet, in
+8-block cells. A cell of one column is that column. A larger one is: water at the water's own level when at least
+half its columns are water, so that a lake or a river keeps its surface instead of vanishing under the cell's highest
+bank; otherwise a block as high as its columns but for the highest sixteenth (the 15/16 quantile), so that a single
+column far above the rest --- a pole, a lone tree on a plain, a stray block --- does not raise the whole cell into a
+tower, while a ridge, a mountain or a forest's canopy covers more than that and keeps its height; coloured by the
+columns whose tops are within 3 blocks of that height, so a wood is its leaves' colour and a meadow its grass's, with
+no average of the two that neither has. It is meshed as a block: a top face, and a wall down to each neighbour that is
+lower (across a tile's edge from that tile's cells), or a skirt as deep as the cell is wide where the neighbour is not
+known, so that no top floats over a gap; shaded as vanilla shades a block's faces --- top 1.0, north and south 0.8,
+east and west 0.6. The vertices are grouped by chunk, so the draw can leave out with one range each the chunks that are
+the chunk renderer's (\rid{chunks_column_covered}): inside the square the per-frame walk covers, every loaded chunk,
+built or not --- a section the walk has not built is one it cannot see, and the horizon's coarser cell, drawn there in
+its stead, showed through and over the terrain --- and past it, in the far ring, a chunk whose topmost section with
+blocks is built, so that the horizon fills what the far walk freed until it is meshed again. The faces are pairs of triangles of 16-byte vertices (three floats and a colour), every tile's in one
 shared buffer with positions from one origin, so that the whole horizon is one bind, one set of pointers and one
 multi-draw (without \gl{glCopyBufferSubData} a tile has a buffer of its own); drawn with no texture, through the
 lightmap texture on unit~1 at full sky light and no block light: the lightmap is the one the terrain is drawn
@@ -1330,7 +1356,17 @@ milliseconds of the client's thread a frame; a tile whose ring changes is sample
 while the old mesh is drawn; one near the loaded square whose chunks have reached the client since it was sampled is
 sampled again; tiles past the distance are freed, and \texttt{sc.lod.disable} frees everything.
 
-\paragraph{Measured.} The same machine and scene at render distance 12:
+\paragraph{The artifacts it had.} A player's screenshot showed, on a plain, a grey column as wide as a 16-block cell
+rising from the ground past the top of the screen, with a light top face part way up, and small light quads floating
+near the ground. Both came from the cells: a cell was as high as the highest of its columns, so one tall column made
+a tower of the whole cell, coloured by the average of everything in it; and cells were drawn over loaded chunks
+whose sections the terrain had not built because it could not see them, where a cell up to a block higher than the
+ground it stood for showed over it and through the leaves. \texttt{tests/test\_luaview.c} checks the reduction
+(a pillar, a canopy, a lake, a 1-block cell) and the skirts; \texttt{tests/test\_render\_chunks.c} the coverage rule.
+
+\paragraph{Measured.} The same machine and scene at render distance 12 (before this section's changes, the first
+three columns; with them, render distance 12 and 2048 blocks: 900 tiles, 64.2\,MB on the GPU, 0.72\,ms a tile on a
+worker for the 1-block tiles, 0.3\,ms a frame drawing):
 
 \begin{longtable}{@{}lrrr@{}}
 \toprule

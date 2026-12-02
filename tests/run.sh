@@ -398,6 +398,11 @@ screentest_run() {
 	# client, so GuiOpenEvent sees the mod's screen - once, not again for the engine's container screen under it
 	n=$(grep -c '^open GuiBox$' "$out")
 	[ "$n" = 1 ] || { echo "FAIL screentest: GuiOpenEvent for the OpenGui screen GuiBox seen $n times, not once"; f=1; }
+	# and a Container with no slots at all (/screentestgui empty), which FML opens like any other: the server's
+	# window, then the client's screen (Escape then closes it: a fifth pause menu would be counted above)
+	want '^server.empty true true$' "a Container with no slots opened by EntityPlayer.openGui (the player's openContainer, with a window id)"
+	n=$(grep -c '^open GuiEmpty$' "$out")
+	[ "$n" = 1 ] || { echo "FAIL screentest: GuiOpenEvent for the slotless OpenGui screen GuiEmpty seen $n times, not once"; f=1; }
 	want '^beacon.init 2 -1 -2$' "GuiBeacon's InitGuiEvent.Post: confirm (-1) and cancel (-2)"
 	want '^beacon.draw 9 -1 -2 100 101 102 103 104 105 70$' "GuiBeacon's power buttons in the list InitGuiEvent handed over (no primary yet: no level II one)"
 	want '^beacon.pre 70 9$' "ActionPerformedEvent.Pre for the mod's button on the beacon"
@@ -580,7 +585,9 @@ vehicles_drive() {
 	awk -v v="$(st car 3 speed)" 'BEGIN { exit !(v < 3) }' ||
 		{ echo "FAIL vehicles: three seconds of S left the sedan at $(st car 3 speed) m/s"; f=1; }
 	[ "$(st car 4 riders)" = 0 ] || { echo "FAIL vehicles: sneaking did not get the player out of the sedan"; f=1; }
-	[ "$(st plane 1 riders)" = 1 ] && [ "$(st plane 1 wheels)" = 3 ] ||
+	# (on its main wheels at least: where the frames are slow - ASAN=1 - the script's lines come later, the run is a
+	# second longer and the nose wheel is already light at 34 m/s)
+	[ "$(st plane 1 riders)" = 1 ] && [ "$(st plane 1 wheels)" -ge 2 ] 2>/dev/null ||
 		{ echo "FAIL vehicles: the plane was not on its wheels with its pilot before the take-off run"; f=1; }
 	awk -v t="$(st plane 1 throttle)" -v v="$(st plane 1 speed)" 'BEGIN { exit !(t > 0.99 && v > 20) }' ||
 		{ echo "FAIL vehicles: R did not open the throttle (throttle $(st plane 1 throttle), $(st plane 1 speed) m/s)"; f=1; }

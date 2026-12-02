@@ -182,6 +182,29 @@ static void test_hoppers(World *w) {
     CHECK("hopper: into double chest fills the west (upper) half first", count_items(w, 30, 100, 8, 27, 263) == 2 && count_items(w, 31, 100, 8, 27, 263) == 0,
           "west %d east %d", count_items(w, 30, 100, 8, 27, 263), count_items(w, 31, 100, 8, 27, 263));
 
+    /* BlockChest.getContainer(world, pos, true): the half asked for may be covered, but a solid block on the OTHER
+     * half makes it answer null, so a hopper finds no inventory there (1.12.2's own behaviour) */
+    set_block(w, 33, 100, 4, 54, 2);
+    set_block(w, 34, 100, 4, 54, 2);
+    set_block(w, 33, 101, 4, 1, 0);         /* stone on the west half */
+    set_block(w, 34, 101, 4, 154, 0);       /* hopper on the east half, facing down */
+    h[0] = stack_make(263, 2, 0);
+    set_items(w, 34, 101, 4, h, 5);
+    tick(w, 20);
+    CHECK("hopper: a double chest whose other half is blocked takes nothing", count_items(w, 33, 100, 4, 27, 263) == 0 &&
+          count_items(w, 34, 100, 4, 27, 263) == 0 && count_items(w, 34, 101, 4, 5, 263) == 2,
+          "west %d east %d hopper %d", count_items(w, 33, 100, 4, 27, 263), count_items(w, 34, 100, 4, 27, 263), count_items(w, 34, 101, 4, 5, 263));
+    set_block(w, 33, 101, 4, 0, 0);
+    tick(w, 20);
+    CHECK("hopper: the block gone, the items go in", count_items(w, 33, 100, 4, 27, 263) == 2 && count_items(w, 34, 101, 4, 5, 263) == 0,
+          "west %d hopper %d", count_items(w, 33, 100, 4, 27, 263), count_items(w, 34, 101, 4, 5, 263));
+    set_block(w, 34, 101, 4, 1, 0);         /* stone on the half a hopper beside it feeds: that half is not asked */
+    set_block(w, 35, 100, 4, 154, 4);       /* hopper east of the chest, facing west into it */
+    h[0] = stack_make(264, 1, 0);
+    set_items(w, 35, 100, 4, h, 5);
+    tick(w, 10);
+    CHECK("hopper: a block on the half it feeds does not stop it", count_items(w, 33, 100, 4, 27, 264) == 1, "west %d", count_items(w, 33, 100, 4, 27, 264));
+
     /* furnace from the side: only fuel goes in (slot 1) */
     set_block(w, 25, 100, 11, 61, 2);
     set_block(w, 25, 100, 12, 154, 2);   /* facing north (z - 1) */
@@ -221,6 +244,65 @@ static void test_hoppers(World *w) {
     set_items(w, 38, 101, 8, h, 5);
     tick(w, 30);
     CHECK("hopper: powered (disabled) hopper does not transfer", count_items(w, 38, 100, 8, 27, 4) == 0, "chest %d", count_items(w, 38, 100, 8, 27, 4));
+}
+
+/* ------------------------------------------------------------------ a hopper minecart under block inventories
+ * EntityMinecartHopper.captureDroppedItems is TileEntityHopper.pullItems(this): the code a hopper tile runs, from the
+ * inventory a block above the cart */
+static void test_hopper_minecart(World *w) {
+    extern ItemStack *minecart_inventory(Entity *e, int *count);
+    clear_area(w, 20, 98, 16, 30, 104, 20);
+    /* under the EAST half of a double chest: InventoryLargeChest is the west half's slots, then the east half's */
+    set_block(w, 22, 101, 18, 54, 2);
+    set_block(w, 23, 101, 18, 54, 2);
+    set_block(w, 23, 99, 18, 1, 0);
+    ItemStack c[27] = {{0}};
+    c[5] = stack_make(264, 2, 0);
+    set_items(w, 22, 101, 18, c, 27);       /* west: two diamonds in slot 5 */
+    c[0] = stack_make(263, 2, 0);
+    set_items(w, 23, 101, 18, c, 27);       /* east: two coal in slot 0 */
+    Entity *cart = entity_summon(w, "hopper_minecart", 23.5, 100.0, 18.5);
+    CHECK("hopper minecart: summoned", cart != NULL, " ");
+    if (!cart) return;
+    int n = 0;
+    entity_vt(cart)->tick(cart);
+    ItemStack *ci = minecart_inventory(cart, &n);
+    CHECK("hopper minecart: under the east half, the west half's item comes first", ci && n == 5 && ci[0].id == 264 &&
+          ci[0].count == 1 && count_items(w, 22, 101, 18, 27, 264) == 1 && count_items(w, 23, 101, 18, 27, 263) == 2,
+          "cart %d x%d west %d east %d", ci ? ci[0].id : -1, ci ? ci[0].count : -1, count_items(w, 22, 101, 18, 27, 264),
+          count_items(w, 23, 101, 18, 27, 263));
+    entity_vt(cart)->tick(cart);
+    entity_vt(cart)->tick(cart);
+    CHECK("hopper minecart: then the rest of the west half, then the east half", ci && ci[0].id == 264 && ci[0].count == 2 &&
+          ci[1].id == 263 && ci[1].count == 1 && count_items(w, 23, 101, 18, 27, 263) == 1,
+          "cart %d x%d, %d x%d", ci ? ci[0].id : -1, ci ? ci[0].count : -1, ci ? ci[1].id : -1, ci ? ci[1].count : -1);
+    /* a solid block on the other half: getContainer answers null, and the cart finds no inventory */
+    set_block(w, 22, 102, 18, 1, 0);
+    entity_vt(cart)->tick(cart);
+    CHECK("hopper minecart: a double chest whose other half is blocked gives nothing", ci && ci[1].count == 1 &&
+          count_items(w, 23, 101, 18, 27, 263) == 1, "cart coal %d east %d", ci ? ci[1].count : -1, count_items(w, 23, 101, 18, 27, 263));
+    set_block(w, 22, 102, 18, 0, 0);
+    entity_vt(cart)->tick(cart);
+    CHECK("hopper minecart: and gives again with the block gone", ci && ci[1].count == 2 && count_items(w, 23, 101, 18, 27, 263) == 0,
+          "cart coal %d east %d", ci ? ci[1].count : -1, count_items(w, 23, 101, 18, 27, 263));
+    cart->isDead = 1;
+
+    /* under a furnace: the fuel slot gives a bucket of water as it gives an empty one (canExtractItem, face DOWN) */
+    set_block(w, 27, 101, 18, 61, 2);
+    set_block(w, 27, 99, 18, 1, 0);
+    ItemStack f[3] = {{0}};
+    f[1] = stack_make(326, 1, 0);
+    set_items(w, 27, 101, 18, f, 3);
+    Entity *cart2 = entity_summon(w, "hopper_minecart", 27.5, 100.0, 18.5);
+    CHECK("hopper minecart: a second one summoned", cart2 != NULL, " ");
+    if (cart2) {
+        entity_vt(cart2)->tick(cart2);
+        ItemStack *c2 = minecart_inventory(cart2, &n);
+        CHECK("hopper minecart: takes a water bucket out of a furnace's fuel slot", c2 && c2[0].id == 326 && c2[0].count == 1 &&
+              count_items(w, 27, 101, 18, 3, 326) == 0, "cart %d furnace %d", c2 ? c2[0].id : -1, count_items(w, 27, 101, 18, 3, 326));
+        cart2->isDead = 1;
+    }
+    clear_area(w, 20, 98, 16, 30, 104, 20);
 }
 
 /* ------------------------------------------------------------------ hoppers and a mod's tile entity with items
@@ -963,6 +1045,7 @@ int main(int argc, char **argv) {
     entity_set_position(&p->e, 0.5, 120.0, 0.5);
     test_brewing(w);
     test_hoppers(w);
+    test_hopper_minecart(w);
     test_hoppers_mod_tile(w);
     test_tick_order(w);
     test_piston_actual_state(w);

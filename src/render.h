@@ -219,6 +219,9 @@ int chunks_debug_group(int layer, int face, int *start, int *count, float *plane
 int chunks_debug_rendered_sections(const int *layers, int n);
 int chunks_debug_settle(double cam_x, double cam_y, double cam_z, int max_passes);
 int chunks_debug_walk_reach(double cam_x, double cam_y, double cam_z, int spectator, int max_passes);
+/* tests: one portal view's walk (chunks_portal_view around setup_terrain, as a remote pass's solid layer runs it), with
+ * no frustum; returns the sections with geometry it reached */
+int chunks_debug_portal_walk(const int (*seeds)[3], int n, double cam_x, double cam_y, double cam_z);
 int chunks_debug_resort(int cx, int sy, int cz, double cam_x, double cam_y, double cam_z);
 int chunks_debug_group_faces_away(int layer, int face, float rx, float ry_eye, float rz);
 
