@@ -213,7 +213,12 @@ int main(int argc, char **argv) {
     item_init();
     portal_init();          /* portal.h: a save's portals are read as its worlds open */
     /* the server needs the loot tables, the recipes and the language file, which all live in resources/ */
-    if (!assets_init(g->root)) {
+    /* missing: at a terminal the server offers to download them now and goes on (fetch.c fetch_offer_text - a
+     * question on stderr, "y" on stdin, nothing downloaded otherwise); started by a service or a script, with
+     * nobody to ask, it ends as it always did. OpenBSD: this is before sandbox_lock_server, so the download has
+     * the network, the trust store and a writable root while nothing is locked yet, and has ended - its threads
+     * too - when the lock below makes the root read-only and drops what only a download needs. */
+    if (!assets_init(g->root) && !(fetch_offer_text(g->root) && assets_init(g->root))) {
         fprintf(stderr, "%s: no default resources under %s/resources - download them once with\n", prog, g->root);
         fprintf(stderr, "    %s --fetch-assets\n", prog);
         return 1;

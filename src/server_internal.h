@@ -149,6 +149,12 @@ int  sv_player_in_world(const ServerPlayer *sp, const World *w);
 void sv_change_dimension(ServerPlayer *sp, int dim);           /* EntityPlayerMP.changeDimension */
 void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place);   /* place 0: no portal (a mod's ITeleporter) */
 void sv_apply_pending_dimension_changes(void);                 /* the portals that fired during the world tick */
+/* portal.h: through a seamless portal into another world, put exactly at pos with that look and motion (no loading
+ * screen on a SlopCraft client); the entity variant answers the copy in the other world, NULL when it did not go */
+void sv_portal_transfer_player(ServerPlayer *sp, World *to, const double pos[3], float yaw, float pitch,
+                               const double motion[3]);
+struct Entity *sv_portal_transfer_entity(struct Entity *e, World *to, const double pos[3], float yaw, float pitch,
+                                         const double motion[3]);
 void sv_player_update_moving(ServerPlayer *sp);                /* serverUpdateMovingPlayer */
 void sv_mark_active(ServerPlayer *sp);
 void sv_save_player(ServerPlayer *sp);

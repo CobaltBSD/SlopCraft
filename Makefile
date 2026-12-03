@@ -102,7 +102,8 @@
 #                        index and every asset object from Mojang's public servers into this tree, checking every
 #                        file's SHA-1 (build/slopcraft --fetch-assets --root .). Once, after the first "make"; run
 #                        again, it fetches only what is missing. LIBRARIES=1 also fetches the client's libraries
-#                        into libraries/, for the Forge layer's full build. Needs no curl, Python or sha1sum
+#                        into libraries/, for the Forge layer's full build. Needs no curl, Python or sha1sum.
+#                        Only a wrapper: a client started without the files offers the same download itself
 #
 # Architectures: x86_64, aarch64 (arm64) and riscv64, each with its own vector paths (src/cpu.h, src/simd.c). Every
 # front end asks the compiler what it builds for (tools/gen/arch.sh, through the MODE fragment below), so a cross
@@ -355,6 +356,7 @@ OBJS = \
 	src/gui_credits.o \
 	src/gui_customize.o \
 	src/gui_enchant.o \
+	src/gui_fetch.o \
 	src/gui_inventory.o \
 	src/gui_menus.o \
 	src/gui_multiplayer.o \
@@ -1300,7 +1302,9 @@ check: FORCE
 # resumes an interrupted one. LIBRARIES=1 adds the client's libraries under libraries/, which the Forge layer's full
 # build reads (java/Makefile). Like check it builds nothing: "make" first. Any front end's binary will do, since the
 # download exits before a window or a terminal is touched. FORCE because there is a directory called assets (see docs
-# below). The manual's ch. 3 (docs/manual/ch/03-running.tex) says what is downloaded and how it is checked.
+# below). The manual's ch. 3 (docs/manual/ch/03-running.tex) says what is downloaded and how it is checked. The
+# target is a convenience, not a step a player needs: the download is the executable's own, and a client started
+# without the files offers it on a first-run screen, or with a question on the terminal (src/gui_fetch.c, fetch.c).
 #
 #   make assets                 resources/, assets/indexes/1.12.json, assets/objects/ (and the client jar)
 #   make assets LIBRARIES=1     the same and libraries/

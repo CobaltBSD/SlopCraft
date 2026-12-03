@@ -20,7 +20,8 @@
 # (the build's -DSC_HAVE_LUA, in build/.mode), forge without a JDK's jni.h, png without build/deps ("make fastlibs"),
 # forgefix, screentest and fluidmix without the full shim and its test mods (a client built with the Forge layer in,
 # FORGE=yes, where the full shim's inputs are: see java/Makefile), screentest and fluidmix also without LuaJIT,
-# forgetty also without a terminal build with the layer in (make FORGE=yes tty).
+# forgetty also without a terminal build with the layer in (make FORGE=yes tty), fetchui without the client jar an
+# earlier --fetch-assets left under libraries/ (its stand-in server serves that file).
 # None of the suites is Windows-only; what differs per system is only how they are linked.
 #
 #	ASAN=1 sh tests/run.sh [suite ...]     the same under AddressSanitizer (make check ASAN=1); see ASAN below
@@ -156,7 +157,7 @@ asan_client() {
 FULL="advancements:build blocks:build commands:build dispense:build dragon:build gui:build integration:build
 items:build maps:build mobs:build physics:build tiles:build saves:root server:root skins:build mods:root:-DSC_HAVE_LUA
 luareg:build luasys:build luafluid:build luastruct:build luaview:build vehicles:build portal:build"
-SOLO="core net gen forge forgefix screentest fluidmix forgetty particles render_chunks sound_mix ultrafps png deflate tty_input gl_soft simd"
+SOLO="core net gen forge forgefix screentest fluidmix forgetty particles render_chunks sound_mix ultrafps png deflate tty_input gl_soft simd fetchui"
 ALL="$(for s in $FULL; do echo "$s" | cut -d: -f1; done | tr '\n' ' ')$SOLO"
 
 if [ "$1" = "--list" ]; then echo "$ALL"; exit 0; fi
@@ -236,6 +237,8 @@ build_solo() {
 			$CC $CFLAGS tests/test_deflate.c src/util.c -o $T/test_deflate$EXE $DEPS_L -lz $SYS_NET -lm
 		fi ;;
 	tty_input) $CC $CFLAGS tests/test_tty_input.c src/util.c -o $T/test_tty_input$EXE $SYS_NET -lm ;;
+	fetchui) $CC $CFLAGS tests/test_fetchui.c src/net_socket.c src/net_dns.c src/net_crypto.c src/util.c \
+		-o $T/test_fetchui$EXE $SYS_NET $DEPS_L $SYS_CRYPTO -lm ;;
 	gl_soft) $CC $CFLAGS -Isrc/soft tests/test_gl_soft.c src/gl_soft.c src/cpu.c src/util.c \
 		-o $T/test_gl_soft$EXE $SYS_NET -lm ;;
 	*) echo "unknown suite $1"; return 1 ;;
@@ -598,6 +601,296 @@ vehicles_drive() {
 	return $f
 }
 
+# fetchui: the game files downloaded from inside the program - the first-run screen of the windowed client
+# (src/gui_fetch.c) and the terminal's question of the front ends without one (fetch.c fetch_offer_text) - against a
+# stand-in for Mojang's servers on 127.0.0.1 (tests/test_fetchui.c; SC_FETCH_MANIFEST and SC_FETCH_OBJECTS point the
+# client at it, so nothing leaves the machine), into scratch roots under build/tmp/fetchui, never on screen
+# (--no-show). (a) nobody to ask - a hidden window and no script - ends with the fatal message and status 1, and not
+# one request; (b) the screen idle: photographed, Quit clicked, status 0, still not one request; (c) Download
+# clicked, cancelled among the asset objects: no .part file, no resources/index.txt, some objects but not all;
+# (d) the same root again: Download fetches only what is missing, imports, and the same process reaches the game's
+# frames (its script goes on: a screenshot of the title screen, quit); (e) a server that fails the manifest: the
+# error with Retry, and Retry completes; (f) the headless client and the dedicated server, when they are built:
+# not at a terminal they end with the old message, asked (SC_FETCH_ASK=1) "n" downloads nothing and "y" downloads
+# and starts (the server as far as its EULA check); (g) --fetch-assets, which asks nobody, twice: complete, then
+# nothing left to fetch or import. Skipped without the client jar an earlier --fetch-assets left under libraries/: the stand-in serves
+# that file, since the client needs real default resources to start and the tree carries none.
+fetchui_run() {
+	gd=build/tmp/fetchui
+	asan_client
+	exe=$CLIENT
+	jar=libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar
+	if [ ! -x "$exe" ] || [ ! -f "$jar" ]; then
+		echo "fetchui: skipped (needs the built client and $jar, which the stand-in server serves)"; return 0
+	fi
+	rm -rf "$gd"; mkdir -p "$gd"
+	f=0
+	FU_PID=
+	fu_start() { # the server's directory, its options: FU_PORT, FU_PID, the client's environment
+		mkdir -p "$1"
+		d=$1; shift
+		./$T/test_fetchui$EXE "$jar" "$d" "$@" > "$d/server.log" 2>&1 &
+		FU_PID=$!
+		i=0
+		while [ ! -s "$d/port" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+		FU_PORT=$(cat "$d/port" 2>/dev/null)
+		[ -n "$FU_PORT" ] || { echo "FAIL fetchui: the stand-in server did not start (see $d/server.log)"; return 1; }
+		SC_FETCH_MANIFEST=http://127.0.0.1:$FU_PORT/manifest.json
+		SC_FETCH_OBJECTS=http://127.0.0.1:$FU_PORT/objects
+		SC_FETCH_THREADS=2
+		export SC_FETCH_MANIFEST SC_FETCH_OBJECTS SC_FETCH_THREADS
+	}
+	fu_stop() { # the server's directory
+		[ -n "$FU_PID" ] || return 0
+		: > "$1/stop"
+		wait "$FU_PID" 2>/dev/null
+		FU_PID=
+	}
+	requests() { [ ! -f "$1/requests.log" ] || wc -l < "$1/requests.log" | tr -d ' '; }   # nothing when none yet
+	need() { # file pattern, what it shows
+		grep -q -- "$2" "$1" || { echo "FAIL fetchui: $3 (no \"$2\" in $1)"; f=1; }
+	}
+	fu_start "$gd/srv1" --delay-ms 60 || return 1
+	srv=$gd/srv1
+	root=$gd/root1
+
+	# (a) nobody to ask
+	mkdir -p "$root"
+	$exe --root "$root" --gamedir "$gd/game1" --no-mods --no-show > "$gd/a.log" 2>&1
+	rc=$?
+	[ $rc -eq 1 ] || { echo "FAIL fetchui: (a) a hidden window with nobody to ask exited with $rc, not 1"; f=1; }
+	need "$gd/a.log" 'no default resources under .*: download them once with --fetch-assets' "(a) the fatal message"
+	[ -z "$(requests $srv)" ] || { echo "FAIL fetchui: (a) $(requests $srv) request(s) without anybody's consent"; f=1; }
+
+	# (b) the screen, idle; Quit
+	$exe --root "$root" --gamedir "$gd/game1" --no-mods --no-show --script tests/fetchui/idle.txt > "$gd/b.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL fetchui: (b) Quit on the first-run screen exited with $rc, not 0 (see $gd/b.log)"; f=1; }
+	need "$gd/b.log" 'first run: no default resources under' "(b) the first-run screen opened"
+	need "$gd/b.log" 'first run: the player quit' "(b) the click on Quit"
+	[ -s "$gd/idle.png" ] || { echo "FAIL fetchui: (b) no screenshot of the idle screen"; f=1; }
+	[ -z "$(requests $srv)" ] || { echo "FAIL fetchui: (b) $(requests $srv) request(s) before Download was pressed"; f=1; }
+
+	# (c) Download, cancelled among the objects
+	$exe --root "$root" --gamedir "$gd/game1" --no-mods --no-show --script tests/fetchui/cancel.txt > "$gd/c.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL fetchui: (c) the cancelled run exited with $rc, not 0 (see $gd/c.log)"; f=1; }
+	need "$gd/c.log" 'first run: the player cancelled' "(c) the click on Cancel"
+	need "$gd/c.log" 'fetch: cancelled' "(c) the run stopped as cancelled"
+	[ -s "$gd/mid.png" ] || { echo "FAIL fetchui: (c) no screenshot of the download in progress"; f=1; }
+	parts=$(find "$root" -name '*.part' | wc -l | tr -d ' ')
+	[ "$parts" = 0 ] || { echo "FAIL fetchui: (c) $parts .part file(s) left by the cancelled run"; f=1; }
+	[ ! -e "$root/resources/index.txt" ] || { echo "FAIL fetchui: (c) resources/index.txt after a cancelled run: a client would start from it"; f=1; }
+	find "$root/assets/objects" -type f 2>/dev/null | sed 's|.*/||' > "$gd/c.objects"
+	nc=$(wc -l < "$gd/c.objects" | tr -d ' ')
+	[ "$nc" -gt 0 ] && [ "$nc" -lt 48 ] || { echo "FAIL fetchui: (c) $nc of 48 objects after the cancel (want some, not all)"; f=1; }
+	before=$(requests $srv)
+
+	# (d) the same root: resumed, completed, and on into the game
+	$exe --root "$root" --gamedir "$gd/game1" --no-mods --no-show --script tests/fetchui/resume.txt --frames 400 \
+		> "$gd/d.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL fetchui: (d) the resumed run exited with $rc (see $gd/d.log)"; f=1; }
+	need "$gd/d.log" 'first run: the game files are in place' "(d) the download completed"
+	need "$gd/d.log" 'script frame [0-9]*: shot' "(d) the game's own frames after it, in the same process"
+	[ -s "$gd/title.png" ] || { echo "FAIL fetchui: (d) no screenshot of the title screen"; f=1; }
+	[ -s "$root/resources/index.txt" ] || { echo "FAIL fetchui: (d) no resources/index.txt after the completed run"; f=1; }
+	nd=$(find "$root/assets/objects" -type f | wc -l | tr -d ' ')
+	[ "$nd" = 48 ] || { echo "FAIL fetchui: (d) $nd of 48 objects after the completed run"; f=1; }
+	sed -n "$((before + 1)),\$p" "$srv/requests.log" > "$gd/d.requests"
+	again=$(grep -c -F -f "$gd/c.objects" "$gd/d.requests")
+	[ "$again" = 0 ] || { echo "FAIL fetchui: (d) $again object(s) the cancelled run had were downloaded again"; f=1; }
+	! grep -q client.jar "$gd/d.requests" || { echo "FAIL fetchui: (d) the client jar was downloaded again"; f=1; }
+	echo "fetchui: cancelled with $nc of 48 objects, resumed with $(grep -c /objects/ "$gd/d.requests") more requests"
+
+	# (f) the front ends that ask at a terminal
+	hl=./build/slopcraft-headless$EXE
+	sv=./build/slopcraft-server$EXE
+	root=$gd/root3
+	mkdir -p "$root"
+	before=$(requests $srv)
+	if [ -z "$ASAN" ] && [ -x "$hl" ]; then
+		$hl --root "$root" --gamedir "$gd/game3" --no-mods < /dev/null > "$gd/f1.log" 2>&1
+		rc=$?
+		[ $rc -eq 1 ] || { echo "FAIL fetchui: (f) the headless client with nobody to ask exited with $rc, not 1"; f=1; }
+		need "$gd/f1.log" 'no default resources under .*: download them once with --fetch-assets' "(f) its fatal message"
+		! grep -q 'Download them now' "$gd/f1.log" || { echo "FAIL fetchui: (f) a question asked of nobody"; f=1; }
+		echo n | SC_FETCH_ASK=1 $hl --root "$root" --gamedir "$gd/game3" --no-mods > "$gd/f2.log" 2>&1
+		rc=$?
+		[ $rc -eq 1 ] || { echo "FAIL fetchui: (f) the headless client answered n exited with $rc, not 1"; f=1; }
+		need "$gd/f2.log" 'Download them now? \[y/N\]' "(f) the question"
+		[ "$(requests $srv)" = "$before" ] || { echo "FAIL fetchui: (f) requests without a y"; f=1; }
+		echo y | SC_FETCH_ASK=1 $hl --root "$root" --gamedir "$gd/game3" --no-mods --script tests/fetchui/quit.txt \
+			--frames 200 > "$gd/f3.log" 2>&1
+		rc=$?
+		[ $rc -eq 0 ] || { echo "FAIL fetchui: (f) the headless client answered y exited with $rc (see $gd/f3.log)"; f=1; }
+		need "$gd/f3.log" 'fetch: done; the game files are complete' "(f) the download after y"
+		need "$gd/f3.log" 'script frame [0-9]*: quit' "(f) the game's own frames after it"
+	else
+		echo "fetchui: (f) the headless client's question skipped (no $hl: make headless)"
+	fi
+	if [ -z "$ASAN" ] && [ -x "$sv" ]; then
+		mkdir -p "$gd/root4" "$gd/server4"
+		$sv --root "$gd/root4" --dir "$gd/server4" < /dev/null > "$gd/f4.log" 2>&1
+		rc=$?
+		[ $rc -eq 1 ] || { echo "FAIL fetchui: (f) the server with nobody to ask exited with $rc, not 1"; f=1; }
+		need "$gd/f4.log" 'no default resources under .* - download them once with' "(f) the server's message"
+		echo n | SC_FETCH_ASK=1 $sv --root "$gd/root4" --dir "$gd/server4" > "$gd/f5.log" 2>&1
+		rc=$?
+		[ $rc -eq 1 ] || { echo "FAIL fetchui: (f) the server answered n exited with $rc, not 1"; f=1; }
+		need "$gd/f5.log" 'Download them now? \[y/N\]' "(f) the server's question"
+		[ ! -e "$gd/root4/assets" ] || { echo "FAIL fetchui: (f) the server downloaded without a y"; f=1; }
+		echo y | SC_FETCH_ASK=1 $sv --root "$gd/root4" --dir "$gd/server4" > "$gd/f6.log" 2>&1
+		rc=$?
+		[ $rc -eq 0 ] || { echo "FAIL fetchui: (f) the server answered y exited with $rc (see $gd/f6.log)"; f=1; }
+		need "$gd/f6.log" 'fetch: done; the game files are complete' "(f) the server's download after y"
+		need "$gd/f6.log" 'eula' "(f) the server's own start-up after it (it stops at the EULA nobody accepted)"
+	else
+		echo "fetchui: (f) the server's question skipped (no $sv: make server)"
+	fi
+
+	# (g) the option, which asks nobody: complete in one run, and nothing to download in a second
+	root=$gd/root6
+	$exe --fetch-assets --root "$root" > "$gd/g1.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL fetchui: (g) --fetch-assets exited with $rc (see $gd/g1.log)"; f=1; }
+	[ -s "$root/resources/index.txt" ] || { echo "FAIL fetchui: (g) no resources/index.txt after --fetch-assets"; f=1; }
+	before=$(requests $srv)
+	$exe --fetch-assets --root "$root" > "$gd/g2.log" 2>&1
+	rc=$?
+	[ $rc -eq 0 ] || { echo "FAIL fetchui: (g) a second --fetch-assets exited with $rc (see $gd/g2.log)"; f=1; }
+	need "$gd/g2.log" 'the asset objects: 0 downloaded (0 bytes), 48 already there and valid, 0 failed' "(g) nothing fetched twice"
+	need "$gd/g2.log" 'the default resources are already imported' "(g) nothing imported twice"
+	[ "$(($(requests $srv) - before))" = 2 ] || { echo "FAIL fetchui: (g) the second run made $(($(requests $srv) - before)) requests, not the two manifests'"; f=1; }
+	fu_stop "$srv"
+
+	# (e) a failed run, then Retry
+	fu_start "$gd/srv2" --fail-manifest 5 || return 1
+	srv=$gd/srv2
+	root=$gd/root2
+	mkdir -p "$root"
+	$exe --root "$root" --gamedir "$gd/game2" --no-mods --no-show --script tests/fetchui/retry.txt --frames 400 \
+		> "$gd/e.log" 2>&1
+	rc=$?
+	fu_stop "$srv"
+	[ $rc -eq 0 ] || { echo "FAIL fetchui: (e) the run with a failure and a Retry exited with $rc (see $gd/e.log)"; f=1; }
+	need "$gd/e.log" 'fetch: could not download the version manifest' "(e) the failed run"
+	need "$gd/e.log" 'first run: the game files are in place' "(e) Retry completed"
+	need "$gd/e.log" 'script frame [0-9]*: quit' "(e) the game's own frames after it"
+	[ -s "$gd/error.png" ] || { echo "FAIL fetchui: (e) no screenshot of the error"; f=1; }
+	[ -s "$root/resources/index.txt" ] || { echo "FAIL fetchui: (e) no resources/index.txt after Retry"; f=1; }
+	unset SC_FETCH_MANIFEST SC_FETCH_OBJECTS SC_FETCH_THREADS
+	[ $f -eq 0 ] && echo "fetchui: ok"
+	return $f
+}
+
+# portal: after test_portal, the portals into another dimension in the game, where the server has its three worlds
+# (tests/portal/cross.txt says what is done): the client run headless over a new world with the example mod
+# docs/examples/mods/noneuclid and tests/portal/ptest, read back from the /ptest answers in its log and the
+# integrated server's lines. Then, when build/slopcraft-server is there (make server leaves it; "make" afterwards
+# brings the client's objects back), the same client connected to a dedicated server (tests/portal/dedicated.txt).
+portal_fail() { echo "FAIL portal: $*"; pf=1; }
+# the n-th answer of a /ptest step in a run's log, and one key of a "where" answer
+pt_line() { grep "\[CHAT\] $2" "$1/run.log" | sed -n "$3p" | sed 's/.*\[CHAT\] //' | tr -d '\r'; }
+pt_where() { pt_line "$1" where "$2" | tr ' ' '\n' | sed -n "s/^$3=//p"; }
+portal_cross() {
+	gd=build/tmp/portalgame
+	asan_client
+	exe=$CLIENT
+	[ -x "$exe" ] || { echo "portal: no client to walk in (make): the runs in the game are skipped"; return 0; }
+	rm -rf "$gd"; mkdir -p "$gd/mods" "$gd/config"
+	cp -r docs/examples/mods/noneuclid tests/portal/ptest "$gd/mods/" || return 1
+	$exe --root . --gamedir "$gd" --new-world pcross 4242 --script tests/portal/cross.txt --frames 400000 --no-show \
+		> "$gd/run.log" 2>&1 || { echo "FAIL portal: the scripted run exited with $? (see $gd/run.log)"; return 1; }
+	pf=0
+	pair='0:1>-1:1 -1:1>0:1'
+	wand='0:1>-1:1 0:2>-1:2 -1:1>0:1 -1:2>0:2'
+	[ "$(pt_line $gd xlist 1)" = "xlist $pair" ] || portal_fail "/neu nether did not make a pair across the dimensions: $(pt_line $gd xlist 1)"
+	[ "$(pt_line $gd xcheck 1)" = "xcheck ok 0:1 -1:1" ] || portal_fail "the pair's halves: $(pt_line $gd xcheck 1)"
+	# the walk through the frame: in the Nether's room, on its floor, still facing east; and back, facing west
+	[ "$(pt_where $gd 2 dim)" = -1 ] && [ "$(pt_where $gd 2 y)" = 71.000 ] && [ "$(pt_where $gd 2 z)" = 0.500 ] &&
+		[ "$(pt_where $gd 2 yaw)" = 270.0 ] && awk -v x="$(pt_where $gd 2 x)" 'BEGIN { exit !(x > 1 && x < 4.9) }' ||
+		portal_fail "after the walk into the frame: $(pt_line $gd where 2)"
+	[ "$(pt_where $gd 3 dim)" = 0 ] && [ "$(pt_where $gd 3 y)" = 150.000 ] && [ "$(pt_where $gd 3 z)" = 0.500 ] &&
+		[ "$(pt_where $gd 3 yaw)" = 90.0 ] && awk -v x="$(pt_where $gd 3 x)" 'BEGIN { exit !(x < 4.5 && x > -2) }' ||
+		portal_fail "after the walk back: $(pt_line $gd where 3)"
+	# where the server put it: the eye carried through the transform, a step past the exit (x 1), feet on the floor
+	grep -q 'went through a portal from dimension 0 to -1 at (1\.[0-3], 71\.0, 0\.5)' "$gd/run.log" ||
+		portal_fail "the arrival in the Nether: $(grep -m1 'went through a portal' "$gd/run.log")"
+	grep -q 'went through a portal from dimension -1 to 0 at (4\.[2-5], 150\.0, 0\.5)' "$gd/run.log" ||
+		portal_fail "the arrival back in the overworld"
+	n=$(grep -c 'went through a portal from' "$gd/run.log"); q=$(grep -c 'through a portal into dimension .* (no loading screen)' "$gd/run.log")
+	[ "$n" -eq 5 ] && [ "$q" -eq 5 ] || portal_fail "$n journeys on the server, $q of them without a loading screen on the client (want 5 and 5)"
+	grep -q 'portal: dimension -1 in view' "$gd/run.log" || portal_fail "the transit never handed over to the Nether's view"
+	# an item thrown through went with it
+	[ "$(pt_line $gd 'items dim=0' 1)" = "items dim=0 n=0" ] || portal_fail "the item thrown into the frame stayed: $(pt_line $gd 'items dim=0' 1)"
+	case "$(pt_line $gd 'items dim=-1' 1)" in "items dim=-1 n=1 "*) ;; *) portal_fail "the item is not in the Nether's room: $(pt_line $gd 'items dim=-1' 1)" ;; esac
+	# the wand: one doorway here, one in the Nether; its pair walked both ways, the second time after a save and reload
+	grep -q '\[CHAT\] portals 2 and 2 join the two doorways (dimensions 0 and -1)' "$gd/run.log" || portal_fail "the wand did not join its two doorways across the dimensions"
+	[ "$(pt_line $gd xlist 2)" = "xlist $wand" ] || portal_fail "with the wand's pair: $(pt_line $gd xlist 2)"
+	[ "$(pt_where $gd 4 dim)" = 0 ] && [ "$(pt_where $gd 4 y)" = 150.000 ] && [ "$(pt_where $gd 4 yaw)" = 90.0 ] &&
+		awk -v x="$(pt_where $gd 4 x)" 'BEGIN { exit !(x < -2.5) }' || portal_fail "out of the wand's first doorway: $(pt_line $gd where 4)"
+	[ "$(pt_line $gd xlist 3)" = "xlist $wand" ] || portal_fail "after the world was left and opened again: $(pt_line $gd xlist 3)"
+	[ "$(pt_where $gd 5 dim)" = -1 ] && [ "$(pt_where $gd 5 y)" = 71.000 ] && [ "$(pt_where $gd 5 x)" = 2.500 ] &&
+		[ "$(pt_where $gd 5 yaw)" = 180.0 ] && awk -v z="$(pt_where $gd 5 z)" 'BEGIN { exit !(z < 3.5 && z > -3) }' ||
+		portal_fail "through the wand's pair after the reload: $(pt_line $gd where 5)"
+	# one end removed: the other unlinked; the wand's sneaking click: both halves of its pair
+	[ "$(pt_line $gd xremove 1)" = "xremove ok -1:1" ] && [ "$(pt_line $gd xlist 4)" = "xlist 0:1>-1:0 0:2>-1:2 -1:2>0:2" ] ||
+		portal_fail "removing one end: $(pt_line $gd xremove 1) / $(pt_line $gd xlist 4)"
+	grep -q '\[CHAT\] removed 2 portal(s)' "$gd/run.log" && [ "$(pt_line $gd xlist 5)" = "xlist 0:1>-1:0" ] ||
+		portal_fail "the wand's sneaking click: $(pt_line $gd xlist 5)"
+	[ -s "$gd/before.png" ] && [ -s "$gd/through.png" ] || portal_fail "the screenshots are missing"
+	[ $pf -eq 0 ] && echo "portal: in the game: into the Nether and back through /neu nether and the wand's pair, an item with them, saved and reloaded: ok"
+	portal_dedicated || pf=1
+	return $pf
+}
+
+portal_dedicated() {
+	srv=./build/slopcraft-server$EXE
+	[ -z "$ASAN" ] && [ -x "$srv" ] || { echo "portal: no build/slopcraft-server (make server): the dedicated server's run is skipped"; return 0; }
+	sd=build/tmp/portalserver; cd_=build/tmp/portalclient; port=25641
+	rm -rf "$sd" "$cd_"; mkdir -p "$sd/mods" "$cd_/mods" "$cd_/config"
+	cp -r docs/examples/mods/noneuclid tests/portal/ptest "$sd/mods/" && cp -r docs/examples/mods/noneuclid tests/portal/ptest "$cd_/mods/" || return 1
+	echo "eula=true" > "$sd/eula.txt"
+	printf 'online-mode=false\nserver-port=%s\nserver-ip=127.0.0.1\nlevel-seed=4242\nspawn-protection=0\nview-distance=6\n' $port > "$sd/server.properties"
+	# the client's player, an operator (its offline UUID): the script's commands are its own
+	echo '[{"uuid":"a01e3843-e521-3998-958a-f459800e4d11","name":"Player","level":4,"bypassesPlayerLimit":false}]' > "$sd/ops.json"
+	# the console: "stop" once the client is done (the file), so the server saves and goes by itself
+	( while [ ! -f "$sd/stop" ]; do sleep 1; done; echo stop ) | $srv --root . --dir "$sd" > "$sd/server.log" 2>&1 &
+	spid=$!
+	i=0
+	while [ $i -lt 120 ] && ! grep -q 'Done (' "$sd/server.log" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+	pf=0
+	if grep -q 'Done (' "$sd/server.log"; then
+		$CLIENT --root . --gamedir "$cd_" --connect 127.0.0.1:$port --script tests/portal/dedicated.txt --frames 400000 --no-show \
+			> "$cd_/run.log" 2>&1 || portal_fail "the client connected to the dedicated server exited with $? (see $cd_/run.log)"
+	else
+		portal_fail "the dedicated server did not start (see $sd/server.log)"
+	fi
+	: > "$sd/stop"
+	i=0
+	while [ $i -lt 60 ] && kill -0 $spid 2>/dev/null; do sleep 1; i=$((i + 1)); done
+	kill -0 $spid 2>/dev/null && { kill $spid; portal_fail "the dedicated server did not stop by itself"; }
+	wait $spid 2>/dev/null
+	[ $pf -eq 0 ] || return 1
+	[ "$(pt_line $cd_ xcheck 1)" = "xcheck ok 0:1 -1:1" ] || portal_fail "dedicated: the pair's halves: $(pt_line $cd_ xcheck 1)"
+	[ "$(pt_where $cd_ 1 dim)" = -1 ] && [ "$(pt_where $cd_ 1 y)" = 71.000 ] && [ "$(pt_where $cd_ 1 z)" = 0.500 ] &&
+		[ "$(pt_where $cd_ 1 yaw)" = 270.0 ] || portal_fail "dedicated: after the walk into the frame: $(pt_line $cd_ where 1)"
+	grep -q 'went through a portal from dimension 0 to -1 at (1\.[0-3], 71\.0, 0\.5)' "$sd/server.log" ||
+		portal_fail "dedicated: the arrival in the Nether: $(grep -m1 'went through a portal' "$sd/server.log")"
+	grep -q '\[CHAT\] portals 2 and 2 join the two doorways (dimensions 0 and -1)' "$cd_/run.log" || portal_fail "dedicated: the wand did not join its two doorways"
+	[ "$(pt_line $cd_ xlist 1)" = "xlist 0:1>-1:1 0:2>-1:2 -1:1>0:1 -1:2>0:2" ] || portal_fail "dedicated: with the wand's pair: $(pt_line $cd_ xlist 1)"
+	[ "$(pt_where $cd_ 2 dim)" = 0 ] && [ "$(pt_where $cd_ 2 y)" = 150.000 ] && [ "$(pt_where $cd_ 2 yaw)" = 90.0 ] &&
+		awk -v x="$(pt_where $cd_ 2 x)" 'BEGIN { exit !(x < -2.5) }' || portal_fail "dedicated: out of the wand's first doorway: $(pt_line $cd_ where 2)"
+	q=$(grep -c 'through a portal into dimension .* (no loading screen)' "$cd_/run.log")
+	[ "$q" -eq 2 ] || portal_fail "dedicated: $q world changes without a loading screen on the client (want 2)"
+	# what it saved: each dimension's half of the pairs
+	[ -s "$sd/world/data/slopcraft_portals.dat" ] && [ -s "$sd/world/DIM-1/data/slopcraft_portals.dat" ] ||
+		portal_fail "dedicated: the server did not save both dimensions' portals"
+	[ $pf -eq 0 ] && echo "portal: on a dedicated server: the wand's pair and /neu nether's across the dimensions, walked by a connected client: ok"
+	return $pf
+}
+
 run_one() { # suite
 	s=$1
 	spec=$(for f in $FULL; do case $f in "$s":*) echo "$f" ;; esac; done)
@@ -611,6 +904,7 @@ run_one() { # suite
 		if [ "$where" = build ]; then (cd build && ./$TB/test_$s$EXE ..); else ./$T/test_$s$EXE; fi
 		rc=$?
 		[ "$s" = vehicles ] && { vehicles_drive || rc=1; }
+		[ "$s" = portal ] && { portal_cross || rc=1; }
 		return $rc
 	elif [ "$s" = forgefix ]; then
 		forgefix_run
@@ -622,6 +916,9 @@ run_one() { # suite
 		forgetty_run
 	elif [ "$s" = simd ]; then
 		simd_run
+	elif [ "$s" = fetchui ]; then
+		build_solo fetchui || return 1
+		fetchui_run
 	else
 		build_solo "$s"
 		rc=$?

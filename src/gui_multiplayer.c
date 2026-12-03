@@ -1,6 +1,7 @@
 /* gui_multiplayer.c - GuiMultiplayer (ServerSelectionList / ServerListEntryNormal, ServerList = servers.dat, ServerPinger),
  * GuiScreenAddServer, GuiScreenServerList (direct connect), GuiConnecting, GuiDisconnected, and the game-side NetHooks
  * (renderer setup for the remote world, GuiDownloadTerrain, game over, sign editor). */
+#include "portal.h"
 #include "net.h"
 #include "gui.h"
 #include "gui_screens.h"
@@ -1230,6 +1231,13 @@ static void hook_world_created(Game *g, World *w) {
     /* g->ticks is GuiIngame.updateCounter (and EntityRenderer.rendererUpdateCount), which no world change resets:
      * chat lines fade by their age against it, so zeroing it here made every old line count as new again and the
      * whole chat came back on each dimension change */
+    /* portal.h: through a seamless portal into another dimension the view goes on - no loading screen (the new
+     * world's chunks arrive as the server sends them; the player waits for the one it stands in, as ever) */
+    if (g_net_quiet_world_change) {
+        g_net_quiet_world_change = 0;
+        log_info("net: through a portal into dimension %d (no loading screen)", w->dimension);
+        return;
+    }
     game_display_screen(g, screen_loading(i18n("multiplayer.downloadingTerrain")));
 }
 

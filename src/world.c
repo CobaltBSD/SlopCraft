@@ -1155,7 +1155,8 @@ static void pool_sky_light_map(Chunk *c, int has_sky_light);
 /* The server's PlayerChunkMap is about to ask for this chunk (gen_pool.c): a worker generates it, or reads it when
  * it is saved, in the meantime. */
 void world_prefetch_chunk(World *w, int cx, int cz) {
-    if (!w->generator || world_get_chunk_if_loaded(w, cx, cz)) return;
+    /* (the look-up leaves Chunk.unload_queued as it is: naming a chunk must not keep it from being unloaded) */
+    if (!w->generator || chunk_find(w, cx, cz)) return;
     if (w->dir[0]) {
         char rd[1100];
         region_dir(w, rd, sizeof rd);
@@ -1646,6 +1647,28 @@ int world_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z
 }
 
 static int is_block_loaded(World *w, int x, int z) { return world_is_chunk_loaded(w, x >> 4, z >> 4); }
+
+/* [perf3] World.updateEntityWithOptionalForce's isAreaLoaded(x - 32, 0, z - 32, x + 32, 0, z + 32, true): the 5 x 5
+ * chunks around the entity's (x - 32 >> 4 is (x >> 4) - 2 for every x), 25 chunkExists look-ups for every entity
+ * every tick - 8-9 % of the server's thread in a world of a thousand animals, most of it hash walks, since 25 chunks
+ * around each of a thousand entities do not fit the look-up cache's 64 slots. The answer depends on the middle
+ * chunk's coordinates and on which chunks are in the World's hash, and nothing else: WorldServer.isChunkLoaded is
+ * ChunkProviderServer.chunkExists, which reads the map and changes nothing (world_is_chunk_loaded). So it is kept
+ * with the middle chunk - which has to be loaded for the answer to be yes - under World.chunk_set_epoch, the number
+ * that changes whenever a chunk enters or leaves the hash: one look-up while nothing loads or unloads, and the same
+ * loop as before the first time after something did. SC_AREACACHE=0 is the loop every time. */
+static int g_area_cache = 1;
+int world_is_entity_area_loaded(World *w, int x, int z) {
+    if (!g_area_cache) return world_is_area_loaded(w, x - 32, 0, z - 32, x + 32, 0, z + 32);
+    int cx = x >> 4, cz = z >> 4;
+    Chunk *c = chunk_find_fast(w, cx, cz);
+    if (!c) return 0;
+    if (c->area_epoch != w->chunk_set_epoch || !w->chunk_set_epoch) {
+        c->area_ok = (uint8_t)world_is_area_loaded(w, x - 32, 0, z - 32, x + 32, 0, z + 32);
+        c->area_epoch = w->chunk_set_epoch;
+    }
+    return c->area_ok;
+}
 
 /* ------------------------------------------------------------------ chunk-level block access */
 static BState chunk_get_state(const Chunk *c, int lx, int y, int lz) {
@@ -3983,6 +4006,8 @@ static World *world_alloc(const char *dir, int dimension) {
         if (e) g_collide_fast = atoi(e) != 0;
         e = getenv("SC_OBSERVER_SKIP");
         if (e) g_observer_skip = atoi(e) != 0;
+        e = getenv("SC_AREACACHE");
+        if (e) g_area_cache = atoi(e) != 0;
         g_observer_check = getenv("SC_OBSERVER_CHECK") != NULL;
         g_collide_check = getenv("SC_COLLIDE_CHECK") != NULL;
         e = getenv("SC_LIGHTPREFILL");

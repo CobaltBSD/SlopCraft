@@ -156,8 +156,8 @@ compiled (a plain \texttt{make} builds them into \src{build/testmods} when it fi
                           server, a HUD, per-tick state sync, items, a creative tab, recipes and \texttt{/vehicles} for scripts \\
 \src{noneuclid} & Lua & seamless portals and gravity regions (\S\ref{sec:modding-portals}): a shed bigger on the
                           inside, an endless corridor and staircase, a tunnel six blocks long outside and forty inside, a hut with a
-                          different room behind each door, a mirror, rooms of low and upside-down gravity, and a Portal Wand that joins two
-                          doorways (\texttt{/neu}) \\
+                          different room behind each door, a mirror, rooms of low and upside-down gravity, a doorway into a room in
+                          the Nether, and a Portal Wand that joins two doorways, in one dimension or two (\texttt{/neu}) \\
 \src{hellomod} & Forge & that a Forge \texttt{.jar} is discovered, constructed and driven through FML's whole
                           lifecycle; it touches no game class, so it runs on either shim \\
 \src{coppercraft} & Forge & the same things written as a real Forge 1.12.2 mod, working in the game on the full shim
@@ -257,8 +257,10 @@ too, by file name, with the reason --- a client built without the Forge layer, o
   end of the vehicles block
 \item \src{noneuclid}: \texttt{/neu demo} builds every one of them to the east of you (or one at a time:
   \texttt{/neu room}, \texttt{corridor}, \texttt{stairs}, \texttt{tunnel}, \texttt{rooms}, \texttt{mirror},
-  \texttt{gravity}); walk through the doorways. \texttt{/neu wand} gives the Portal Wand: right-click a block to mark
-  a doorway, again for the second, sneak-click to remove the wand's portals. \texttt{/neu list}, \texttt{/neu info}
+  \texttt{gravity}, \texttt{nether} --- an obsidian frame whose other side is a room in the Nether); walk through the
+  doorways. \texttt{/neu wand} gives the Portal Wand: right-click a block to mark a doorway, again for the second ---
+  in the same dimension or, having gone there, in another one --- and sneak-click to remove the wand's portals.
+  \texttt{/neu list}, \texttt{/neu info}
   (crossings counted by \texttt{portal\_cross}), \texttt{/neu clear [kind]}.
 \item \src{hellomod} does nothing that can be seen. It logs each FML callback as it arrives and writes the sequence
   to \src{<gamedir>/config/hellomod-stages.txt}: the order in which the Forge layer discovers, constructs and runs a
@@ -1500,7 +1502,8 @@ match any.
 
 SlopCraft's own, with nothing in Forge to stand for: \emph{seamless portals} --- a rectangle that is a window onto
 another place in the same world, seen through with the right perspective, walked and thrown through, with no
-loading screen and nothing on screen jumping --- and \emph{gravity regions}. The engine does all of the drawing
+loading screen and nothing on screen jumping, or onto a place in another dimension (\emph{Into another dimension},
+below, says what is the same there and what is not) --- and \emph{gravity regions}. The engine does all of the drawing
 (chapter~\ref{ch:rendering}, ``Portals''), the crossing, the saving and the network; a mod says where the doorways
 are. \src{src/portal.c} is the engine's half, \src{src/mod\_lua\_portal.c} the Lua API, and
 \src{docs/examples/mods/noneuclid} uses all of it.
@@ -1510,6 +1513,7 @@ local a, b = sc.portals.add {
     x = 10.5, y = 65, z = 3, facing = "west",  -- the entrance's centre, and the side it is seen from
     width = 1, height = 2,                     -- (or normal = {nx, ny, nz}; up = {0, 1, 0} by default)
     to = { x = 40.5, y = 35, z = 3, facing = "east" },   -- the exit: you walk out of it towards `facing`
+                                               -- (to.dimension = -1: in another dimension)
     pair = true,                               -- and the way back (b): the exit's doorway leads here
     scale = 1, depth = 3, tint = {0.1, 0.1, 0.15}, tag = "door",
     visible = true, players = true, entities = true, mirror = false, dimension = 0,
@@ -1531,20 +1535,24 @@ that only moves things; \texttt{players} and \texttt{entities} say what it moves
 \midrule
 \endhead
 \texttt{sc.portals.add(def)} & a portal (and its pair): the id(s) \\
-\texttt{sc.portals.get(id [, dim])} & its table, as \texttt{add} takes it, with \texttt{id}, \texttt{link} \\
+\texttt{sc.portals.get(id [, dim])} & its table, as \texttt{add} takes it, with \texttt{id}, \texttt{link} and
+  \texttt{to.dimension} (the portal's own, or the other dimension's: \texttt{link} is then an id there) \\
 \texttt{sc.portals.list([dim [, tag]])} & every portal of the world (with that tag) \\
 \texttt{sc.portals.set(id, fields [, dim])} & changes the fields given, keeps the rest \\
-\texttt{sc.portals.remove(id [, dim])}, \texttt{clear([dim [, tag]])} & removes one; all (with that tag), regions too \\
+\texttt{sc.portals.remove(id [, dim])}, \texttt{clear([dim [, tag]])} & removes one; all (with that tag), regions
+  too. What was linked to a removed portal, in its world or another, is left with no \texttt{link} \\
 \texttt{sc.portals.transform(id, x, y, z [, dim])} & where a point goes through it \\
 \texttt{sc.portals.direction(id, dx, dy, dz [, dim])} & where a direction goes (scaled) \\
 \texttt{sc.portals.trace(x0, y0, z0, x1, y1, z1 [, dim])} & the first entrance the segment passes front to back:
-  its id and the fraction of the way, or nil \\
+  its id, the fraction of the way and the dimension it leads into, or nil \\
 \texttt{sc.regions.add\{min, max, gravity, roll, tag\}} & a box (block coordinates, max exclusive) where gravity is
   \texttt{gravity} times vanilla's (-4..4; negative pulls up) and the camera of a player inside rolls by
   \texttt{roll} degrees (default 180 where gravity is negative, else 0) \\
 \texttt{sc.regions.get / list / set / remove / at(x, y, z)} & as for portals \\
-\texttt{sc.on("portal\_cross", fn)} & something went through, on the server: \texttt{e.entity}, \texttt{e.portal},
-  where its eye (a player's) or centre was before (\texttt{e.from\_x/y/z}), \texttt{e.dimension}; not cancellable \\
+\texttt{sc.on("portal\_cross", fn)} & something went through, on the server: \texttt{e.entity}, \texttt{e.portal}
+  and \texttt{e.portal\_dimension} (the world the portal is in: \texttt{sc.portals.get(e.portal,
+  e.portal\_dimension)}), where its eye (a player's) or centre was before (\texttt{e.from\_x/y/z}),
+  \texttt{e.dimension} (where it is now); not cancellable \\
 \bottomrule
 \end{longtable}
 
@@ -1563,9 +1571,47 @@ air behind it for the half of the box still on the way through.
 (\src{DIM<n>/data} for the other dimensions), a gzipped NBT file of SlopCraft's own that vanilla never reads, and sent
 whole to every SlopCraft client in that world over the \texttt{SC|portal} channel whenever it changes or the player
 arrives (a vanilla client ignores the channel; a vanilla server never sends it). Changes belong to server-side code
---- a command, a server event, an item's use with \texttt{e.remote} false --- as block changes do. A portal and its exit
-are in one dimension, and the exit should be within the render distance of where the portal is seen: the client
-draws only what it has loaded.
+--- a command, a server event, an item's use with \texttt{e.remote} false --- as block changes do. The exit of a portal
+within one dimension should be within the render distance of where the portal is seen: the client draws only what
+it has loaded.
+
+\paragraph{Into another dimension.} \texttt{to.dimension} puts the exit in another dimension's world: the same
+rectangle and the same transform, between two worlds. With \texttt{pair = true} the way back is made in that world,
+so the two ids \texttt{add} returns belong to different dimensions (\texttt{sc.portals.get(b, -1)}), each one's
+\texttt{link} the other's id; the server must have that dimension (its three vanilla ones are always there, a mod's
+once it is registered). The example mod's Portal Wand does exactly this: its first click remembers the doorway and
+its dimension, the second --- anywhere, in any dimension --- calls \texttt{add} with \texttt{dimension} the first
+click's and \texttt{to.dimension} the second's.
+
+\emph{Crossing.} A player who walks through arrives in the other dimension where the transform puts the eye, on the
+same footing (the feet as far below the exit's centre as they were below the entrance's), looking and moving on as
+it was, and the client changes worlds without the ``Downloading terrain'' screen. It is the server that does it: a
+client has only its own world, so its player is not carried through at once as within a dimension, but the server,
+handed the move that passed the entrance, changes the player's dimension as a vanilla portal does (the same
+packets, \java{PlayerChangedDimensionEvent}, \texttt{travel\_dimension} cancellable as ever) to that exact place
+(\texttt{sv\_portal\_transfer\_player}), having told the client first on the \texttt{SC|ptravel} channel that the
+world change coming is a portal's. For the frames in between --- from the tick its player passes the entrance until
+the new world's terrain around it is built, about half a second with the integrated server --- the client shows
+what the portal was showing, then fades to the place itself. A vanilla client ignores the channel and sees an
+ordinary dimension change. Every other entity (a dropped item, a mob, an arrow) is taken out of its world and put
+into the other one at the carried position with its motion, as \java{Entity.changeDimension} copies one. Riding
+entities and vehicles do not cross.
+
+\emph{Seeing.} The view through such a portal is not live. A client holds one dimension's chunks, so what the portal
+shows is the far side as it looked the last time this player was near the exit there: the server sends with each
+world's portals the exits in that world of its other worlds' portals, and while the player is within 48 blocks of
+one the client takes a view of the surroundings from just in front of it (six square pictures, taken once the
+terrain there is built, again three seconds later and then every twenty), and keeps it for as long as it stays
+connected. Back on the near side the portal shows that view turned as the portal turns it: directions are right,
+parallax is not (it was taken from one point), nothing in it moves, and it is as old as the last visit. Before the
+first visit of a session --- or after the game was left and opened again --- the portal is filled with the colour of
+the other dimension's air. The view the walk through starts from is the same picture, so going in is continuous
+with what was seen. Up to eight such views are kept. What is not there: entities half through are not drawn on the
+other side, and a portal seen inside such a view is not drawn.
+
+\emph{Saved} with each dimension's portals (\texttt{OutDim} on the portal, only where the exit is elsewhere), so a
+pair across two dimensions is two files; removing one end leaves the other, in its world, with no \texttt{link}
+(a one-way door until it is removed too).
 
 \paragraph{Without them.} Every engine hook is a function pointer that stays NULL until the first portal or region
 exists in the process (a mod makes one, or a save has some), so without them nothing anywhere costs more than a NULL

@@ -1209,6 +1209,88 @@ void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
     mods_event_dimension_change(sp->name, &p->e, old_dim, dim);   /* PlayerChangedDimensionEvent */
 }
 
+/* portal.h: a seamless portal into another dimension carries a player there. The world change is a portal's
+ * (changeDimension: SPacketRespawn, the move between the worlds, the abilities, time and weather, the inventory and
+ * effects sent again, PlayerChangedDimensionEvent), but the player lands exactly where the portal's transform puts
+ * it, looking where it says and still moving: no scaling by 8, no Nether portal searched for or built, no travel
+ * sound. The client is told first (SC|ptravel) so it changes worlds without the "Downloading terrain" screen. */
+void sv_portal_transfer_player(ServerPlayer *sp, World *to, const double pos[3], float yaw, float pitch,
+                               const double motion[3]) {
+    if (!sp || !sp->p || !sp->c || !to) return;
+    Player *p = sp->p;
+    World *from = p->e.world;
+    if (!from || from == to) return;
+    if (!mods_event_travel_dimension(&p->e, to->dimension)) return;
+    int old_dim = from->dimension;
+    uint8_t note = 1;
+    sv_send_payload(sp, "SC|ptravel", &note, 1);
+    sp->invulnerable_dimension_change = 1;
+    sv_window_close(sp, 1);
+    p->e.dimension = to->dimension;
+    sv_send_respawn(sp, to->dimension, from);
+    sv_update_permission_level(sp);
+    move_player_between_worlds(sp, from, to);
+    entity_set_location_and_angles(&p->e, pos[0], pos[1], pos[2], yaw, pitch);
+    world_request_chunks(to, floor_i(pos[0]) >> 4, floor_i(pos[2]) >> 4, 1, 64);
+    prepare_player(sp, to);
+    sv_set_player_location(sp, pos[0], pos[1], pos[2], yaw, pitch, 0);
+    sv_send_abilities(sp);
+    update_time_and_weather(sp, to);
+    sv_window_init(sp);
+    sv_window_send_all(sp);
+    sv_send_effects(sp);
+    sp->last_experience = -1;
+    sp->last_xp_total = -1;
+    sp->last_health = -1.0e8f;
+    sp->last_food = -1;
+    /* the motion it went through with (SPacketEntityVelocity: the client's respawn zeroed its own) */
+    p->e.motionX = motion[0]; p->e.motionY = motion[1]; p->e.motionZ = motion[2];
+    Buf v = {0};
+    double m[3] = {motion[0], motion[1], motion[2]};
+    pw_varint(&v, p->e.id);
+    for (int k = 0; k < 3; k++) {
+        double c = m[k] < -3.9 ? -3.9 : m[k] > 3.9 ? 3.9 : m[k];
+        pw_i16(&v, (int)(c * 8000.0));
+    }
+    sv_pkt(sp, SP_ENTITY_VELOCITY, &v);
+    sv_log("%s went through a portal from dimension %d to %d at (%.1f, %.1f, %.1f)", sp->name, old_dim,
+           to->dimension, pos[0], pos[1], pos[2]);
+    mods_event_dimension_change(sp->name, &p->e, old_dim, to->dimension);
+}
+
+/* the same for any other entity of a server world: copied into the other world (EntityList.newEntity +
+ * copyDataFromOld, as Entity.changeDimension does) where the transform puts it; the copy, or NULL when the journey
+ * was cancelled */
+Entity *sv_portal_transfer_entity(Entity *e, World *to, const double pos[3], float yaw, float pitch,
+                                  const double motion[3]) {
+    if (!g_server.running || !e || e->kind == ENT_PLAYER || e->isDead || !to) return NULL;
+    World *from = e->world;
+    if (!from || from == to || from->is_remote) return NULL;
+    if (!mods_event_travel_dimension(e, to->dimension)) return NULL;
+    if (e->riding) entity_dismount(e);
+    entity_remove_passengers(e);
+    Nbt *tag = entity_to_nbt(e, NULL);
+    Entity *ne = NULL;
+    if (tag) {
+        nbt_remove(tag, "Dimension");
+        nbt_remove(tag, "Passengers");
+        ne = entity_create_from_nbt(to, tag, 0);
+        nbt_free(tag);
+    }
+    if (ne) {
+        ne->dimension = to->dimension;
+        ne->portal_cooldown = e->portal_cooldown;
+        entity_set_location_and_angles(ne, pos[0], pos[1], pos[2], yaw, pitch);
+        ne->motionX = motion[0]; ne->motionY = motion[1]; ne->motionZ = motion[2];
+        world_get_chunk(to, floor_i(pos[0]) >> 4, floor_i(pos[2]) >> 4);
+        world_add_entity(to, ne);
+    }
+    e->isDead = 1;
+    from->update_entity_tick = 0;
+    to->update_entity_tick = 0;
+    return ne;
+}
+
 /* NetHandlerPlayServer.handleSpectate after the target is found: the spectator is put where the entity is - by a
  * teleport in the same world, and in another one by the hand-made world change handleSpectate does itself
  * (SPacketRespawn with the old world's difficulty and terrain type, the player taken out of one entity list and

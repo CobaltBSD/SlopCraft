@@ -957,6 +957,7 @@ int game_server_thread_enabled(void) {
  * them (a close is kept for after the start, as the game loop sees it then). Only in the game itself
  * (g_window_up), not in a test that opens a world without a window. */
 static int g_window_up;
+static int g_no_show;      /* --no-show: nobody sees the window, so nobody can be asked anything on it */
 /* the window was closed while the client waited for the integrated server (start_split_session): the game ends, as
  * it does when the window is closed on the loading screen */
 static int g_closed_at_login;
@@ -3002,6 +3003,23 @@ static void script_event(Game *g, Event *ev) {
     handle_event(g, ev);
 }
 
+/* The first-run screen's part of a script (gui_fetch.c, FetchScreenHooks.script_op): the "fetch" lines at its head,
+ * whose frame numbers count that screen's frames - it is over before the game's first frame, where the rest of the
+ * script starts counting. "fetch shot <file>" is taken here; every other one is the screen's to carry out. */
+static int script_fetch_op(Game *g, int frame, char *arg, size_t n) {
+    for (;;) {
+        if (!script_count) return 0;
+        ScriptLine *l = script_pos < script_count ? &script[script_pos] : NULL;
+        if (!l || strcmp(l->op, "fetch")) return -1;
+        if (l->frame > frame) return 0;
+        script_pos++;
+        log_info("script fetch frame %d: %s", frame, l->arg);
+        if (!strncmp(l->arg, "shot ", 5)) { take_screenshot_to(g, l->arg + 5); continue; }
+        snprintf(arg, n, "%s", l->arg);
+        return 1;
+    }
+}
+
 static void script_run(Game *g, int frame) {
     if (script_waiting(frame)) return;
     if (script_settling(frame)) return;
@@ -3073,6 +3091,8 @@ static void script_run(Game *g, int frame) {
         else if (!strcmp(l->op, "cmd")) run_command_as_operator(g, l->arg);
         else if (!strcmp(l->op, "shot")) take_screenshot_to(g, l->arg);
         else if (!strcmp(l->op, "quit")) g->running = 0;
+        /* the first-run screen's (script_fetch_op): it was not shown, or it is over */
+        else if (!strcmp(l->op, "fetch")) log_warn("script: fetch %s: the first-run screen is not open", l->arg);
         /* "leave": Save and Quit to Title; "join NAME": open the save NAME as the world list's Play button does -
          * together they repeat a session from the main menu, for the leak checks of the manual's ch. 16 */
         else if (!strcmp(l->op, "leave")) { if (g->world) game_leave_world(g); }
@@ -3430,7 +3450,9 @@ void game_find_root(char *out, size_t n, const char *argv0) {
  *
  * --script is not unveiled: script_load has already read the whole file by the time this runs. --fetch-assets
  * never reaches here, it exits from main long before, under a sandbox of its own (the root
- * writable, the network and the trust store: sandbox_lock_fetch). */
+ * writable, the network and the trust store: sandbox_lock_fetch). The download a player starts from the first-run
+ * screen or the terminal's question (first_run) is over before this runs, and wrote under the root while nothing
+ * was locked yet: from here on the root is read-only again, as on any other start. */
 static void drop_privileges(const Game *g, const char *shot_arg) {
     sandbox_unveil(g->root, "r");
     sandbox_unveil_dir(g->game_dir);
@@ -3636,7 +3658,7 @@ static int parse_command_line(int argc, char **argv, const char *prog, CommandLi
         else if (!strcmp(argv[i], "--root") && i + 1 < argc) root_arg = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_arg = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) shot_arg = argv[++i];
-        else if (!strcmp(argv[i], "--no-show")) plat_set_no_show(1);
+        else if (!strcmp(argv[i], "--no-show")) { plat_set_no_show(1); g_no_show = 1; }
 #ifdef SC_TTY
         else if (!strcmp(argv[i], "--tty-mode") && i + 1 < argc) tty_set_mode(argv[++i]);
         else if (!strcmp(argv[i], "--tty-size") && i + 1 < argc) tty_set_size(argv[++i]);
@@ -3775,6 +3797,61 @@ static const char *open_game_dir(Game *g, CommandLine *a) {
     return opt_path;
 }
 
+/* Display.create: the window and its GL context, once (the first-run screen opens it before its usual place) */
+static void open_window(Game *g, int width, int height) {
+    if (g_window_up) return;
+    if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
+    g_window_up = 1;
+    gl_debug_init();                  /* SC_GLDEBUG: the driver's debug messages, from here on */
+    plat_set_vsync(g_options.vsync);
+    plat_get_size(&g->display_width, &g->display_height);
+    update_scaled(g);
+}
+
+static void first_run_event(Game *g, const Event *ev) { handle_event(g, ev); }
+
+/* The default resources are missing (assets_init failed): offer to download them, and return once they are there
+ * and read - start-up then goes on as if they always had been, in this process. Nothing is downloaded unasked:
+ *   a windowed front end (Win32, X11, DRM)   the first-run screen (gui_fetch.c), on the window opened early for it;
+ *                                            Quit there, or closing the window, ends the program with status 0
+ *                                            like a window closed while loading
+ *   the terminal and headless front ends     a y/N question on the terminal the game was started from, before the
+ *                                            terminal front end takes it over (fetch.c fetch_offer_text)
+ * and where nobody can answer - a --no-show window nobody sees or a script with no "fetch" operations for the
+ * screen, stdin or stderr not a terminal - the fatal message and status 1 this always ended with.
+ *
+ * OpenBSD: all of this runs before drop_privileges, so the process is still unpledged and its view of the file
+ * system unrestricted - the download has the network, the resolver's files, the trust store and a writable root
+ * without any promise or unveil of its own, where --fetch-assets, which does nothing else, locks itself down to
+ * exactly those first (sandbox_lock_fetch). It cannot do the same here: pledge and unveil only ever narrow, and
+ * the start-up that follows needs far more than a download does (the GL driver, the audio device, the mods, the
+ * JVM). The download's threads have all ended when fetch_run returns, the TLS context has read its trust store,
+ * and the sandbox is then put up at its usual place at the end of start_engine with the root read-only, exactly
+ * as on a start that found the files: nothing the download needed stays allowed because of it. */
+static void first_run(Game *g, const CommandLine *a) {
+    int got = 0;
+#ifdef SC_TTY
+    int text = 1;                     /* draws into the terminal, which is where the question is asked first */
+#else
+    int text = plat_is_headless();
+#endif
+    if (text) {
+        got = fetch_offer_text(g->root);
+    } else if (!g_no_show || (script_pos < script_count && !strcmp(script[script_pos].op, "fetch"))) {
+        FetchScreenHooks hooks = { first_run_event, script_fetch_op };
+        open_window(g, a->width, a->height);
+        int r = fetch_screen_run(g, g->root, &hooks);
+        if (r == FETCH_SCREEN_QUIT) {
+            plat_shutdown();
+            exit(0);
+        }
+        got = r == FETCH_SCREEN_DONE;
+    }
+    if (!got || !assets_init(g->root))
+        fatal("no default resources under %s/resources: download them once with --fetch-assets",
+              g->root);
+}
+
 /* Minecraft.init: the mods, the registries, the resources, the window and the loading screen, the sounds, the
  * models; then the sandbox. Returns 1 when the window was closed while it loaded. */
 static int start_engine(Game *g, const CommandLine *a) {
@@ -3796,9 +3873,7 @@ static int start_engine(Game *g, const CommandLine *a) {
     /* [forge] Loader.loadMods, between the registries existing and the resources being read: mod discovery,
      * construction, pre-initialisation and the registry events. Does nothing at all in a build without FORGE, and
      * nothing on a machine with no mods or no Java. */
-    if (!assets_init(g->root))
-        fatal("no default resources under %s/resources: download them once with --fetch-assets",
-              g->root);
+    if (!assets_init(g->root)) first_run(g, a);   /* returns with them downloaded and read, or not at all */
     assets_set_game_dir(g->game_dir);   /* --gamedir: level:// and server-resource-packs/ live under it */
     /* the model loader's files, read and decoded on workers while the window, the mods and the sounds come up
      * (assets.c); models_init takes them */
@@ -3808,12 +3883,7 @@ static int start_engine(Game *g, const CommandLine *a) {
     /* The window and its GL context before the Forge mods load, as Minecraft.init creates the display before FML's
      * beginMinecraftLoading: a mod's constructor or pre-initialisation may make GL objects (a sky's vertex buffer,
      * a texture) and expects the context to be there. */
-    if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
-    g_window_up = 1;
-    gl_debug_init();                  /* SC_GLDEBUG: the driver's debug messages, from here on */
-    plat_set_vsync(g_options.vsync);
-    plat_get_size(&g->display_width, &g->display_height);
-    update_scaled(g);
+    open_window(g, width, height);    /* (the first-run screen has opened it already when it was shown) */
     /* Minecraft.drawSplashScreen - or, with Forge mods to load, FML's SplashProgress.start - before the slow part,
      * and kept on screen (redrawn with the progress bars) until the main menu's first frame (gui_splash.c) */
     /* UltraFPS: the Forge layer does not start (DESIGN.md), so neither does FML's splash; the Mods screen lists the

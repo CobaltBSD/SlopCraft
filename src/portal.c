@@ -17,9 +17,15 @@
  * g_portal_remote_move_hook carries the client's copy through the same portal before the interpolation towards the
  * new position starts, so another player or a mob walks out of the exit instead of sliding across the world.
  *
- * The client's sets come from the server: the whole set of a world on SC|portal whenever it changes and whenever a
- * player arrives in that world (mod_lua_portal.c listens for join, respawn and dimension change). Messages are
- * small - a portal is about two hundred bytes - and a server with no portal sends none. */
+ * Into another dimension (portal.h) the same segment test decides, but nothing is carried within a world: a client
+ * leaves its player where it walked to and tells the renderer (g_portal_transit_hook); the server takes the packet
+ * that passed the entrance as it stands (player_packet_hook) and afterwards sends the player to the other world,
+ * where the transform puts it (player_moved_hook, sv_portal_transfer_player); an entity the server moves is copied
+ * into the other world in its move (move_hook, sv_portal_transfer_entity).
+ *
+ * The client's sets come from the server: the whole set of a world on SC|portal whenever any world's changes and
+ * whenever a player arrives in that world (server_tick_hook), with the exits there of the other worlds' portals.
+ * Messages are small - a portal is about two hundred bytes - and a server with no portal sends none. */
 #include "portal.h"
 #include "entity.h"
 #include "game.h"
@@ -41,7 +47,7 @@
 #define PORTAL_FORMAT 1
 
 int g_portal_hooks_on;
-void (*g_portal_cross_event)(Entity *e, int portal, const double from[3]);
+void (*g_portal_cross_event)(Entity *e, int portal, int dim, const double from[3]);
 
 /* ================================================================== maths */
 
@@ -232,6 +238,7 @@ int portal_add(World *w, const Portal *def) {
     if (s->n == s->cap) { s->cap = s->cap ? s->cap * 2 : 8; s->p = xrealloc(s->p, sizeof(Portal) * (size_t)s->cap); }
     Portal *p = &s->p[s->n++];
     *p = *def;
+    if (!p->cross || p->out_dim == w->dimension || (p->flags & PORTAL_MIRROR)) { p->cross = 0; p->out_dim = w->dimension; }
     if (p->id <= 0 || portal_find(w, p->id) != p) p->id = s->next_id;
     if (p->id >= s->next_id) s->next_id = p->id + 1;
     if (p->depth <= 0) p->depth = 3;
@@ -244,9 +251,18 @@ int portal_remove(World *w, int id) {
     if (!s) return 0;
     for (int i = 0; i < s->n; i++)
         if (s->p[i].id == id) {
+            Portal gone = s->p[i];
             memmove(&s->p[i], &s->p[i + 1], sizeof(Portal) * (size_t)(s->n - i - 1));
             s->n--;
-            for (int k = 0; k < s->n; k++) if (s->p[k].link == id) s->p[k].link = 0;
+            /* what was linked to it is linked to nothing: here (a link into another dimension names a portal of
+             * that world's set, whatever this one's numbers are), and in the world its exit was in */
+            for (int k = 0; k < s->n; k++) if (s->p[k].link == id && !s->p[k].cross) s->p[k].link = 0;
+            if (gone.cross && gone.link && !w->is_remote) {
+                World *ow = server_is_running() ? sv_world(gone.out_dim) : NULL;
+                Portal *o = ow && ow != w ? portal_find(ow, gone.link) : NULL;
+                if (o && o->cross && o->out_dim == w->dimension && o->link == id) { o->link = 0; portal_touch(ow); }
+            }
+            g_portal_gen_all++;
             return 1;
         }
     return 0;
@@ -285,20 +301,24 @@ GravRegion *portal_region_at(World *w, double x, double y, double z) {
     return NULL;
 }
 
+unsigned g_portal_gen_all;
+
 void portal_touch(World *w) {
     PortalSet *s = w ? w->portals : NULL;
     if (!s) return;
     for (int i = 0; i < s->n; i++) portal_compute(&s->p[i]);
     s->gen++;
+    g_portal_gen_all++;
     s->dirty = 1;   /* the server tick sends the set again (gen), the next save writes it */
 }
 
 void portal_clear(World *w) {
     PortalSet *s = w ? w->portals : NULL;
     if (!s) return;
-    s->n = 0;
+    while (s->n > 0) portal_remove(w, s->p[s->n - 1].id);   /* (one by one: the other ends of its pairs elsewhere) */
     s->ng = 0;
     s->gen++;
+    g_portal_gen_all++;
     s->dirty = 1;
 }
 
@@ -306,6 +326,7 @@ void portal_world_free(World *w) {
     if (!w || !w->portals) return;
     free(w->portals->p);
     free(w->portals->g);
+    free(w->portals->inc);
     free(w->portals);
     w->portals = NULL;
 }
@@ -370,6 +391,7 @@ Nbt *portal_to_nbt(const PortalSet *s) {
         for (int k = 0; k < 4; k++) nbt_add(tint, nbt_set_double(nbt_new(TAG_FLOAT, NULL), TAG_FLOAT, NULL, p->tint[k]));
         nbt_add(c, tint);
         nbt_set_string(c, "Tag", p->tag);
+        if (p->cross) nbt_set_int(c, TAG_INT, "OutDim", p->out_dim);   /* only where the exit is in another world */
         nbt_add(list, c);
     }
     nbt_add(data, list);
@@ -415,6 +437,7 @@ void portal_from_nbt(World *w, const Nbt *root) {
             p.tint[k] = tint && tint->type == TAG_LIST && k < tint->count && tint->children[k] ? (float)tint->children[k]->v.d
                                                                                                  : (k == 3 ? 1.0f : 0.0f);
         snprintf(p.tag, sizeof p.tag, "%s", nbt_string(c, "Tag", ""));
+        if (nbt_has(c, "OutDim")) { p.out_dim = (int)nbt_int(c, "OutDim", 0); p.cross = 1; }
         if (p.id > 0) portal_add(w, &p);
     }
     const Nbt *regions = nbt_get(data, "Regions");
@@ -433,6 +456,7 @@ void portal_from_nbt(World *w, const Nbt *root) {
     int next = (int)nbt_int(data, "NextId", 1);
     if (next > s->next_id) s->next_id = next;
     s->gen++;
+    g_portal_gen_all++;
     s->dirty = 0;
 }
 
@@ -477,6 +501,14 @@ static void pw_vec(Buf *b, const double *v) { for (int k = 0; k < 3; k++) pw_f64
 static void pr_vec(PRead *r, double *v) { for (int k = 0; k < 3; k++) v[k] = pr_f64(r); }
 
 uint8_t *portal_encode(const PortalSet *s, int dimension, size_t *len) {
+    return portal_encode_incoming(s, dimension, NULL, 0, len);
+}
+
+/* The message is format 1 as it always was, and then - where a decoder from before cross-dimension portals stops
+ * reading, so it never sees them - the extension: the portals whose exit is in another dimension (id, dimension),
+ * and the exits in this dimension of portals elsewhere (id, their dimension, the exit's frame, half sizes and the
+ * portal's scale). */
+uint8_t *portal_encode_incoming(const PortalSet *s, int dimension, const PortalIncoming *inc, int ninc, size_t *len) {
     Buf b = {0};
     pw_varint(&b, PORTAL_FORMAT);
     pw_varint(&b, dimension);
@@ -498,6 +530,20 @@ uint8_t *portal_encode(const PortalSet *s, int dimension, size_t *len) {
         pw_f64(&b, g->gravity);
         pw_f32(&b, g->roll);
         pw_string(&b, g->tag);
+    }
+    int nx = 0;
+    for (int i = 0; s && i < s->n; i++) nx += s->p[i].cross != 0;
+    if (nx || ninc) {
+        pw_varint(&b, nx);
+        for (int i = 0; s && i < s->n; i++)
+            if (s->p[i].cross) { pw_varint(&b, s->p[i].id); pw_i32(&b, s->p[i].out_dim); }
+        pw_varint(&b, ninc);
+        for (int i = 0; i < ninc; i++) {
+            pw_varint(&b, inc[i].id);
+            pw_i32(&b, inc[i].src_dim);
+            pw_vec(&b, inc[i].out.o); pw_vec(&b, inc[i].out.n); pw_vec(&b, inc[i].out.u);
+            pw_f64(&b, inc[i].hw); pw_f64(&b, inc[i].hh); pw_f64(&b, inc[i].scale);
+        }
     }
     *len = b.len;
     return b.data;
@@ -535,11 +581,36 @@ int portal_decode(World *w, const uint8_t *data, size_t len) {
         g->roll = pr_f32(&r);
         pr_string(&r, g->tag, sizeof g->tag, 47);
     }
-    if (r.err || !w) { free(ps); free(gs); return !r.err; }
+    /* the extension (a server from before it sends none) */
+    PortalIncoming *inc = NULL;
+    int ninc = 0;
+    if (!r.err && r.pos < r.len) {
+        int nx = pr_varint(&r);
+        if (nx < 0 || nx > n) r.err = 1;
+        for (int i = 0; i < nx && !r.err; i++) {
+            int id = pr_varint(&r), d = pr_i32(&r);
+            for (int k = 0; k < n; k++) if (ps[k].id == id) { ps[k].cross = 1; ps[k].out_dim = d; }
+        }
+        ninc = r.err ? 0 : pr_varint(&r);
+        if (ninc < 0 || ninc > MAX_PORTALS) r.err = 1;
+        inc = !r.err && ninc ? xcalloc((size_t)ninc, sizeof *inc) : NULL;
+        for (int i = 0; i < ninc && !r.err; i++) {
+            double o[3], nn[3], u[3];
+            inc[i].id = pr_varint(&r);
+            inc[i].src_dim = pr_i32(&r);
+            pr_vec(&r, o); pr_vec(&r, nn); pr_vec(&r, u);
+            portal_frame_make(&inc[i].out, o, nn, u);
+            inc[i].hw = pr_f64(&r); inc[i].hh = pr_f64(&r); inc[i].scale = pr_f64(&r);
+        }
+    }
+    if (r.err || !w) { free(ps); free(gs); free(inc); return !r.err; }
     PortalSet *s = portal_set(w, 1);
     s->n = s->ng = 0;
     for (int i = 0; i < n; i++) portal_add(w, &ps[i]);
     for (int i = 0; i < ng; i++) portal_region_add(w, &gs[i]);
+    free(s->inc);
+    s->inc = inc;
+    s->ninc = r.err ? 0 : ninc;
     s->gen++;
     free(ps);
     free(gs);
@@ -552,15 +623,38 @@ static double dist2(const double *a, const double *b) {
     return (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
 }
 
+unsigned g_portal_client_sets;
+void (*g_portal_transit_hook)(const Portal *p, int dim);
+
 /* the client's copy of its world's set: what the server sent (net_client.c's SC|portal) */
 static void payload_hook(const uint8_t *data, size_t len) {
     World *w = g_game.world;
     if (!w) return;
+    g_portal_client_sets++;
     if (!portal_decode(w, data, len)) log_warn("portals: a malformed %s message (%u bytes) was ignored", PORTAL_CHANNEL, (unsigned)len);
 }
 
-static void fire_cross(Entity *e, const Portal *p, const double from[3]) {
-    if (g_portal_cross_event && !e->world->is_remote) g_portal_cross_event(e, p->id, from);
+static void fire_cross(Entity *e, int id, int dim, const double from[3]) {
+    if (g_portal_cross_event && !e->world->is_remote) g_portal_cross_event(e, id, dim, from);
+}
+
+void portal_carry(const Portal *p, const Entity *e, const double anchor[3], double feet[3], float *yaw, float *pitch,
+                  double motion[3]) {
+    double h = anchor_height(e), m[3] = {motion[0], motion[1], motion[2]};
+    portal_point(p, anchor, feet);
+    feet[1] -= h;
+    portal_look(p, 0, yaw, pitch);
+    portal_dir(p, m, motion);
+}
+
+/* the server: an entity through a portal into another dimension's world goes there whole (server_players.c) */
+static Entity *cross_world(Entity *e, const Portal *p, const double anchor[3], const double motion[3]) {
+    World *to = sv_world_open(p->out_dim);
+    if (!to) return NULL;
+    double feet[3], m[3] = {motion[0], motion[1], motion[2]};
+    float yaw = e->rotationYaw, pitch = e->rotationPitch;
+    portal_carry(p, e, anchor, feet, &yaw, &pitch, m);
+    return sv_portal_transfer_entity(e, to, feet, yaw, pitch, m);
 }
 
 /* which entities a portal moves: a player when PORTAL_CROSSABLE, anything else when PORTAL_ENTITIES */
@@ -588,18 +682,32 @@ static void move_hook(Entity *e, double x0, double y0, double z0) {
         if (t >= 0.0 && t < bt) { bt = t; best = p; }
     }
     if (!best) return;
+    if (best->cross && w->is_remote) {
+        /* into another world: the server's to do, when this client's own player's move reaches it. Until its
+         * word comes the frame shows what the portal showed (render_portal.c's transit) */
+        if (e->player && g_portal_transit_hook) g_portal_transit_hook(best, w->dimension);
+        return;
+    }
+    if (best->cross) {
+        double m[3] = {e->motionX, e->motionY, e->motionZ};
+        int id = best->id, dim = w->dimension;   /* the event names the portal by the world the entity came from */
+        Entity *ne = cross_world(e, best, b, m);
+        if (ne) fire_cross(ne, id, dim, a);
+        return;
+    }
     portal_move_entity(e, best, 0);
-    fire_cross(e, best, a);
+    fire_cross(e, best->id, w->dimension, a);
 }
 
 /* the server: a move packet whose position is across a portal from the last good one is taken back to the near side
  * for the checks (*x.. replaced), and carried through afterwards (moved_hook). Across means: the packet's eye taken
  * back through the portal is nearer the last good eye than the packet's own, by a step a client can make, along a
  * segment that passes through the entrance. */
-static struct { int portal; double x, y, z; float yaw, pitch; double from[3]; } g_pending;
+static struct { int portal, cross; double x, y, z; float yaw, pitch; double from[3], to[3]; } g_pending;
 
 static int player_packet_hook(ServerPlayer *sp, double *x, double *y, double *z, float *yaw, float *pitch) {
     g_pending.portal = 0;
+    g_pending.cross = 0;
     Entity *e = &sp->p->e;
     World *w = e->world;
     PortalSet *s = w ? w->portals : NULL;
@@ -610,6 +718,17 @@ static int player_packet_hook(ServerPlayer *sp, double *x, double *y, double *z,
     for (int i = 0; i < s->n; i++) {
         Portal *p = &s->p[i];
         if (!portal_moves(p, e)) continue;
+        if (p->cross) {
+            /* into another world the client does not cross by itself: the packet is simply past the entrance. The
+             * move is checked as it is, and the player sent through afterwards */
+            if (portal_segment_cross(p, a, b) < 0.0) continue;
+            g_pending.portal = p->id;
+            g_pending.cross = 1;
+            g_pending.yaw = *yaw; g_pending.pitch = *pitch;
+            memcpy(g_pending.from, a, sizeof g_pending.from);
+            memcpy(g_pending.to, b, sizeof g_pending.to);
+            return p->id;
+        }
         double pre[3];
         portal_point_inv(p, b, pre);
         double e2 = dist2(pre, a);
@@ -632,6 +751,25 @@ static void player_moved_hook(ServerPlayer *sp, int id) {
     Entity *e = &sp->p->e;
     Portal *p = portal_find(e->world, id);
     if (!p) return;
+    if (g_pending.cross) {
+        /* its look and its motion carried through; then the world change. The server does not keep a player's
+         * motion (the client moves it), so it is made from the step the packet took, as the client's own tick leaves
+         * it after that step: the ground's or the air's drag, and gravity (EntityLivingBase.travel) */
+        World *to = sv_world_open(p->out_dim);
+        if (!to || e->world == to) return;
+        double m[3] = {g_pending.to[0] - g_pending.from[0], g_pending.to[1] - g_pending.from[1], g_pending.to[2] - g_pending.from[2]};
+        int flying = sp->p->is_flying;
+        double drag = e->onGround ? 0.6 * 0.91 : 0.91;
+        m[0] *= drag; m[2] *= drag;
+        m[1] = flying ? m[1] * 0.6 : e->onGround ? 0.0 : (m[1] - 0.08) * 0.98;
+        double feet[3];
+        float yaw = g_pending.yaw, pitch = g_pending.pitch;
+        int dim = e->world->dimension;
+        portal_carry(p, e, g_pending.to, feet, &yaw, &pitch, m);
+        sv_portal_transfer_player(sp, to, feet, yaw, pitch, m);
+        if (e->world == to) fire_cross(e, id, dim, g_pending.from);
+        return;
+    }
     portal_move_entity(e, p, 0);
     /* exactly where the client says it is, not where the arithmetic put it */
     entity_set_position(e, g_pending.x, g_pending.y, g_pending.z);
@@ -642,7 +780,7 @@ static void player_moved_hook(ServerPlayer *sp, int id) {
     sp->last_good[0] = sp->first_good[0] = e->posX;
     sp->last_good[1] = sp->first_good[1] = e->posY;
     sp->last_good[2] = sp->first_good[2] = e->posZ;
-    fire_cross(e, p, g_pending.from);
+    fire_cross(e, p->id, e->world->dimension, g_pending.from);
 }
 
 /* a client: an entity the server moved, about to be put or interpolated at (x, y, z). When the server's copy went
@@ -659,7 +797,7 @@ static void remote_move_hook(Entity *e, double x, double y, double z) {
     if (d2 < 0.25) return;   /* a step the interpolation can take: nobody crosses a portal in it unseen */
     for (int i = 0; i < s->n; i++) {
         Portal *p = &s->p[i];
-        if (!portal_moves(p, e)) continue;
+        if (!portal_moves(p, e) || p->cross) continue;   /* (into another world: it leaves this one instead) */
         double q[3];
         portal_point_inv(p, b, q);                       /* the server's copy crossed: q is it, taken back */
         double e2 = dist2(q, a);
@@ -678,14 +816,32 @@ static void server_tick_hook(void) {
         ServerPlayer *sp = g_server.players[i];
         if (!sp || !sp->p || !sp->p->e.world) continue;
         World *w = sp->p->e.world;
-        unsigned gen = w->portals ? w->portals->gen : 0;
+        unsigned gen = g_portal_gen_all;
         if (sp->portal_world == (void *)w && sp->portal_gen == gen) continue;
         int had = sp->portal_world != NULL;
         sp->portal_world = w;
         sp->portal_gen = gen;
-        if (!w->portals && !had) continue;   /* never had any, has none: nothing to say */
+        /* the exits here of the portals in the server's other worlds (their views are captured here) */
+        PortalIncoming inc[32];
+        int ninc = 0;
+        for (int k = 0; k < SV_MAX_WORLDS && ninc < 32; k++) {
+            World *ow = g_server.worlds[k];
+            if (!ow || ow == w || !ow->portals) continue;
+            for (int j = 0; j < ow->portals->n && ninc < 32; j++) {
+                const Portal *p = &ow->portals->p[j];
+                if (!p->cross || p->out_dim != w->dimension || !(p->flags & PORTAL_VISIBLE)) continue;
+                inc[ninc].id = p->id;
+                inc[ninc].src_dim = ow->dimension;
+                inc[ninc].out = p->out;
+                inc[ninc].hw = p->hw * p->scale;
+                inc[ninc].hh = p->hh * p->scale;
+                inc[ninc].scale = p->scale;
+                ninc++;
+            }
+        }
+        if (!w->portals && !ninc && !had) continue;   /* never had any, has none: nothing to say */
         size_t len;
-        uint8_t *data = portal_encode(w->portals, w->dimension, &len);
+        uint8_t *data = portal_encode_incoming(w->portals, w->dimension, inc, ninc, &len);
         sv_send_payload(sp, PORTAL_CHANNEL, data, len);
         free(data);
     }

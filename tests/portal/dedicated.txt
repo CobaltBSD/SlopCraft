@@ -1,0 +1,46 @@
+# Portals into another dimension on a dedicated server (sh tests/run.sh portal, when build/slopcraft-server is
+# there): this client connected to it, both with docs/examples/mods/noneuclid and tests/portal/ptest. The Portal Wand
+# clicked once in the overworld; /neu nether and a walk through its frame into the Nether; the wand clicked there; the
+# wand's pair walked back. Every /ptest answer is a chat line in the client's log; the server's log has the journeys.
+22 cmd gamemode 1
+23 cmd time set 6000
+25 cmd tp @p 0.5 150 0.5 -90 0
+26 wait 3
+27 cmd fill -8 149 -8 24 149 8 minecraft:stone
+28 cmd tp @p 0.5 150 0.5 -90 0
+29 wait 1
+30 cmd neu nether
+31 wait 1
+32 cmd ptest xcheck
+# the wand's first doorway, on the block in front of the player
+40 cmd neu wand
+41 cmd tp @p -3.5 150 0.5 -90 60
+42 wait 1
+43 look -90 60
+44 down 1
+45 up 1
+46 wait 0.5
+# through the frame (its entrance is at x 4.5) into the Nether's room
+50 cmd tp @p 0.5 150 0.5 -90 0
+51 wait 1
+52 look -90 0
+53 key 17
+54 wait 1.3
+55 keyup 17
+56 wait 4
+57 cmd ptest where
+# the second doorway there, and the wand's pair back: south into it, out of the first one going west
+60 cmd tp @p 2.5 71 2.5 0 60
+61 wait 1
+62 look 0 60
+63 down 1
+64 up 1
+65 wait 0.5
+66 cmd ptest xlist
+70 look 0 0
+71 key 17
+72 wait 1.0
+73 keyup 17
+74 wait 4
+75 cmd ptest where
+80 quit

@@ -3571,6 +3571,116 @@ times as fast buys under 5\,\%, and the mirror of every entity's box would have 
 write one --- some of them in the middle of a move, where a block's callback can query the entities before the
 move ends --- or a query would answer from a stale box.
 
+\section{The server thread, fourth round}
+\label{sec:perf-serverloops4}
+
+A round that started from the scenes the earlier ones did not run. The benchmark's player is a spectator and its
+world has \texttt{doMobSpawning} off (\S\ref{sec:benchmark}), so the natural spawner had never been in a profile; and
+the samples of the travelling scene had always been read for the largest functions, not for which of the chunk map's
+requests the terrain workers answer. The sampler of \S\ref{sec:perf-explore} was run over the travelling scene at
+render distance~16 and over a night scene (a creative player on the ground at the benchmark's origin, mob spawning on,
+some 1100 entities), with \texttt{SC\_TICKLOG}, \texttt{SC\_STREAMLOG} and \texttt{SC\_TIMELOG} beside it. Three
+changes came out of it. Each is bookkeeping --- the same chunks loaded in the same order, the same blocks, light,
+scheduled ticks, packets and \java{Random} draws --- and each has a switch whose \texttt{=0} is the code as it was.
+
+\paragraph{The terrain workers named as far as the tick reaches (\texttt{SC\_PREFETCH\_REACH}).} The chunk map names
+the chunks its two loops are about to load to \src{gen\_pool.c}'s workers (\S\ref{sec:perf-explore}), and it named the
+first 24 entries of each list. But the pending loop has no deadline and goes on to its 82nd send in one tick, and a
+row of new entries at render distance~16 is 33: the chunks of the last nine entries of every row were loaded in the
+very tick that named the first 24, and were never named themselves. \texttt{SC\_TICKLOG} said so in as many words ---
+\texttt{gen pool \ldots\ missed 9} in a second that crossed one chunk border and \texttt{missed 18} in a second that
+crossed two, every second of the run --- and each was a chunk's terrain generated on the server's thread beside two
+workers that were idle four fifths of the time. Each list is now named as far as its loop can get in the tick (50 and
+82 entries; \src{server\_chunks.c}, \texttt{prefetch\_ahead}); at render distance~32 a row is 65 entries, of which 41
+were not named. Naming decides only where a chunk's terrain is computed, never which chunk is loaded when. One thing
+in it was not exact and is now: \texttt{world\_prefetch\_chunk} skipped a loaded chunk through the look-up that takes
+a chunk off the unload queue, so a named chunk on its way out stayed; it now looks without touching
+\java{Chunk.unloadQueued}.
+
+\paragraph{An entity's area check kept with its chunk (\texttt{SC\_AREACACHE}).}
+\java{World.updateEntityWithOptionalForce} begins with \java{isAreaLoaded} over the 32 blocks around the entity: the
+$5\times5$ chunks around its own, 25 look-ups for every entity every tick. With a thousand animals spread over the
+view they do not fit the look-up cache's 64 slots (\S\ref{sec:perf-serverloops}), and \texttt{world\_is\_chunk\_loaded}
+under \texttt{world\_update\_entities} was 8.4 and 8.9\,\% of the server thread's busy samples in the two night
+profiles, most of it the hash walk. \java{WorldServer.isChunkLoaded} is \java{ChunkProviderServer.chunkExists}, which
+reads the map and changes nothing, so the answer depends on the middle chunk and on which chunks are loaded, and it
+is kept with the middle chunk (\src{world.c}, \texttt{world\_is\_entity\_area\_loaded}) under
+\texttt{chunk\_set\_epoch}, the number that changes whenever a chunk enters or leaves the hash: one look-up while
+nothing loads or unloads, the 25 again the first time after something did. \src{tests/test\_mobs.c} compares the kept
+answer with the 25 look-ups over a square of chunks, after one of them is unloaded and after it is back.
+
+\paragraph{An ore vein's cells tested once (\texttt{SC\_OREMEMO}).} \java{WorldGenMinable} places a vein as
+\emph{count} overlapping ellipsoids along a line, so nearly every cell is met again by the ellipsoids after the
+first that holds it: some two thousand tests for the hundred-odd cells of a vein of 33, each a block read with its
+chunk look-up, and --- for granite, diorite and andesite, which are stone and so pass the test again --- a
+\java{World.setBlockState} that finds the state already there. A chunk has 48 veins of 33 and 52 smaller ones, and
+\texttt{feature\_minable} was 20.8\,\% of the server thread's busy samples while travelling, the largest single
+function of population. None of the repeats can do anything: nothing but the vein changes blocks while it is placed
+(a placed gravel only schedules its tick), so a cell that failed the test still fails it, and one that was set either
+fails it now or is set to the state it has, which \java{Chunk.setBlockState} returns from before anything else.
+\src{gen\_features.c} keeps the cells a vein has met in a bitmap of $24\times16\times24$ around its line (a vein of 33, vanilla's
+largest, stays within $17\times10\times17$; a cell outside the bitmap is tested every time) and tests each once. The
+\java{Random} is drawn per ellipsoid, not per cell. \src{tests/test\_gen.c}'s populated chunks, compared with the
+real client's, pass through it.
+
+\paragraph{Measured.} The ore change in the travel harness of \S\ref{sec:perf-serverloops3} (entities frozen, thread
+cycles, arms interleaved): the request phase 19.35 and 19.46\,Gcycles without it, 18.07 and 18.02 with ($-7.0$\,\%),
+the whole run 25.15 and 25.30 against 23.95 and 23.86 ($-5.3$\,\%); the hashes of the chunks, both lights, the pending
+ticks in their order, the chunk packets and the world \java{Random} are the same in both arms and the same as the
+tree's before the round. The area check in the standing benchmark scene (\texttt{SC\_TICKLOG}'s \texttt{entities}
+phase, the median of each run's last 60\,\% of seconds, three interleaved pairs on a machine other builds were
+sharing): 2.21, 2.19 and 2.35\,ms a tick without it, 2.02, 1.99 and 2.17 with ($-8$ to $-9$\,\% in each pair). The mob
+harness ends in the same state either way and cannot time it: its 600 mobs stand on $5\times5$ chunks, which the 64
+slots hold. All three together in the travelling scene, render distance~16, one binary, the arms interleaved (off,
+on, on, off), 25 seconds of travel each:
+
+\begin{longtable}{@{}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{All three off}} & \multicolumn{2}{c}{\textbf{On (the default)}} \\
+\midrule
+\endhead
+Terrain from the pool / generated on the server's thread & 809 / 451 & 765 / 425 & 1106 / 120 & 1114 / 112 \\
+\quad of the latter, never named (\texttt{missed}) & 335 & 315 & 2 & 2 \\
+Chunk provider, ms a second & 183 & 182 & 150 & 146 \\
+The tick's chunk phase, ms a second & 200 & 193 & 158 & 169 \\
+The server thread's CPU, ms a second & 298 & 300 & 266 & 266 \\
+The mean tick & 15.8\,ms & 15.7\,ms & 14.1\,ms & 14.3\,ms \\
+Longest tick of a second, median & 148\,ms & 144\,ms & 122\,ms & 121\,ms \\
+\bottomrule
+\end{longtable}
+
+\noindent The longest tick of a second is the one in which a row of chunks is populated, the stall the world's
+entities feel when the player crosses a chunk border; it is a sixth shorter. \texttt{SC\_PREFETCH\_REACH} alone, the
+same way: \texttt{missed} 261 and 254 against 2 and 0, the provider 181 and 184 against 164 and 164\,ms a second, the
+longest tick 148 and 144 against 131 and 136\,ms. What the pool still does not have ready (the 110--120) are the first
+chunks of each row, asked for before a worker has started on them, on four cores of which the uncapped frame and the
+server hold two.
+
+\paragraph{Measured and left.}
+\begin{itemize}[nosep]
+  \item \textbf{The natural spawner.} With a creative player at night \java{WorldEntitySpawner.findChunksForSpawning}
+        is inside \texttt{SC\_TICKLOG}'s \texttt{worldTick}, 0.14\,ms of a 4.2\,ms tick, and one sample in 787. Its scan
+        for a chunk already in the eligible set is quadratic in the number of players' chunks, which one player's 225
+        do not show; it would take a many-player server to measure, and the set's \java{HashSet} order has to stay.
+  \item \textbf{\texttt{tick\_scan}} (\S\ref{sec:perf-simload}) walks every loaded chunk every tick to find none of
+        their tile entity lists changed: 2.0 and 4.9\,\% of the server thread's busy samples standing still
+        (about 0.1\,ms a tick at render distance~16) and 0.5\,\% of the drawing thread's for the client's copy.
+        Skipping the walk needs one number that every writer of a chunk's list moves, and the walk also catches a
+        list changed by a writer that moves none (\texttt{te\_scan\_children}); not worth that risk for the time.
+  \item \textbf{Boss bars.} \texttt{sv\_sync\_boss\_bars} walks the world's entities for every player every tick and
+        did not reach one sample in either night profile.
+  \item \textbf{The rest of the tick} with 1100 entities is the entities themselves: their moves (25\,\% of the
+        thread, the block collision walk 15), the tracker's metadata compare (11), the living update. The server's
+        thread is busy for 16\,\% of a standing second and 30\,\% of a travelling one.
+  \item \textbf{Starting.} \texttt{SC\_TIMELOG} into the benchmark's save: the engine ready at 0.96\,s (the window's
+        GL context 0.74 of it), the world open 0.66\,s later with its 1426 chunks read, inflated and parsed in
+        347\,ms of the workers' time, the first frame at 1.65\,s.
+  \item \textbf{A Lua mod loaded} (the example mod, standing): 40 events a second into the mods' code, 0.06\,ms a
+        second in them; the frame and the tick are where they were.
+  \item \textbf{The frame.} In the night scene the drawing thread is 62\,\% inside the GL driver, 35\,\% of it under
+        the entities' display lists (\S\ref{sec:perf-ents}); nothing of the engine's own is above 1\,\%.
+\end{itemize}
+
 \section{Memory}
 \label{sec:perf-memory}
 

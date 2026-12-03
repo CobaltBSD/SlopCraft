@@ -20,13 +20,46 @@ root, the root is also the game directory; \src{.gitignore} lists what the game 
 The client needs the files a vanilla 1.12.2 installation has --- the default resources out of the client jar, and
 the asset index with the objects it names (sounds, the other languages) --- and the project cannot distribute them.
 Mojang hosts all of them publicly, for the launcher, and the client downloads them itself, from the same servers and
-by the same chain of manifests, into the root:
+by the same chain of manifests, into the root. A client started without them offers to (below); the same download
+without the question is an option:
 
 \begin{lstlisting}
+build/slopcraft                      # no game files yet: the first-run screen offers the download
 make assets                          # = build/slopcraft --fetch-assets --root .
 make assets LIBRARIES=1              # = ... --fetch-libraries: the libraries too
 build/slopcraft --fetch-assets --root DIR   # into another root
 \end{lstlisting}
+
+\paragraph{Offered by the program.} A client that finds no \texttt{resources/index.txt} under its root used to end
+with a fatal message naming \flag{--fetch-assets}. It now asks, and nothing is downloaded before the player says so:
+
+\begin{itemize}[nosep]
+\item The windowed front ends (Win32, X11, DRM) open their window and show the \emph{first-run screen}
+  (\src{src/gui\_fetch.c}): what is missing and under which root, where the files come from (the manifest's host, or
+  the stand-in's URL under \texttt{SC\_FETCH\_MANIFEST}), about how much is downloaded (150~MB), and two buttons,
+  Download and Quit. While the download runs it shows the stage, the files and megabytes done of it, a progress bar
+  and Cancel; a failed run shows the reason with Retry and Quit. Enter presses Download or Retry, Escape Cancel.
+  When every file is in place the screen goes away and start-up continues in the same process --- the loading
+  screen, then the main menu --- with no restart. Quit, or closing the window, ends the program with status~0 (a
+  download in flight is cancelled first). The screen needs none of the files it is there to fetch: it draws flat
+  rectangles and a 5\(\times\)7 bitmap font of its own, in English.
+\item The terminal and headless front ends and the dedicated server ask on the terminal they were started from,
+  before the terminal front end takes it over: what is missing, the source and the size on standard error, then
+  \texttt{Download them now? [y/N]}. \texttt{y} downloads, with the log's lines as the progress, and start-up
+  goes on; a failed run asks whether to try again; anything else ends as before.
+\item Where nobody can answer, nothing changes: a \flag{--no-show} window (unless the \flag{--script} drives the
+  screen with \texttt{fetch} operations, \S\ref{sec:running-script}), or standard input or standard error that is
+  not a terminal, gets the old fatal message and status~1 (the server's two lines on standard error and status~1),
+  and not one request is made.
+\end{itemize}
+
+\noindent Cancel stops every download at its next read. What was downloaded is kept, every file whole or absent, and
+\texttt{resources/index.txt} --- what a client takes for ``the game files are there'' --- is not written until all
+the rest is in place, so a cancelled or failed download leaves a root the next start still offers to complete, and
+Download then fetches only what is missing. On OpenBSD this download runs before the game's sandbox is put up (the
+start-up that follows needs far more than a download does, and \texttt{pledge} only narrows): the process is
+unrestricted until the usual lock at the end of start-up, which then makes the root read-only as on any other
+start; \flag{--fetch-assets}, which does nothing else, keeps its tighter sandbox of its own.
 
 \noindent What it reads and writes, in order (\src{src/fetch.c}):
 
@@ -36,14 +69,15 @@ build/slopcraft --fetch-assets --root DIR   # into another root
 \item the 1.12.2 version JSON, checked against that SHA-1. It names the client jar, the asset index (id
   \texttt{1.12}) and the libraries, each with its SHA-1 and size;
 \item the client jar, kept as \texttt{<root>/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar}
-  --- where the Forge layer's full build looks for it (\src{java/Makefile}'s \texttt{CLIENT\_JAR}) --- and then
-  its default resources imported into \texttt{<root>/resources} (\S\ref{sec:import-jar}). The
-  import is done when the jar is new or \texttt{resources/index.txt} is missing (it is removed before an import,
-  which writes it last, so an import cut short is done again);
+  --- where the Forge layer's full build looks for it (\src{java/Makefile}'s \texttt{CLIENT\_JAR});
 \item the asset index, \texttt{<root>/assets/indexes/1.12.json}, the file \src{src/assets.c} reads;
 \item every object the index names, one per distinct hash (1305 names share 1290 objects), from
   \texttt{https://resources.download.minecraft.net/}\textit{xx}\texttt{/}\textit{sha1} into
   \texttt{<root>/assets/objects/}\textit{xx}\texttt{/}\textit{sha1}, eight at a time (\texttt{SC\_FETCH\_THREADS});
+\item the jar's default resources imported into \texttt{<root>/resources} (\S\ref{sec:import-jar}), once every
+  object is there. The import is done when the jar is new or \texttt{resources/index.txt} is missing (the file is
+  removed as soon as a new jar arrives and the import writes it last, so a run cut short anywhere leaves none and
+  the next one imports); it comes after the objects because that file is what a client starts from;
 \item with \flag{--fetch-libraries}, the libraries the version JSON lists for this system, into
   \texttt{<root>/libraries/} in the launcher's Maven layout. The rules are evaluated as the launcher evaluates them
   (Windows takes the Windows set, everything else the Linux one, which is the same jars); only the class-path jars
@@ -68,7 +102,8 @@ downloaded again; one that does not (a different version, a damaged disk) is dow
 download that fails --- a refused connection, an HTTP error, a hash that does not match, no byte for 30 seconds ---
 is tried five times in all, waiting 1, 2, 4 and 8 seconds between tries. Whatever still fails is listed and the
 program exits with status~1; running it again fetches exactly what is missing, so an interrupted run (a killed
-process, a lost connection) is resumed the same way. Exit status~0 means every file is in place.
+process, a lost connection, Cancel on the first-run screen) is resumed the same way. Exit status~0 means every file
+is in place.
 
 \paragraph{Why in the client.} It needs nothing that is not already linked into every build: the GET is the resource
 pack downloader's (\src{src/net\_http.c}), https is the TLS client on the libssl the build requires anyway, the
@@ -90,7 +125,9 @@ It showed a corrupted object refused five times and the run failing with it abse
 object, transient 500s retried into success, a connection stalled half way through a body given up after 30
 seconds and retried, a run killed during the import and one killed during the objects both resumed, the library rules and the shared hashes
 honoured --- and, served the real 1.12 index, its 1290 objects and the real client jar from the local copies, a
-root the client then started from.
+root the client then started from. The \texttt{fetchui} suite (\src{tests/run.sh}, Chapter~\ref{ch:testing}) keeps
+the in-program path under test the same way, against \src{tests/test\_fetchui.c}: an HTTP server on 127.0.0.1 that
+serves a manifest, a version JSON, the local copy of the client jar and an index of objects it makes up.
 
 \section{First run: the default resources}
 \label{sec:import-jar}
@@ -198,7 +235,8 @@ server's owner, \java{setServerOwner}), \flag{--universe DIR} (the folder the wo
 directory) and \flag{--no-mods}. Anything else on the command line --- an unknown option, a
 known one with its argument missing, a bare word --- is a usage error: a one-line hint goes to standard error and
 the client exits with status~2 without opening a window. \flag{--help} and \flag{--version} exit~0; a fatal error
-(no window, no default resources, models that will not load, a client jar that will not open) exits~1.
+(no window, no default resources and nobody to offer their download to (\S\ref{sec:fetch-assets}), models that will
+not load, a client jar that will not open) exits~1.
 
 \section{Headless runs}
 \label{sec:headless}
@@ -1056,6 +1094,13 @@ entry says otherwise.
 \texttt{SC\_EGRID\_ONESORT=0} & non-empty 0 off & sort an entity range query's hits twice, as before \\
 \texttt{SC\_PRESIZE=0}       & non-empty 0 off & grow a chunk's NBT and packet buffers by doubling, as before, instead of
                                sizing them first \\
+\texttt{SC\_PREFETCH\_REACH=0} & non-empty 0 off & name the first 24 entries of each of the chunk map's lists to
+                               the terrain workers a tick, as before, instead of as many as the tick's loops reach
+                               (\S\ref{sec:perf-serverloops4}) \\
+\texttt{SC\_AREACACHE=0}     & set, 0 off & look up the 25 chunks around every entity before every update, instead of
+                               keeping the answer with the entity's chunk while no chunk comes or goes \\
+\texttt{SC\_OREMEMO=0}       & non-empty 0 off & test every cell of an ore vein for every ellipsoid of the vein that holds
+                               it, instead of once a vein \\
 \bottomrule
 \end{longtable}
 
@@ -1080,10 +1125,14 @@ entry says otherwise.
                                value is warned about and means \texttt{auto} (\S\ref{sec:tty}) \\
 \texttt{SC\_TTY\_LOG=FILE}   & path & terminal build: where the log goes when standard error is the terminal (default
                                \src{slopcraft-tty.log} in the current directory) \\
-\texttt{SC\_FETCH\_THREADS=N} & number & \flag{--fetch-assets}: the downloads at once (default 8, 1 to 32) \\
-\texttt{SC\_FETCH\_MANIFEST=URL} & URL & \flag{--fetch-assets}, for testing against a local stand-in only: the version
+\texttt{SC\_FETCH\_THREADS=N} & number & \flag{--fetch-assets} and the first-run download: the downloads at once
+                               (default 8, 1 to 32) \\
+\texttt{SC\_FETCH\_MANIFEST=URL} & URL & the same two, for testing against a local stand-in only: the version
                                manifest's URL in place of Mojang's (\S\ref{sec:fetch-assets}) \\
 \texttt{SC\_FETCH\_OBJECTS=URL} & URL & the same for the asset objects' base URL \\
+\texttt{SC\_FETCH\_ASK=1}    & non-empty, not 0; server too & testing: the terminal's ``Download them now?''
+                               question is asked even when standard input and standard error are not terminals, so
+                               that the answer can come from a pipe \\
 \texttt{SC\_NO\_UNVEIL}      & non-empty, not 0; server too & OpenBSD: skip \texttt{unveil(2)}; \texttt{pledge(2)} still
                                applies and cannot be turned off \\
 \midrule
@@ -1347,6 +1396,14 @@ was produced this way.
 \texttt{glpath}              & \texttt{NAME 1|0}: switch one of the GL fast paths of \src{src/render\_gl.h};
   with \texttt{freeze}, one frame drawn both ways for a pixel comparison (\S\ref{sec:test-scripts}) \\
 \texttt{quit}                & --- \\
+\texttt{fetch}               & the first-run screen's (\S\ref{sec:fetch-assets}), which is over before the game's
+  first frame: \texttt{fetch} lines stand at the head of a script and their frame numbers count that screen's own
+  frames. \texttt{download}, \texttt{retry}, \texttt{cancel}, \texttt{quit}: the button of that name, when the
+  screen has it now; \texttt{click x y}: a left click at that window pixel; \texttt{wait STATE [seconds]}: hold
+  the script until the screen is \texttt{idle}, \texttt{running}, \texttt{objects} (running, with an asset object
+  done) or \texttt{error}, 120 seconds at most; \texttt{shot FILE}: the screen as drawn. A script with no
+  \texttt{fetch} line left while the screen waits for a button ends the run with the fatal message, as nobody is
+  there to press one; one that reaches the game is warned about and skipped \\
 \bottomrule
 \end{longtable}
 

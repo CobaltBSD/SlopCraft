@@ -12,9 +12,10 @@
 --   /neu rooms      a hut with two doors and two different rooms in it, one for each door
 --   /neu mirror     a mirror (a portal onto itself, reflected)
 --   /neu gravity    a room of low gravity and one where it pulls upwards (the camera rolls over)
+--   /neu nether     a doorway into the Nether and back: a frame here, a room there (no loading screen)
 --   /neu demo       all of them at once, side by side
---   /neu wand       the Portal Wand: right-click a block to mark a doorway, again to mark another; a pair of
---                   portals joins the two (sneak and click to remove the wand's portals)
+--   /neu wand       the Portal Wand: right-click a block to mark a doorway, again to mark another - in the same
+--                   dimension or another one; a pair of portals joins the two (sneak and click to remove them)
 --   /neu list, /neu info, /neu clear [kind]
 --
 -- What the engine does and the mod does not: the views through the portals (drawn from a second camera, clipped to
@@ -54,10 +55,11 @@ local function below(gy, depth) return math.max(8, gy - depth) end
 -- ------------------------------------------------------------------ the portals
 
 -- a pair of portals: entrance frame a (seen from `a.facing`), exit frame b (walked out of towards `b.facing`)
+-- (b.dimension: the exit's world, when it is another dimension's)
 local function pair(kind, a, b, w, h, dim, extra)
     local def = {
         x = a.x, y = a.y, z = a.z, facing = a.facing,
-        to = { x = b.x, y = b.y, z = b.z, facing = b.facing },
+        to = { x = b.x, y = b.y, z = b.z, facing = b.facing, dimension = b.dimension },
         width = w, height = h, pair = true, tag = TAG .. kind, dimension = dim,
     }
     for k, v in pairs(extra or {}) do def[k] = v end
@@ -190,24 +192,60 @@ local function build_gravity(gx, gy, gz, dim)
     return a, b
 end
 
+-- A doorway into the Nether: an obsidian frame standing here, and a room of nether bricks in the Nether at an
+-- eighth of the distance, its doorway the frame's other side. Walking through changes dimension without a loading
+-- screen. The view through the frame is the room as it was when you were last in it (a client holds one dimension:
+-- the engine keeps a picture of the far side from each visit); before the first visit, the colour of the Nether's
+-- air.
+local function nether_lamps(nx, ny, nz, block)
+    for _, z in ipairs({ nz - 2, nz + 2 }) do
+        setb(nx + 3, ny + 6, z, block, -1)
+        setb(nx + 6, ny + 6, z, block, -1)
+    end
+end
+
+local function build_nether(ox, gy, oz, dim)
+    fill(ox, gy + 1, oz - 1, ox, gy + 3, oz - 1, "minecraft:obsidian", dim)
+    fill(ox, gy + 1, oz + 1, ox, gy + 3, oz + 1, "minecraft:obsidian", dim)
+    setb(ox, gy + 3, oz, "minecraft:obsidian", dim)
+    fill(ox, gy + 1, oz, ox, gy + 2, oz, "minecraft:air", dim)
+    local nx, ny, nz = math.floor(ox / 8), 70, math.floor(oz / 8)
+    box(nx, ny, nz - 4, nx + 8, ny + 6, nz + 4, "minecraft:nether_brick", -1)
+    fill(nx + 1, ny + 1, nz - 3, nx + 7, ny + 5, nz + 3, "minecraft:air", -1)
+    nether_lamps(nx, ny, nz, "minecraft:glowstone")
+    fill(nx + 5, ny + 1, nz - 1, nx + 6, ny + 1, nz + 1, "minecraft:soul_sand", -1)
+    fill(nx, ny + 1, nz, nx, ny + 2, nz, "minecraft:air", -1)
+    return pair("nether", { x = ox + 0.5, y = gy + 2, z = oz + 0.5, facing = "west" },
+                          { x = nx + 1, y = ny + 2, z = nz + 0.5, facing = "east", dimension = -1 }, 1, 2, dim)
+end
+
 local BUILD = {
     room = build_room, corridor = build_corridor, stairs = build_stairs, tunnel = build_tunnel,
-    rooms = build_rooms, mirror = build_mirror, gravity = build_gravity,
+    rooms = build_rooms, mirror = build_mirror, gravity = build_gravity, nether = build_nether,
 }
 -- /neu demo: where each goes, in blocks from the sender (east, south)
 local DEMO = {
     { "room", 4, 0 }, { "corridor", 4, 22 }, { "stairs", 4, 36 }, { "tunnel", 4, 50 },
-    { "rooms", 4, 64 }, { "mirror", 4, -12 }, { "gravity", 4, -24 },
+    { "rooms", 4, 64 }, { "mirror", 4, -12 }, { "gravity", 4, -24 }, { "nether", 4, -36 },
 }
 
 -- ------------------------------------------------------------------ the crossings
 
 local crossed = {}
 sc.on("portal_cross", function(e)
-    local p = sc.portals.get(e.portal)   -- in the world the event is in
+    -- the portal is in the world the entity came from: its own still, unless the portal led into another dimension
+    local p = sc.portals.get(e.portal, e.portal_dimension)
     local kind = p and p.tag or "?"
     crossed[kind] = (crossed[kind] or 0) + 1
     if e.player then sc.log(("%s went through portal %d (%s)"):format(e.player, e.portal, kind)) end
+    -- the Nether room's lamps, taken out and put in again a few seconds after somebody arrives: a light is spread
+    -- only where the area around it is loaded (as in vanilla), and the room was built from another dimension with
+    -- nobody near it
+    if e.player and kind == TAG .. "nether" and p.to.dimension == -1 then
+        local nx, ny, nz = p.to.x - 1, p.to.y - 2, p.to.z - 0.5
+        sc.schedule(100, function() nether_lamps(nx, ny, nz, "minecraft:air") end)
+        sc.schedule(105, function() nether_lamps(nx, ny, nz, "minecraft:glowstone") end)
+    end
 end)
 
 -- ------------------------------------------------------------------ the wand
@@ -229,22 +267,30 @@ sc.items.register {
         if e.remote or not e.player then return true end
         local pl = sc.players.get(e.player)
         if e.sneaking then
-            local n = sc.portals.clear(e.dimension, TAG .. "wand")
+            -- the wand's portals in every world they can be in (a pair across dimensions has a half in each;
+            -- a dimension the server does not have is an error, which pcall takes)
+            local n = 0
+            for _, d in ipairs({ -1, 0, 1 }) do
+                local ok, k = pcall(sc.portals.clear, d, TAG .. "wand")
+                if ok then n = n + k end
+            end
             marks[e.player] = nil
             sc.players.message(e.player, ("removed %d portal(s)"):format(n))
             return true
         end
         local m = mark_of(e, pl.yaw or 0)
         local first = marks[e.player]
-        if not first or first.dimension ~= e.dimension then
-            m.dimension = e.dimension
+        m.dimension = e.dimension
+        if not first then
             marks[e.player] = m
             sc.players.message(e.player, ("first doorway at %d %d %d, facing %s"):format(e.x, e.y + 1, e.z, m.facing))
         else
             marks[e.player] = nil
-            -- walking into the first you come out of the second towards where you stood to mark it
-            local a, b = pair("wand", first, m, 1, 2, e.dimension)
-            sc.players.message(e.player, ("portals %d and %d join the two doorways"):format(a, b))
+            -- walking into the first you come out of the second towards where you stood to mark it - in this
+            -- dimension or another: mark one doorway, go through a Nether portal, mark the other
+            local a, b = pair("wand", first, m, 1, 2, first.dimension)
+            sc.players.message(e.player, ("portals %d and %d join the two doorways%s"):format(a, b,
+                first.dimension ~= e.dimension and (" (dimensions %d and %d)"):format(first.dimension, e.dimension) or ""))
         end
         return true
     end,
@@ -253,16 +299,16 @@ sc.items.register {
 -- ------------------------------------------------------------------ /neu
 
 local function describe(p)
-    return ("%d %s at %.1f %.1f %.1f -> %.1f %.1f %.1f%s"):format(p.id, p.tag, p.x, p.y, p.z, p.to.x, p.to.y, p.to.z,
-        p.mirror and " (mirror)" or "")
+    return ("%d %s at %.1f %.1f %.1f -> %.1f %.1f %.1f%s%s"):format(p.id, p.tag, p.x, p.y, p.z, p.to.x, p.to.y, p.to.z,
+        p.mirror and " (mirror)" or "", p.to.dimension ~= p.dimension and (" in dimension %d"):format(p.to.dimension) or "")
 end
 
 sc.commands.register {
     name = "neu",
-    usage = "/neu <room|corridor|stairs|tunnel|rooms|mirror|gravity|demo|wand|list|info|clear [kind]>",
+    usage = "/neu <room|corridor|stairs|tunnel|rooms|mirror|gravity|nether|demo|wand|list|info|clear [kind]>",
     permission = 2,
     complete = function(ctx)
-        return { "room", "corridor", "stairs", "tunnel", "rooms", "mirror", "gravity", "demo", "wand", "list", "info", "clear" }
+        return { "room", "corridor", "stairs", "tunnel", "rooms", "mirror", "gravity", "nether", "demo", "wand", "list", "info", "clear" }
     end,
     run = function(ctx)
         local what = ctx.args[1]
@@ -294,7 +340,14 @@ sc.commands.register {
             -- this mod's own (all of them, or one kind's): what other mods made stays
             local prefix, n = TAG .. (ctx.args[2] or ""), 0
             for _, p in ipairs(sc.portals.list(dim)) do
-                if p.tag:sub(1, #prefix) == prefix then sc.portals.remove(p.id, dim); n = n + 1 end
+                if p.tag:sub(1, #prefix) == prefix then
+                    -- a pair into another dimension has its other half there: link is its id in that world
+                    if p.link and p.to.dimension ~= p.dimension and sc.portals.remove(p.link, p.to.dimension) then
+                        n = n + 1
+                    end
+                    sc.portals.remove(p.id, dim)
+                    n = n + 1
+                end
             end
             for _, g in ipairs(sc.regions.list(dim)) do
                 if g.tag:sub(1, #prefix) == prefix then sc.regions.remove(g.id, dim); n = n + 1 end

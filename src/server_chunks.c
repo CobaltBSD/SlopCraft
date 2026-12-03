@@ -784,19 +784,39 @@ static void sv_chunkmap_release(SvChunkMap *m) {
  * workers idle on that heading and every chunk generated on the server's thread (gen pool hit 0, missed ~60 a
  * second, in SC_TICKLOG's svtick line). */
 #define SV_PREFETCH_ENTRIES 24
+/* [perf3] ... and both loops get further than 24 entries in one tick: the without loop through 50 (its budget of 49
+ * and the one it stops on), the pending loop through every entry up to its 82nd send, with no deadline. A row of new
+ * entries at render distance 16 is 33, so the last nine of every row were loaded in the tick that named the first 24
+ * and never named themselves: gen pool missed 9-18 a second while travelling, each one a chunk's terrain generated
+ * on the server's thread beside two workers that were idle four fifths of the time. Each list is now named as far as
+ * its loop can get this tick. Naming decides only where a chunk's terrain is computed (gen_pool.c), and the look-up
+ * that skips a loaded chunk leaves Chunk.unload_queued alone (world_prefetch_chunk), so which chunk is loaded when is
+ * the loops' as before. SC_PREFETCH_REACH=0 names 24 of each, as before. */
+#define SV_PREFETCH_WITHOUT 50
+#define SV_PREFETCH_PENDING 82
+static int prefetch_reach(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SC_PREFETCH_REACH");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
 static void prefetch_ahead(SvChunkMap *m) {
     World *w = m->w;
     if (!w->generator || (!m->without_count && !m->pending_count)) return;
     gen_prefetch_round(w->generator);
-    int named = 0;
-    for (int i = 0; i < m->without_count && named < SV_PREFETCH_ENTRIES; i++) {
+    int reach = prefetch_reach();
+    int named = 0, max = reach ? SV_PREFETCH_WITHOUT : SV_PREFETCH_ENTRIES;
+    for (int i = 0; i < m->without_count && named < max; i++) {
         SvChunkEntry *e = m->without[i];
         if (e->chunk) continue;
         named++;
         for (int k = 0; k < 4; k++) world_prefetch_chunk(w, e->cx + (k & 1), e->cz + (k >> 1));
     }
     named = 0;
-    for (int i = 0; i < m->pending_count && named < SV_PREFETCH_ENTRIES; i++) {
+    max = reach ? SV_PREFETCH_PENDING : SV_PREFETCH_ENTRIES;
+    for (int i = 0; i < m->pending_count && named < max; i++) {
         SvChunkEntry *e = m->pending[i];
         if (!e->chunk || e->chunk->terrain_populated) continue;   /* what ensure_populated returns early for */
         named++;

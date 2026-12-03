@@ -219,6 +219,22 @@ void splash_pop(int bar);
 int  splash_progress(int op, int bar, const char *text, int steps);
 int  splash_finish(void);
 
+/* ---- the first-run screen (gui_fetch.c): what a windowed client shows when the default resources are missing -
+ * what is missing, where the files come from, about how much, Download and Quit; then the download's progress with
+ * Cancel, or its failure with Retry and Quit. Runs its own loop on the open window (nothing of the game is up yet)
+ * and draws with a built-in font, needing no asset. on_event gets the window's resize and focus events. script_op
+ * (may be NULL) hands over the --script's "fetch" operations: 1 with the next one's argument when it is due by this
+ * frame of the screen, 0 when none is due yet (or there is no script), -1 when a script is there and has nothing
+ * more for the screen. Returns FETCH_SCREEN_DONE when the files are in place (assets_init will now succeed),
+ * FETCH_SCREEN_QUIT when the player quit or closed the window (a download in flight is cancelled first), and
+ * FETCH_SCREEN_UNATTENDED when a script runs the game and has no operation left to press anything with. ---- */
+enum { FETCH_SCREEN_QUIT, FETCH_SCREEN_DONE, FETCH_SCREEN_UNATTENDED };
+typedef struct {
+    void (*on_event)(Game *g, const Event *ev);
+    int (*script_op)(Game *g, int frame, char *arg, size_t n);
+} FetchScreenHooks;
+int fetch_screen_run(Game *g, const char *root, const FetchScreenHooks *hooks);
+
 /* ---- GuiErrorScreen (gui_menus.c) ---- */
 Screen *screen_error(const char *title, const char *message);
 /* FML's error screen after loading (GuiModsMissing, or a registry that overflowed): severe 0 for the missing mods'

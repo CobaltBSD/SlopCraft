@@ -51,7 +51,9 @@ make assets           # the game files from Mojang's servers, once (below); buil
 client jar's default resources, the asset index and its objects --- are Mojang's, and are not in the repository.
 \texttt{make assets} has the client just built download them from Mojang's public servers into the tree, each file
 checked against its SHA-1 (\S\ref{sec:fetch-assets}); \texttt{make assets LIBRARIES=1} adds the client's libraries
-under \src{libraries/}, which the Forge layer's full build reads (Chapter~\ref{ch:forge}).
+under \src{libraries/}, which the Forge layer's full build reads (Chapter~\ref{ch:forge}). The target is only a
+wrapper around the executable's own \flag{--fetch-assets}, and it is not needed to play: a client started without
+the files offers the same download itself, on a first-run screen or with a question on the terminal.
 
 The \src{Makefile} is strictly POSIX --- no conditionals, no wildcards, no \texttt{\$(shell)}, none of GNU make's
 functions, no pattern rules and no \texttt{\$\textasciicircum} --- so OpenBSD's own \texttt{make} builds it, and so
@@ -1229,7 +1231,10 @@ game's own paths come from \texttt{main}, because only \texttt{main} knows them:
 \end{itemize}
 
 \noindent \flag{--script} is not unveiled: \texttt{script\_load} has read the whole file before this point.
-\flag{--fetch-assets} never reaches it, since it exits from \texttt{main} long before under a sandbox of its own. The system paths are
+\flag{--fetch-assets} never reaches it, since it exits from \texttt{main} long before under a sandbox of its own.
+The download a player starts from the first-run screen or the terminal's question (\S\ref{sec:fetch-assets}) is over
+before this lock and wrote under the root while the process was still unrestricted; the lock is the same afterwards,
+the root read-only. The system paths are
 \texttt{/dev/dri} and \texttt{/dev/drm0}; \texttt{/tmp} (\texttt{rwc}, for the driver's xshmfence files),
 \texttt{/tmp/.X11-unix} and \texttt{\$XAUTHORITY} (or
 \texttt{\$HOME/.Xauthority}); \texttt{/tmp/sndio}, \texttt{/tmp/sndio-<uid>}, \texttt{/tmp/aucat-<uid>},

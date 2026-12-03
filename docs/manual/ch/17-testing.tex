@@ -137,6 +137,17 @@ is a suite of \texttt{tests/run.sh}: \src{test\_platform}, \src{test\_render\_gl
                                 their names, right-clicking its wand opens its Copper Forge screen (Escape then
                                 closes that screen, in ScreenTest's log, rather than opening the pause menu), and
                                 frames were drawn. Skipped without a terminal build with the layer in \\
+\texttt{fetchui} (\src{tests/run.sh}, \src{test\_fetchui.c}) & the game files downloaded from inside the program
+                                (\S\ref{sec:fetch-assets}), against \src{test\_fetchui.c}'s stand-in for Mojang's
+                                servers on 127.0.0.1, into scratch roots, with \flag{--no-show} and the
+                                \texttt{fetch} script operations of \src{tests/fetchui}: nobody to ask ends with
+                                the fatal message and not one request; the first-run screen idle, and Quit;
+                                Download cancelled among the objects leaves no \src{.part} file and no
+                                \src{resources/index.txt}; the next run fetches only what is missing and goes on
+                                to the title screen in the same process; a failing server shows the error and
+                                Retry completes; the headless client's and the server's question, when they are
+                                built, answered by nobody, \texttt{n} and \texttt{y}. Skipped without the client
+                                jar under \src{libraries/}, which the stand-in serves \\
 \bottomrule
 \end{longtable}
 

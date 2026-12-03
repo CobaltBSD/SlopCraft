@@ -1,0 +1,2 @@
+0 fetch shot build/tmp/fetchui/idle.png
+2 fetch click 300 436

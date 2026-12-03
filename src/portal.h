@@ -2,7 +2,8 @@
  * sc.regions (mod_lua_portal.c; the manual, ch. 19 "Non-Euclidean space", and ch. 11 "Portals").
  *
  * A portal is a rectangle in a world - its ENTRANCE, an oriented frame (centre o, right r, up u, normal n) and two
- * half sizes - and an EXIT frame somewhere else in the same world. What lies behind the entrance is what lies in
+ * half sizes - and an EXIT frame somewhere else, in the same world or in another dimension's (INTO ANOTHER
+ * DIMENSION, below). What lies behind the entrance is what lies in
  * front of the exit: an entity whose eye (a player's) or centre (anything else) passes through the rectangle from
  * the front (the side n points to) to the back is moved by the portal's transform T, a rotation and a translation
  * and optionally a uniform scale, which takes the entrance's back half-space onto the exit's front half-space:
@@ -21,7 +22,18 @@
  * <world>/data/slopcraft_portals.dat (nothing vanilla reads); a client's world holds what its server sent over the
  * SC|portal channel. Every engine hook is a function pointer that stays NULL until the first portal or region is
  * made in this process, so without one nothing anywhere costs more than a NULL test, and nothing is drawn, saved
- * or sent. */
+ * or sent.
+ *
+ * INTO ANOTHER DIMENSION. A portal whose exit is in another dimension's world (cross, out_dim) is the same rectangle
+ * and the same transform; its link, if it has one, names a portal of that other world. What differs is who does
+ * what. Crossing: a client does not carry its player through (it has no other world to put it in) - the server,
+ * handed the move that passed the entrance, changes the player's dimension as a vanilla portal does, but to exactly
+ * where the transform puts it, with the look and the motion it had (server_players.c's sv_portal_transfer_player),
+ * and tells the client first (SC|ptravel) so that a SlopCraft client changes worlds without the loading screen; any
+ * other entity is copied into the other world there (sv_portal_transfer_entity). Seeing: the client holds one world,
+ * so the view is not live - it is the view of the far side taken the last time the player was near the exit there,
+ * which the server makes possible by sending with each world's set the exits in it of the portals of its other
+ * worlds (PortalIncoming, the extension at the end of the SC|portal message); render_portal.c says how it is shown. */
 #ifndef SC_PORTAL_H
 #define SC_PORTAL_H
 
@@ -56,6 +68,9 @@ typedef struct Portal {
     double scale;             /* exit size over entrance size */
     float tint[4];            /* the colour seen at the last level of a recursive view (and a mirror's backing) */
     char tag[48];             /* the mod's own name for it */
+    /* the exit in another dimension's world: cross set, out_dim that dimension (0 / anything: the portal's own world,
+     * which is what a zeroed definition means) */
+    int cross, out_dim;
     /* derived (portal_compute): x' = a x + t, and its inverse */
     double a[9], t[3], ai[9], ti[3];
 } Portal;
@@ -68,9 +83,15 @@ typedef struct GravRegion {
     char tag[48];
 } GravRegion;
 
+/* a client's: the exit, in this world, of a portal whose entrance is in another dimension (src_dim, id there) - where
+ * the view of this world through that portal is captured (render_portal.c). hw, hh: the exit's half sizes; scale:
+ * the portal's (exit over entrance) */
+typedef struct PortalIncoming { int id, src_dim; PortalFrame out; double hw, hh, scale; } PortalIncoming;
+
 typedef struct PortalSet {
     Portal *p; int n, cap;
     GravRegion *g; int ng, gcap;
+    PortalIncoming *inc; int ninc;   /* a client's: the exits here of portals elsewhere (SC|portal's extension) */
     int next_id;
     unsigned gen;             /* bumped on every change (render caches, sync) */
     int dirty;                /* changed since it was last saved */
@@ -113,6 +134,13 @@ void portal_from_nbt(struct World *w, const struct Nbt *root);
 /* ---- the network: SC|portal, the whole set of a world (server -> client) */
 #define PORTAL_CHANNEL "SC|portal"
 uint8_t *portal_encode(const PortalSet *s, int dimension, size_t *len);
+/* the same with the exits in this world of the server's portals in other dimensions (the incoming list) */
+uint8_t *portal_encode_incoming(const PortalSet *s, int dimension, const PortalIncoming *inc, int ninc, size_t *len);
+/* where an entity's anchor point and state go through p: feet position, look, motion (cross-dimension crossings) */
+void portal_carry(const Portal *p, const struct Entity *e, const double anchor[3], double feet[3], float *yaw,
+                  float *pitch, double motion[3]);
+/* bumped on every change of any world's set (the server's resend) */
+extern unsigned g_portal_gen_all;
 int  portal_decode(struct World *w, const uint8_t *data, size_t len);   /* 0 on a malformed message */
 
 /* ---- the engine's side: portal_init at start-up (game.c, server_main.c) sets the hooks that read a save's portals
@@ -126,9 +154,20 @@ extern int g_portal_hooks_on;
 double portal_gravity(struct Entity *e);
 float  portal_roll_at(struct World *w, double x, double y, double z);
 /* the crossing event's sink, set by the Lua API (mod_lua_portal.c: sc.on("portal_cross")); the server's crossings */
-extern void (*g_portal_cross_event)(struct Entity *e, int portal, const double from[3]);
+/* (dim: the dimension the portal is in - the entity's own, but for a portal into another dimension, which it has
+ * left by then) */
+extern void (*g_portal_cross_event)(struct Entity *e, int portal, int dim, const double from[3]);
 /* SC|portal's reader in net_client.c */
 extern void (*g_portal_payload_hook)(const uint8_t *data, size_t len);
+/* set by SC|ptravel (net_client.c): the next world change is a portal's, shown without a loading screen */
+extern int g_net_quiet_world_change;
+/* counts the games joined (net_client.c's SPacketJoinGame): what a client keeps of one server's portals ends there */
+extern unsigned g_net_join_serial;
+/* counts the SC|portal messages this client took in */
+extern unsigned g_portal_client_sets;
+/* the client's own player went through p, a portal of dimension dim into another one: the server will send it there
+ * (render_portal.c covers the frames until it has) */
+extern void (*g_portal_transit_hook)(const Portal *p, int dim);
 
 /* ---- drawing (render_portal.c; installed with the hooks above, NULL before): game.c's world pass calls these - the
  * views of the portals in sight, each one more pass of the world from the camera the portal puts there (pass_fn,

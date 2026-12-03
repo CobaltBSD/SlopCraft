@@ -1,0 +1,7 @@
+0 fetch click 100 436
+1 fetch wait objects 60
+2 fetch shot build/tmp/fetchui/mid.png
+3 fetch click 100 436
+4 fetch wait idle 60
+5 fetch shot build/tmp/fetchui/cancelled.png
+6 fetch quit

@@ -4962,6 +4962,47 @@ static void test_removal_batch(const char *root) {
     audit_close(w, p);
 }
 
+/* [perf3] world_is_entity_area_loaded (World.updateEntityWithOptionalForce's isAreaLoaded, kept with the middle chunk
+ * while no chunk comes or goes) against the 25 look-ups it stands for: with every chunk of the square there, after
+ * one of them is unloaded (every position whose 5 x 5 holds it must turn to no, the others stay), and after it is
+ * back; block positions on both sides of zero and on chunk edges */
+static int area_cache_agrees(World *w, int *yes) {
+    int bad = 0;
+    *yes = 0;
+    for (int x = -70; x <= 70; x += 7)
+        for (int z = -70; z <= 70; z += 5) {
+            int plain = world_is_area_loaded(w, x - 32, 0, z - 32, x + 32, 0, z + 32);
+            /* twice: the answer worked out, then the answer kept */
+            if (world_is_entity_area_loaded(w, x, z) != plain || world_is_entity_area_loaded(w, x, z) != plain) bad++;
+            *yes += plain;
+        }
+    return bad;
+}
+static void test_area_cache(const char *root) {
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/build/tmp/area_cache", root);
+    char rm[1200];
+    snprintf(rm, sizeof rm, "rm -rf \"%s\" 2>/dev/null", dir);
+    if (system(rm)) { /* a missing directory is not a failure */ }
+    char mk[1200];
+    snprintf(mk, sizeof mk, "%s/build/tmp", root);
+    dir_create_all(mk);
+    World *w = world_create(dir, "area_cache", 4243, 1, "flat");
+    if (!w) { CHECK("area cache: scratch world created", 0, "%s", dir); return; }
+    for (int cx = -5; cx <= 4; cx++)
+        for (int cz = -5; cz <= 4; cz++) world_get_chunk(w, cx, cz);
+    int y0, y1, y2;
+    int b0 = area_cache_agrees(w, &y0);
+    world_unload_chunk(w, 1, -2);
+    int b1 = area_cache_agrees(w, &y1);
+    world_get_chunk(w, 1, -2);
+    int b2 = area_cache_agrees(w, &y2);
+    CHECK("area cache: the kept answer is the 25 look-ups' with the square loaded", b0 == 0 && y0 > 0, "%d differ, %d yes", b0, y0);
+    CHECK("area cache: and after a chunk of it is unloaded", b1 == 0 && y1 > 0 && y1 < y0, "%d differ, %d yes (%d before)", b1, y1, y0);
+    CHECK("area cache: and after it is loaded again", b2 == 0 && y2 == y0, "%d differ, %d yes (%d before)", b2, y2, y0);
+    world_close(w);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -5002,6 +5043,7 @@ int main(int argc, char **argv) {
     RUN_GROUP("sweep_mobs", test_sweep_mobs(root));
     RUN_GROUP("removal_batch", test_removal_batch(root));
     RUN_GROUP("is_type_cache", test_is_type_cache(root));
+    RUN_GROUP("area_cache", test_area_cache(root));
     RUN_GROUP("far_mob_ai", test_far_mob_ai(root));
 #undef RUN_GROUP
     printf("%d passed, %d failed\n", passes, fails);

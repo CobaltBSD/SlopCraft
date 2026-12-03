@@ -2795,7 +2795,7 @@ static void tick_one(World *w, Entity *e) {
      * animals and water mobs / villagers it updates (spawner.c) [mobs agent] */
     if (spawner_server_rejects_entity(w, e)) entity_set_dead(e);
     int x = floor_i(e->posX), z = floor_i(e->posZ);
-    if (!world_is_area_loaded(w, x - 32, 0, z - 32, x + 32, 0, z + 32)) return;
+    if (!world_is_entity_area_loaded(w, x, z)) return;
     e->lastTickPosX = e->posX; e->lastTickPosY = e->posY; e->lastTickPosZ = e->posZ;
     e->prevRotationYaw = e->rotationYaw; e->prevRotationPitch = e->rotationPitch;
     e->ticksExisted++;

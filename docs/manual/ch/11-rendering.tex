@@ -965,6 +965,26 @@ covered by the outline; the local player is not, in the pass whose camera is whe
 transform is a reflection, so its pass winds front faces the other way (\gl{glFrontFace}). A gravity region's roll
 is added to the camera in \texttt{rw\_setup\_camera}, eased in and out.
 
+\paragraph{Into another dimension.} The client has one world, so a portal whose exit is in another dimension
+(\S\ref{sec:modding-portals}) cannot have a pass of that world. It shows a kept view instead. While the player is in
+a world, within 48 blocks of the exit of a portal from another dimension (the server lists those exits with the
+world's own portals), \texttt{capture\_tick} takes the surroundings of that exit as the six faces of a cube: one
+face a frame, each a pass like a portal's from a camera 0.6 in front of the exit at the height an eye comes out of
+it, 90 degrees square (the sky's and the far pass's own projections too: \texttt{g\_rw\_fov\_hook} answers 90 for
+the pass), up to 512 pixels a side and never more than the window, drawn in the corner of the back buffer before the
+frame's own pass clears it and copied into a texture; the local player is left out of it. A round starts when the
+exit's section is built and nothing is waiting to be (or four seconds after arriving), a second one three seconds
+after the first --- for what arrived late --- and then one every twenty seconds; eight views are kept, by the
+portal's dimension and id, until the next \java{SPacketJoinGame}. In the portal's own world the box of its outline
+is filled with that cube, drawn around the eye with the level's modelview without its translation (so it turns as
+the portal turns the view, and with the camera) and copied into the portal's texture slot like any view; without a
+view the outline gets the colour of the other dimension's air. The walk through is the server's dimension change
+without the loading screen (\texttt{g\_net\_quiet\_world\_change}); from the tick the client's own player passes
+the entrance (\texttt{g\_portal\_transit\_hook}) the frame's composite step covers the whole picture with the same
+cube --- at the nearest depth, so the translucent layer, particles and weather of the world behind are not drawn over
+it, the hand is --- until the player stands in the new world with its own section built and no builds waiting (at
+most three seconds; one second if the server never sends it through), and then fades it out over 0.3 seconds.
+
 \paragraph{Cost.} None without a portal: the calls in \texttt{render\_world\_pass}, \texttt{rw\_setup\_camera} and
 the chunk renderer are NULL tests until the first portal set exists. With portals and none in sight, a frame projects
 their corners. Each portal in sight costs a pass of the world limited to its box; the walk runs again for it every

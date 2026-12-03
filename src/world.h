@@ -67,6 +67,10 @@ typedef struct Chunk {
     void *te_index;
     void *te_scan_children;
     int te_scan_count;
+    /* [perf3] world_is_entity_area_loaded's answer for the 5 x 5 chunks around this one, and the
+     * World.chunk_set_epoch it was worked out at (0: never) */
+    uint64_t area_epoch;
+    uint8_t area_ok;
 } Chunk;
 
 typedef struct ScheduledTick {
@@ -353,6 +357,9 @@ int    world_is_chunk_loaded(World *w, int cx, int cz);
  * Chunk.unload_queued alone (bookkeeping that vanilla does without touching a chunk uses it) */
 Chunk *world_chunk_peek(World *w, int cx, int cz);
 int    world_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
+/* World.isAreaLoaded(x - 32, 0, z - 32, x + 32, 0, z + 32, true), the test World.updateEntityWithOptionalForce makes
+ * before every entity's update: the same answer, kept with the middle chunk while no chunk comes or goes */
+int    world_is_entity_area_loaded(World *w, int x, int z);
 void   world_unload_chunk(World *w, int cx, int cz);
 /* Unloading chunks as ChunkProviderServer does (world.c), for a world that is not a client's. queue_unload is
  * queueUnload: the chunk goes into droppedChunks unless WorldProvider.canDropChunk keeps it (the overworld's spawn

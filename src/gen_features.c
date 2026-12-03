@@ -536,6 +536,30 @@ static int minable_ok(uint16_t s, int predicate) {
 
 #define MINABLE_SPAN 16   /* a blob's box per axis that fits feature_minable's tables; vanilla's sizes reach 7 */
 
+/* [perf3] A vein is `count` overlapping ellipsoids along a line, so nearly every cell is met again by the ellipsoids
+ * after the first that holds it - some two thousand tests for the hundred-odd cells of a vein of 33 - and each of
+ * those is a block read (the chunk looked up) and, for granite, diorite and andesite, which are stone and so pass
+ * the test again, a World.setBlockState that finds the state already there. Neither can do anything: nothing but
+ * the vein changes blocks while it is placed (a placed gravel only schedules its tick), so a cell that failed the
+ * test still fails it, one that was set either fails it now (an ore is not stone) or is set to the state it has,
+ * which Chunk.setBlockState returns from before anything else (its precipitation-height line ran at the first set),
+ * and the chunk the read asks for was asked for by the first. So a cell is tested once a vein: `seen` is the cells
+ * met so far, a box of 24 x 16 x 24 around the vein's line (a vein of 33, vanilla's largest, stays within
+ * 17 x 10 x 17); a cell outside the box is tested every time, as before. The Random is drawn per ellipsoid, not per
+ * cell.
+ * SC_OREMEMO=0 tests every cell every time. */
+#define MSEEN_X 24
+#define MSEEN_Y 16
+#define MSEEN_Z 24
+static int minable_memo(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SC_OREMEMO");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 int feature_minable(W *w, JRandom *rand, int x, int y, int z, uint16_t ore, int count, int predicate) {
     float f = gr_float(rand) * 3.1415927f;
     double d = (double)((float)(x + 8) + mh_sin(f) * (float)count / 8.0f);
@@ -544,6 +568,12 @@ int feature_minable(W *w, JRandom *rand, int x, int y, int z, uint16_t ore, int 
     double d4 = (double)((float)(z + 8) - mh_cos(f) * (float)count / 8.0f);
     double d5 = (double)(y + gr_int(rand, 3) - 2);
     double d6 = (double)(y + gr_int(rand, 3) - 2);
+    uint8_t seen[MSEEN_X * MSEEN_Y * MSEEN_Z / 8];
+    int memo = minable_memo();
+    /* the box's corner: the line's lower end less the largest radius an ellipsoid of this vein can have, and one */
+    int reach = count / 16 + 2;
+    int ox = mh_floor(d < d2 ? d : d2) - reach, oy = mh_floor(d5 < d6 ? d5 : d6) - reach, oz = mh_floor(d3 < d4 ? d3 : d4) - reach;
+    if (memo) memset(seen, 0, sizeof seen);
     for (int i = 0; i < count; i++) {
         float f2 = (float)i / (float)count;
         double d7 = d + (d2 - d) * (double)f2;
@@ -570,6 +600,14 @@ int feature_minable(W *w, JRandom *rand, int x, int y, int z, uint16_t ore, int 
                     if (!(s1314 < 1.0)) continue;
                     for (int c = z0; c <= z1; c++) {
                         if (!(s1314 + sc[c - z0] < 1.0)) continue;
+                        if (memo) {
+                            unsigned ia = (unsigned)(a - ox), ib = (unsigned)(b - oy), ic = (unsigned)(c - oz);
+                            if (ia < MSEEN_X && ib < MSEEN_Y && ic < MSEEN_Z) {
+                                unsigned bit = (ia * MSEEN_Y + ib) * MSEEN_Z + ic;
+                                if (seen[bit >> 3] & (1u << (bit & 7))) continue;
+                                seen[bit >> 3] |= (uint8_t)(1u << (bit & 7));
+                            }
+                        }
                         if (!minable_ok(G(w, a, b, c), predicate)) continue;
                         SET(w, a, b, c, ore, 2);
                     }

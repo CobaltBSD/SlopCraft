@@ -1,0 +1,5 @@
+0 fetch download
+1 fetch wait error 90
+2 fetch shot build/tmp/fetchui/error.png
+3 fetch retry
+30 quit

@@ -1,0 +1,106 @@
+# Portals into another dimension, in the game (sh tests/run.sh portal, after test_portal): docs/examples/mods/noneuclid
+# and tests/portal/ptest in a new world. A stone platform in the sky, /neu nether on it (an obsidian frame here, a
+# room in the Nether, a pair of portals between them); the player walked through and back with W, an item thrown
+# through; the Portal Wand clicked once here and once in the Nether and its pair walked both ways; the world left
+# and opened again; one end removed, and the wand's pair removed with a sneaking click. Every /ptest answer is a
+# chat line in the log, which tests/run.sh reads; the two screenshots are the frame before the first visit (the
+# colour of the Nether's air) and after the visits (the room).
+20 cheats 1
+22 cmd gamemode 1
+23 cmd time set 6000
+24 cmd weather clear
+25 cmd tp @p 0.5 150 0.5 -90 0
+26 wait 3
+27 cmd fill -8 149 -8 24 149 8 minecraft:stone
+28 cmd tp @p 0.5 150 0.5 -90 0
+29 wait 1
+30 cmd neu nether
+31 wait 1
+32 cmd ptest xlist
+33 cmd ptest xcheck
+34 look -90 0
+35 wait 1
+36 shot build/tmp/portalgame/before.png
+# through the frame into the Nether (the entrance is at x 4.5), and a moment there for its view to be taken
+40 cmd ptest where
+41 key 17
+42 wait 1.3
+43 keyup 17
+44 wait 7
+45 cmd ptest where
+# and back out of the room's doorway (at x 1)
+50 look 90 0
+51 key 17
+52 wait 1.2
+53 keyup 17
+54 wait 4
+55 cmd ptest where
+# an item through it: from further away, so the player does not pick it up
+70 cmd tp @p -5.5 150 0.5 -90 0
+71 wait 1
+72 cmd ptest throw 3.9 150.5 0.3 0.5 0.1 0.3
+73 wait 2
+74 cmd ptest items 4 150 0.5 0
+# the wand: the first doorway here, on the block in front of the player ...
+80 cmd neu wand
+81 cmd tp @p -3.5 150 0.5 -90 60
+82 wait 1
+83 look -90 60
+84 down 1
+85 up 1
+87 wait 0.5
+# ... the second in the Nether's room, reached through the frame
+90 cmd tp @p 0.5 150 0.5 -90 0
+91 wait 1
+92 look -90 0
+93 key 17
+94 wait 1.3
+95 keyup 17
+96 wait 3
+# (the item thrown through is in the room, to one side)
+97 cmd ptest items 2 71 0.5 -1
+97 cmd tp @p 2.5 71 2.5 0 60
+98 wait 1
+99 look 0 60
+100 down 1
+101 up 1
+103 wait 0.5
+104 cmd ptest xlist
+# the wand's pair from the Nether's side: south into its doorway, out of the first one going west
+110 look 0 0
+111 key 17
+112 wait 1.0
+113 keyup 17
+114 wait 3
+115 cmd ptest where
+# the frame from the front shows the room as it was at the last visit
+116 cmd tp @p 1.5 150 0.5 -90 0
+117 wait 2
+118 shot build/tmp/portalgame/through.png
+# saved, left, opened again: the pairs are there, and the wand's still leads into the Nether
+120 leave
+121 wait 2
+122 join pcross
+123 cmd ptest xlist
+124 cmd tp @p -4.5 150 0.5 -90 0
+125 wait 2
+126 look -90 0
+127 key 17
+128 wait 1.0
+129 keyup 17
+130 wait 3
+131 cmd ptest where
+# one end of the frame's pair removed (the Nether's, where the player is): the other stays, linked to nothing
+140 cmd ptest xremove
+141 cmd ptest xlist
+# the wand's pair removed with a sneaking click, both halves
+149 look 180 60
+150 key 42
+151 wait 0.3
+152 down 1
+153 up 1
+155 wait 0.3
+156 keyup 42
+157 wait 0.5
+158 cmd ptest xlist
+160 quit

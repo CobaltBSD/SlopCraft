@@ -1686,6 +1686,9 @@ static int read_debug_path(PRead *r, NetDebugPath *p) {
 /* portal.h: SC|portal's reader (portal_init sets it at start-up; NULL in a program without portal.c) */
 void (*g_portal_payload_hook)(const uint8_t *data, size_t len);
 
+int g_net_quiet_world_change;
+unsigned g_net_join_serial;
+
 static void handle_custom_payload(Game *g, PRead *r) {
     char channel[32];
     pr_string(r, channel, sizeof channel, 20);
@@ -1711,6 +1714,10 @@ static void handle_custom_payload(Game *g, PRead *r) {
         /* portal.h: the server's portals of this world (a SlopCraft server with a mod that makes them) */
         if (g_portal_payload_hook) g_portal_payload_hook(r->data + r->pos, r->len - r->pos);
         else g_net.payloads_ignored++;
+    } else if (!strcmp(channel, "SC|ptravel")) {
+        /* portal.h: the SPacketRespawn that follows is a walk through a portal into another dimension - the world
+         * changes without the "Downloading terrain" screen (gui_multiplayer.c) */
+        g_net_quiet_world_change = 1;
     } else if (!strcmp(channel, "SC|net")) {
         /* a mod's message (sc.net) */
         if (g_mods_net_client_hook) g_mods_net_client_hook(r->data + r->pos, r->len - r->pos);
@@ -2229,6 +2236,8 @@ static void handle_join_game(Game *g, PRead *r) {
     entity_set_position(&p->e, 8.5, 64.0, 8.5);
     g->player = p;
     log_info("net: joined game: entity %d, dimension %d, game mode %d, difficulty %d, level type %s", eid, dim, gm, difficulty, level_type);
+    g_net_join_serial++;
+    g_net_quiet_world_change = 0;
     if (g_net_hooks.world_created) g_net_hooks.world_created(g, w);
     send_brand_and_settings();
 }
@@ -2258,6 +2267,7 @@ static void handle_respawn(Game *g, PRead *r) {
         clear_window();
         if (g_net_hooks.world_created) g_net_hooks.world_created(g, nw);
     }
+    g_net_quiet_world_change = 0;   /* SC|ptravel announced this respawn and no other */
     /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP, with no hook out and no hand in use, and it is
      * the render view entity again */
     g_net.valid_health = 0;

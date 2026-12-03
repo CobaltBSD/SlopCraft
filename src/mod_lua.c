@@ -3849,6 +3849,7 @@ static void push_event_luaevents(ModEvent *ev) {
     case MOD_EV_PORTAL_CROSS:
         /* portal.h: the portal and where the entity's eye or centre was before it; where it is now is e.entity's */
         set_int("portal", ev->i0);
+        set_int("portal_dimension", ev->i1);   /* the portal's world: the one the entity left, through one into another */
         set_num("from_x", ev->d0); set_num("from_y", ev->d1); set_num("from_z", ev->d2);
         break;
     case MOD_EV_PLAYER_TICK:

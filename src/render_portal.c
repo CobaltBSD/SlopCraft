@@ -52,6 +52,8 @@
 #include "render_mobs.h"
 #include "entity.h"
 #include "game.h"
+#include "mathx.h"
+#include "mods.h"
 #include "options.h"
 #include "player.h"
 #include "platform.h"
@@ -387,10 +389,11 @@ static void camera_override(void) {
     glLoadMatrixd(K->M);
 }
 
-static void copy_to_texture(int k, int i, int bx, int by, int bw, int bh) {
-    if (!g_tex[k][i]) glGenTextures(1, &g_tex[k][i]);
-    glBindTexture(GL_TEXTURE_2D, g_tex[k][i]);
-    if (g_tex_w[k][i] < bw || g_tex_h[k][i] < bh) {
+/* a box of the back buffer into a texture (made, or grown to a power of two, as needed) */
+static void copy_region(GLuint *tex, int *tw0, int *th0, int bx, int by, int bw, int bh) {
+    if (!*tex) glGenTextures(1, tex);
+    glBindTexture(GL_TEXTURE_2D, *tex);
+    if (*tw0 < bw || *th0 < bh) {
         int tw = 1, th = 1;
         while (tw < bw) tw <<= 1;
         while (th < bh) th <<= 1;
@@ -399,8 +402,8 @@ static void copy_to_texture(int k, int i, int bx, int by, int bw, int bh) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        g_tex_w[k][i] = tw;
-        g_tex_h[k][i] = th;
+        *tw0 = tw;
+        *th0 = th;
     }
 #ifdef SC_SOFTGL
     /* the software rasteriser has no glCopyTexSubImage2D: the same bytes through client memory */
@@ -419,6 +422,376 @@ static void copy_to_texture(int k, int i, int bx, int by, int bw, int bh) {
 #endif
 }
 
+static void copy_to_texture(int k, int i, int bx, int by, int bw, int bh) {
+    copy_region(&g_tex[k][i], &g_tex_w[k][i], &g_tex_h[k][i], bx, by, bw, bh);
+}
+
+/* ------------------------------------------------------------------ portals into another dimension
+ * The client holds one world, so the far side of a portal into another dimension cannot be drawn the way a portal's
+ * own world is. What is drawn instead is the last view of that side taken while the player was there: whenever the
+ * client is in a world with the exit of a portal from elsewhere in it (SC|portal's incoming list), within CAP_NEAR
+ * blocks and with the terrain around the exit built, it renders the six faces of a cube around a point just in front
+ * of the exit, at the height an eye comes out of it - one face a frame, a pass like a portal's at up to CAP_SIZE pixels square - and keeps them (keyed by
+ * the portal's dimension and id, across world changes, for as long as the connection lasts; taken again CAP_SECOND
+ * seconds later, for what arrived late, and then every CAP_AGAIN seconds while the player stays near). Back in the portal's own world the portal shows that cube around
+ * the remote eye, turned as the portal turns the view: the far side's directions are right, its parallax is not (the
+ * capture is from one point) and nothing in it moves, which for the scenery behind a doorway reads as a view through
+ * it. Never been there in this session: the portal is filled with the colour of the other dimension's air.
+ *
+ * THE WALK THROUGH is the server's dimension change (portal.c), without the loading screen. From the tick the
+ * client's own player passes the entrance until the new world's terrain around it is built, the frame is covered
+ * with that same cube (or colour) - what the portal was showing - and then faded into the real view (the transit
+ * below), so the picture goes from the portal's view to the place itself without a frame of the old world behind
+ * the doorway or of the new one empty. */
+#define CAP_N 8           /* views kept */
+#define CAP_SIZE 512      /* pixels a face, at most (never more than the window has) */
+#define CAP_NEAR 48.0     /* blocks from an exit within which its view is taken (and taken again every CAP_AGAIN s) */
+#define CAP_AGAIN 20.0
+#define CAP_SECOND 3.0    /* the second view of a visit comes this soon: what arrived late is in it */
+typedef struct Capture {
+    int live, src_dim, id;
+    int have;              /* six faces taken: it can be shown */
+    int next;              /* the face the round under way takes next (0: none under way) */
+    int rounds;            /* rounds finished in this visit (since visit, capture_tick's g_cap_since) */
+    double visit;
+    unsigned used;
+    double t;              /* when the last round was finished */
+    GLuint tex[6];
+    int tw[6], th[6], size[6];
+} Capture;
+static Capture g_cap[CAP_N];
+static int g_capturing;
+static unsigned g_cap_clock, g_cap_join, g_cap_sets;
+static double g_cap_since;
+
+/* the faces: forward f and up u (right is f x u); the eye looks along f */
+static const double CAP_F[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}};
+static const double CAP_U[6][3] = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+
+/* another server, another save: its portals' numbers mean other places (the textures stay, to be drawn over) */
+static void cap_session(void) {
+    if (g_cap_join == g_net_join_serial) return;
+    g_cap_join = g_net_join_serial;
+    for (int i = 0; i < CAP_N; i++) g_cap[i].live = g_cap[i].have = g_cap[i].next = 0;
+}
+
+static Capture *cap_find(int src_dim, int id, int make) {
+    Capture *free_slot = NULL, *old = &g_cap[0];
+    cap_session();
+    for (int i = 0; i < CAP_N; i++) {
+        Capture *c = &g_cap[i];
+        if (c->live && c->src_dim == src_dim && c->id == id) { c->used = ++g_cap_clock; return c; }
+        if (!c->live && !free_slot) free_slot = c;
+        if (c->used < old->used) old = c;
+    }
+    if (!make) return NULL;
+    Capture *c = free_slot ? free_slot : old;
+    c->live = 1; c->src_dim = src_dim; c->id = id; c->have = 0; c->next = 0; c->t = 0.0; c->used = ++g_cap_clock;
+    return c;
+}
+
+static float cap_fov(float partial, float fov) { (void)partial; (void)fov; return 90.0f; }
+
+/* where an exit's view is taken from: a little in front of it, at the height a player's eye comes out of it (the
+ * height it went into the entrance at, by the portal's scale) where the exit is tall enough for that */
+static void capture_point(const PortalIncoming *x, double *cpt) {
+    double up = 1.62 * (x->scale > 1e-6 ? x->scale : 1.0) - x->hh, lim = x->hh * 0.8;
+    if (up > lim) up = lim;
+    if (up < -lim) up = -lim;
+    for (int k = 0; k < 3; k++) cpt[k] = x->out.o[k] + x->out.n[k] * 0.6 + x->out.u[k] * up;
+}
+
+static int section_built_at(const double *p) {
+    int sy = floor_i(p[1]) >> 4;
+    if (sy < 0) sy = 0;
+    if (sy >= CHUNK_SECTIONS) sy = CHUNK_SECTIONS - 1;
+    return chunks_section_rendered(floor_i(p[0]) >> 4, sy, floor_i(p[2]) >> 4, 0, 1);
+}
+
+/* one face of an exit's view, taken from a pass of this world (views_hook at level 0) */
+static void capture_face(Game *g, float partial, int pass, void (*pass_fn)(Game *, float, int), Capture *c,
+                         const PortalIncoming *x) {
+    int f = c->next;
+    int dw = g->display_width, dh = g->display_height;
+    int size = CAP_SIZE < dw ? CAP_SIZE : dw;
+    if (size > dh) size = dh;
+    if (size < 16) return;
+    double cpt[3];
+    capture_point(x, cpt);
+    PvLevel *K = &g_lv[1];
+    const double *fw = CAP_F[f], *up = CAP_U[f];
+    double r[3] = {fw[1] * up[2] - fw[2] * up[1], fw[2] * up[0] - fw[0] * up[2], fw[0] * up[1] - fw[1] * up[0]};
+    double R[9] = {r[0], r[1], r[2], up[0], up[1], up[2], -fw[0], -fw[1], -fw[2]};
+    double tr[3] = {0.0, -g_eye_h, 0.0}, t2[3];
+    mat3_vec(R, tr, t2);
+    mat4_affine(R, t2, K->M);
+    double n = 0.05, far = (double)(g_options.render_distance * 16) * 2.0;
+    memset(K->P, 0, sizeof K->P);
+    K->P[0] = 1.0; K->P[5] = 1.0;                       /* glFrustum(-n, n, -n, n, n, far): 90 degrees each way */
+    K->P[10] = -(far + n) / (far - n); K->P[11] = -1.0; K->P[14] = -2.0 * far * n / (far - n);
+    static const double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    memcpy(K->B, I, sizeof K->B);
+    memset(K->Bt, 0, sizeof K->Bt);
+    memcpy(K->eye, cpt, sizeof K->eye);
+    K->feet[0] = cpt[0]; K->feet[1] = cpt[1] - g_eye_h; K->feet[2] = cpt[2];
+    K->via = 0; K->mirrored = 0; K->max_depth = 0; K->nitems = 0;
+    K->sx = 0; K->sy = 0; K->sw = size; K->sh = size;
+    rect_poly(&K->clip, 0, 0, size, size);
+    level_proxy(K, g_real_view, partial);
+    {   /* the camera looks along the face, whatever the player looks at (the sky and the walk go by its look) */
+        Entity *e = &K->proxy;
+        float pitch = (float)(-asin(fw[1]) * 180.0 / M_PI);
+        float yaw = fabs(fw[1]) > 0.5 ? 180.0f : (float)(atan2(-fw[0], fw[2]) * 180.0 / M_PI);
+        e->rotationYaw = e->prevRotationYaw = e->rotationYawHead = e->prevRotationYawHead = yaw;
+        e->rotationPitch = e->prevRotationPitch = pitch;
+    }
+    int seeds[1][3] = {{floor_i(cpt[0]) >> 4, floor_i(cpt[1]) >> 4, floor_i(cpt[2]) >> 4}};
+    float (*fov_hook)(float, float) = g_rw_fov_hook;
+    g_rw_fov_hook = cap_fov;                            /* the sky's and the far pass's own projections: 90 too */
+    g->display_width = g->display_height = size;        /* the pass's viewport: a square, at the corner */
+    g_capturing = 1;
+    g_depth = 1;
+    apply_level(1);
+    g_rm_portal_view = 0;                               /* the player itself is not part of the place's view */
+    chunks_portal_view((const int (*)[3])seeds, 1);
+    pass_fn(g, partial, pass);
+    chunks_portal_view(NULL, 0);
+    copy_region(&c->tex[f], &c->tw[f], &c->th[f], 0, 0, size, size);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    c->size[f] = size;
+    g_depth = 0;
+    apply_level(0);
+    g_capturing = 0;
+    g_rw_fov_hook = fov_hook;
+    g->display_width = dw; g->display_height = dh;
+    glViewport(0, 0, dw, dh);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    if (++c->next == 6) {
+        c->next = 0;
+        c->have = 1;
+        c->t = plat_time();
+        if (c->visit != g_cap_since) { c->visit = g_cap_since; c->rounds = 0; }
+        c->rounds++;
+    }
+}
+
+/* the exits here of portals from elsewhere: the nearest one whose view is missing or old gets a face this frame */
+static void capture_tick(Game *g, float partial, int pass, void (*pass_fn)(Game *, float, int)) {
+    World *w = g->world;
+    PortalSet *s = w->portals;
+    if (!s || !s->ninc) return;
+    double now = plat_time();
+    /* a set just arrived (a new world, most likely): the chunks around come first */
+    if (g_cap_sets != g_portal_client_sets) { g_cap_sets = g_portal_client_sets; g_cap_since = now; }
+    if (now - g_cap_since < 1.0) return;
+    const PortalIncoming *best = NULL;
+    Capture *bc = NULL;
+    double bd = CAP_NEAR * CAP_NEAR;
+    for (int i = 0; i < s->ninc; i++) {
+        const PortalIncoming *x = &s->inc[i];
+        double rel[3] = {x->out.o[0] - g_lv[0].eye[0], x->out.o[1] - g_lv[0].eye[1], x->out.o[2] - g_lv[0].eye[2]};
+        double d2 = dot3(rel, rel);
+        if (d2 >= bd) continue;
+        Capture *c = cap_find(x->src_dim, x->id, 0);
+        if (c && c->have && !c->next) {
+            int first = c->visit != g_cap_since;   /* this visit has none yet: the one kept is another's */
+            if (!first && now - c->t < (c->rounds < 2 ? CAP_SECOND : CAP_AGAIN)) continue;
+        }
+        bd = d2; best = x; bc = c;
+    }
+    if (!best) return;
+    if (!bc || !bc->next) {
+        /* a round starts when what it would show is there: the exit's own section built, and nothing more waiting
+         * to be (or, where something always is, a few seconds gone by) */
+        double cpt[3];
+        capture_point(best, cpt);
+        if (!section_built_at(cpt)) return;
+        if (chunks_builds_pending() > 0 && now - g_cap_since < 4.0) return;
+    }
+    if (!bc) bc = cap_find(best->src_dim, best->id, 1);
+    capture_face(g, partial, pass, pass_fn, bc, best);
+}
+
+/* the colour of a dimension's air, for a portal into one never seen */
+static void dim_colour(int dim, float *c) {
+    if (dim == -1) { c[0] = 0.20f; c[1] = 0.03f; c[2] = 0.03f; }
+    else if (dim == 1) { c[0] = 0.06f; c[1] = 0.05f; c[2] = 0.09f; }
+    else if (dim == 0) { c[0] = 0.55f; c[1] = 0.70f; c[2] = 1.00f; }
+}
+
+/* the cube of a captured view around the eye: m the camera's turn (a modelview without its translation), the
+ * projection whatever is loaded. Each face is read half a texel inside its edges, so the filter never reaches past
+ * them. */
+static void draw_cube(const double *m, const Capture *c, float alpha) {
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadMatrixd(m);
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1.0f, 1.0f, 1.0f, alpha);
+    for (int f = 0; f < 6; f++) {
+        const double *fw = CAP_F[f], *up = CAP_U[f];
+        double r[3] = {fw[1] * up[2] - fw[2] * up[1], fw[2] * up[0] - fw[0] * up[2], fw[0] * up[1] - fw[1] * up[0]};
+        double s0 = 0.5 / c->tw[f], s1 = (c->size[f] - 0.5) / c->tw[f];
+        double t0 = 0.5 / c->th[f], t1 = (c->size[f] - 0.5) / c->th[f];
+        glBindTexture(GL_TEXTURE_2D, c->tex[f]);
+        glBegin(GL_QUADS);
+        static const int S[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        for (int v = 0; v < 4; v++) {
+            double s = S[v][0], t = S[v][1];
+            glTexCoord2d(s ? s1 : s0, t ? t1 : t0);
+            glVertex3d(10.0 * (fw[0] + (2 * s - 1) * r[0] + (2 * t - 1) * up[0]),
+                       10.0 * (fw[1] + (2 * s - 1) * r[1] + (2 * t - 1) * up[1]),
+                       10.0 * (fw[2] + (2 * s - 1) * r[2] + (2 * t - 1) * up[2]));
+        }
+        glEnd();
+    }
+    glPopMatrix();
+}
+
+/* a modelview's turn alone, with its lengths taken out (a scaled portal's level): the cube stays inside the planes */
+static void turn_of(const double *M, double *m) {
+    memcpy(m, M, sizeof(double) * 16);
+    m[12] = m[13] = m[14] = 0.0;
+    double l = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    if (l > 1e-9) for (int i = 0; i < 12; i++) if (i % 4 != 3) m[i] /= l;
+}
+
+/* a portal into another dimension, in the box of its outline: the cube of its view around the remote eye, turned as
+ * that level's camera is, with the main camera's projection */
+static int draw_capture(const PvLevel *K, const Capture *c, int bx, int by, int bw, int bh) {
+    if (!c || !c->have) return 0;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(bx, by, bw, bh);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_TEXTURE_BIT | GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadMatrixd(g_lv[0].P);
+    double m[16];
+    turn_of(K->M, m);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_FOG);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_BLEND);
+    draw_cube(m, c, 1.0f);
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopAttrib();
+    glDepthMask(GL_TRUE);
+    return 1;
+}
+
+/* ---- the transit: from the client's own player passing a portal into another dimension until it stands in that
+ * world with the terrain around it built, the frame shows what the portal showed */
+#define TR_WAIT 1.0       /* seconds for the server to send it through, before the old world is shown again */
+#define TR_MAX 3.0        /* seconds in the new world at most */
+#define TR_FADE 0.3
+static struct {
+    int on, src_dim, id, dst_dim, arrived;
+    double Bi[9];          /* the portal's turn, back: the old world's directions from the new one's */
+    double t0, t_arrive, t_fade;
+    float colour[3];
+} g_tr;
+
+static void transit_begin(const Portal *p, int dim) {
+    memset(&g_tr, 0, sizeof g_tr);
+    g_tr.on = 1;
+    g_tr.src_dim = dim;
+    g_tr.id = p->id;
+    g_tr.dst_dim = p->out_dim;
+    memcpy(g_tr.Bi, p->ai, sizeof g_tr.Bi);
+    g_tr.t0 = plat_time();
+    for (int k = 0; k < 3; k++) g_tr.colour[k] = p->tint[k];
+    dim_colour(p->out_dim, g_tr.colour);
+}
+
+/* composite_hook of the frame's own pass, the camera's matrices loaded */
+static void transit_draw(void) {
+    World *w = g_game.world;
+    Player *pl = g_game.player;
+    double now = plat_time();
+    if (!w || !pl) { g_tr.on = 0; return; }
+    if (w->dimension == g_tr.dst_dim) {
+        if (!g_tr.arrived) { g_tr.arrived = 1; g_tr.t_arrive = now; }
+        if (g_tr.t_fade <= 0.0) {
+            double at[3] = {pl->e.posX, pl->e.posY + pl->e.height * 0.5, pl->e.posZ};
+            int ready = section_built_at(at) && (chunks_builds_pending() == 0 || now - g_tr.t_arrive > 0.75);
+            if (ready || now - g_tr.t_arrive > TR_MAX) g_tr.t_fade = now;
+        }
+    } else if (w->dimension != g_tr.src_dim || g_tr.arrived || now - g_tr.t0 > TR_WAIT) {
+        g_tr.on = 0;   /* somewhere else, back again, or the server never sent it through */
+        return;
+    }
+    float alpha = g_tr.t_fade > 0.0 ? 1.0f - (float)((now - g_tr.t_fade) / TR_FADE) : 1.0f;
+    if (alpha <= 0.0f) {
+        log_info("portal: dimension %d in view %.2f s after its portal was passed (%.2f s of them in that world)",
+                 g_tr.dst_dim, now - g_tr.t0, now - g_tr.t_arrive);
+        g_tr.on = 0;
+        return;
+    }
+    float mf[16];
+    double M[16], m[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, mf);
+    for (int i = 0; i < 16; i++) M[i] = mf[i];
+    if (!g_tr.arrived) {   /* still in the old world, past the entrance: the portal's turn, as its view had */
+        double A[16];
+        mat4_affine(g_tr.Bi, NULL, A);
+        mat4_mul(M, A, M);
+    }
+    turn_of(M, m);
+    const Capture *c = cap_find(g_tr.src_dim, g_tr.id, 0);
+    glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT | GL_CURRENT_BIT | GL_COLOR_BUFFER_BIT | GL_TEXTURE_BIT);
+    glDisable(GL_FOG);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    if (alpha < 1.0f) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    /* the colour over the whole frame at the nearest depth - nothing of the world drawn after this shows while the
+     * cover is whole - and the view over it */
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glDepthMask(alpha < 1.0f ? GL_FALSE : GL_TRUE);
+    if (!c || !c->have || alpha >= 1.0f) {
+        glDisable(GL_TEXTURE_2D);
+        glColor4f(g_tr.colour[0], g_tr.colour[1], g_tr.colour[2], alpha);
+        glBegin(GL_QUADS);
+        glVertex3d(-1.0, -1.0, -1.0); glVertex3d(1.0, -1.0, -1.0); glVertex3d(1.0, 1.0, -1.0); glVertex3d(-1.0, 1.0, -1.0);
+        glEnd();
+    }
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    if (c && c->have) {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        draw_cube(m, c, alpha);
+    }
+    glDepthFunc(GL_LEQUAL);
+    glPopAttrib();
+    glDepthMask(GL_TRUE);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
 typedef struct PvCand { const Portal *q; PvPoly poly; int near; double d2; } PvCand;
 static int cmp_cand(const void *a, const void *b) {
     double x = ((const PvCand *)a)->d2, y = ((const PvCand *)b)->d2;
@@ -432,7 +805,7 @@ static void views_hook(Game *g, float partial, int pass, void (*pass_fn)(Game *,
     L->nitems = 0;
     World *w = g->world;
     Player *pl = g->player;
-    if (!w || !pl || !w->portals || !w->portals->n) return;
+    if (g_capturing || !w || !pl || !w->portals || (!w->portals->n && !w->portals->ninc)) return;
     PortalSet *set = w->portals;
     if (g_depth == 0) {
         /* the main camera, as this pass is about to set it up */
@@ -456,6 +829,7 @@ static void views_hook(Game *g, float partial, int pass, void (*pass_fn)(Game *,
         L->max_depth = PV_MAX_DEPTH;
         rect_poly(&L->clip, g_vp[0], g_vp[1], g_vp[0] + g_vp[2], g_vp[1] + g_vp[3]);
         L->sx = g_vp[0]; L->sy = g_vp[1]; L->sw = g_vp[2]; L->sh = g_vp[3];
+        capture_tick(g, partial, pass, pass_fn);        /* the views of this world for portals elsewhere */
     }
     /* the portals this level sees, nearest first */
     PvCand cand[PV_MAX_KIDS * 2];
@@ -502,6 +876,7 @@ static void views_hook(Game *g, float partial, int pass, void (*pass_fn)(Game *,
         it->near = cand[i].near;
         it->tex = -1;
         for (int k = 0; k < 3; k++) it->tint[k] = q->tint[k];
+        if (q->cross) dim_colour(q->out_dim, it->tint);
         int limit = g_depth == 0 ? (q->depth < PV_MAX_DEPTH ? q->depth : PV_MAX_DEPTH) : L->max_depth;
         if (g_depth >= limit || g_views >= PV_MAX_VIEWS) continue;
         /* the box of the outline, in whole pixels inside the viewport */
@@ -531,6 +906,17 @@ static void views_hook(Game *g, float partial, int pass, void (*pass_fn)(Game *,
         K->sx = bx; K->sy = by; K->sw = bx1 - bx; K->sh = by1 - by;
         K->max_depth = limit;
         level_camera_matrices(K, &g_lv[0], q);
+        if (q->cross) {
+            /* into another dimension: its captured view, or the colour of its air */
+            dim_colour(q->out_dim, it->tint);
+            if (draw_capture(K, cap_find(w->dimension, q->id, 0), bx, by, bx1 - bx, by1 - by)) {
+                copy_to_texture(g_depth + 1, i, bx, by, bx1 - bx, by1 - by);
+                it->tex = i;
+                it->bx = bx; it->by = by; it->bw = bx1 - bx; it->bh = by1 - by;
+            }
+            apply_level(g_depth);
+            continue;
+        }
         level_proxy(K, g_real_view, partial);
         int seeds[8][3], ns = exit_seeds(q, seeds);
         g_views++;
@@ -614,17 +1000,22 @@ static void ghosts_hook(float partial) {
         /* at the portals this level sees: what is half out of an exit shows at the entrance */
         for (int k = 0; k < L->nitems; k++) {
             const Portal *q = portal_find(w, L->items[k].portal);
-            if (!q || (q->flags & PORTAL_MIRROR)) continue;
+            if (!q || (q->flags & PORTAL_MIRROR) || q->cross) continue;
             if (straddles(e, &q->out, q->hw * q->scale, q->hh * q->scale)) draw_ghost(e, q, 1, L->feet, partial);
         }
     }
 }
 
 /* render_world_pass, after the opaque world and the entities: each portal's outline with its view (or its tint) */
+static void composite_items(const PvLevel *L);
 static void composite_hook(float partial) {
     (void)partial;
-    PvLevel *L = &g_lv[g_depth];
-    if (!L->nitems) return;
+    const PvLevel *L = &g_lv[g_depth];
+    if (L->nitems) composite_items(L);
+    if (g_depth == 0 && g_tr.on) transit_draw();   /* through a portal into another dimension: until that world is there */
+}
+
+static void composite_items(const PvLevel *L) {
     glPushAttrib(GL_ENABLE_BIT | GL_DEPTH_BUFFER_BIT | GL_CURRENT_BIT | GL_COLOR_BUFFER_BIT | GL_TEXTURE_BIT);
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
@@ -706,4 +1097,5 @@ void render_portal_install(void) {
     g_portal_composite_hook = composite_hook;
     g_rw_camera_override = camera_override;
     g_rw_roll_hook = roll_hook;
+    g_portal_transit_hook = transit_begin;
 }

@@ -5,7 +5,9 @@
  * is (the two agree); an entity the server moved carried through on a client; the SC|portal message and the save
  * (data/slopcraft_portals.dat) read back as what was written; gravity regions pulling up and down; and the Lua API
  * (tests/portal/ptest) with the portal_cross event, and the example mod docs/examples/mods/noneuclid building its
- * rooms. And without a portal: no hook in place, no file written.
+ * rooms. And without a portal: no hook in place, no file written. A portal into another dimension: what the set, the
+ * save and the message keep of it, and who crosses it (test_cross); the walk through, in the game with the server's
+ * three worlds, is tests/portal/cross.txt (tests/run.sh runs it after this).
  *
  * World: flat_test (tests/testworlds.h), opened read-only twice - one copy plays the client, one the server - with a
  * stone platform laid at y 200; the save round trip writes only under build/tmp/portaltest.
@@ -367,6 +369,133 @@ static void test_gravity(World *w) {
     portal_region_remove(w, id);
 }
 
+/* ------------------------------------------------------------------ into another dimension */
+
+static int g_transits, g_transit_id, g_transit_dim;
+static void transit_probe(const Portal *p, int dim) { g_transits++; g_transit_id = p->id; g_transit_dim = dim; }
+
+/* A portal whose exit is in another dimension's world: kept as one by the set, the save and the message (whose
+ * extension comes after everything a reader from before it reads); not crossed by a client on its own - the client's
+ * player walks on and the renderer is told - and found by the server in the packet that passed the entrance, which
+ * is checked as it stands. The world change itself needs a server with its worlds: tests/portal/cross.txt, in the
+ * game. */
+static void test_cross(World *cw, World *sw) {
+    Portal def = turned_portal(1.0);
+    def.cross = 1; def.out_dim = -1; def.link = 7;
+    int sid = portal_add(sw, &def);
+    Portal same = turned_portal(1.0);
+    same.cross = 1; same.out_dim = sw->dimension;
+    same.in.o[2] = 30.5;
+    int nid = portal_add(sw, &same);
+    portal_touch(sw);
+    Portal *sp_ = portal_find(sw, sid);
+    CHECK(sp_ && sp_->cross && sp_->out_dim == -1 && sp_->link == 7, "a portal into dimension -1 stays one");
+    CHECK(portal_find(sw, nid) && !portal_find(sw, nid)->cross && portal_find(sw, nid)->out_dim == sw->dimension,
+          "an exit in the portal's own dimension is an ordinary portal");
+    /* a link into another dimension names a portal of that world: removing this world's portal 7 leaves it */
+    Portal seven = turned_portal(1.0);
+    seven.id = 7; seven.in.o[2] = 40.5;
+    CHECK(portal_add(sw, &seven) == 7 && portal_remove(sw, 7) && portal_find(sw, sid)->link == 7,
+          "another world's portal 7 is not this world's");
+
+    /* the message: format 1 as it was, then the extension */
+    size_t len0, len1, len2;
+    sp_ = portal_find(sw, sid);
+    sp_->cross = 0;
+    uint8_t *m0 = portal_encode(sw->portals, sw->dimension, &len0);
+    sp_->cross = 1;
+    uint8_t *m1 = portal_encode(sw->portals, sw->dimension, &len1);
+    CHECK(len1 == len0 + 7 && !memcmp(m0, m1, len0), "the extension follows the message as it always was (%u, %u bytes)",
+          (unsigned)len0, (unsigned)len1);
+    PortalIncoming inc;
+    memset(&inc, 0, sizeof inc);
+    inc.id = 5; inc.src_dim = -1; inc.out = def.in; inc.hw = 0.5; inc.hh = 1.0; inc.scale = 2.0;
+    uint8_t *m2 = portal_encode_incoming(sw->portals, sw->dimension, &inc, 1, &len2);
+    CHECK(portal_decode(cw, m2, len2) == 1, "the message with its extension reads");
+    const Portal *cp = portal_find(cw, sid);
+    CHECK(cp && cp->cross && cp->out_dim == -1 && !portal_find(cw, nid)->cross, "the client knows which portal leaves its world");
+    const PortalSet *cs = cw->portals;
+    CHECK(cs->ninc == 1 && cs->inc[0].id == 5 && cs->inc[0].src_dim == -1 && cs->inc[0].hh == 1.0 && cs->inc[0].scale == 2.0 &&
+          dist3(cs->inc[0].out.o, def.in.o) < 1e-12 && dist3(cs->inc[0].out.n, def.in.n) < 1e-12,
+          "and the exits here of portals elsewhere (%d)", cs->ninc);
+    CHECK(portal_decode(NULL, m2, len2 - 5) == 0, "a cut extension is refused");
+    CHECK(portal_decode(cw, m0, len0) == 1 && cw->portals->ninc == 0 && !portal_find(cw, sid)->cross,
+          "a message without the extension: no crossing of worlds, no exits");
+    CHECK(portal_decode(cw, m1, len1) == 1 && portal_find(cw, sid)->cross, "and with it again");
+    free(m0); free(m1); free(m2);
+
+    /* the save */
+    Nbt *n = portal_to_nbt(sw->portals);
+    World *t = xcalloc(1, sizeof *t);
+    t->dimension = sw->dimension;
+    portal_from_nbt(t, n);
+    nbt_free(n);
+    CHECK(portal_find(t, sid) && portal_find(t, sid)->cross && portal_find(t, sid)->out_dim == -1 &&
+          portal_find(t, sid)->link == 7 && portal_find(t, nid) && !portal_find(t, nid)->cross,
+          "the save keeps the exit's dimension, where there is one");
+    portal_world_free(t);
+    free(t);
+
+    /* where a crossing lands: the eye through the transform, the feet below it, the look and the motion turned */
+    Player *probe = walker(sw, 19.9, 8.5);
+    double anchor[3], feet[3], want[3], m[3] = {0.2, 0.0, 0.0};
+    eye(&probe->e, anchor);
+    anchor[0] = 20.1;
+    float yaw = -90.0f, pitch = 5.0f;
+    portal_carry(portal_find(sw, sid), &probe->e, anchor, feet, &yaw, &pitch, m);
+    portal_point(portal_find(sw, sid), anchor, want);
+    CHECK(NEAR(feet[0], want[0], 1e-9) && NEAR(feet[1], want[1] - entity_get_eye_height(&probe->e), 1e-9) &&
+          NEAR(feet[2], want[2], 1e-9) && NEAR(feet[1], 201.0, 1e-9), "the feet arrive under the carried eye: %f %f %f",
+          feet[0], feet[1], feet[2]);
+    CHECK(NEAR(fmod(yaw + 720.0, 360.0), 180.0, 1e-3) && NEAR(pitch, 5.0, 1e-3) && NEAR(m[2], -0.2, 1e-9) && NEAR(m[0], 0.0, 1e-9),
+          "looking and moving out of the exit: yaw %f, motion %f %f", yaw, m[0], m[2]);
+
+    /* a client: its own player walks through the entrance and stays in its world - the server's to send on */
+    void (*hook)(const Portal *, int) = g_portal_transit_hook;
+    g_portal_transit_hook = transit_probe;
+    g_transits = 0;
+    int was = cw->is_remote;
+    cw->is_remote = 1;
+    Player *p = walker(cw, 18.5, 8.5);
+    double log_[40][3];
+    int nlog = 0;
+    for (int tk = 0; tk < 14; tk++) {
+        p->input.move_forward = 1.0f;
+        player_tick(p);
+        log_[nlog][0] = p->e.posX; log_[nlog][1] = p->e.posY; log_[nlog][2] = p->e.posZ;
+        nlog++;
+    }
+    cw->is_remote = was;
+    g_portal_transit_hook = hook;
+    CHECK(p->e.posX > 20.2 && p->e.posX < 24.0 && NEAR(p->e.posZ, 8.5, 1e-6) && NEAR(p->e.rotationYaw, -90.0, 1e-6),
+          "the client's player walked on past the entrance: %f %f", p->e.posX, p->e.posZ);
+    CHECK(g_transits == 1 && g_transit_id == sid && g_transit_dim == cw->dimension, "and the renderer was told once (%d)", g_transits);
+
+    /* the server: the packet that passed the entrance names the portal and is left as it is */
+    Player *sv_player = walker(sw, 18.5, 8.5);
+    ServerPlayer *sp = xcalloc(1, sizeof *sp);
+    sp->p = sv_player;
+    sp->last_good[0] = sv_player->e.posX; sp->last_good[1] = sv_player->e.posY; sp->last_good[2] = sv_player->e.posZ;
+    int found = 0;
+    for (int k = 0; k < nlog; k++) {
+        double x = log_[k][0], y = log_[k][1], z = log_[k][2];
+        float yw = -90.0f, pt = 0.0f;
+        int id = g_portal_player_packet_hook(sp, &x, &y, &z, &yw, &pt);
+        if (id) {
+            found++;
+            CHECK(id == sid && x == log_[k][0] && z == log_[k][2] && yw == -90.0f && x > 20.0 && sp->last_good[0] < 20.0,
+                  "the packet past the entrance is the crossing, unchanged: %f", x);
+            break;   /* (the world change follows on a server: sv_portal_transfer_player) */
+        }
+        sp->last_good[0] = x; sp->last_good[1] = y; sp->last_good[2] = z;
+    }
+    CHECK(found == 1, "the server found the crossing into the other world");
+    free(sp);
+    portal_remove(sw, sid);
+    portal_remove(sw, nid);
+    portal_clear(cw);
+}
+
 /* ------------------------------------------------------------------ Lua */
 
 static char g_reply[1 << 16];
@@ -469,6 +598,7 @@ int main(int argc, char **argv) {
     test_crossing(cw, sw);
     test_persistence(root);
     test_gravity(sw);
+    test_cross(cw, sw);
     if (mods_count() == 2) test_lua(sw, cw);
 
     mods_shutdown();

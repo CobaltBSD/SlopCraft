@@ -1,0 +1,3 @@
+0 fetch download
+60 shot build/tmp/fetchui/title.png
+70 quit

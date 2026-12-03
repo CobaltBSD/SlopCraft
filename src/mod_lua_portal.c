@@ -5,7 +5,8 @@
  *       x = 10.5, y = 65, z = 3, facing = "north",            -- or normal = {0, 0, -1}; up = {0, 1, 0} by default
  *       width = 1, height = 2,
  *       to = { x = 40.5, y = 65, z = 3, facing = "south" },   -- the exit: what is in front of it is behind the entrance
- *       pair = true,                          -- and the way back (b), the two linked
+ *                                             -- (to.dimension = -1: in another dimension's world)
+ *       pair = true,                          -- and the way back (b, in the exit's world), the two linked
  *       scale = 1, depth = 3, tint = {0.1, 0.1, 0.15}, tag = "door", mirror = false,
  *       visible = true, players = true, entities = true, dimension = 0,
  *   }
@@ -14,7 +15,12 @@
  *       trace(x0, y0, z0, x1, y1, z1 [, dim])
  *   sc.regions.add { min = {x, y, z}, max = {x, y, z}, gravity = -1, roll = 180, tag = "..." } and get / list / set /
  *       remove / clear / at(x, y, z [, dim])
- *   sc.on("portal_cross", function(e) ... e.entity, e.portal, e.from_x .. end)
+ *   sc.on("portal_cross", function(e) ... e.entity, e.portal, e.portal_dimension, e.from_x .. end)
+ *
+ * A portal into another dimension is the same table with to.dimension: get and list answer it there, and link is
+ * then the way back's id in that dimension - sc.portals.get(p.link, p.to.dimension). trace answers a third value,
+ * the dimension the portal it found leads into. Removing one end of a pair leaves the other with no link, in
+ * whichever world it is.
  *
  * A change goes to the world the server keeps (the client's copy follows over SC|portal within a tick) and is saved
  * with it; the event is the server's. Mods change portals from server-side code - commands, server events, an item's
@@ -41,7 +47,9 @@
 
 /* the server's world of the dimension (the authoritative copy), else the client's when that is all there is */
 static World *portal_world(lua_State *ls, int idx, int change) {
-    World *w = arg_world(ls, idx);
+    /* (the event's own dimension, named: its world - a portal_cross handler asks for e.portal_dimension's) */
+    World *w = lua_isnumber(ls, idx) && g_cur_world && g_cur_world->dimension == (int)lua_tonumber(ls, idx)
+                   ? g_cur_world : arg_world(ls, idx);
     if (w && w->is_remote) {
         World *sw = server_is_running() ? sv_world(w->dimension) : NULL;
         if (sw) w = sw;
@@ -160,16 +168,9 @@ static void read_portal(lua_State *ls, int t, Portal *p, int keep) {
     p->flags = f;
     lua_getfield(ls, t, "to");
     if (lua_istable(ls, -1)) {
+        /* the exit's world: another dimension's (portal_add takes the portal's own as no other) */
         lua_getfield(ls, -1, "dimension");
-        if (!lua_isnil(ls, -1)) {
-            /* where a portal leads is in its own world: one that opens onto another dimension would need that
-             * dimension's chunks on a client that only has the one it is in */
-            int d = (int)lua_tonumber(ls, -1);
-            lua_getfield(ls, t, "dimension");
-            int here = lua_isnumber(ls, -1) ? (int)lua_tonumber(ls, -1) : d;
-            lua_pop(ls, 1);
-            if (d != here) luaL_error(ls, "a portal's exit is in its own dimension");
-        }
+        if (lua_isnumber(ls, -1)) { p->cross = 1; p->out_dim = (int)lua_tonumber(ls, -1); }
         lua_pop(ls, 1);
         read_frame(ls, lua_gettop(ls), &p->out, keep && !(p->flags & PORTAL_MIRROR));
     } else if (!keep && !(p->flags & PORTAL_MIRROR)) {
@@ -198,6 +199,7 @@ static void push_portal(lua_State *ls, const World *w, const Portal *p) {
     lua_pushinteger(ls, w->dimension); lua_setfield(ls, -2, "dimension");
     if (p->link) { lua_pushinteger(ls, p->link); lua_setfield(ls, -2, "link"); }
     push_frame(ls, &p->out);
+    lua_pushinteger(ls, p->cross ? p->out_dim : w->dimension); lua_setfield(ls, -2, "dimension");
     lua_setfield(ls, -2, "to");
     lua_pushnumber(ls, p->hw * 2.0); lua_setfield(ls, -2, "width");
     lua_pushnumber(ls, p->hh * 2.0); lua_setfield(ls, -2, "height");
@@ -231,7 +233,18 @@ static int l_portal_add(lua_State *ls) {
     int id = portal_add(w, &p);
     if (!id) return luaL_error(ls, "too many portals in dimension %d", w->dimension);
     int id2 = 0;
+    World *w2 = w;
     if (pair) {
+        /* the way back is in the exit's world: the other dimension's, for a portal into one */
+        const Portal *pp0 = portal_find(w, id);
+        if (pp0 && pp0->cross) {
+            int od = pp0->out_dim;
+            w2 = server_is_running() && !w->is_remote ? sv_world_open(od) : NULL;
+            if (!w2) {
+                portal_remove(w, id);
+                return luaL_error(ls, "dimension %d is not one this server has (a pair into it needs its world)", od);
+            }
+        }
         Portal q = p;
         q.id = 0;
         q.in = p.out;
@@ -240,9 +253,16 @@ static int l_portal_add(lua_State *ls) {
         q.hh = p.hh * p.scale;
         q.scale = 1.0 / p.scale;
         q.link = id;
-        id2 = portal_add(w, &q);
+        q.cross = w2 != w;
+        q.out_dim = w->dimension;
+        id2 = portal_add(w2, &q);
+        if (!id2) {
+            portal_remove(w, id);
+            return luaL_error(ls, "too many portals in dimension %d", w2->dimension);
+        }
         Portal *pp = portal_find(w, id);
-        if (pp && id2) pp->link = id2;
+        if (pp) pp->link = id2;
+        if (w2 != w) portal_touch(w2);
     }
     portal_touch(w);
     lua_pushinteger(ls, id);
@@ -280,6 +300,18 @@ static int l_portal_set(lua_State *ls) {
     Portal q = *p;
     read_portal(ls, 2, &q, 1);
     if (q.flags & PORTAL_MIRROR) q.out = q.in;
+    /* the exit moved to another world, or back into this one: a link stays with the world it was made for */
+    if (q.out_dim == w->dimension || (q.flags & PORTAL_MIRROR)) q.cross = 0;
+    if (!q.cross) q.out_dim = w->dimension;
+    if (q.link && (q.cross != p->cross || q.out_dim != p->out_dim)) {
+        World *ow = p->cross && server_is_running() ? sv_world(p->out_dim) : w;
+        Portal *o = ow ? portal_find(ow, p->link) : NULL;
+        if (o && o->link == p->id && (ow == w ? !o->cross : o->cross && o->out_dim == w->dimension)) {
+            o->link = 0;
+            if (ow != w) portal_touch(ow);
+        }
+        q.link = 0;
+    }
     *p = q;
     portal_touch(w);
     return 0;
@@ -334,9 +366,11 @@ static int l_portal_trace(lua_State *ls) {
         if (t >= 0.0 && t < bt) { bt = t; best = s->p[i].id; }
     }
     if (!best) { lua_pushnil(ls); return 1; }
+    const Portal *bp = portal_find(w, best);
     lua_pushinteger(ls, best);
     lua_pushnumber(ls, bt);
-    return 2;
+    lua_pushinteger(ls, bp && bp->cross ? bp->out_dim : w->dimension);   /* the world it leads into */
+    return 3;
 }
 
 /* ------------------------------------------------------------------ sc.regions */
@@ -444,7 +478,7 @@ static int l_region_at(lua_State *ls) {
 
 /* ------------------------------------------------------------------ the event */
 
-static void cross_event(Entity *e, int portal, const double from[3]) {
+static void cross_event(Entity *e, int portal, int dim, const double from[3]) {
     if (!mods_listened(MOD_EV_PORTAL_CROSS)) return;
     ModEvent ev;
     memset(&ev, 0, sizeof ev);
@@ -452,6 +486,7 @@ static void cross_event(Entity *e, int portal, const double from[3]) {
     ev.w = e->world;
     ev.entity = e;
     ev.i0 = portal;
+    ev.i1 = dim;
     ev.d0 = from[0]; ev.d1 = from[1]; ev.d2 = from[2];
     mods_fire(&ev);
 }
