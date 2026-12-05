@@ -1,0 +1,225 @@
+blocks.md|`net.minecraft.block.BlockShulkerBox`|src/tileentity.c|785	tile_client_nbt is the Ctrl+pick client view the clause names
+blocks.md|`net.minecraft.block.IGrowable`|src/blocks_plants.c|1526	block_try_bonemeal is the IGrowable bonemeal dispatch
+blocks.md|`net.minecraft.block.state.BlockStateContainer`|src/block.c|541	block_register builds the sorted property strides (the state product)
+blocks.md|`net.minecraft.block.state.IBlockProperties`|src/block.h|90	BlockClass is the query-slot table the entry names
+blocks.md|`net.minecraft.block.state.IBlockState`|src/block.h|17	BState typedef the entry names
+blocks.md|`net.minecraft.block.state.pattern.BlockMaterialMatcher`|src/block_patterns.c|43	cell_matches holds the air-material case (P_AIR)
+blocks.md|`net.minecraft.world.World.checkLightFor` / `getRawLight` / `ChunkProviderServer.getLoadedChunk` (look-ups)|src/world.c|1016	chunk_find is the chunk look-up with the slots of chunks found last
+worldgen.md|`net.minecraft.world.WorldProvider` (flat biome)|src/gen_flat.c|272	flat_biome is the flat preset's biome lookup the entry describes
+worldgen.md|`net.minecraft.world.biome.Biome`|src/gen_biome.c|105	gen_biomes_init is the biome table (ids, names, climate)
+worldgen.md|`net.minecraft.world.biome.Biome`|src/gen_biome.c|487	gen_biome_grass_color, the colormap lookup
+worldgen.md|`net.minecraft.world.biome.Biome`|src/gen_features.c|1998	random_tree, Biome.getRandomTreeFeature per class
+worldgen.md|`net.minecraft.world.biome.BiomeForest`|src/gen_features.c|2012	case BC_FOREST of random_tree (forest tree rules)
+worldgen.md|`net.minecraft.world.biome.BiomeHell`|src/gen_hell.c|243	hell_populate, the Nether biome's population
+worldgen.md|`net.minecraft.world.biome.BiomeMesa`|src/gen_biome.c|603	mesa_generate_bands, the clay band table
+worldgen.md|`net.minecraft.world.biome.BiomePlains`|src/gen_features.c|2062	pick_flower holds the plains tulip/daisy rules
+worldgen.md|`net.minecraft.world.gen.ChunkGeneratorSettings`|src/gen_overworld.c|310	gen_settings_parse is the Factory parse
+worldgen.md|`net.minecraft.world.gen.FlatLayerInfo`|src/gen_flat.c|109	parse_layer reads the NxBlock:meta layers
+worldgen.md|`net.minecraft.world.gen.MapGenCaves`|src/gen_carvers.c|132	cave_recursive is recursiveGenerate
+worldgen.md|`net.minecraft.world.gen.feature.WorldGenLiquids`|src/gen_features.c|278	liquid_tick is the test-only block-logic emulation
+worldgen.md|`net.minecraft.world.gen.layer.GenLayer`|src/gen_layer.c|778	layers_create builds the whole stack
+worldgen.md|`net.minecraft.world.gen.layer.GenLayer`|src/gen_layer.c|53	init_world_seed, the LCG seeding
+worldgen.md|`net.minecraft.world.gen.layer.GenLayerBiome`|src/gen_layer.c|390	layer_biome is GenLayerBiome.getInts
+worldgen.md|`net.minecraft.world.gen.structure.StructureComponent`|src/gen_structures.c|343	px, the first of the coordinate transforms
+worldgen.md|`net.minecraft.world.gen.structure.WoodlandMansionPieces`|src/gen_structures.c|7471	wm_identify_rooms is the mansion grid / room layout
+worldgen.md|`net.minecraft.world.gen.structure.template.BlockRotationProcessor`|src/gen_structures.c|921	placement_random is the integrity Random the entry describes
+entities.md|`java.util.UUID.fromString` (UUID strings in NBT and JSON)|src/util.c|620	uuid_parse_java is UUID.fromString (Java 8 split/Long.decode)
+entities.md|`net.minecraft.enchantment.EnchantmentProtection`|src/combat.c|168	ench_protection_modifier: getEnchantmentModifierDamage summed per ench entry over the armour
+entities.md|`net.minecraft.entity.effect.EntityWeatherEffect`|src/mobs_misc.c|316	LIGHTNING_VT, the only weather effect
+entities.md|`net.minecraft.entity.EnumCreatureType`|src/spawner.c|392	find_chunks_for_spawning holds the caps / 289 scaling
+entities.md|`net.minecraft.entity.monster.EntityIllusionIllager`|src/mobs_hostile2.c|1255	illager_ranged: the illusioner's bow attack
+entities.md|`net.minecraft.entity.monster.EntitySlime`|src/mobs_hostile.c|2207	slime_squish_after: the landing particles
+entities.md|`net.minecraft.entity.monster.EntitySpellcasterIllager.AICastingApell`|src/mobs_hostile2.c|1095	AI_CASTING_SPELL is AICastingApell's task class
+entities.md|`net.minecraft.entity.monster.EntitySpellcasterIllager.AIUseSpell`|src/mobs_hostile2.c|1075	AI_EVOKER_SPELL: the AIUseSpell family's task class
+entities.md|`net.minecraft.entity.passive.EntityVillager`|src/mobs_passive2.c|2204	villager_read's Offers line
+entities.md|`net.minecraft.entity.projectile.EntityWitherSkull`|src/explosion.c|68	exploder_resistance caps the blue skull at 0.8
+entities.md|`net.minecraft.potion.Potion`|src/potion.c|15	POTIONS registry table (colours / attributes)
+items.md|`net.minecraft.client.gui.GuiScreenBook`|src/gui_book.c|836	book_screen_at is the GuiScreenBook constructor
+items.md|`net.minecraft.item.ItemMapBase`|src/maps.h|97	prototype of maps_tick_player, documented as ItemMap.onUpdate from the inventory tick
+items.md|`net.minecraft.advancements.AdvancementRewards` / kill statistics|src/advancements.c|2859	adv_on_death definition (kill statistics: getAttackingEntity)
+items.md|`net.minecraft.world.storage.loot.ILootContainer`|src/loot.c|864	loot_fill_tile reads LootTable / LootTableSeed
+items.md|`net.minecraft.world.storage.loot.conditions.LootCondition`|src/loot.c|506	test_all is testAllConditions
+items.md|`net.minecraft.world.storage.loot.conditions.LootConditionManager`|src/loot.c|456	test_condition (names through rl_minecraft_path)
+items.md|`net.minecraft.world.storage.loot.functions.LootFunctionManager`|src/loot.c|642	apply_function (names through rl_minecraft_path)
+items.md|`net.minecraft.world.storage.loot.properties.EntityProperty`|src/loot.c|469	the entity_properties branch of test_condition
+gui.md|`net.minecraft.client.gui.GuiCustomizeWorldScreen`|src/gui_customize.c|1035	screen_customize_world is the GuiCustomizeWorldScreen constructor
+gui.md|`net.minecraft.client.gui.GuiRepair`|src/net_gui.c|487	anvil_draw, the server window's GuiRepair draw
+gui.md|`net.minecraft.client.gui.GuiClickableScrolledSelectionListProxy`|src/gui_menus.c|834	realms_main_init sets up the selection list
+gui.md|`net.minecraft.client.gui.GuiScreenRealmsProxy`|src/assets.c|977	assets_import_realms_jar
+gui.md|`net.minecraft.client.gui.GuiScreen`|src/gui.c|941	gui_draw_tooltip (drawHoveringText)
+gui.md|`net.minecraft.client.gui.advancements.AdvancementState`|src/gui_advancements.c|110	widget_obtained (obtained / unobtained state)
+gui.md|`net.minecraft.client.gui.spectator.BaseSpectatorGroup`|src/gui_spectator.c|195	menu_open: the root page, categories snapshotted when the menu opens
+gui.md|`net.minecraft.client.gui.spectator.categories.SpectatorDetails`|src/gui_spectator.c|338	gui_spectator_draw_hotbar draws the page snapshot (renderPage)
+gui.md|`net.minecraft.inventory.ContainerHopper`|src/container.c|659	transfer_chest over container_own_slots (5 hopper slots)
+gui.md|`net.minecraft.inventory.ContainerPlayer`|src/container.c|590	transfer_player_inventory (ContainerPlayer.transferStackInSlot)
+gui.md|`net.minecraft.inventory.ContainerShulkerBox`|src/container.c|659	transfer_chest over container_own_slots (27 shulker slots)
+gui.md|`net.minecraft.inventory.IInventory`|src/container.h|38	CSlot typedef
+gui.md|`net.minecraft.inventory.InventoryBasic`|src/container.h|38	CSlot typedef (plain ItemStack arrays)
+gui.md|`net.minecraft.inventory.Slot`|src/container.c|119	slot_is_valid (Slot.isItemValid)
+gui.md|`net.minecraft.inventory.SlotShulkerBox`|src/container.c|119	slot_is_valid: SK_SHULKER refuses shulker boxes
+commands.md|`net.minecraft.command.CommandServerKick`|src/commands.c|6038	dedicated-only command: cites the COMMANDS registration table
+commands.md|`net.minecraft.command.CommandSetPlayerTimeout`|src/commands.c|6038	dedicated-only command: cites the COMMANDS registration table
+commands.md|`net.minecraft.command.server.CommandBanIp`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandBanPlayer`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandDeOp`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandListBans`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandListPlayers`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandMessageRaw`|src/json.c|793	json_parse_gson is the Gson 2.8.0 strict reader the clause names
+commands.md|`net.minecraft.command.server.CommandOp`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandPardonIp`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandPardonPlayer`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandSaveAll`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandSaveOff`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandSaveOn`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandStop`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.command.server.CommandWhitelist`|src/commands.c|6141	dedicated-only command: cmd_find's not-found path (unknown command)
+commands.md|`net.minecraft.nbt.NBTUtil`|src/commands.c|502	nbt_template_match is NBTUtil.areNBTEquals(compareTagList = true)
+commands.md|`net.minecraft.scoreboard.Scoreboard`|src/scoreboard.c|276	sb_add_objective = Scoreboard.addScoreObjective
+modding.md|`net.minecraftforge.fml.common.Loader.disableRequestedMods`|src/mods_sample.c|145	mod_state reads config/fmlModState.properties as the entry says
+ultrafps.md|`net.minecraft.block.BlockRedstoneWire` (updateSurroundingRedstone, calculateCurrentChanges)|src/blocks_redstone.c|335	wire_turbo_network is the Turbo Redstone network solver the entry describes
+ultrafps.md|`net.minecraft.client.model.ModelRenderer` (render, renderWithRotation, compileDisplayList)|src/model_entity.c|335	mp_render is ModelRenderer.render with the Batched Models batch
+sound.md|`net.minecraft.client.audio.SoundManager` (the loader and the mixer's threads)|src/sound.c|847	prefill_streams decodes the streams with the lock released, as described
+network.md|`net.minecraft.client.multiplayer.ServerAddress.getServerAddress` (SRV records)|src/net_dns.c|275	net_srv_lookup_with builds the _minecraft._tcp name and runs the SRV lookup
+network.md|`net.minecraft.nbt.CompressedStreamTools`|src/nbt.c|173	nbt_load_gzip is CompressedStreamTools.readCompressed (save at nbt_save_gzip)
+network.md|`net.minecraft.nbt.NBTTagList`|src/nbt.c|139	MIN_PAYLOAD table: the list count check on read the clause describes
+network.md|`net.minecraft.nbt.NBTTagString`|src/nbt.c|74	rstr reads Java modified UTF-8 (NBTTagString)
+network.md|`net.minecraft.network.NettyCompressionDecoder` / `NettyCompressionEncoder`|src/net_protocol.c|514	net_frame_packet: compression framing (0 data-length below the threshold)
+network.md|`net.minecraft.network.NettyEncryptingDecoder` / `NettyEncryptingEncoder`|src/net_crypto.c|188	cfb8_encrypt: AES-128/CFB8
+network.md|`net.minecraft.network.login.client.CPacketEncryptionResponse` / `CPacketLoginStart`|src/net_client.c|468	handle_login LOGIN_S_ENCRYPTION_REQUEST builds the RSA-encrypted response
+network.md|`net.minecraft.network.play.client.CPacketAnimation` / `CPacketChatMessage` / `CPacketClickWindow` / `CPacketClientSettings` / `CPacketClientStatus` / `CPacketCloseWindow` / `CPacketConfirmTeleport` / `CPacketConfirmTransaction` / `CPacketCustomPayload` / `CPacketEnchantItem` / `CPacketEntityAction` / `CPacketHeldItemChange` / `CPacketKeepAlive` / `CPacketPlayer` (all four forms) / `CPacketPlayerDigging` / `CPacketPlayerTryUseItem` / `CPacketPlayerTryUseItemOnBlock` / `CPacketTabComplete` / `CPacketUpdateSign`|src/net_play.c|14	net_play.c's first CPacket writer; the entry covers the file's senders
+network.md|`net.minecraft.network.play.client.CPacketEntityAction` (START_RIDING_JUMP, OPEN_INVENTORY, START_FALL_FLYING)|src/net_play.c|94	net_send_entity_action_aux (CPacketEntityAction with aux data)
+network.md|`net.minecraft.network.play.server.SPacketDestroyEntities` / `SPacketEntity` (and its RelMove, LookMove and Look forms) / `SPacketEntityHeadLook` / `SPacketEntityTeleport` / `SPacketEntityVelocity`|entity_net.c|479	entity_net_set_position_direct: the server position with the interpolation step count
+network.md|`net.minecraft.world.chunk.storage.AnvilChunkLoader.readChunkFromNBT` / `writeChunkToNBT`|src/region.c|684	section_recalc_refs: recalculateRefCounts with the SIMD kernels
+network.md|`net.minecraft.stats.StatisticsManagerServer` (stats/<uuid>.json) / `net.minecraft.advancements.PlayerAdvancements` (advancements/<uuid>.json)|src/nbt.c|421	java_chm_order: ConcurrentHashMap iteration order replay
+network.md|`net.minecraft.client.gui.GuiBossOverlay` flags / `Render.renderLivingLabel` (team visibility, belowName) / `GuiIngame.renderScoreboard` order / `PlayerControllerMP.interactWithEntity` (INTERACT_AT)|src/render_mobs.c|556	can_render_name_living: team nameTagVisibility
+network.md|`net.minecraft.network.NetHandlerPlayServer` (what each handler reads)|src/server_play.c|702	process_digging: the face read as % 6
+rendering.md|`net.minecraft.client.model.ModelRenderer`|src/model_entity.c|335	mp_render is ModelRenderer.render (MPart = ModelRenderer)
+rendering.md|`net.minecraft.client.renderer.color.ItemColors`|src/model.c|2039	the line that fills the tint stash (render_item_tint_context) when the item model is resolved
+rendering.md|`net.minecraft.client.renderer.Tessellator` / `BufferBuilder`|src/render_gl.c|77	rb_begin is the batch the entry names (rb_begin / rb_end)
+rendering.md|`net.minecraft.client.renderer.texture.DynamicTexture`|src/textures.c|141	tex_create makes the GL texture object of a generated image
+blocks.md|`net.minecraft.block.BlockDispenser`|src/dispense.c|521	reviewed (fixed): dispense_stack (the behaviour dispatch)
+blocks.md|`net.minecraft.block.ITileEntityProvider`|src/tileentity.c|17	reviewed (fixed): TE_TYPES (block to tile entity id and slots)
+blocks.md|`net.minecraft.block.state.BlockStateBase`|src/block.c|173	reviewed (fixed): bs_with (withProperty; bs_cycle, bs_to_string follow)
+blocks.md|`net.minecraft.tileentity.TileEntity`|src/tileentity.c|140	reviewed (fixed): tile_get (was a blank line)
+blocks.md|`net.minecraft.tileentity.TileEntityHopper`|src/crafting.c|1656	reviewed (fixed): tile_items_same (skip the Items rebuild)
+blocks.md|`net.minecraft.tileentity.TileEntityLockable`|src/tileentity.c|419	reviewed (fixed): tile_try_open (Lock check and message)
+blocks.md|`net.minecraft.world.World.updateEntities (tile entities)`|src/tileentity.c|181	reviewed (fixed): tile_order_assign (the order keys in the compounds)
+commands.md|`net.minecraft.command.CommandReplaceItem`|src/server_chunks.c|201	reviewed (fixed): sv_tile_update_tag definition (was its header comment)
+entities.md|`net.minecraft.entity.ai.EntityAIHarvestFarmland`|src/entity_ai.c|1696	reviewed (fixed): hf_update (reap/plant, delay)
+entities.md|`net.minecraft.entity.ai.EntityAILandOnOwnersShoulder`|src/entity_ai.c|1908	reviewed (fixed): loos_exec (owner checks)
+entities.md|`net.minecraft.entity.ai.EntityAIPlay`|src/entity_ai.c|1576	reviewed (fixed): play_exec
+entities.md|`net.minecraft.entity.ai.EntityAITasks.EntityAITaskEntry`|src/entity_internal.h|131	reviewed (fixed): struct AITask (priority, task, using_)
+entities.md|`net.minecraft.entity.ai.EntityAITradePlayer`|src/entity_ai.c|1731	reviewed (fixed): tp_exec
+entities.md|`net.minecraft.entity.boss.dragon.phase.PhaseDying`|src/dragon_fight.c|1787	reviewed (fixed): dragon_fight_death_update (death animation, XP split)
+entities.md|`net.minecraft.entity.Entity`|src/entity.c|1592	reviewed (fixed): entity_move_impl (Entity.move)
+entities.md|`net.minecraft.entity.EntityCreature`|src/entity_living.c|357	reviewed (fixed): living_block_path_weight_default (path-weight spawn test)
+entities.md|`net.minecraft.entity.EntityLeashKnot`|src/leash.c|187	reviewed (fixed): leash_attach_to_fence (knot placement)
+entities.md|`net.minecraft.entity.IEntityOwnable`|src/entity_living.c|2544	reviewed (fixed): tameable_owner
+entities.md|`net.minecraft.entity.INpc`|src/mobs_passive2.c|2305	reviewed (fixed): VILLAGER_VT
+entities.md|`net.minecraft.entity.item.EntityMinecartTNT`|src/mobs_misc.c|1480	reviewed (fixed): cart_client_tick (TNT fuse smoke)
+entities.md|`net.minecraft.entity.monster.EntityEnderman.AITakeBlock`|src/mobs_hostile.c|1294	reviewed (fixed): etake_update
+entities.md|`net.minecraft.entity.monster.EntityGhast.AILookAround`|src/mobs_hostile.c|1987	reviewed (fixed): gla_update
+entities.md|`net.minecraft.entity.monster.EntityGhast.AIRandomFly`|src/mobs_hostile.c|1967	reviewed (fixed): grf_exec
+entities.md|`net.minecraft.entity.monster.EntitySlime.AISlimeFaceRandom`|src/mobs_hostile.c|2173	reviewed (fixed): sface_exec
+entities.md|`net.minecraft.entity.monster.EntitySlime.AISlimeHop`|src/mobs_hostile.c|2183	reviewed (fixed): shop_exec
+entities.md|`net.minecraft.entity.MultiPartEntityPart`|src/entity.c|812	reviewed (fixed): world_entities_in_aabb
+entities.md|`net.minecraft.entity.passive.IAnimals`|src/server_track.c|489	reviewed (fixed): IAnimals: every remaining living mob's tracking
+entities.md|`net.minecraft.entity.projectile.ProjectileHelper`|src/projectiles.c|178	reviewed (fixed): proj_raycast_ex (forwardsRaycast)
+entities.md|`net.minecraft.entity.SharedMonsterAttributes`|src/entity_living.c|19	reviewed (fixed): ATTRS table (ranges)
+entities.md|`net.minecraft.potion.PotionAttackDamage`|src/potion.c|170	reviewed (fixed): the strength / weakness modifier amount
+entities.md|`net.minecraft.potion.PotionUtils`|src/potion.c|318	reviewed (fixed): potion_color_of
+entities.md|`net.minecraft.server.management.PlayerInteractionManager.processRightClick` (cooldown gate)|src/player.c|1636	reviewed (fixed): the CooldownTracker gate in player_use_item
+entities.md|`net.minecraft.village.Village`|src/village.c|535	reviewed (fixed): village_reputation
+entities.md|`net.minecraft.world.end.DragonSpawnManager`|src/dragon_fight.c|435	reviewed (fixed): find_exit_portal_pattern
+entities.md|`net.minecraft.world.World.unloadEntities` / `onEntityRemoved` (many at once)|src/entity.c|613	reviewed (fixed): forget_references_batch
+gui.md|`net.minecraft.client.gui.BossInfoClient`|net_gui.c|1429	reviewed (fixed): net_boss_overlay_draw (server bars); 1422 was the comment above net_boss_overlay_flags
+gui.md|`net.minecraft.client.gui.GuiListExtended`|src/gui_menus.c|211	reviewed (fixed): sl_draw (ScrollList draw with per-entry callback)
+gui.md|`net.minecraft.client.gui.IProgressMeter`|src/stats.c|929	reviewed (fixed): stats_draw's downloading branch (LOADING animation)
+gui.md|`net.minecraft.client.gui.chat.NarratorChatListener`|src/narrator.c|81	reviewed (fixed): lib_open (dlopen of the speech engines)
+gui.md|`net.minecraft.inventory.IContainerListener`|src/container.h|56	reviewed (fixed): the changed callback of Container (IContainerListener)
+items.md|#Coverage|src/mobs_misc.c|3104	reviewed (fixed): entity_item_use_on_block (entity items used on blocks)
+items.md|#Coverage|src/projectiles.c|1984	reviewed (fixed): entity_item_right_click (entity items right-clicked)
+items.md|`net.minecraft.item.EnumDyeColor`|src/item.c|86	reviewed (fixed): COLOR_KEY (EnumDyeColor translation keys)
+items.md|`net.minecraft.item.Item`|src/item.c|607	reviewed (fixed): item_init (registry)
+items.md|`net.minecraft.item.ItemBow`|src/projectiles.c|1907	reviewed (fixed): entity_player_release_bow
+items.md|`net.minecraft.item.ItemElytra`|src/player.c|1618	reviewed (fixed): creative_restore_held
+items.md|`net.minecraft.item.ItemEmptyMap`|src/player.c|1618	reviewed (fixed): creative_restore_held
+items.md|`net.minecraft.item.ItemFishFood`|src/potion.c|561	reviewed (fixed): entity_food_effects (pufferfish)
+items.md|`net.minecraft.item.ItemFood`|src/potion.c|561	reviewed (fixed): entity_food_effects
+items.md|`net.minecraft.item.ItemHangingEntity`|src/mobs_misc.c|3159	reviewed (fixed): painting / item frame branch of entity_item_use_on_block
+items.md|`net.minecraft.item.ItemMonsterPlacer`|src/mobs_misc.c|3073	reviewed (fixed): spawner_set_entity_id
+items.md|`net.minecraft.item.ItemMultiTexture`|src/item.c|97	reviewed (fixed): mapper_name
+items.md|`net.minecraft.stats.StatList.getObjectUseStats`|src/item.c|2361	reviewed (fixed): rc_bucket
+items.md|`net.minecraft.world.storage.loot.LootContext`|src/loot.c|443	reviewed (fixed): ctx_entity (this / killer / killer_player)
+items.md|`net.minecraft.world.storage.loot.LootEntryTable`|src/loot.c|750	reviewed (fixed): the Detected infinite loop warning in gen_table
+items.md|`net.minecraft.world.storage.loot.functions.LootingEnchantBonus`|src/loot.c|674	reviewed (fixed): looting_enchant branch of apply_function
+items.md|`net.minecraft.world.storage.loot.functions.SetMetadata`|src/loot.c|652	reviewed (fixed): set_data branch of apply_function
+items.md|`net.minecraft.world.storage.loot.functions.Smelt`|src/loot.c|667	reviewed (fixed): furnace_smelt branch of apply_function
+modding.md|`net.minecraft.command.ICommand`|src/mod_lua.c|1439	reviewed (fixed): l_command_register (was sched_tick)
+modding.md|`net.minecraft.entity.Entity`|src/mods.c|1667	reviewed (fixed): mods_entity_set_flags definition
+modding.md|`net.minecraftforge.client.event.GuiScreenEvent`|src/game.c|129	reviewed (fixed): screen_init = setWorldAndResolution with InitGuiEvent (was its comment)
+modding.md|`net.minecraftforge.common.DimensionManager`|src/mods.c|1491	reviewed (fixed): mods_dimensions_world_open (was mod_dimension_info)
+modding.md|`net.minecraftforge.common.crafting.CraftingHelper`|src/mods.c|2859	reviewed (fixed): mods_json_recipes: the Lua mods' JSON recipes in load order (was a typedef)
+modding.md|`net.minecraftforge.common.crafting.IConditionFactory`|src/mod_lua.c|1910	reviewed (fixed): l_recipe_condition = sc.recipes.condition (was l_recipe_shaped)
+modding.md|`net.minecraftforge.event.terraingen.BiomeEvent.GetGrassColor`|src/mods.c|5197	reviewed (fixed): biome_color: BiomeEvent.GetGrassColor/Foliage/Water (was gui_buttons_follow_clears)
+modding.md|`net.minecraftforge.event.terraingen.OreGenEvent`|src/mods.c|5134	reviewed (fixed): gen_event: ore gen events (was mods_event_render_fog)
+modding.md|`net.minecraftforge.event.terraingen.PopulateChunkEvent`|src/mods.c|5134	reviewed (fixed): gen_event: populate events (was mods_event_render_fog)
+modding.md|`net.minecraftforge.event.terraingen.SaplingGrowTreeEvent`|src/mods.c|5134	reviewed (fixed): gen_event: sapling event, DENY (was mods_event_render_fog)
+modding.md|`net.minecraft.world.gen.structure.MapGenStructure`|src/mod_lua_struct.lua|268	reviewed (fixed): ensure_starts: generate / recursiveGenerate (was in_map_order)
+modding.md|`net.minecraftforge.client.model.ModelFluid`|src/mod_lua_fluid.lua|930	reviewed (fixed): fluid_quads = BakedFluid.buildQuads (was a blank line)
+modding.md|`net.minecraftforge.registries.RegistryBuilder`|src/mod_lua_sys.lua|869	reviewed (fixed): reg_merge: the world's numbers matched by name, missing kept (was Registry:get_by_id)
+modding.md|`net.minecraftforge.registries.RegistryBuilder`|src/mod_lua_sys.c|1348	reviewed (fixed): regids_build: level.dat FML/Registries as the world opens (was l_fp_break)
+network.md|`net.minecraft.network.NetworkSystem.addLanEndpoint` / `InetSocketAddress.toString` / `EntityPlayerMP.getPlayerIP`|src/net_socket.c|272	reviewed (fixed): java_host_address: InetSocketAddress/InetAddress text form
+network.md|`net.minecraft.network.NetworkManager` (the socket's write side)|src/net_protocol.c|1114	reviewed (fixed): sock_write_out: sent front dropped once it outweighs the rest
+network.md|`net.minecraft.network.handshake.client.C00Handshake`|src/net_client.c|3459	reviewed (fixed): net_poll: the C00Handshake fields (protocol, host, port, next state 2)
+network.md|`net.minecraft.network.play.server.SPacketChunkData`|src/net_protocol.c|1660	reviewed (fixed): net_read_block_states (reading)
+network.md|`net.minecraft.network.play.server.SPacketDisconnect` / `SPacketKeepAlive`|src/net_client.c|2662	reviewed (fixed): handle_disconnect (was handle_play's pre-join filter)
+network.md|`net.minecraft.network.play.server.SPacketDisconnect` / `SPacketKeepAlive`|src/net_protocol.c|666	reviewed (fixed): pipe_send: the receiving end's io handler answers the keep-alive as it is written
+network.md|`net.minecraft.network.play.server.SPacketEntityEquipment` / `SPacketEntityMetadata` / `SPacketSpawnMob` / `SPacketSpawnObject` / `SPacketSpawnPainting` / `SPacketSpawnPlayer` / `SPacketSpawnExperienceOrb` / `SPacketSpawnGlobalEntity`|src/net_client.c|1944	reviewed (fixed): handle_entity_packet SP_SPAWN_OBJECT (the spawn packets)
+network.md|`net.minecraft.network.play.server.SPacketEntityProperties`|src/net_client.c|3124	reviewed (fixed): handle_entity_properties
+network.md|`net.minecraft.network.play.server.SPacketHeldItemChange` / `SPacketPlayerAbilities` / `SPacketSetExperience` / `SPacketSpawnPosition` / `SPacketTimeUpdate`|src/net_client.c|2736	reviewed (fixed): handle_held_item_change
+network.md|`net.minecraft.network.play.server.SPacketPlayerListHeaderFooter` / `SPacketPlayerListItem`|src/net_client.c|890	reviewed (fixed): handle_player_list
+network.md|`net.minecraft.network.play.server.SPacketSignEditorOpen` / `SPacketOpenWindow` / `SPacketWindowItems` / `SPacketWindowProperty` / `SPacketSetSlot`|src/net_client.c|2742	reviewed (fixed): handle_set_slot (window -1 cursor, -2 inventory)
+network.md|`net.minecraft.network.play.server.SPacketTabComplete` / `SPacketStatistics` / `SPacketSelectAdvancementsTab`|src/net_client.c|3016	reviewed (fixed): handle_tab_complete
+network.md|`net.minecraft.network.play.server.SPacketUpdateBossInfo`|src/net_client.c|953	reviewed (fixed): handle_boss_bar
+network.md|`net.minecraft.network.play.server.SPacketUpdateBossInfo`|src/net_gui.c|1429	reviewed (fixed): net_boss_overlay_draw (GuiBossOverlay.renderBossHealth)
+network.md|`net.minecraft.client.resources.ResourcePackRepository.downloadResourcePack` / `net.minecraft.util.HttpUtil.downloadResourcePack` / `GuiScreenWorking` / `NetHandlerPlayClient.handleResourcePack`|src/net_http.c|183	reviewed (fixed): net_http_download
+network.md|`net.minecraft.inventory.Container` (server side)|src/server_window.c|804	reviewed (fixed): detect_and_send_changes sends the result after every grid change
+network.md|`net.minecraft.network.NetHandlerPlayServer` (what each handler reads)|src/server_play.c|1057	reviewed (fixed): process_player_abilities
+network.md|`net.minecraft.network.NetHandlerPlayServer` (what each handler reads)|src/server_window.c|1425	reviewed (fixed): sv_window_click (CPacketClickWindow)
+network.md|`net.minecraft.network.datasync.EntityDataManager` (server side)|src/server_track.c|412	reviewed (fixed): meta_build: the DataParameter mirror
+rendering.md|`net.minecraft.client.renderer.chunk.CompiledChunk`|src/render_util.c|49	reviewed (fixed): frustum planes: frustum_from_gl, not plane_norm's body
+rendering.md|`net.minecraft.client.renderer.chunk.RenderChunk`|src/render_util.c|49	reviewed (fixed): frustum planes: frustum_from_gl
+rendering.md|`net.minecraft.client.renderer.culling.ClippingHelper`|src/render_chunks.c|2838	reviewed (fixed): was build_section -> section_in_frustum (the frustum test of a section)
+rendering.md|`net.minecraft.client.renderer.culling.ClippingHelper`|src/render_util.c|49	reviewed (fixed): frustum planes: frustum_from_gl
+rendering.md|`net.minecraft.client.renderer.culling.Frustum`|src/render_util.c|49	reviewed (fixed): frustum planes: frustum_from_gl
+rendering.md|`net.minecraft.client.renderer.entity.Render`|src/render_mobs.c|1196	reviewed (fixed): was render_register -> rm_render_entity (doRenderShadowAndFire)
+rendering.md|`net.minecraft.client.renderer.EntityRenderer`|src/render_world.c|451	reviewed (fixed): closing brace of rw_tick -> rw_update_lightmap (first item of the entry)
+rendering.md|`net.minecraft.client.renderer.RenderGlobal`|src/render_chunks.c|2359	reviewed (fixed): queue append inside chunks_update -> its definition (chunk rebuild scheduling)
+rendering.md|`net.minecraft.client.renderer.ViewFrustum`|src/render_util.c|49	reviewed (fixed): frustum planes: frustum_from_gl
+sound.md|`net.minecraft.client.audio.ISound` / `PositionedSound` (listener orientation and panning)|src/sound.c|410	reviewed (fixed): openal_pan definition (comment line before)
+sound.md|`net.minecraft.client.audio.Sound`|src/sound.c|254	reviewed (fixed): load_sounds_copy reads each Sound entry, skips non-positive values
+sound.md|`net.minecraft.client.audio.SoundHandler`|src/sound.c|325	reviewed (fixed): load_sounds_json: every domain's sounds.json
+sound.md|`net.minecraft.client.audio.SoundList` / `SoundListSerializer`|src/sound.c|254	reviewed (fixed): load_sounds_copy: sounds array, replace, subtitle
+sound.md|`net.minecraft.client.audio.SoundRegistry`|src/sound.c|205	reviewed (fixed): strip_ns: event names with the minecraft: namespace optional
+worldgen.md|`net.minecraft.world.biome.BiomeForest`|src/gen_features.c|2083	reviewed (fixed): pick_flower's flower-forest branch: the flower rule the clause names
+worldgen.md|`net.minecraft.world.biome.BiomeTaiga`|src/gen_features.c|2456	reviewed (fixed): case BC_TAIGA of biome_decorate_class
+worldgen.md|`net.minecraft.world.biome.BiomeVoid`|src/gen_features.c|2362	reviewed (fixed): case BC_VOID of biome_decorate_class (the platform)
+worldgen.md|`net.minecraft.world.biome.BiomeVoidDecorator`|src/gen_features.c|2362	reviewed (fixed): case BC_VOID of biome_decorate_class (the 32-block range)
+worldgen.md|`net.minecraft.world.gen.feature.WorldGeneratorBonusChest`|src/gui_menus.c|2654	reviewed (fixed): the create-world screen's bonus chest setting (off when hardcore)
+worldgen.md|`net.minecraft.world.gen.structure.ComponentScatteredFeaturePieces`|src/gen_structures.c|5220	reviewed (fixed): tp_desert
+worldgen.md|`net.minecraft.world.gen.structure.ComponentScatteredFeaturePieces`|src/gen_structures.c|5410	reviewed (fixed): tp_jungle
+worldgen.md|`net.minecraft.world.gen.structure.ComponentScatteredFeaturePieces`|src/gen_structures.c|5567	reviewed (fixed): tp_swamp
+worldgen.md|`net.minecraft.world.gen.structure.ComponentScatteredFeaturePieces`|src/gen_structures.c|5622	reviewed (fixed): tp_igloo
+worldgen.md|`net.minecraft.world.gen.structure.MapGenScatteredFeature`|src/gen_structures.c|1668	reviewed (fixed): case ST_TEMPLE of can_spawn (32/8 grid, salt 14357617)
+worldgen.md|`net.minecraft.world.gen.structure.StructureOceanMonumentPieces`|src/gen_structures.c|6152	reviewed (fixed): mon_building_new (MonumentBuilding: wings, penthouse, rooms)
+worldgen.md|`net.minecraft.world.gen.structure.StructureOceanMonumentPieces`|src/gen_structures.c|6015	reviewed (fixed): mon_generate_room_graph
+entities.md|`net.minecraft.entity.EntityList`|src/entity_types.c|112	reviewed (fixed): entity_types_init, the EntityList registration (was the MAX_TYPES comment)
+entities.md|`net.minecraft.entity.monster.EntitySlime.AISlimeFloat`|src/mobs_hostile.c|2147	reviewed (fixed): sfloat_exec, AISlimeFloat (was slime_move_helper)
+entities.md|`net.minecraft.pathfinding.WalkNodeProcessor`|src/pathfinding.c|184	reviewed (fixed): node_type_raw, the raw classification (was inside get_safe_point)
+items.md|`net.minecraft.item.ItemBanner`|src/item.c|1286	reviewed (fixed): item_display_name definition
+items.md|`net.minecraft.item.ItemMonsterPlacer`|src/item.c|1286	reviewed (fixed): item_display_name definition
+network.md|`net.minecraft.network.PacketBuffer`|src/net_protocol.c|15	reviewed (fixed): net_varint_size, the first of the PacketBuffer codecs (VarInt; was an #include)
+rendering.md|`net.minecraft.client.renderer.entity.Render`|src/render_mobs.c|1195	rm_render_entity holds doRenderShadowAndFire (shadow, fire, leash, F3+B box)
+rendering.md|`net.minecraft.client.renderer.tileentity.TileEntityItemStackRenderer`|src/gui.c|845	gui_draw_item: the GUI path where renderByItem runs with the lightmap forced white
+modding.md|`net.minecraftforge.fml.common.Loader.disableRequestedMods` (Lua mods)|src/mods.c|5303	mods_load: every mod in mods/ loads; nothing switches a Lua mod off
